@@ -1,4 +1,5 @@
 diff --git a/port/android/app/bridge.c b/port/android/app/bridge.c
+index e892823..f0794cd 100644
 --- a/port/android/app/bridge.c
 +++ b/port/android/app/bridge.c
 @@ -3,6 +3,7 @@
@@ -26,6 +27,7 @@ diff --git a/port/android/app/bridge.c b/port/android/app/bridge.c
 +	return (jint)port_cheat_state();
 +}
 diff --git a/port/android/app/java/Bridge.java b/port/android/app/java/Bridge.java
+index cc23fb1..e427a49 100644
 --- a/port/android/app/java/Bridge.java
 +++ b/port/android/app/java/Bridge.java
 @@ -36,5 +36,9 @@
@@ -39,6 +41,7 @@ diff --git a/port/android/app/java/Bridge.java b/port/android/app/java/Bridge.ja
      static native byte[] driver();
  }
 diff --git a/port/android/app/java/Overlay.java b/port/android/app/java/Overlay.java
+index c774218..bfdb2b3 100644
 --- a/port/android/app/java/Overlay.java
 +++ b/port/android/app/java/Overlay.java
 @@ -1,5 +1,7 @@
@@ -211,20 +214,22 @@ diff --git a/port/android/app/java/Overlay.java b/port/android/app/java/Overlay.
              hint(canvas, touch.places[LOOK], R.string.look);
          }
 diff --git a/port/android/app/java/Play.java b/port/android/app/java/Play.java
+index 32a6202..6023caa 100644
 --- a/port/android/app/java/Play.java
 +++ b/port/android/app/java/Play.java
-@@ -21,6 +21,10 @@
+@@ -21,6 +21,11 @@
      // the previous one's stop, even when Android replaces the activity.
      private static final ExecutorService control = Executors.newSingleThreadExecutor();
      private final Handler ui = new Handler(Looper.getMainLooper());
 +    private Overlay overlay;
 +    private Developer developer;
 +    private DeveloperPanel panel;
++    private DeveloperWindow devWindow;
 +    private int devTicks;
      private TextView preparing;
      private LastRun lastRun;
      private Sound audio;
-@@ -33,16 +37,21 @@
+@@ -33,16 +38,21 @@
      private boolean started, attempted;
      private final Runnable poll = this::tick;
  
@@ -243,11 +248,11 @@ diff --git a/port/android/app/java/Play.java b/port/android/app/java/Play.java
          FrameLayout screen = new FrameLayout(this);
          screen.addView(view);
          screen.addView(overlay);
-+        addDeveloperPanel(screen);
++        addDeveloperPanel();
          screen.setOnApplyWindowInsetsListener((parent, insets) -> {
              Insets safe = insets.getInsetsIgnoringVisibility(WindowInsets.Type.displayCutout());
              FrameLayout.LayoutParams box = (FrameLayout.LayoutParams)view.getLayoutParams();
-@@ -164,6 +173,7 @@
+@@ -164,6 +174,7 @@
          if (!started) {
              String drive = getIntent().getStringExtra("game");
              attempted = true;
@@ -255,7 +260,7 @@ diff --git a/port/android/app/java/Play.java b/port/android/app/java/Play.java
              started = Bridge.start(drive, getFilesDir().getPath()) == 0;
              if (!started) {
                  ui.post(this::end);
-@@ -191,6 +201,8 @@
+@@ -191,6 +202,8 @@
              return;
          }
          preparing.setVisibility(Bridge.preparing() ? View.VISIBLE : View.GONE);
@@ -264,13 +269,24 @@ diff --git a/port/android/app/java/Play.java b/port/android/app/java/Play.java
          pads.poll();
          ui.postDelayed(poll, 50);
      }
-@@ -255,6 +267,85 @@
+@@ -219,6 +232,10 @@
+ 
+     protected void onDestroy() {
+         end();
++        if (devWindow != null) {
++            devWindow.dismiss();
++            devWindow = null;
++        }
+         audio.destroy();
+         if (interrupted != null)
+             interrupted.dismiss();
+@@ -255,6 +272,86 @@
          });
      }
  
 +    // Add the developer panel over the running game when the launcher turned the
 +    // mode on. The panel only asks; the activity does the work.
-+    private void addDeveloperPanel(FrameLayout screen) {
++    private void addDeveloperPanel() {
 +        developer = new Developer(this);
 +        if (!developer.on())
 +            return;
@@ -290,19 +306,20 @@ diff --git a/port/android/app/java/Play.java b/port/android/app/java/Play.java
 +                panel.setEditing(false);
 +            }
 +            public void fireSide(boolean left) { overlay.fireSide(left); }
-+            public void rememberPanel(boolean open) { developer.open(open); }
++            public void rememberPanel(boolean open) {
++                developer.open(open);
++                // The window follows the panel between folded and unfolded.
++                if (devWindow != null)
++                    devWindow.fit();
++            }
 +            public void sendButton(int index) { sendGamepadButton(index); }
 +            public void shareLog() { shareDeveloperLog(); }
 +            public void toggleCheat(int mask, boolean on) { Bridge.cheat(mask, on); }
 +        }, developer.open(), developer.showFps(), developer.showConsole());
 +        panel.setTouch(overlay.getVisibility() == View.VISIBLE);
-+        float density = getResources().getDisplayMetrics().density;
-+        FrameLayout.LayoutParams box = new FrameLayout.LayoutParams(
-+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
-+                Gravity.TOP | Gravity.END);
-+        box.topMargin = (int) (40 * density);
-+        box.rightMargin = (int) (8 * density);
-+        screen.addView(panel, box);
++        devWindow = new DeveloperWindow(this, panel);
++        panel.setMover(devWindow);
++        devWindow.show();
 +    }
 +
 +    // Refresh the frame rate and the console a few times a second, not every poll.
@@ -351,6 +368,7 @@ diff --git a/port/android/app/java/Play.java b/port/android/app/java/Play.java
          // RESULT_OK tells the launcher to read the report, even if the game failed.
          setResult(RESULT_OK, new Intent().putExtra("result", result).putExtra("log", log)
 diff --git a/port/android/app/java/Touch.java b/port/android/app/java/Touch.java
+index 213adac..35292d8 100644
 --- a/port/android/app/java/Touch.java
 +++ b/port/android/app/java/Touch.java
 @@ -1,6 +1,9 @@
@@ -552,6 +570,7 @@ diff --git a/port/android/app/java/Touch.java b/port/android/app/java/Touch.java
 +    }
  }
 diff --git a/port/android/app/res/values/strings.xml b/port/android/app/res/values/strings.xml
+index 3574c7c..267f1fa 100644
 --- a/port/android/app/res/values/strings.xml
 +++ b/port/android/app/res/values/strings.xml
 @@ -65,4 +65,28 @@
@@ -584,6 +603,7 @@ diff --git a/port/android/app/res/values/strings.xml b/port/android/app/res/valu
 +    <string name="dev_fire_right">Fire button: right</string>
  </resources>
 diff --git a/port/compat/not_x86/app.c b/port/compat/not_x86/app.c
+index 1bf96e4..5ebebf9 100644
 --- a/port/compat/not_x86/app.c
 +++ b/port/compat/not_x86/app.c
 @@ -259,6 +259,24 @@
@@ -612,6 +632,7 @@ diff --git a/port/compat/not_x86/app.c b/port/compat/not_x86/app.c
  {
  	struct port_motors result = {0};
 diff --git a/port/compat/not_x86/app.h b/port/compat/not_x86/app.h
+index a91b226..008ad03 100644
 --- a/port/compat/not_x86/app.h
 +++ b/port/compat/not_x86/app.h
 @@ -106,6 +106,13 @@
@@ -629,6 +650,7 @@ diff --git a/port/compat/not_x86/app.h b/port/compat/not_x86/app.h
  #pragma GCC visibility pop
  #ifdef __cplusplus
 diff --git a/port/compat/not_x86/app_internal.h b/port/compat/not_x86/app_internal.h
+index 7116e6b..fda9c86 100644
 --- a/port/compat/not_x86/app_internal.h
 +++ b/port/compat/not_x86/app_internal.h
 @@ -37,6 +37,7 @@
@@ -640,6 +662,7 @@ diff --git a/port/compat/not_x86/app_internal.h b/port/compat/not_x86/app_intern
  };
  
 diff --git a/port/graphics/graphics_present.c b/port/graphics/graphics_present.c
+index e025777..7ce0cf5 100644
 --- a/port/graphics/graphics_present.c
 +++ b/port/graphics/graphics_present.c
 @@ -13,6 +13,7 @@
@@ -660,6 +683,7 @@ diff --git a/port/graphics/graphics_present.c b/port/graphics/graphics_present.c
  	port_window_frame_file(pixels, width, height, pitch, frame);
 diff --git a/port/cheats/cheat.c b/port/cheats/cheat.c
 new file mode 100644
+index 0000000..df9c8e3
 --- /dev/null
 +++ b/port/cheats/cheat.c
 @@ -0,0 +1,74 @@
@@ -739,6 +763,7 @@ new file mode 100644
 +}
 diff --git a/port/cheats/cheat.h b/port/cheats/cheat.h
 new file mode 100644
+index 0000000..81cbadb
 --- /dev/null
 +++ b/port/cheats/cheat.h
 @@ -0,0 +1,40 @@
@@ -784,6 +809,7 @@ new file mode 100644
 +#endif
 diff --git a/port/cheats/cheat_effects.cpp b/port/cheats/cheat_effects.cpp
 new file mode 100644
+index 0000000..c2e86f7
 --- /dev/null
 +++ b/port/cheats/cheat_effects.cpp
 @@ -0,0 +1,277 @@
@@ -1066,6 +1092,7 @@ new file mode 100644
 +}
 diff --git a/port/android/app/java/Developer.java b/port/android/app/java/Developer.java
 new file mode 100644
+index 0000000..cb038e0
 --- /dev/null
 +++ b/port/android/app/java/Developer.java
 @@ -0,0 +1,83 @@
@@ -1154,20 +1181,25 @@ new file mode 100644
 +}
 diff --git a/port/android/app/java/DeveloperPanel.java b/port/android/app/java/DeveloperPanel.java
 new file mode 100644
+index 0000000..6d3b006
 --- /dev/null
 +++ b/port/android/app/java/DeveloperPanel.java
-@@ -0,0 +1,358 @@
+@@ -0,0 +1,489 @@
 +package io.github.kirklandsig.halo2port;
 +
++import android.app.Dialog;
 +import android.content.Context;
 +import android.graphics.Color;
 +import android.graphics.Typeface;
++import android.graphics.drawable.ColorDrawable;
 +import android.graphics.drawable.GradientDrawable;
 +import android.text.method.ScrollingMovementMethod;
 +import android.util.TypedValue;
 +import android.view.Gravity;
 +import android.view.MotionEvent;
 +import android.view.View;
++import android.view.Window;
++import android.view.WindowManager;
 +import android.widget.Button;
 +import android.widget.FrameLayout;
 +import android.widget.LinearLayout;
@@ -1191,6 +1223,19 @@ new file mode 100644
 +        void shareLog();
 +        void toggleCheat(int mask, boolean on);
 +    }
++
++    // The panel sits in a dialog window of its own, so dragging it moves the
++    // window instead of a layout margin. The window hands this in; layouts that
++    // still hold the panel directly keep the margin path below.
++    interface Mover {
++        void startDrag();
++
++        void drag(float dx, float dy);
++
++        void endDrag();
++    }
++
++    private Mover mover;
 +
 +    // The gamepad inputs, in Pad/Touch key-bit order.
 +    private static final String[] KEYS = {
@@ -1436,6 +1481,10 @@ new file mode 100644
 +        setCheats(cheatMask);
 +    }
 +
++    void setMover(Mover mover) {
++        this.mover = mover;
++    }
++
 +    // A long press on the ball or the title drags the whole panel, so the
 +    // player can put it where the game shows least. A tap still opens or
 +    // closes it.
@@ -1446,9 +1495,11 @@ new file mode 100644
 +            private boolean moved;
 +
 +            public boolean onTouch(View view, MotionEvent event) {
-+                if (!(getLayoutParams() instanceof FrameLayout.LayoutParams))
++                Mover drag = mover;
++                if (drag == null && !(getLayoutParams() instanceof FrameLayout.LayoutParams))
 +                    return false;
-+                FrameLayout.LayoutParams box = (FrameLayout.LayoutParams) getLayoutParams();
++                FrameLayout.LayoutParams box = drag != null ? null
++                        : (FrameLayout.LayoutParams) getLayoutParams();
 +                switch (event.getActionMasked()) {
 +                    case MotionEvent.ACTION_DOWN:
 +                        downX = event.getRawX();
@@ -1456,12 +1507,18 @@ new file mode 100644
 +                        startLeft = getLeft();
 +                        startTop = getTop();
 +                        moved = false;
++                        if (drag != null)
++                            drag.startDrag();
 +                        return true;
 +                    case MotionEvent.ACTION_MOVE: {
 +                        float dx = event.getRawX() - downX, dy = event.getRawY() - downY;
 +                        if (!moved && Math.hypot(dx, dy) < dp(getContext(), 8))
 +                            return true;
 +                        moved = true;
++                        if (drag != null) {
++                            drag.drag(dx, dy);
++                            return true;
++                        }
 +                        box.gravity = Gravity.TOP | Gravity.LEFT;
 +                        box.leftMargin = clamp(startLeft + (int) dx, getWidth(), true);
 +                        box.topMargin = clamp(startTop + (int) dy, getHeight(), false);
@@ -1472,6 +1529,8 @@ new file mode 100644
 +                    case MotionEvent.ACTION_CANCEL:
 +                        if (!moved && event.getActionMasked() == MotionEvent.ACTION_UP)
 +                            view.performClick();
++                        if (drag != null)
++                            drag.endDrag();
 +                        return true;
 +                    default:
 +                        return false;
@@ -1515,8 +1574,109 @@ new file mode 100644
 +        return view;
 +    }
 +}
++
++final class DeveloperWindow implements DeveloperPanel.Mover {
++    private final Dialog dialog;
++    private final DeveloperPanel panel;
++    private final float density;
++    private int baseX, baseY;
++
++    DeveloperWindow(Context context, DeveloperPanel panel) {
++        this.panel = panel;
++        this.density = context.getResources().getDisplayMetrics().density;
++        dialog = new Dialog(context, android.R.style.Theme_Translucent_NoTitleBar);
++        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
++        dialog.setCancelable(false);
++        dialog.setCanceledOnTouchOutside(false);
++        dialog.setContentView(panel);
++        Window win = dialog.getWindow();
++        if (win != null) {
++            win.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
++            win.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
++                    | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
++                    | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
++                    | WindowManager.LayoutParams.FLAG_FULLSCREEN);
++            WindowManager.LayoutParams box = win.getAttributes();
++            box.gravity = Gravity.TOP | Gravity.END;
++            box.width = WindowManager.LayoutParams.WRAP_CONTENT;
++            box.height = WindowManager.LayoutParams.WRAP_CONTENT;
++            box.y = (int) (40 * density);
++            box.x = (int) (-8 * density);
++            win.setAttributes(box);
++        }
++    }
++
++    void show() {
++        if (!dialog.isShowing()) {
++            dialog.show();
++        }
++        fit();
++    }
++
++    void dismiss() {
++        if (dialog.isShowing()) {
++            dialog.dismiss();
++        }
++    }
++
++    void fit() {
++        Window win = dialog.getWindow();
++        if (win != null) {
++            win.setLayout(WindowManager.LayoutParams.WRAP_CONTENT,
++                    WindowManager.LayoutParams.WRAP_CONTENT);
++        }
++        panel.requestLayout();
++    }
++
++    @Override
++    public void startDrag() {
++        Window win = dialog.getWindow();
++        if (win == null) {
++            return;
++        }
++        int[] spot = new int[2];
++        panel.getLocationOnScreen(spot);
++        baseX = spot[0];
++        baseY = spot[1];
++        WindowManager.LayoutParams box = win.getAttributes();
++        box.gravity = Gravity.TOP | Gravity.LEFT;
++        box.x = baseX;
++        box.y = baseY;
++        win.setAttributes(box);
++    }
++
++    @Override
++    public void drag(float dx, float dy) {
++        Window win = dialog.getWindow();
++        if (win == null) {
++            return;
++        }
++        int[] size = metrics();
++        float newX = Math.max(0, Math.min(size[0] - panel.getWidth(), baseX + dx));
++        float newY = Math.max(0, Math.min(size[1] - panel.getHeight(), baseY + dy));
++        WindowManager.LayoutParams box = win.getAttributes();
++        box.gravity = Gravity.TOP | Gravity.LEFT;
++        box.x = (int) newX;
++        box.y = (int) newY;
++        win.setAttributes(box);
++    }
++
++    @Override
++    public void endDrag() {
++        fit();
++    }
++
++    private int[] metrics() {
++        WindowManager manager = (WindowManager) panel.getContext()
++                .getSystemService(Context.WINDOW_SERVICE);
++        android.util.DisplayMetrics size = new android.util.DisplayMetrics();
++        manager.getDefaultDisplay().getRealMetrics(size);
++        return new int[] { size.widthPixels, size.heightPixels };
++    }
++}
 diff --git a/port/android/app/res/values-zh/strings.xml b/port/android/app/res/values-zh/strings.xml
 new file mode 100644
+index 0000000..01ceba6
 --- /dev/null
 +++ b/port/android/app/res/values-zh/strings.xml
 @@ -0,0 +1,91 @@
