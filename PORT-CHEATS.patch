@@ -1,0 +1,392 @@
+From 4f4fcfd9dc7cdf8d140f7e050fcf2b2a725a9611 Mon Sep 17 00:00:00 2001
+From: Marvis Agent <marvis.agent@localhost>
+Date: Sun, 27 Dec 2026 16:50:49 +0800
+Subject: [PATCH] port: developer cheat switches (panel, JNI bridge, per-frame
+ apply point)
+
+---
+ port/android/app/bridge.c                 |  13 ++
+ port/android/app/java/Bridge.java         |   4 +
+ port/android/app/java/DeveloperPanel.java |  57 +++++++++
+ port/android/app/java/Play.java           |   2 +
+ port/cheats/cheat.c                       | 149 ++++++++++++++++++++++
+ port/cheats/cheat.h                       |  40 ++++++
+ port/graphics/graphics_present.c          |   2 +
+ 7 files changed, 267 insertions(+)
+ create mode 100644 port/cheats/cheat.c
+ create mode 100644 port/cheats/cheat.h
+
+diff --git a/port/android/app/bridge.c b/port/android/app/bridge.c
+index e892823..078e64a 100644
+--- a/port/android/app/bridge.c
++++ b/port/android/app/bridge.c
+@@ -3,6 +3,7 @@
+ #include <stdio.h>
+ #include <inttypes.h>
+ #include "app.h"
++#include "../../cheats/cheat.h"
+ #include "../../runtime/host_waits.h"
+ #ifdef __ANDROID__
+ #include <android/native_window_jni.h>
+@@ -135,3 +136,15 @@ METHOD(jint, rumble)(CLASS, jint slot)
+ 	struct port_motors motors = port_rumble(slot);
+ 	return motors.left > motors.right ? motors.left : motors.right;
+ }
++
++/* The developer cheats: the panel sends one flag (or a mask of them) and the
++   port layer applies it from the present path, on the game's own thread. */
++METHOD(void, cheat)(CLASS, jint mask, jint on)
++{
++	port_cheat_set((unsigned)mask, on != 0);
++}
++
++METHOD(jint, cheatState)(CLASS)
++{
++	return (jint)port_cheat_enabled();
++}
+diff --git a/port/android/app/java/Bridge.java b/port/android/app/java/Bridge.java
+index cc23fb1..e427a49 100644
+--- a/port/android/app/java/Bridge.java
++++ b/port/android/app/java/Bridge.java
+@@ -36,5 +36,9 @@ final class Bridge {
+     static native void pad(int slot, int[] state);
+     // Return the stronger of the two motors, from 0 to 65535.
+     static native int rumble(int slot);
++    // The developer cheats: one bit per cheat, see port/cheats/cheat.h.
++    // The port layer applies a switch from the game's own frame.
++    static native void cheat(int mask, boolean on);
++    static native int cheatState();
+     static native byte[] driver();
+ }
+diff --git a/port/android/app/java/DeveloperPanel.java b/port/android/app/java/DeveloperPanel.java
+index 2ff1ab5..892ee48 100644
+--- a/port/android/app/java/DeveloperPanel.java
++++ b/port/android/app/java/DeveloperPanel.java
+@@ -22,6 +22,7 @@ final class DeveloperPanel extends LinearLayout {
+         void toggleTouch(boolean visible);
+         void sendButton(int index);
+         void shareLog();
++        void toggleCheat(int mask, boolean on);
+     }
+ 
+     // The gamepad inputs, in Pad/Touch key-bit order.
+@@ -30,6 +31,16 @@ final class DeveloperPanel extends LinearLayout {
+         "A", "B", "X", "Y", "Next", "Light", "LT", "RT"
+     };
+ 
++    // The developer cheats, one bit each (see port/cheats/cheat.h). The panel
++    // flips the bit and repaints the label; the port layer applies it on the
++    // game's own frame. The last entry flips them all at once.
++    private static final String[] CHEATS = {
++        "God", "Shield", "Ammo", "1-Hit", "Noclip", "Kill all", "Skip level", "All"
++    };
++    private static final int[] CHEAT_BITS = {1, 2, 4, 8, 16, 32, 64, 0x7f};
++    private final Button[] cheatButtons = new Button[CHEATS.length];
++    private int cheatMask;
++
+     private final Actions actions;
+     private final Button folded;
+     private final LinearLayout content;
+@@ -84,6 +95,20 @@ final class DeveloperPanel extends LinearLayout {
+                     new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
+         }
+ 
++        content.addView(label(context, "Cheats (tap to toggle)", 11, Color.parseColor("#F0B27A"), true));
++        LinearLayout cheatRow = null;
++        for (int i = 0; i < CHEATS.length; i++) {
++            if (i % 4 == 0) {
++                cheatRow = new LinearLayout(context);
++                cheatRow.setOrientation(HORIZONTAL);
++                content.addView(cheatRow);
++            }
++            final int index = i;
++            Button view = smallButton(context, cheatLabel(index), v -> toggleCheat(index));
++            cheatButtons[index] = view;
++            cheatRow.addView(view, new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
++        }
++
+         LinearLayout actionsRow = new LinearLayout(context);
+         actionsRow.setOrientation(HORIZONTAL);
+         touch = smallButton(context, "Hide touch", v -> { });
+@@ -129,6 +154,38 @@ final class DeveloperPanel extends LinearLayout {
+         });
+     }
+ 
++    // Repaint the cheat labels from the mask the port layer reports, so the
++    // panel and the running game never disagree about a switch.
++    void setCheats(int mask) {
++        if (mask == cheatMask)
++            return;
++        cheatMask = mask;
++        for (int i = 0; i < cheatButtons.length; i++) {
++            if (cheatButtons[i] != null)
++                cheatButtons[i].setText(cheatLabel(i));
++        }
++    }
++
++    private String cheatLabel(int index) {
++        int bit = CHEAT_BITS[index];
++        boolean on = bit == 0x7f ? cheatMask == 0x7f : (cheatMask & bit) != 0;
++        return (on ? "\u25CF " : "\u25CB ") + CHEATS[index];
++    }
++
++    private void toggleCheat(int index) {
++        int bit = CHEAT_BITS[index];
++        boolean on;
++        if (bit == 0x7f) {
++            on = cheatMask != 0x7f;
++            cheatMask = on ? 0x7f : 0;
++        } else {
++            on = (cheatMask & bit) == 0;
++            cheatMask = on ? (cheatMask | bit) : (cheatMask & ~bit);
++        }
++        actions.toggleCheat(bit, on);
++        setCheats(cheatMask);
++    }
++
+     private static int dp(Context context, int value) {
+         return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value,
+                 context.getResources().getDisplayMetrics()));
+diff --git a/port/android/app/java/Play.java b/port/android/app/java/Play.java
+index 711304b..97edab6 100644
+--- a/port/android/app/java/Play.java
++++ b/port/android/app/java/Play.java
+@@ -277,6 +277,7 @@ public final class Play extends Activity implements SurfaceHolder.Callback {
+             public void toggleTouch(boolean visible) { overlay.enable(visible); }
+             public void sendButton(int index) { sendGamepadButton(index); }
+             public void shareLog() { shareDeveloperLog(); }
++            public void toggleCheat(int mask, boolean on) { Bridge.cheat(mask, on); }
+         });
+         panel.setTouch(overlay.getVisibility() == View.VISIBLE);
+         float density = getResources().getDisplayMetrics().density;
+@@ -294,6 +295,7 @@ public final class Play extends Activity implements SurfaceHolder.Callback {
+         float ms = Developer.frameMillis(log);
+         String fps = ms > 0 ? "FPS " + Math.round(1000f / ms) + " / " + Math.round(ms) + " ms" : "FPS --";
+         panel.setStatus(fps, Developer.tail(log, 40));
++        panel.setCheats(Bridge.cheatState());
+     }
+ 
+     // Send a short press of one gamepad input (the panel's Command buttons).
+diff --git a/port/cheats/cheat.c b/port/cheats/cheat.c
+new file mode 100644
+index 0000000..e99f184
+--- /dev/null
++++ b/port/cheats/cheat.c
+@@ -0,0 +1,149 @@
++/* port/cheats/cheat.c: the cheat switches and where a frame applies them.
++
++   The port layer holds the switches so that src/ keeps matching retail. The
++   present path calls port_cheat_tick once a frame, on the game's own thread,
++   which is the only place the switches may touch game state.
++
++   The effects themselves are staged: this file owns the mask, the change
++   detection and the log line; the per-effect bodies below are filled in from
++   the game's own interfaces (damage.h, weapons.h, units.h) one at a time so a
++   broken effect can never take the rest of the frame down with it. */
++
++#include <stdio.h>
++#include <string.h>
++
++#include "cheat.h"
++
++#ifdef __ANDROID__
++#include <android/log.h>
++#define CHEAT_LOG(...) __android_log_print(ANDROID_LOG_INFO, "halo2-port", __VA_ARGS__)
++#else
++#define CHEAT_LOG(...) ((void)0)
++#endif
++
++/* The switches the panel asked for, and the ones this frame is applying. */
++static unsigned cheat_mask;
++static unsigned cheat_applied;
++
++/* The order the status line names them in, with the label the panel uses. */
++static const struct
++{
++	unsigned flag;
++	const char *name;
++} cheat_names[] = {
++	{PORT_CHEAT_HEALTH, "god"},
++	{PORT_CHEAT_SHIELD, "shield"},
++	{PORT_CHEAT_AMMO, "ammo"},
++	{PORT_CHEAT_ONE_HIT, "onehit"},
++	{PORT_CHEAT_NOCLIP, "noclip"},
++	{PORT_CHEAT_KILL_ALL, "killall"},
++	{PORT_CHEAT_SKIP_LEVEL, "skip"},
++};
++
++void port_cheat_set(unsigned which, int on)
++{
++	if (on)
++		cheat_mask |= which;
++	else
++		cheat_mask &= ~which;
++}
++
++unsigned port_cheat_enabled(void)
++{
++	return cheat_mask;
++}
++
++void port_cheat_toggle_all(int on)
++{
++	cheat_mask = on ? PORT_CHEAT_ALL : 0u;
++}
++
++void port_cheat_status(char *text, unsigned size)
++{
++	if (!text || !size)
++		return;
++	text[0] = 0;
++	if (!cheat_mask)
++	{
++		snprintf(text, size, "cheats off");
++		return;
++	}
++	snprintf(text, size, "cheats:");
++	unsigned used = (unsigned)strlen(text);
++	for (unsigned i = 0; i < sizeof(cheat_names) / sizeof(cheat_names[0]); i++)
++	{
++		if (!(cheat_mask & cheat_names[i].flag))
++			continue;
++		int wrote = snprintf(text + used, size > used ? size - used : 0, " %s", cheat_names[i].name);
++		if (wrote <= 0 || (unsigned)wrote >= size - used)
++			return;
++		used += (unsigned)wrote;
++	}
++}
++
++/* ---- the effects ---- */
++
++/* Each effect runs at most every frame, from the game's thread. A cheat that is
++   off costs one test. The bodies land here as the game interfaces are wired;
++   until then a switch only reports itself in the log and the panel's console. */
++
++static void cheat_health(void)
++{
++}
++
++static void cheat_shield(void)
++{
++}
++
++static void cheat_ammo(void)
++{
++}
++
++static void cheat_one_hit(void)
++{
++}
++
++static void cheat_noclip(void)
++{
++}
++
++/* The one-off effects fire on the frame the switch goes on, not every frame. */
++static void cheat_kill_all_once(void)
++{
++}
++
++static void cheat_skip_level_once(void)
++{
++}
++
++void port_cheat_tick(void)
++{
++	unsigned mask = cheat_mask;
++	unsigned turned_on = mask & ~cheat_applied;
++	unsigned turned_off = cheat_applied & ~mask;
++	cheat_applied = mask;
++
++	if (turned_on || turned_off)
++	{
++		char line[128];
++		port_cheat_status(line, sizeof(line));
++		CHEAT_LOG("%s (on 0x%x off 0x%x)", line, turned_on, turned_off);
++	}
++
++	if (mask & PORT_CHEAT_HEALTH)
++		cheat_health();
++	if (mask & PORT_CHEAT_SHIELD)
++		cheat_shield();
++	if (mask & PORT_CHEAT_AMMO)
++		cheat_ammo();
++	if (mask & PORT_CHEAT_ONE_HIT)
++		cheat_one_hit();
++	if (mask & PORT_CHEAT_NOCLIP)
++		cheat_noclip();
++
++	/* A one-off runs on the frame its switch turned on. */
++	if (turned_on & PORT_CHEAT_KILL_ALL)
++		cheat_kill_all_once();
++	if (turned_on & PORT_CHEAT_SKIP_LEVEL)
++		cheat_skip_level_once();
++}
+\ No newline at end of file
+diff --git a/port/cheats/cheat.h b/port/cheats/cheat.h
+new file mode 100644
+index 0000000..50f5c81
+--- /dev/null
++++ b/port/cheats/cheat.h
+@@ -0,0 +1,40 @@
++/* port/cheats/cheat.h: the developer cheat switches, one bit each.
++
++   The Android overlay (DeveloperPanel) asks; the native side holds the mask and
++   applies it once a frame from the present path. Keeping the switches in the
++   port layer leaves src/ untouched, so the retail matching stays valid. */
++
++#ifndef PORT_CHEAT_H
++#define PORT_CHEAT_H
++
++/* One bit per cheat. The Java panel (DeveloperPanel) sends these values. */
++enum port_cheat_flag
++{
++	PORT_CHEAT_HEALTH = 1 << 0,  /* the player's body vitality never drops */
++	PORT_CHEAT_SHIELD = 1 << 1,  /* the player's shield vitality never drops */
++	PORT_CHEAT_AMMO = 1 << 2,    /* the held weapon keeps its reserve rounds */
++	PORT_CHEAT_ONE_HIT = 1 << 3, /* enemies die from a single hit */
++	PORT_CHEAT_NOCLIP = 1 << 4,  /* the player is not held by the world */
++	PORT_CHEAT_KILL_ALL = 1 << 5,/* every other unit dies on the next frame */
++	PORT_CHEAT_SKIP_LEVEL = 1 << 6, /* move on to the next level */
++};
++
++#define PORT_CHEAT_ALL 0x7fu
++
++/* Turn one flag (a mask of bits) on or off. Safe from any thread. */
++void port_cheat_set(unsigned which, int on);
++
++/* The flags that are on now. */
++unsigned port_cheat_enabled(void);
++
++/* Turn everything on (on != 0) or everything off. */
++void port_cheat_toggle_all(int on);
++
++/* Apply the switches. Called from the present path, so it runs on the game's
++   own thread once a frame. */
++void port_cheat_tick(void);
++
++/* A short line naming the switches that are on, for the panel's console. */
++void port_cheat_status(char *text, unsigned size);
++
++#endif
+\ No newline at end of file
+diff --git a/port/graphics/graphics_present.c b/port/graphics/graphics_present.c
+index e025777..7ce0cf5 100644
+--- a/port/graphics/graphics_present.c
++++ b/port/graphics/graphics_present.c
+@@ -13,6 +13,7 @@
+ #include "graphics_second.h"
+ #include "graphics_time.h"
+ #include "../window/window.h"
++#include "../cheats/cheat.h"
+ 
+ /* ---- the back buffer and the depth buffer ---- */
+ 
+@@ -170,6 +171,7 @@ static int port_window_show(void const *pixels, DWORD width, DWORD height, DWORD
+ 	if (!port_window_present(pixels, width, height, pitch, format))
+ 		return 0;
+ #ifdef PORT_ANDROID_APP
++	port_cheat_tick();
+ 	port_android_shown(frame, pixels, width, height, pitch);
+ #endif
+ 	port_window_frame_file(pixels, width, height, pitch, frame);
