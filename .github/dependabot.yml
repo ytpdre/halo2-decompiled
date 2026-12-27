@@ -10,6 +10,7 @@ multi-ecosystem-groups:
       interval: "daily"
 updates:
   - package-ecosystem: "gradle" # See documentation for possible values
+    target-branch: "debug"
     directory: "**/*" # Location of package manifests
     multi-ecosystem-group: "port-all-updates"
 
