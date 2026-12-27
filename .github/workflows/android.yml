@@ -4,7 +4,7 @@ name: Android build
 # (port/android/build_app.py). This repository carries only this workflow: the
 # sources are cloned from AtomGit, so no code is copied into or changed on
 # GitHub. The APK contains no game data; bring your own copy of the disc.
-# A GitHub mirror can be set through ANDROID_SDK_MIRROR for a slow link.
+# The PC link needs Clang/LLVM 18 (port/docs/building.md "The compiler").
 
 on:
   workflow_dispatch:
@@ -23,7 +23,7 @@ env:
 
 jobs:
   android:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - name: Clone the sources from AtomGit
         run: git clone --depth 1 --branch "$SOURCE_REF" "$SOURCE_REPO" src
@@ -44,10 +44,19 @@ jobs:
           "$SDKM" "platforms;android-35" "build-tools;35.0.1" "platform-tools" "ndk;${NDK_VERSION}"
           echo "NDK=$SDK/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
 
-      - name: Install the build tools
+      - name: Install Clang 18, lld, llvm and 32-bit libraries
         run: |
+          sudo dpkg --add-architecture i386
           sudo apt-get update
-          sudo apt-get install -y clang python3 gcc-multilib g++-multilib libc6-dev-i386
+          sudo apt-get install -y clang-18 lld-18 llvm-18 binutils \
+            gcc-multilib g++-multilib libc6-dev-i386 python3
+          echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"
+
+      - name: Check the tools
+        working-directory: src
+        run: |
+          clang --version
+          python3 port/link.py --check-tools
 
       - name: PC link (object order and names)
         working-directory: src
