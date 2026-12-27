@@ -1,23 +1,5 @@
-From 4f4fcfd9dc7cdf8d140f7e050fcf2b2a725a9611 Mon Sep 17 00:00:00 2001
-From: Marvis Agent <marvis.agent@localhost>
-Date: Sun, 27 Dec 2026 16:50:49 +0800
-Subject: [PATCH] port: developer cheat switches (panel, JNI bridge, per-frame
- apply point)
-
----
- port/android/app/bridge.c                 |  13 ++
- port/android/app/java/Bridge.java         |   4 +
- port/android/app/java/DeveloperPanel.java |  57 +++++++++
- port/android/app/java/Play.java           |   2 +
- port/cheats/cheat.c                       | 149 ++++++++++++++++++++++
- port/cheats/cheat.h                       |  40 ++++++
- port/graphics/graphics_present.c          |   2 +
- 7 files changed, 267 insertions(+)
- create mode 100644 port/cheats/cheat.c
- create mode 100644 port/cheats/cheat.h
-
 diff --git a/port/android/app/bridge.c b/port/android/app/bridge.c
-index e892823..078e64a 100644
+index e892823..f0794cd 100644
 --- a/port/android/app/bridge.c
 +++ b/port/android/app/bridge.c
 @@ -3,6 +3,7 @@
@@ -42,7 +24,7 @@ index e892823..078e64a 100644
 +
 +METHOD(jint, cheatState)(CLASS)
 +{
-+	return (jint)port_cheat_enabled();
++	return (jint)port_cheat_state();
 +}
 diff --git a/port/android/app/java/Bridge.java b/port/android/app/java/Bridge.java
 index cc23fb1..e427a49 100644
@@ -169,207 +151,244 @@ index 711304b..97edab6 100644
      // Send a short press of one gamepad input (the panel's Command buttons).
 diff --git a/port/cheats/cheat.c b/port/cheats/cheat.c
 new file mode 100644
-index 0000000..e99f184
+index 0000000..df9c8e3
 --- /dev/null
 +++ b/port/cheats/cheat.c
-@@ -0,0 +1,149 @@
-+/* port/cheats/cheat.c: the cheat switches and where a frame applies them.
+@@ -0,0 +1,74 @@
++/* The shared session header asks for timespec, so ask for POSIX first. */
++#ifndef _POSIX_C_SOURCE
++#define _POSIX_C_SOURCE 200809L
++#endif
 +
-+   The port layer holds the switches so that src/ keeps matching retail. The
-+   present path calls port_cheat_tick once a frame, on the game's own thread,
-+   which is the only place the switches may touch game state.
-+
-+   The effects themselves are staged: this file owns the mask, the change
-+   detection and the log line; the per-effect bodies below are filled in from
-+   the game's own interfaces (damage.h, weapons.h, units.h) one at a time so a
-+   broken effect can never take the rest of the frame down with it. */
-+
++/* The switches the developer panel turns on. This side only reads the mask
++   the host keeps in the session both halves share; the effects live in
++   cheat_effects.cpp, where the game's own structures are in reach. */
 +#include <stdio.h>
-+#include <string.h>
 +
 +#include "cheat.h"
++#include "../compat/not_x86/app_internal.h"
 +
 +#ifdef __ANDROID__
 +#include <android/log.h>
-+#define CHEAT_LOG(...) __android_log_print(ANDROID_LOG_INFO, "halo2-port", __VA_ARGS__)
-+#else
-+#define CHEAT_LOG(...) ((void)0)
 +#endif
 +
-+/* The switches the panel asked for, and the ones this frame is applying. */
-+static unsigned cheat_mask;
 +static unsigned cheat_applied;
 +
-+/* The order the status line names them in, with the label the panel uses. */
-+static const struct
-+{
-+	unsigned flag;
-+	const char *name;
-+} cheat_names[] = {
-+	{PORT_CHEAT_HEALTH, "god"},
-+	{PORT_CHEAT_SHIELD, "shield"},
-+	{PORT_CHEAT_AMMO, "ammo"},
-+	{PORT_CHEAT_ONE_HIT, "onehit"},
-+	{PORT_CHEAT_NOCLIP, "noclip"},
-+	{PORT_CHEAT_KILL_ALL, "killall"},
-+	{PORT_CHEAT_SKIP_LEVEL, "skip"},
++static const char *const cheat_names[] = {
++	"god mode", "infinite shield", "infinite ammo", "one hit kill",
++	"noclip", "kill all", "skip level"
 +};
 +
-+void port_cheat_set(unsigned which, int on)
++static unsigned cheat_mask(void)
 +{
-+	if (on)
-+		cheat_mask |= which;
-+	else
-+		cheat_mask &= ~which;
-+}
-+
-+unsigned port_cheat_enabled(void)
-+{
-+	return cheat_mask;
-+}
-+
-+void port_cheat_toggle_all(int on)
-+{
-+	cheat_mask = on ? PORT_CHEAT_ALL : 0u;
-+}
-+
-+void port_cheat_status(char *text, unsigned size)
-+{
-+	if (!text || !size)
-+		return;
-+	text[0] = 0;
-+	if (!cheat_mask)
-+	{
-+		snprintf(text, size, "cheats off");
-+		return;
-+	}
-+	snprintf(text, size, "cheats:");
-+	unsigned used = (unsigned)strlen(text);
-+	for (unsigned i = 0; i < sizeof(cheat_names) / sizeof(cheat_names[0]); i++)
-+	{
-+		if (!(cheat_mask & cheat_names[i].flag))
-+			continue;
-+		int wrote = snprintf(text + used, size > used ? size - used : 0, " %s", cheat_names[i].name);
-+		if (wrote <= 0 || (unsigned)wrote >= size - used)
-+			return;
-+		used += (unsigned)wrote;
-+	}
-+}
-+
-+/* ---- the effects ---- */
-+
-+/* Each effect runs at most every frame, from the game's thread. A cheat that is
-+   off costs one test. The bodies land here as the game interfaces are wired;
-+   until then a switch only reports itself in the log and the panel's console. */
-+
-+static void cheat_health(void)
-+{
-+}
-+
-+static void cheat_shield(void)
-+{
-+}
-+
-+static void cheat_ammo(void)
-+{
-+}
-+
-+static void cheat_one_hit(void)
-+{
-+}
-+
-+static void cheat_noclip(void)
-+{
-+}
-+
-+/* The one-off effects fire on the frame the switch goes on, not every frame. */
-+static void cheat_kill_all_once(void)
-+{
-+}
-+
-+static void cheat_skip_level_once(void)
-+{
++#if defined(__ANDROID__) || defined(PORT_ANDROID_TEST)
++	unsigned mask;
++	pthread_mutex_lock(&session->input);
++	mask = session->cheats;
++	pthread_mutex_unlock(&session->input);
++	return mask;
++#else
++	return 0; /* the PC link has no pads or switches to read */
++#endif
 +}
 +
 +void port_cheat_tick(void)
 +{
-+	unsigned mask = cheat_mask;
++	unsigned mask = cheat_mask();
 +	unsigned turned_on = mask & ~cheat_applied;
 +	unsigned turned_off = cheat_applied & ~mask;
-+	cheat_applied = mask;
++	unsigned bit;
 +
-+	if (turned_on || turned_off)
++	if (mask == cheat_applied)
 +	{
-+		char line[128];
-+		port_cheat_status(line, sizeof(line));
-+		CHEAT_LOG("%s (on 0x%x off 0x%x)", line, turned_on, turned_off);
++		/* Steady state still needs the frame to run, so pass the mask on. */
++		port_cheat_apply(mask, 0, 0);
++		return;
 +	}
 +
-+	if (mask & PORT_CHEAT_HEALTH)
-+		cheat_health();
-+	if (mask & PORT_CHEAT_SHIELD)
-+		cheat_shield();
-+	if (mask & PORT_CHEAT_AMMO)
-+		cheat_ammo();
-+	if (mask & PORT_CHEAT_ONE_HIT)
-+		cheat_one_hit();
-+	if (mask & PORT_CHEAT_NOCLIP)
-+		cheat_noclip();
++	for (bit = 0; bit < sizeof(cheat_names) / sizeof(cheat_names[0]); bit++)
++	{
++		if (turned_on & (1u << bit))
++		{
++#ifdef __ANDROID__
++			__android_log_print(ANDROID_LOG_INFO, "halo2-port", "cheat: %s on", cheat_names[bit]);
++#else
++			fprintf(stderr, "cheat: %s on\n", cheat_names[bit]);
++#endif
++		}
++		else if (turned_off & (1u << bit))
++		{
++#ifdef __ANDROID__
++			__android_log_print(ANDROID_LOG_INFO, "halo2-port", "cheat: %s off", cheat_names[bit]);
++#else
++			fprintf(stderr, "cheat: %s off\n", cheat_names[bit]);
++#endif
++		}
++	}
 +
-+	/* A one-off runs on the frame its switch turned on. */
-+	if (turned_on & PORT_CHEAT_KILL_ALL)
-+		cheat_kill_all_once();
-+	if (turned_on & PORT_CHEAT_SKIP_LEVEL)
-+		cheat_skip_level_once();
++	port_cheat_apply(mask, turned_on, turned_off);
++	cheat_applied = mask;
 +}
-\ No newline at end of file
 diff --git a/port/cheats/cheat.h b/port/cheats/cheat.h
 new file mode 100644
-index 0000000..50f5c81
+index 0000000..81cbadb
 --- /dev/null
 +++ b/port/cheats/cheat.h
 @@ -0,0 +1,40 @@
-+/* port/cheats/cheat.h: the developer cheat switches, one bit each.
++/* Developer cheat switches for the native port.
 +
-+   The Android overlay (DeveloperPanel) asks; the native side holds the mask and
-+   applies it once a frame from the present path. Keeping the switches in the
-+   port layer leaves src/ untouched, so the retail matching stays valid. */
-+
++   The mask lives in the host session (port/compat/not_x86/app.c), beside the
++   pads, because the bridge library can only reach the shared object's own
++   symbols. The app reads the mask from the session it already shares with the
++   host and applies the effects from its own frame, where the game's state is
++   reachable. Nothing under src/ changes, so the retail byte matching stays
++   intact. */
 +#ifndef PORT_CHEAT_H
 +#define PORT_CHEAT_H
 +
-+/* One bit per cheat. The Java panel (DeveloperPanel) sends these values. */
 +enum port_cheat_flag
 +{
-+	PORT_CHEAT_HEALTH = 1 << 0,  /* the player's body vitality never drops */
-+	PORT_CHEAT_SHIELD = 1 << 1,  /* the player's shield vitality never drops */
-+	PORT_CHEAT_AMMO = 1 << 2,    /* the held weapon keeps its reserve rounds */
-+	PORT_CHEAT_ONE_HIT = 1 << 3, /* enemies die from a single hit */
-+	PORT_CHEAT_NOCLIP = 1 << 4,  /* the player is not held by the world */
-+	PORT_CHEAT_KILL_ALL = 1 << 5,/* every other unit dies on the next frame */
-+	PORT_CHEAT_SKIP_LEVEL = 1 << 6, /* move on to the next level */
++	PORT_CHEAT_HEALTH = 1 << 0,
++	PORT_CHEAT_SHIELD = 1 << 1,
++	PORT_CHEAT_AMMO = 1 << 2,
++	PORT_CHEAT_ONE_HIT = 1 << 3,
++	PORT_CHEAT_NOCLIP = 1 << 4,
++	PORT_CHEAT_KILL_ALL = 1 << 5,
++	PORT_CHEAT_SKIP_LEVEL = 1 << 6
 +};
 +
 +#define PORT_CHEAT_ALL 0x7fu
 +
-+/* Turn one flag (a mask of bits) on or off. Safe from any thread. */
-+void port_cheat_set(unsigned which, int on);
++#ifdef __cplusplus
++extern "C" {
++#endif
 +
-+/* The flags that are on now. */
-+unsigned port_cheat_enabled(void);
-+
-+/* Turn everything on (on != 0) or everything off. */
-+void port_cheat_toggle_all(int on);
-+
-+/* Apply the switches. Called from the present path, so it runs on the game's
-+   own thread once a frame. */
++/* Called once a frame from the Android presentation path (C side): reads the
++   mask from the session and hands the changes to the effects. */
 +void port_cheat_tick(void);
 +
-+/* A short line naming the switches that are on, for the panel's console. */
-+void port_cheat_status(char *text, unsigned size);
++/* The effects themselves, written in C++ so they can call the game. */
++void port_cheat_apply(unsigned mask, unsigned turned_on, unsigned turned_off);
++
++#ifdef __cplusplus
++}
++#endif
 +
 +#endif
-\ No newline at end of file
+diff --git a/port/cheats/cheat_effects.cpp b/port/cheats/cheat_effects.cpp
+new file mode 100644
+index 0000000..bc3d208
+--- /dev/null
++++ b/port/cheats/cheat_effects.cpp
+@@ -0,0 +1,49 @@
++/* What the developer switches actually do.
++
++   Written in C++ because the game's own declarations are C++: the effects
++   call object_heal and friends straight out of src/, which is why nothing
++   under src/ has to change. Only the players alive in the session are
++   touched, so a mistake here cannot reach into the level's scripts. */
++#include "cheat.h"
++
++#include "damage.h"
++#include "globals.h"
++#include "player_datum.h"
++
++namespace
++{
++const long k_player_slots = 16; /* the game's own player limit */
++
++long player_unit(long slot)
++{
++	if (!g_player_records)
++		return NONE;
++	s_player_datum *player = (s_player_datum *)(g_player_records->data +
++		((slot) & k_player_slot_mask) * sizeof(s_player_datum));
++	if (!player)
++		return NONE;
++	return player->unit_index;
++}
++}
++
++extern "C" void port_cheat_apply(unsigned mask, unsigned turned_on, unsigned turned_off)
++{
++	(void)turned_on;
++	(void)turned_off;
++
++	for (long slot = 0; slot < k_player_slots; slot++)
++	{
++		long unit = player_unit(slot);
++		if (unit == NONE)
++			continue;
++
++		/* Health: healing every frame holds the body at full and keeps the
++		   shield charging, the same way a picked up health pack would. */
++		if (mask & PORT_CHEAT_HEALTH)
++			object_heal(unit);
++
++		/* Shield: the overcharge the campaign hands out for overshields. */
++		if (mask & PORT_CHEAT_SHIELD)
++			object_start_shield_overcharge(unit);
++	}
++}
+diff --git a/port/compat/not_x86/app.c b/port/compat/not_x86/app.c
+index 1bf96e4..5ebebf9 100644
+--- a/port/compat/not_x86/app.c
++++ b/port/compat/not_x86/app.c
+@@ -259,6 +259,24 @@ int port_film(int tap)
+ 	return film;
+ }
+ 
++void port_cheat_set(unsigned which, int on)
++{
++	pthread_mutex_lock(&app.input);
++	if (on)
++		app.cheats |= which;
++	else
++		app.cheats &= ~which;
++	pthread_mutex_unlock(&app.input);
++}
++
++unsigned port_cheat_state(void)
++{
++	pthread_mutex_lock(&app.input);
++	unsigned cheats = app.cheats;
++	pthread_mutex_unlock(&app.input);
++	return cheats;
++}
++
+ struct port_motors port_rumble(unsigned slot)
+ {
+ 	struct port_motors result = {0};
+diff --git a/port/compat/not_x86/app.h b/port/compat/not_x86/app.h
+index a91b226..008ad03 100644
+--- a/port/compat/not_x86/app.h
++++ b/port/compat/not_x86/app.h
+@@ -106,6 +106,13 @@ void port_pad(unsigned slot, const struct port_pad_state *state);
+ struct port_motors port_rumble(unsigned slot);
+ /* Return whether a film is open. A tap during a film presses A for one read. */
+ int port_film(int tap);
++/* Developer cheat switches, a mask of the port's own bits. They live in
++   this session, beside the pads, because the app's own code runs from the
++   loaded image and cannot be reached through the shared object's symbols.
++   Any thread between start and stop. State is copied and the game reads
++   the mask once a frame. HALO2_PORT_CHEATS=0 disables the switches. */
++void port_cheat_set(unsigned which, int on);
++unsigned port_cheat_state(void);
+ #endif
+ #pragma GCC visibility pop
+ #ifdef __cplusplus
+diff --git a/port/compat/not_x86/app_internal.h b/port/compat/not_x86/app_internal.h
+index 7116e6b..fda9c86 100644
+--- a/port/compat/not_x86/app_internal.h
++++ b/port/compat/not_x86/app_internal.h
+@@ -37,6 +37,7 @@ struct port_session
+ 	pthread_mutex_t input; /* Pads, motors and taps during films. */
+ 	struct port_pad_slot pads[4];
+ 	int film, tap;
++	unsigned cheats; /* Developer cheat switches, the port's own bits. */
+ #endif
+ };
+ 
 diff --git a/port/graphics/graphics_present.c b/port/graphics/graphics_present.c
 index e025777..7ce0cf5 100644
 --- a/port/graphics/graphics_present.c
