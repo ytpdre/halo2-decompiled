@@ -1,25 +1,59 @@
-# To get started with Dependabot version updates, you'll need to specify which
-# package ecosystems to update and where the package manifests are located.
-# Please see the documentation for all configuration options:
-# https://docs.github.com/code-security/dependabot/dependabot-version-updates/configuration-options-for-the-dependabot.yml-file
-
 version: 2
+
 multi-ecosystem-groups:
   port-all-updates:
     schedule:
       interval: "daily"
-updates:
-  - package-ecosystem: "gradle" # See documentation for possible values
-    target-branch: "debug"
-    directory: "**/*" # Location of package manifests
-    multi-ecosystem-group: "port-all-updates"
+  debug-all-updates:
+    schedule:
+      interval: "daily"
 
-  - package-ecosystem: "github-actions"
+updates:
+  # 默认分支：Gradle（递归全目录）
+  - package-ecosystem: "gradle"
     directories:
       - "**/*"
+    patterns: ["*"]
+    multi-ecosystem-group: "port-all-updates"
+    exclude-paths:
+      - "**/third_party/**"
+      - "**/vendor/**"
+      - "**/build/**"
+
+  # 默认分支：GitHub Actions
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    patterns: ["*"]
     multi-ecosystem-group: "port-all-updates"
 
-
+  # 默认分支：Git Submodules
   - package-ecosystem: "gitsubmodule"
     directory: "/"
-    multi-ecosystem-group: "port-all-updates"  
+    patterns: ["*"]
+    multi-ecosystem-group: "port-all-updates"
+
+  # debug 分支：Gradle
+  - package-ecosystem: "gradle"
+    directories:
+      - "**/*"
+    target-branch: "debug"
+    patterns: ["*"]
+    multi-ecosystem-group: "debug-all-updates"
+    exclude-paths:
+      - "**/third_party/**"
+      - "**/vendor/**"
+      - "**/build/**"
+
+  # debug 分支：GitHub Actions
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    target-branch: "debug"
+    patterns: ["*"]
+    multi-ecosystem-group: "debug-all-updates"
+
+  # debug 分支：Git Submodules
+  - package-ecosystem: "gitsubmodule"
+    directory: "/"
+    target-branch: "debug"
+    patterns: ["*"]
+    multi-ecosystem-group: "debug-all-updates"
