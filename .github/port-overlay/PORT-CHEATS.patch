@@ -1,0 +1,2538 @@
+diff --git a/port/android/app/bridge.c b/port/android/app/bridge.c
+--- a/port/android/app/bridge.c
++++ b/port/android/app/bridge.c
+@@ -3,6 +3,7 @@
+ #include <stdio.h>
+ #include <inttypes.h>
+ #include "app.h"
++#include "../../cheats/cheat.h"
+ #include "../../runtime/host_waits.h"
+ #ifdef __ANDROID__
+ #include <android/native_window_jni.h>
+@@ -135,3 +136,27 @@ METHOD(jint, rumble)(CLASS, jint slot)
+ 	struct port_motors motors = port_rumble(slot);
+ 	return motors.left > motors.right ? motors.left : motors.right;
+ }
++
++/* The developer cheats: the panel sends one flag (or a mask of them) and the
++   port layer applies it from the present path, on the game's own thread. */
++METHOD(void, cheat)(CLASS, jint mask, jint on)
++{
++	port_cheat_set((unsigned)mask, on != 0);
++}
++
++METHOD(jint, cheatState)(CLASS)
++{
++	return (jint)port_cheat_state();
++}
++
++/* The automatic full unlock: the panel only ever turns it off, because the port
++   starts with every campaign level and every custom game map listed. */
++METHOD(void, autoUnlock)(CLASS, jboolean on)
++{
++	port_autounlock_set(on != 0);
++}
++
++METHOD(jint, autoUnlockState)(CLASS)
++{
++	return (jint)port_autounlock_state();
++}
+diff --git a/port/android/app/java/Bridge.java b/port/android/app/java/Bridge.java
+--- a/port/android/app/java/Bridge.java
++++ b/port/android/app/java/Bridge.java
+@@ -36,5 +36,13 @@ final class Bridge {
+     static native void pad(int slot, int[] state);
+     // Return the stronger of the two motors, from 0 to 65535.
+     static native int rumble(int slot);
++    // The developer cheats: one bit per cheat, see port/cheats/cheat.h.
++    // The port layer applies a switch from the game's own frame.
++    static native void cheat(int mask, boolean on);
++    static native int cheatState();
++    // The automatic full unlock: on unless the panel turns it off, so every
++    // campaign level and every custom game map is listed from the first start.
++    static native void autoUnlock(boolean on);
++    static native int autoUnlockState();
+     static native byte[] driver();
+ }
+diff --git a/port/android/app/java/Developer.java b/port/android/app/java/Developer.java
+new file mode 100644
+--- /dev/null
++++ b/port/android/app/java/Developer.java
+@@ -0,0 +1,90 @@
++package io.github.kirklandsig.halo2port;
++
++import android.content.Context;
++import android.content.SharedPreferences;
++
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
++
++// Developer mode: an always-available switch in the launcher that shows the
++// in-game developer overlay (a small folded "DEV" button by default, one-tap
++// gamepad commands, frame rate and console when opened). The choices live here
++// so that the launcher and the game process agree on them, and the log helpers
++// that the game process needs live here too.
++final class Developer {
++    // The two diagnostic lines the port writes about how long a frame took.
++    // "Time in ms, game 33, vertex ..., drawing ..." and
++    // "Pictures 1200, menus 4 mean 33 ms, levels 60 mean 34 ms".
++    private static final Pattern GAME_MS = Pattern.compile("Time in ms, game (\\d+)");
++    private static final Pattern MEAN_MS = Pattern.compile("Pictures \\d+, menus \\d+ mean (\\d+) ms");
++
++    private final SharedPreferences prefs;
++
++    Developer(Context context) {
++        prefs = context.getSharedPreferences("developer", Context.MODE_PRIVATE);
++    }
++
++    // On by default: the overlay starts folded, so it never blocks the picture.
++    boolean on() { return prefs.getBoolean("on", true); }
++
++    void on(boolean value) { prefs.edit().putBoolean("on", value).apply(); }
++
++    // Whether the developer panel was left open. A fresh install opens it so the
++    // player can see the overlaid menu, and closing it is remembered after that.
++    boolean open() { return prefs.getBoolean("open", true); }
++
++    void open(boolean value) { prefs.edit().putBoolean("open", value).apply(); }
++
++    boolean showTouch() { return prefs.getBoolean("touch", true); }
++
++    void showTouch(boolean value) { prefs.edit().putBoolean("touch", value).apply(); }
++
++    boolean showFps() { return prefs.getBoolean("fps", true); }
++
++    void showFps(boolean value) { prefs.edit().putBoolean("fps", value).apply(); }
++
++    boolean showConsole() { return prefs.getBoolean("console", true); }
++
++    void showConsole(boolean value) { prefs.edit().putBoolean("console", value).apply(); }
++
++    // The automatic full unlock: on by default, so a fresh install lists every
++    // campaign level and every custom game map. Turning it off only stops the
++    // port from writing progress; it does not take back what a profile already has.
++    boolean autoUnlock() { return prefs.getBoolean("unlock", true); }
++
++    void autoUnlock(boolean value) { prefs.edit().putBoolean("unlock", value).apply(); }
++
++    // The most recent frame time in milliseconds from the game's log, or 0 when
++    // the log holds none yet. The per-frame line is preferred, then the mean.
++    static float frameMillis(String log) {
++        float value = 0;
++        try {
++            Matcher game = GAME_MS.matcher(log);
++            while (game.find())
++                value = Float.parseFloat(game.group(1));
++            if (value > 0)
++                return value;
++            Matcher mean = MEAN_MS.matcher(log);
++            while (mean.find())
++                value = Float.parseFloat(mean.group(1));
++        } catch (RuntimeException unreadable) {
++            // A partly written line can break the number; keep what we have.
++        }
++        return value;
++    }
++
++    // The last `count` lines of the log, so the console shows the newest output.
++    static String tail(String log, int count) {
++        if (log == null || log.isEmpty())
++            return "";
++        String[] lines = log.split("\n");
++        int start = Math.max(0, lines.length - count);
++        StringBuilder text = new StringBuilder();
++        for (int i = start; i < lines.length; i++) {
++            if (i > start)
++                text.append('\n');
++            text.append(lines[i]);
++        }
++        return text.toString();
++    }
++}
+diff --git a/port/android/app/java/DeveloperPanel.java b/port/android/app/java/DeveloperPanel.java
+new file mode 100644
+--- /dev/null
++++ b/port/android/app/java/DeveloperPanel.java
+@@ -0,0 +1,536 @@
++package io.github.kirklandsig.halo2port;
++
++import android.app.Dialog;
++import android.content.Context;
++import android.graphics.Color;
++import android.graphics.Typeface;
++import android.graphics.drawable.ColorDrawable;
++import android.graphics.drawable.GradientDrawable;
++import android.text.method.ScrollingMovementMethod;
++import android.util.TypedValue;
++import android.view.Gravity;
++import android.view.MotionEvent;
++import android.view.View;
++import android.view.Window;
++import android.view.WindowManager;
++import android.widget.Button;
++import android.widget.FrameLayout;
++import android.widget.LinearLayout;
++import android.widget.ScrollView;
++import android.widget.SeekBar;
++import android.widget.TextView;
++
++// The developer overlay drawn over a running game. It folds down to a small
++// round "DEV" button that can be dragged out of the way, and opens into a
++// panel that scrolls, so every command and every cheat stays reachable on a
++// small screen. The panel also owns the touch-control switches: show or hide
++// the controls, remap them with the layout editor, reset them and put the fire
++// button under either thumb.
++final class DeveloperPanel extends LinearLayout {
++    interface Actions {
++        void toggleTouch(boolean visible);
++        void editTouch(boolean on);
++        void resetTouchLayout();
++        void fireSide(boolean left);
++        void lookSensitivity(float value);
++        void rememberPanel(boolean open);
++        void sendButton(int index);
++        void shareLog();
++        void exportLog();
++        void openMenu();
++        void showFps(boolean on);
++        void showConsole(boolean on);
++        void toggleCheat(int mask, boolean on);
++        void autoUnlock(boolean on);
++    }
++
++    // The panel sits in a dialog window of its own, so dragging it moves the
++    // window instead of a layout margin. The window hands this in; layouts that
++    // still hold the panel directly keep the margin path below.
++    interface Mover {
++        void startDrag();
++
++        void drag(float dx, float dy);
++
++        void endDrag();
++    }
++
++    private Mover mover;
++
++    // The gamepad inputs, in Pad/Touch key-bit order.
++    private static final String[] KEYS = {
++        "\u25B2", "\u25BC", "\u25C0", "\u25B6", "Start", "Back", "Crouch", "Zoom",
++        "A", "B", "X", "Y", "Next", "Light", "LT", "RT"
++    };
++
++    // The developer cheats, one bit each (see port/cheats/cheat.h). The panel
++    // flips the bit and repaints the label; the port layer applies it on the
++    // game's own frame. The last entry flips them all at once.
++    private static final String[] CHEATS = {
++        "God", "Shield", "Ammo", "1-Hit", "Noclip", "Kill all", "Skip level", "All"
++    };
++    private static final int[] CHEAT_BITS = {1, 2, 4, 8, 16, 32, 64, 0x7f};
++    // The slide factor runs from a quarter of the port's own turn rate to four
++    // times it, in steps of five percent.
++    private static final int LOOK_STEPS = 75;
++    private final Button[] cheatButtons = new Button[CHEATS.length];
++    private int cheatMask;
++
++    private final Actions actions;
++    private final Button folded;
++    private final LinearLayout expanded;
++    private final TextView status;
++    private final TextView console;
++    private final Button touch;
++    private final Button edit;
++    private final Button fire;
++    private final SeekBar look;
++    private final TextView lookValue;
++    private final Button unlock;
++    // The frame rate and the console are switches with their own buttons, so the
++    // panel remembers both the view and the state each one is in.
++    private final Button fpsSwitch;
++    private final Button logSwitch;
++    private final ScrollView logView;
++    private boolean fpsOn;
++    private boolean logOn;
++    private boolean seeding;
++    private boolean open;
++    private boolean left;
++    private boolean moving;
++    private boolean unlocked;
++
++    DeveloperPanel(Context context, Actions actions, boolean open, boolean showFps, boolean showConsole) {
++        super(context);
++        this.actions = actions;
++        setOrientation(VERTICAL);
++
++        folded = new Button(context);
++        folded.setText("DEV");
++        folded.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
++        folded.setAllCaps(true);
++        folded.setTextColor(0xff7de0ce);
++        folded.setPadding(0, 0, 0, 0);
++        GradientDrawable bubble = new GradientDrawable();
++        bubble.setShape(GradientDrawable.OVAL);
++        bubble.setColor(0xcc142934);
++        bubble.setStroke(dp(context, 1), 0xff7de0ce);
++        folded.setBackground(bubble);
++        folded.setOnClickListener(v -> expand());
++        folded.setOnTouchListener(dragger());
++        addView(folded, new LayoutParams(dp(context, 48), dp(context, 48)));
++
++        int screenWidth = context.getResources().getDisplayMetrics().widthPixels;
++        int screenHeight = context.getResources().getDisplayMetrics().heightPixels;
++        int width = Math.min(screenWidth - dp(context, 16), dp(context, 320));
++        int height = Math.max(dp(context, 190), Math.round(screenHeight * .56f));
++        int pad = dp(context, 8);
++
++        expanded = new LinearLayout(context);
++        expanded.setOrientation(VERTICAL);
++        expanded.setBackgroundColor(0xF2141F28);
++        expanded.setPadding(pad, pad, pad, pad);
++
++        LinearLayout bar = new LinearLayout(context);
++        bar.setOrientation(HORIZONTAL);
++        bar.setGravity(Gravity.CENTER_VERTICAL);
++        TextView title = label(context, "Developer", 15, Color.parseColor("#7DE0CE"), true);
++        title.setPadding(dp(context, 4), dp(context, 8), dp(context, 4), dp(context, 8));
++        title.setOnTouchListener(dragger());
++        bar.addView(title, new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
++        bar.addView(smallButton(context, context.getString(R.string.dev_hide), v -> collapse()));
++        expanded.addView(bar);
++
++        LinearLayout content = new LinearLayout(context);
++        content.setOrientation(VERTICAL);
++
++        content.addView(label(context, context.getString(R.string.dev_panel_hint), 10,
++                Color.parseColor("#B8C7D0"), false));
++
++        // The frame rate and the console are switches, not fixtures: one button
++        // each puts them on screen or takes them away, and the choice is kept.
++        content.addView(label(context, context.getString(R.string.dev_views), 11,
++                Color.parseColor("#7DE0CE"), true));
++        LinearLayout viewRow = new LinearLayout(context);
++        viewRow.setOrientation(HORIZONTAL);
++        fpsSwitch = smallButton(context, "", v -> toggleFps());
++        viewRow.addView(fpsSwitch, new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
++        logSwitch = smallButton(context, "", v -> toggleLog());
++        viewRow.addView(logSwitch, new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
++        content.addView(viewRow);
++
++        status = label(context, "FPS --", 12, Color.WHITE, true);
++        status.setPadding(0, dp(context, 2), 0, dp(context, 2));
++        status.setVisibility(showFps ? VISIBLE : GONE);
++        content.addView(status);
++
++        
++content.addView(label(context, context.getString(R.string.dev_cheats), 11,
++                Color.parseColor("#F0B27A"), true));
++        LinearLayout cheatRow = null;
++        for (int i = 0; i < CHEATS.length; i++) {
++            if (i % 4 == 0) {
++                cheatRow = new LinearLayout(context);
++                cheatRow.setOrientation(HORIZONTAL);
++                content.addView(cheatRow);
++            }
++            final int index = i;
++            Button view = smallButton(context, cheatLabel(index), v -> toggleCheat(index));
++            cheatButtons[index] = view;
++            cheatRow.addView(view, new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
++        }
++
++        content.addView(label(context, context.getString(R.string.dev_commands), 11,
++                Color.parseColor("#7DE0CE"), true));
++        LinearLayout row = null;
++        for (int i = 0; i < KEYS.length; i++) {
++            if (i % 4 == 0) {
++                row = new LinearLayout(context);
++                row.setOrientation(HORIZONTAL);
++                content.addView(row);
++            }
++            final int index = i;
++            row.addView(smallButton(context, KEYS[i], v -> actions.sendButton(index)),
++                    new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
++        }
++
++
++
++        content.addView(label(context, context.getString(R.string.dev_save_title), 11,
++                Color.parseColor("#7DE0CE"), true));
++        LinearLayout unlockRow = new LinearLayout(context);
++        unlockRow.setOrientation(HORIZONTAL);
++        unlock = smallButton(context, context.getString(R.string.dev_unlock_on), v -> toggleUnlock());
++        unlockRow.addView(unlock, new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
++        content.addView(unlockRow);
++
++        content.addView(label(context, context.getString(R.string.dev_touch_title), 11,
++                Color.parseColor("#7DE0CE"), true));
++        LinearLayout touchRow = new LinearLayout(context);
++        touchRow.setOrientation(HORIZONTAL);
++        touch = smallButton(context, context.getString(R.string.dev_touch_hide), v -> { });
++        touchRow.addView(touch, new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
++        edit = smallButton(context, context.getString(R.string.dev_edit_touch), v -> toggleEdit());
++        touchRow.addView(edit, new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
++        content.addView(touchRow);
++
++        LinearLayout layoutRow = new LinearLayout(context);
++        layoutRow.setOrientation(HORIZONTAL);
++        fire = smallButton(context, context.getString(R.string.dev_fire_right), v -> fireSide());
++        layoutRow.addView(fire, new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
++        layoutRow.addView(smallButton(context, context.getString(R.string.dev_reset_touch),
++                        v -> actions.resetTouchLayout()),
++                new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
++        content.addView(layoutRow);
++
++        LinearLayout lookRow = new LinearLayout(context);
++        lookRow.setOrientation(HORIZONTAL);
++        lookRow.setGravity(Gravity.CENTER_VERTICAL);
++        lookRow.addView(label(context, context.getString(R.string.dev_look_sensitivity), 11,
++                        Color.parseColor("#7DE0CE"), true),
++                new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
++        lookValue = label(context, lookText(1), 11, Color.WHITE, true);
++        lookRow.addView(lookValue,
++                new LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
++        content.addView(lookRow);
++
++        look = new SeekBar(context);
++        look.setMax(LOOK_STEPS);
++        look.setProgress(lookProgress(1));
++        look.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
++            public void onProgressChanged(SeekBar bar, int step, boolean fromUser) {
++                float value = lookFactor(step);
++                lookValue.setText(lookText(value));
++                if (fromUser && !seeding)
++                    actions.lookSensitivity(value);
++            }
++
++            public void onStartTrackingTouch(SeekBar bar) {}
++
++            public void onStopTrackingTouch(SeekBar bar) {}
++        });
++        content.addView(look);
++
++        // The game's own pause menu and the log export keep the buttons the first
++        // panel had, next to the fold buttons instead of behind them.
++        LinearLayout gameRow = new LinearLayout(context);
++        gameRow.setOrientation(HORIZONTAL);
++        gameRow.addView(smallButton(context, context.getString(R.string.dev_menu), v -> actions.openMenu()),
++                new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
++        gameRow.addView(smallButton(context, context.getString(R.string.dev_export), v -> actions.exportLog()),
++                new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
++        content.addView(gameRow);
++
++        LinearLayout lastRow = new LinearLayout(context);
++        lastRow.setOrientation(HORIZONTAL);
++        lastRow.addView(smallButton(context, context.getString(R.string.dev_close), v -> collapse()),
++                new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
++        lastRow.addView(smallButton(context, context.getString(R.string.dev_share), v -> actions.shareLog()),
++                new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
++        content.addView(lastRow);
++
++        ScrollView scroll = new ScrollView(context);
++        scroll.setVerticalScrollBarEnabled(true);
++        scroll.addView(content, new ScrollView.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
++        expanded.addView(scroll, new LayoutParams(width, height));
++
++        console = label(context, "", 9, Color.parseColor("#B8C7D0"), false);
++        console.setTypeface(Typeface.MONOSPACE);
++        console.setMovementMethod(new ScrollingMovementMethod());
++        ScrollView logScroll = new ScrollView(context);
++        logScroll.addView(console, new ScrollView.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
++        logScroll.setVisibility(showConsole ? VISIBLE : GONE);
++        expanded.addView(logScroll, new LayoutParams(width, dp(context, 70)));
++        logView = logScroll;
++
++        addView(expanded, new LayoutParams(width, LayoutParams.WRAP_CONTENT));
++        this.open = open;
++        setAutoUnlock(true);
++        setFpsVisible(showFps);
++        setConsoleVisible(showConsole);
++        folded.setVisibility(open ? GONE : VISIBLE);
++        expanded.setVisibility(open ? VISIBLE : GONE);
++    }
++
++    private void expand() {
++        if (open)
++            return;
++        open = true;
++        folded.setVisibility(GONE);
++        expanded.setVisibility(VISIBLE);
++        actions.rememberPanel(true);
++    }
++
++    private void collapse() {
++        if (!open)
++            return;
++        open = false;
++        expanded.setVisibility(GONE);
++        folded.setVisibility(VISIBLE);
++        actions.rememberPanel(false);
++    }
++
++    void setStatus(String fps, String log) {
++        status.setText(fps);
++        console.setText(log);
++    }
++
++    // Point the two switches at the state the activity kept, without calling
++    // back, so the panel and the saved choices never disagree on a start.
++    void setFpsVisible(boolean visible) {
++        fpsOn = visible;
++        fpsSwitch.setText(visible ? R.string.dev_fps_on : R.string.dev_fps_off);
++        fpsSwitch.setTextColor(visible ? Color.parseColor("#7DE0CE") : Color.WHITE);
++        status.setVisibility(visible ? VISIBLE : GONE);
++    }
++
++    void setConsoleVisible(boolean visible) {
++        logOn = visible;
++        logSwitch.setText(visible ? R.string.dev_log_on : R.string.dev_log_off);
++        logSwitch.setTextColor(visible ? Color.parseColor("#7DE0CE") : Color.WHITE);
++        logView.setVisibility(visible ? VISIBLE : GONE);
++    }
++
++    private void toggleFps() {
++        boolean next = !fpsOn;
++        actions.showFps(next);
++        setFpsVisible(next);
++    }
++
++    private void toggleLog() {
++        boolean next = !logOn;
++        actions.showConsole(next);
++        setConsoleVisible(next);
++    }
++
++    // Point the touch button at the given state and flip it on each tap.
++    void setTouch(boolean visible) {
++        touch.setText(visible ? R.string.dev_touch_hide : R.string.dev_touch_show);
++        touch.setOnClickListener(v -> {
++            boolean next = !visible;
++            actions.toggleTouch(next);
++            setTouch(next);
++        });
++    }
++
++    // The layout editor is a mode: the same button closes it again.
++    void setEditing(boolean editing) {
++        moving = editing;
++        edit.setText(editing ? R.string.dev_edit_done : R.string.dev_edit_touch);
++        edit.setTextColor(editing ? Color.parseColor("#F0B27A") : Color.WHITE);
++    }
++
++    private void toggleEdit() {
++        boolean next = !moving;
++        actions.editTouch(next);
++        setEditing(next);
++    }
++
++    // Point the slider at the factor the touch layer holds, without calling
++    // back into the activity.
++    void setLookSensitivity(float value) {
++        seeding = true;
++        look.setProgress(lookProgress(value));
++        lookValue.setText(lookText(value));
++        seeding = false;
++    }
++
++    private static float lookFactor(int step) { return .25f + step * .05f; }
++
++    private static int lookProgress(float value) {
++        int step = Math.round((value - .25f) / .05f);
++        return Math.max(0, Math.min(LOOK_STEPS, step));
++    }
++
++    private static String lookText(float value) { return Math.round(value * 100) + "%"; }
++
++    // The full unlock is on from the first start; the button reports it and can
++    // stop it. Switching it off does not take back progress a profile already has.
++    void setAutoUnlock(boolean on) {
++        unlocked = on;
++        unlock.setText(on ? R.string.dev_unlock_on : R.string.dev_unlock_off);
++        unlock.setTextColor(on ? Color.parseColor("#7DE0CE") : Color.WHITE);
++    }
++
++    private void toggleUnlock() {
++        boolean next = !unlocked;
++        actions.autoUnlock(next);
++        setAutoUnlock(next);
++    }
++
++    void setFireSide(boolean left) {
++        this.left = left;
++        fire.setText(left ? R.string.dev_fire_left : R.string.dev_fire_right);
++    }
++
++    private void fireSide() {
++        boolean next = !left;
++        actions.fireSide(next);
++        setFireSide(next);
++    }
++
++    // Repaint the cheat labels from the mask the port layer reports, so the
++    // panel and the running game never disagree about a switch.
++    void setCheats(int mask) {
++        if (mask == cheatMask)
++            return;
++        cheatMask = mask;
++        for (int i = 0; i < cheatButtons.length; i++) {
++            if (cheatButtons[i] != null)
++                cheatButtons[i].setText(cheatLabel(i));
++        }
++    }
++
++    private String cheatLabel(int index) {
++        int bit = CHEAT_BITS[index];
++        boolean on = bit == 0x7f ? cheatMask == 0x7f : (cheatMask & bit) != 0;
++        return (on ? "\u25CF " : "\u25CB ") + CHEATS[index];
++    }
++
++    private void toggleCheat(int index) {
++        int bit = CHEAT_BITS[index];
++        boolean on;
++        if (bit == 0x7f) {
++            on = cheatMask != 0x7f;
++            cheatMask = on ? 0x7f : 0;
++        } else {
++            on = (cheatMask & bit) == 0;
++            cheatMask = on ? (cheatMask | bit) : (cheatMask & ~bit);
++        }
++        actions.toggleCheat(bit, on);
++        setCheats(cheatMask);
++    }
++
++    void setMover(Mover mover) {
++        this.mover = mover;
++    }
++
++    // A long press on the ball or the title drags the whole panel, so the
++    // player can put it where the game shows least. A tap still opens or
++    // closes it.
++    private View.OnTouchListener dragger() {
++        return new View.OnTouchListener() {
++            private float downX, downY;
++            private int startLeft, startTop;
++            private boolean moved;
++
++            public boolean onTouch(View view, MotionEvent event) {
++                Mover drag = mover;
++                if (drag == null && !(getLayoutParams() instanceof FrameLayout.LayoutParams))
++                    return false;
++                FrameLayout.LayoutParams box = drag != null ? null
++                        : (FrameLayout.LayoutParams) getLayoutParams();
++                switch (event.getActionMasked()) {
++                    case MotionEvent.ACTION_DOWN:
++                        downX = event.getRawX();
++                        downY = event.getRawY();
++                        startLeft = getLeft();
++                        startTop = getTop();
++                        moved = false;
++                        if (drag != null)
++                            drag.startDrag();
++                        return true;
++                    case MotionEvent.ACTION_MOVE: {
++                        float dx = event.getRawX() - downX, dy = event.getRawY() - downY;
++                        if (!moved && Math.hypot(dx, dy) < dp(getContext(), 8))
++                            return true;
++                        moved = true;
++                        if (drag != null) {
++                            drag.drag(dx, dy);
++                            return true;
++                        }
++                        box.gravity = Gravity.TOP | Gravity.LEFT;
++                        box.leftMargin = clamp(startLeft + (int) dx, getWidth(), true);
++                        box.topMargin = clamp(startTop + (int) dy, getHeight(), false);
++                        setLayoutParams(box);
++                        return true;
++                    }
++                    case MotionEvent.ACTION_UP:
++                    case MotionEvent.ACTION_CANCEL:
++                        if (!moved && event.getActionMasked() == MotionEvent.ACTION_UP)
++                            view.performClick();
++                        if (drag != null)
++                            drag.endDrag();
++                        return true;
++                    default:
++                        return false;
++                }
++            }
++        };
++    }
++
++    private int clamp(int value, int size, boolean horizontal) {
++        View parent = (View) getParent();
++        if (parent == null || size <= 0)
++            return Math.max(0, value);
++        int limit = (horizontal ? parent.getWidth() : parent.getHeight()) - size;
++        if (limit < 0)
++            limit = 0;
++        return Math.max(0, Math.min(limit, value));
++    }
++
++    private static int dp(Context context, int value) {
++        return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value,
++                context.getResources().getDisplayMetrics()));
++    }
++
++    private static TextView label(Context context, String text, int size, int color, boolean bold) {
++        TextView view = new TextView(context);
++        view.setText(text);
++        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, size);
++        view.setTextColor(color);
++        if (bold)
++            view.setTypeface(Typeface.DEFAULT_BOLD);
++        return view;
++    }
++
++    private static Button smallButton(Context context, String text, View.OnClickListener listener) {
++        Button view = new Button(context);
++        view.setText(text);
++        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
++        view.setAllCaps(false);
++        view.setPadding(dp(context, 2), dp(context, 2), dp(context, 2), dp(context, 2));
++        view.setOnClickListener(listener);
++        return view;
++    }
++}
+diff --git a/port/android/app/java/Lang.java b/port/android/app/java/Lang.java
+new file mode 100644
+--- /dev/null
++++ b/port/android/app/java/Lang.java
+@@ -0,0 +1,60 @@
++package io.github.kirklandsig.halo2port;
++
++import android.content.Context;
++import android.content.SharedPreferences;
++import android.content.res.Configuration;
++
++import java.io.File;
++import java.io.IOException;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Locale;
++
++// The game's language (HALO2_PORT_LANGUAGE: 1 English ... 8 Chinese ... 9
++// Portuguese) and the app's own UI language. A game language of 8 shows the
++// app in Chinese too. The game reads its language from settings.txt, which this
++// writes before the game starts, so no native change is needed.
++final class Lang {
++    private final SharedPreferences prefs;
++
++    Lang(Context context) {
++        prefs = context.getSharedPreferences("lang", Context.MODE_PRIVATE);
++    }
++
++    int game() { return prefs.getInt("game", 1); }
++
++    void game(int value) { prefs.edit().putInt("game", value).apply(); }
++
++    // Wrap a base context so its resources use Chinese when the game language is 8.
++    static Context wrap(Context base) {
++        int game = base.getSharedPreferences("lang", Context.MODE_PRIVATE).getInt("game", 1);
++        Locale locale = game == 8 ? Locale.SIMPLIFIED_CHINESE : Locale.ENGLISH;
++        Configuration config = new Configuration(base.getResources().getConfiguration());
++        config.setLocale(locale);
++        return base.createConfigurationContext(config);
++    }
++
++    // Write HALO2_PORT_LANGUAGE into the port's settings.txt before the game starts.
++    static void saveSettings(Context context, int game) {
++        File file = new File(context.getFilesDir(), "settings.txt");
++        List<String> lines = new ArrayList<>();
++        try {
++            if (file.isFile())
++                lines.addAll(Files.readAllLines(file.toPath(), StandardCharsets.UTF_8));
++            boolean found = false;
++            for (int i = 0; i < lines.size(); i++) {
++                if (lines.get(i).trim().startsWith("HALO2_PORT_LANGUAGE")) {
++                    lines.set(i, "HALO2_PORT_LANGUAGE = " + game);
++                    found = true;
++                }
++            }
++            if (!found)
++                lines.add(0, "HALO2_PORT_LANGUAGE = " + game);
++            Files.write(file.toPath(), lines, StandardCharsets.UTF_8);
++        } catch (IOException unreadable) {
++            // The game then keeps its own language; nothing else is lost.
++        }
++    }
++}
+diff --git a/port/android/app/java/Main.java b/port/android/app/java/Main.java
+--- a/port/android/app/java/Main.java
++++ b/port/android/app/java/Main.java
+@@ -29,15 +29,29 @@ public final class Main extends Activity {
+     private boolean installed, busy;
+     private String last = "", message, decoder;
+     private long nextUpdate;
++    private Developer developer;
++    private Lang lang;
++    private static final String[] LANGS = {
++        "English", "\u65E5\u672C\u8A9E", "Deutsch", "Fran\u00E7ais", "Espa\u00F1ol",
++        "Italiano", "\uD55C\uAD6D\uC5B4", "\u7B80\u4F53\u4E2D\u6587", "Portugu\u00EAs"
++    };
++
++    protected void attachBaseContext(Context base) {
++        super.attachBaseContext(Lang.wrap(base));
++    }
+ 
+     protected void onCreate(Bundle state) {
+         super.onCreate(state);
+         setContentView(R.layout.main);
+         preferences = getPreferences(MODE_PRIVATE);
++        developer = new Developer(this);
++        lang = new Lang(this);
+         status = findViewById(R.id.status);
+         progress = findViewById(R.id.progress);
+         choose = findViewById(R.id.choose);
+         choose.setOnClickListener(v -> pick(PICK));
++        findViewById(R.id.dev).setOnClickListener(v -> developerDialog());
++        findViewById(R.id.language).setOnClickListener(v -> languageDialog());
+         findViewById(R.id.packs).setOnClickListener(v -> pick(PICK_PACKS));
+         findViewById(R.id.play).setOnClickListener(v -> play());
+         findViewById(R.id.resume).setOnClickListener(v -> copy(Uri.parse(preferences.getString("tree", "")), false,
+@@ -101,6 +115,8 @@ public final class Main extends Activity {
+         show(R.id.share, !busy);
+         show(R.id.stop, busy && copy != null);
+         show(R.id.progress, busy);
++        show(R.id.dev, !busy);
++        show(R.id.language, !busy);
+     }
+ 
+     private void checking() {
+@@ -323,4 +339,32 @@ public final class Main extends Activity {
+             runOnUiThread(() -> startActivity(Intent.createChooser(send, getString(R.string.share))));
+         });
+     }
++
++    // Developer mode: an always-available entry that explains the in-game
++    // overlay and turns it on or off.
++    private void developerDialog() {
++        boolean[] checked = {developer.on()};
++        new AlertDialog.Builder(this)
++                .setTitle(R.string.dev_mode)
++                .setMessage(R.string.dev_help)
++                .setMultiChoiceItems(new String[] {getString(R.string.dev_overlay)}, checked,
++                        (dialog, which, value) -> {
++                            developer.on(value);
++                            buttons();
++                        })
++                .setPositiveButton(android.R.string.ok, null)
++                .show();
++    }
++
++    // Pick the game's language. Choosing 简体中文 also shows the app in Chinese.
++    private void languageDialog() {
++        new AlertDialog.Builder(this)
++                .setTitle(R.string.language)
++                .setSingleChoiceItems(LANGS, lang.game() - 1, (dialog, which) -> {
++                    lang.game(which + 1);
++                    dialog.dismiss();
++                    recreate();
++                })
++                .show();
++    }
+ }
+diff --git a/port/android/app/java/Overlay.java b/port/android/app/java/Overlay.java
+--- a/port/android/app/java/Overlay.java
++++ b/port/android/app/java/Overlay.java
+@@ -1,5 +1,7 @@
+ // Draw the touch controls and follow fingers on the UI thread.
+ // Send button changes immediately and sample the accumulated drag on a timer.
++// In the layout editor the same buttons move instead of firing, and the places
++// the player chooses are kept for the next game.
+ package io.github.kirklandsig.halo2port;
+ 
+ import android.content.Context;
+@@ -15,18 +17,29 @@ import static io.github.kirklandsig.halo2port.Touch.*;
+ 
+ final class Overlay extends View implements DisplayManager.DisplayListener {
+     private final Touch touch = new Touch();
++    private final Layout saved;
+     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+     private final String[][] labels;
+     private final DisplayManager displays;
+     private final Runnable read = this::sample;
+     private long previous;
+     private int rotation;
++    private int grabbed = -1;
++    private int grabbedPointer = -1;
+     private boolean hints = true;
++    private boolean editing;
+     private float unit;
++    private float safeTop;
++    // The developer switch lives on the touch layer itself, so it shows up
++    // wherever the controls show up, above the game surface.
++    private Runnable dev;
++    private boolean devPressed;
++    private float devX, devY, devR;
+ 
+     Overlay(Context context) {
+         super(context);
+         displays = context.getSystemService(DisplayManager.class);
++        saved = new Layout(context);
+         String[] controls = getResources().getStringArray(R.array.controls);
+         labels = new String[controls.length][];
+         for (int i = 0; i < controls.length; i++)
+@@ -43,9 +56,61 @@ final class Overlay extends View implements DisplayManager.DisplayListener {
+         reset();
+     }
+ 
++    // Move the buttons instead of pressing them. Leaving the editor keeps the
++    // layout the player built.
++    void edit(boolean on) {
++        if (editing == on)
++            return;
++        editing = on;
++        grabbed = -1;
++        grabbedPointer = -1;
++        if (!on)
++            saved.save();
++        reset();
++        invalidate();
++    }
++
++    boolean editing() { return editing; }
++
++    // The switch that opens and closes the developer panel. It is drawn with
++    // the touch controls and handled by the same touch events, so it cannot be
++    // hidden behind the game surface the way a separate view can.
++    void dev(Runnable action) {
++        dev = action;
++        invalidate();
++    }
++
++    // Forget every moved button and put the controls back where the port wants them.
++    void resetLayout() {
++        saved.reset();
++        arrange(getRootWindowInsets());
++    }
++
++    // How far the same finger speed turns the view, saved with the layout so
++    // the next game starts with the same feel.
++    void lookSensitivity(float value) {
++        saved.sensitivity(value);
++        saved.save();
++        touch.sensitivity(value);
++        invalidate();
++    }
++
++    float lookSensitivity() { return saved.sensitivity(); }
++
++    // Put the fire button on the left thumb or back on the right one.
++    void fireSide(boolean left) {
++        if (left)
++            saved.put(Touch.FIRE, .344f, .467f);
++        else
++            saved.clear(Touch.FIRE);
++        saved.save();
++        arrange(getRootWindowInsets());
++    }
++
+     private void reset() {
+         removeCallbacks(read);
+         previous = 0;
++        grabbed = -1;
+         touch.cancel();
+         if (getVisibility() == VISIBLE) {
+             Bridge.pad(0, touch.snapshot(0));
+@@ -120,12 +185,37 @@ final class Overlay extends View implements DisplayManager.DisplayListener {
+         float right = getWidth() - Math.max(edges.right, corner);
+         float bottom = getHeight() - Math.max(edges.bottom, corner);
+         unit = left < right && top < bottom ? touch.layout(left, top, right, bottom, pixelsPerMm) : 0;
++        safeTop = top;
++        if (unit > 0) {
++            touch.applyLayout(saved);
++            touch.sensitivity(saved.sensitivity());
++        }
+     }
+ 
+     public boolean onTouchEvent(MotionEvent event) {
+         if (getVisibility() != VISIBLE || !hasWindowFocus() || unit == 0)
+             return false;
+         int action = event.getActionMasked();
++        // The developer switch takes the whole gesture: nothing that starts on
++        // it may reach the game, and its release ends the press.
++        if (devPressed) {
++            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL
++                    || action == MotionEvent.ACTION_POINTER_UP) {
++                devPressed = false;
++                invalidate();
++            }
++            return true;
++        }
++        if (action == MotionEvent.ACTION_DOWN && dev != null
++                && Math.hypot(event.getX() - devX, event.getY() - devY) <= devR * 1.2f) {
++            devPressed = true;
++            reset();
++            invalidate();
++            dev.run();
++            return true;
++        }
++        if (editing)
++            return drag(event);
+         boolean canceled = false;
+         if (Build.VERSION.SDK_INT >= 33)
+             canceled = (event.getFlags() & MotionEvent.FLAG_CANCELED) != 0;
+@@ -165,6 +255,53 @@ final class Overlay extends View implements DisplayManager.DisplayListener {
+         return true;
+     }
+ 
++    // The layout editor: one finger picks up the button under it and moves it.
++    // The new place is written down as soon as the finger lifts, so a game that
++    // ends before the editor is closed still keeps the change.
++    private boolean drag(MotionEvent event) {
++        int action = event.getActionMasked();
++        int index = event.getActionIndex();
++        float x = event.getX(index), y = event.getY(index);
++        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
++            // One button per gesture: the first finger that lands on a button
++            // owns it until it lifts, so a second finger cannot steal the drag.
++            if (grabbed >= 0)
++                return true;
++            grabbed = touch.nearest(x, y);
++            if (grabbed < 0)
++                return true;
++            grabbedPointer = event.getPointerId(index);
++            hints = false;
++        } else if (action == MotionEvent.ACTION_MOVE) {
++            if (grabbed < 0)
++                return true;
++            // Follow the finger that picked the button up, not the button index:
++            // the pointer id and the button index are different numbers.
++            for (int i = 0; i < event.getPointerCount(); i++)
++                if (event.getPointerId(i) == grabbedPointer)
++                    touch.dragPlace(grabbed, event.getX(i), event.getY(i));
++        }
++        if (grabbed >= 0) {
++            saved.put(grabbed, touch.fractionX(grabbed), touch.fractionY(grabbed));
++            invalidate();
++        }
++        boolean lifted = action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL;
++        if (action == MotionEvent.ACTION_POINTER_UP && event.getPointerId(index) == grabbedPointer)
++            lifted = true;
++        if (lifted) {
++            // Written down as soon as the finger lifts, so a game that ends
++            // before the editor closes still keeps the change.
++            if (grabbed >= 0) {
++                saved.put(grabbed, touch.fractionX(grabbed), touch.fractionY(grabbed));
++                saved.save();
++            }
++            grabbed = -1;
++            grabbedPointer = -1;
++            invalidate();
++        }
++        return true;
++    }
++
+     // Sends the current touch controls to the game and schedules the next sample if needed.
+     // Button presses go through immediately. Each drag sample lasts about one game frame.
+     // A nonzero previous marks the start of a pending sample.
+@@ -216,25 +353,76 @@ final class Overlay extends View implements DisplayManager.DisplayListener {
+         text(canvas, getResources().getString(message), p.x, p.y, 2.2f, 1.7f * w, MINT);
+     }
+ 
++    // Mark every button while the layout editor is open, and say what to do.
++    private void editMarks(Canvas canvas) {
++        paint.setStyle(Paint.Style.STROKE);
++        paint.setStrokeWidth(.28f * unit);
++        paint.setColor(GOLD);
++        paint.setAlpha(200);
++        paint.setPathEffect(new DashPathEffect(new float[] {1.4f * unit, .9f * unit}, 0));
++        for (int i = 0; i < BUTTONS; i++) {
++            Place p = touch.places[i];
++            canvas.drawCircle(p.x, p.y, p.radius + .7f * unit, paint);
++        }
++        paint.setPathEffect(null);
++        float w = 26 * unit, h = 2.6f * unit;
++        float cx = getWidth() / 2f, cy = getHeight() / 2f;
++        paint.setStyle(Paint.Style.FILL);
++        paint.setColor(INK);
++        paint.setAlpha(200);
++        canvas.drawRoundRect(cx - w, cy - h, cx + w, cy + h, h, h, paint);
++        text(canvas, getResources().getString(R.string.dev_edit_hint), cx, cy, 2.2f, 1.8f * w, GOLD);
++    }
++
++    // The round switch at the top centre, clear of both thumbs and of the
++    // buttons at the corners.
++    private void devButton(Canvas canvas) {
++        if (dev == null) {
++            devR = 0;
++            return;
++        }
++        float density = getResources().getDisplayMetrics().density;
++        devR = 24 * density;
++        devX = getWidth() / 2f;
++        devY = safeTop + devR + 18 * density;
++        paint.setStyle(Paint.Style.FILL);
++        paint.setColor(devPressed ? GOLD : INK);
++        paint.setAlpha(devPressed ? 235 : 170);
++        canvas.drawCircle(devX, devY, devR, paint);
++        paint.setStyle(Paint.Style.STROKE);
++        paint.setStrokeWidth(Math.max(1.6f * density, .22f * unit));
++        paint.setColor(GOLD);
++        paint.setAlpha(devPressed ? 255 : 205);
++        canvas.drawCircle(devX, devY, devR, paint);
++        paint.setStyle(Paint.Style.FILL);
++        paint.setColor(Color.WHITE);
++        paint.setTextSize(devR * .72f);
++        canvas.drawText("DEV", devX, devY - (paint.ascent() + paint.descent()) / 2, paint);
++    }
++
++    private void button(Canvas canvas, int index, String[] label, int accent) {
++        Place p = touch.places[index];
++        boolean pressed = p.owner >= 0;
++        disc(canvas, p.x, p.y, p.radius - .3f * unit, accent, pressed);
++        float width = 1.5f * p.radius;
++        int color = pressed ? INK : Color.WHITE;
++        if (label.length == 1) {
++            text(canvas, label[0], p.x, p.y, index <= RIGHT ? 3.2f : 2.3f, width, color);
++        } else {
++            boolean face = index >= A && index <= Touch.Y;
++            text(canvas, label[0], p.x, p.y - 1.1f * unit, face ? 3.6f : 2, width, pressed ? INK : accent);
++            text(canvas, label[1], p.x, p.y + (face ? 1.7f : 1.2f) * unit, face ? 1.7f : 2.7f, width, color);
++        }
++    }
++
+     protected void onDraw(Canvas canvas) {
+         if (unit == 0)
+             return;
+-        for (int i = 0; i < MOVE; i++) {
+-            Place p = touch.places[i];
+-            boolean pressed = p.owner >= 0;
+-            int accent = i >= GRENADE ? GOLD : MINT;
+-            disc(canvas, p.x, p.y, p.radius - .3f * unit, accent, pressed);
+-            float width = 1.5f * p.radius;
+-            int color = pressed ? INK : Color.WHITE;
+-            String[] label = labels[i];
+-            if (label.length == 1) {
+-                text(canvas, label[0], p.x, p.y, i <= RIGHT ? 3.2f : 2.3f, width, color);
+-            } else {
+-                boolean face = i >= A && i <= Touch.Y;
+-                text(canvas, label[0], p.x, p.y - 1.1f * unit, face ? 3.6f : 2, width, pressed ? INK : accent);
+-                text(canvas, label[1], p.x, p.y + (face ? 1.7f : 1.2f) * unit, face ? 1.7f : 2.7f, width, color);
+-            }
+-        }
++        for (int i = 0; i < MOVE; i++)
++            button(canvas, i, labels[i], i >= GRENADE ? GOLD : MINT);
++        // The left-hand mirrors wear the labels of the triggers they copy.
++        button(canvas, LEFT_FIRE, labels[FIRE], GOLD);
++        button(canvas, LEFT_GRENADE, labels[GRENADE], GOLD);
+         Place stick = touch.places[MOVE];
+         if (stick.owner >= 0) {
+             float dx = stick.lastX - stick.x, dy = stick.lastY - stick.y;
+@@ -242,9 +430,12 @@ final class Overlay extends View implements DisplayManager.DisplayListener {
+             disc(canvas, stick.x, stick.y, stick.radius, MINT, false);
+             disc(canvas, stick.x + dx / scale, stick.y + dy / scale, 3.5f * unit, MINT, true);
+         }
+-        if (hints) {
++        if (editing) {
++            editMarks(canvas);
++        } else if (hints) {
+             hint(canvas, stick, R.string.move);
+             hint(canvas, touch.places[LOOK], R.string.look);
+         }
++        devButton(canvas);
+     }
+ }
+diff --git a/port/android/app/java/Play.java b/port/android/app/java/Play.java
+--- a/port/android/app/java/Play.java
++++ b/port/android/app/java/Play.java
+@@ -4,6 +4,7 @@
+ package io.github.kirklandsig.halo2port;
+ 
+ import android.app.*;
++import android.content.ActivityNotFoundException;
+ import android.content.Intent;
+ import android.graphics.Insets;
+ import android.hardware.input.InputManager;
+@@ -11,16 +12,30 @@ import android.os.*;
+ import android.view.*;
+ import android.widget.FrameLayout;
+ import android.widget.TextView;
++import android.widget.Toast;
++import java.io.IOException;
++import java.io.OutputStream;
+ import java.nio.charset.StandardCharsets;
++import java.text.SimpleDateFormat;
++import java.util.Date;
++import java.util.Locale;
+ import java.util.concurrent.*;
+ 
+ public final class Play extends Activity implements SurfaceHolder.Callback {
+     static final int LOAD_FAILED = -2;
++    // The request code of the document the exported log is written to.
++    private static final int EXPORT_LOG = 40;
++    // The panel's Command buttons use the gamepad order; Start opens the menu.
++    private static final int START = 4;
+ 
+     // The library belongs to the process. A new activity must queue behind
+     // the previous one's stop, even when Android replaces the activity.
+     private static final ExecutorService control = Executors.newSingleThreadExecutor();
+     private final Handler ui = new Handler(Looper.getMainLooper());
++    private Overlay overlay;
++    private Developer developer;
++    private DeveloperPanel panel;
++    private int devTicks;
+     private TextView preparing;
+     private LastRun lastRun;
+     private Sound audio;
+@@ -29,20 +44,30 @@ public final class Play extends Activity implements SurfaceHolder.Callback {
+     private Surface surface;
+     private boolean attached;
+     private boolean audible, playing, leaving, filmTouch;
++    // The panel is built before the library is loaded, so every call into the
++    // native side waits for this flag instead of racing the load.
++    private boolean nativeReady;
+     // Only the control thread uses these. Even a failed start has a log to save.
+     private boolean started, attempted;
++    // The report waiting for the player to pick where the exported log goes.
++    private String exportText;
+     private final Runnable poll = this::tick;
+ 
++    protected void attachBaseContext(android.content.Context base) {
++        super.attachBaseContext(Lang.wrap(base));
++    }
++
+     protected void onCreate(Bundle state) {
+         super.onCreate(state);
+         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+         getWindow().setDecorFitsSystemWindows(false);
+         SurfaceView view = new SurfaceView(this);
+         view.getHolder().addCallback(this);
+-        Overlay overlay = new Overlay(this);
++        overlay = new Overlay(this);
+         FrameLayout screen = new FrameLayout(this);
+         screen.addView(view);
+         screen.addView(overlay);
++        addDeveloperPanel(screen);
+         screen.setOnApplyWindowInsetsListener((parent, insets) -> {
+             Insets safe = insets.getInsetsIgnoringVisibility(WindowInsets.Type.displayCutout());
+             FrameLayout.LayoutParams box = (FrameLayout.LayoutParams)view.getLayoutParams();
+@@ -71,7 +96,15 @@ public final class Play extends Activity implements SurfaceHolder.Callback {
+         } catch (LinkageError error) {
+             leaving = true;
+             finishGame(LOAD_FAILED, getString(R.string.native_error), "");
++            return;
+         }
++        nativeReady = true;
++        // The panel was built before the load, so the saved unlock choice is
++        // handed to the port layer now that the library answers.
++        if (developer != null)
++            Bridge.autoUnlock(developer.autoUnlock());
++        if (panel != null)
++            panel.setCheats(Bridge.cheatState());
+     }
+ 
+     public void onWindowFocusChanged(boolean focused) {
+@@ -164,6 +197,7 @@ public final class Play extends Activity implements SurfaceHolder.Callback {
+         if (!started) {
+             String drive = getIntent().getStringExtra("game");
+             attempted = true;
++            Lang.saveSettings(this, new Lang(this).game());
+             started = Bridge.start(drive, getFilesDir().getPath()) == 0;
+             if (!started) {
+                 ui.post(this::end);
+@@ -191,6 +225,8 @@ public final class Play extends Activity implements SurfaceHolder.Callback {
+             return;
+         }
+         preparing.setVisibility(Bridge.preparing() ? View.VISIBLE : View.GONE);
++        if (panel != null && ++devTicks % 10 == 0)
++            updateDeveloperPanel();
+         pads.poll();
+         ui.postDelayed(poll, 50);
+     }
+@@ -255,6 +291,192 @@ public final class Play extends Activity implements SurfaceHolder.Callback {
+         });
+     }
+ 
++    // Add the developer panel over the running game when the launcher turned the
++    // mode on. The panel only asks; the activity does the work.
++    private void addDeveloperPanel(FrameLayout screen) {
++        developer = new Developer(this);
++        // The overlay is never optional. A build that shipped with the switch
++        // off left the preference at false on some devices, which hid the whole
++        // panel; the mode is turned back on instead of being obeyed.
++        developer.on(true);
++        android.util.Log.i("halo2-port", "developer overlay forced on");
++        panel = new DeveloperPanel(this, new DeveloperPanel.Actions() {
++            public void toggleTouch(boolean visible) { overlay.enable(visible); }
++            public void editTouch(boolean on) {
++                // Editing needs the controls on screen, so turning the editor on
++                // brings them back and keeps the panel's touch button in step.
++                if (on)
++                    overlay.enable(true);
++                overlay.edit(on);
++                panel.setTouch(overlay.getVisibility() == View.VISIBLE);
++            }
++            public void resetTouchLayout() {
++                overlay.resetLayout();
++                overlay.edit(false);
++                panel.setEditing(false);
++            }
++            public void fireSide(boolean left) { overlay.fireSide(left); }
++            public void lookSensitivity(float value) { overlay.lookSensitivity(value); }
++            public void rememberPanel(boolean open) {
++                developer.open(open);
++                showDeveloperPanel(open);
++            }
++            public void sendButton(int index) { sendGamepadButton(index); }
++            public void shareLog() { shareDeveloperLog(); }
++            public void exportLog() { exportDeveloperLog(); }
++            public void openMenu() { sendGamepadButton(START); }
++            public void showFps(boolean on) {
++                developer.showFps(on);
++                panel.setFpsVisible(on);
++            }
++            public void showConsole(boolean on) {
++                developer.showConsole(on);
++                panel.setConsoleVisible(on);
++            }
++            public void toggleCheat(int mask, boolean on) {
++                // The panel is built before the library loads; a press can only
++                // arrive afterwards, but the guard keeps the order explicit.
++                if (nativeReady)
++                    Bridge.cheat(mask, on);
++            }
++            public void autoUnlock(boolean on) {
++                // The preference keeps the choice for the next start; the port
++                // layer does the writing on the game's own frame.
++                developer.autoUnlock(on);
++                if (nativeReady)
++                    Bridge.autoUnlock(on);
++            }
++        }, developer.open(), developer.showFps(), developer.showConsole());
++        // The panel lives in the same window as the game surface and the touch
++        // layer, so it cannot end up on the wrong side of the surface. The
++        // round DEV switch drawn by the touch layer opens and closes it.
++        FrameLayout.LayoutParams box = new FrameLayout.LayoutParams(
++                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
++                Gravity.TOP | Gravity.END);
++        box.topMargin = dp(12);
++        box.rightMargin = dp(6);
++        screen.addView(panel, box);
++        panel.setTouch(overlay.getVisibility() == View.VISIBLE);
++        panel.setLookSensitivity(overlay.lookSensitivity());
++        // The panel reports the unlock, and the port layer is told the same
++        // choice so the first frame already writes the profiles.
++        panel.setAutoUnlock(developer.autoUnlock());
++        // The unlock choice reaches the port layer once Bridge.load has run;
++        // calling it here would hit an unloaded library and kill the process.
++        // The panel opens with the game, so the overlay is on screen the moment
++        // the touch controls are; the round DEV switch closes it again.
++        developer.open(true);
++        showDeveloperPanel(true);
++        overlay.dev(() -> {
++            boolean open = panel.getVisibility() != View.VISIBLE;
++            developer.open(open);
++            showDeveloperPanel(open);
++        });
++    }
++
++    private void showDeveloperPanel(boolean open) {
++        if (panel == null)
++            return;
++        panel.setVisibility(open ? View.VISIBLE : View.GONE);
++        if (open)
++            panel.bringToFront();
++    }
++
++    private int dp(int value) {
++        return Math.round(value * getResources().getDisplayMetrics().density);
++    }
++
++    // Refresh the frame rate and the console a few times a second, not every poll.
++    private void updateDeveloperPanel() {
++        if (!nativeReady)
++            return;
++        String log = new String(Bridge.last(), StandardCharsets.UTF_8);
++        float ms = Developer.frameMillis(log);
++        String fps = ms > 0 ? "FPS " + Math.round(1000f / ms) + " / " + Math.round(ms) + " ms" : "FPS --";
++        panel.setStatus(fps, Developer.tail(log, 40));
++        panel.setCheats(Bridge.cheatState());
++    }
++
++    // Send a short press of one gamepad input (the panel's Command buttons).
++    private void sendGamepadButton(int index) {
++        if (!playing)
++            return;
++        int keys = 1 << index;
++        int[] press = new int[13];
++        press[0] = keys & 255;
++        for (int i = 0; i < 8; i++)
++            press[1 + i] = (keys & (256 << i)) != 0 ? 255 : 0;
++        Bridge.pad(0, press);
++        ui.postDelayed(() -> Bridge.pad(0, new int[13]), 100);
++    }
++
++    // Share the same report the launcher offers, built from the running log.
++    private void shareDeveloperLog() {
++        if (!nativeReady)
++            return;
++        Intent send = new Intent(Intent.ACTION_SEND).setType("text/plain")
++                .putExtra(Intent.EXTRA_TEXT, developerReport());
++        startActivity(Intent.createChooser(send, getString(R.string.dev_share)));
++    }
++
++    // Write the report to a file the player picks, so the log can be kept or
++    // attached later instead of only being pasted into a message.
++    private void exportDeveloperLog() {
++        if (!nativeReady)
++            return;
++        exportText = developerReport();
++        String name = "halo2-log-"
++                + new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date()) + ".txt";
++        Intent create = new Intent(Intent.ACTION_CREATE_DOCUMENT)
++                .addCategory(Intent.CATEGORY_OPENABLE)
++                .setType("text/plain")
++                .putExtra(Intent.EXTRA_TITLE, name);
++        try {
++            startActivityForResult(create, EXPORT_LOG);
++        } catch (ActivityNotFoundException noPicker) {
++            // A device without a document picker still gets the text out.
++            exportText = null;
++            shareDeveloperLog();
++        }
++    }
++
++    protected void onActivityResult(int request, int result, Intent data) {
++        super.onActivityResult(request, result, data);
++        if (request != EXPORT_LOG)
++            return;
++        String text = exportText;
++        exportText = null;
++        if (result != RESULT_OK || data == null || data.getData() == null || text == null)
++            return;
++        try (OutputStream out = getContentResolver().openOutputStream(data.getData())) {
++            if (out == null)
++                throw new IOException("no stream");
++            out.write(text.getBytes(StandardCharsets.UTF_8));
++            Toast.makeText(this, R.string.dev_export_done, Toast.LENGTH_SHORT).show();
++        } catch (IOException | RuntimeException failed) {
++            Toast.makeText(this, R.string.dev_export_failed, Toast.LENGTH_SHORT).show();
++        }
++    }
++
++    // The text both log buttons hand over: the build, the phone, the driver and
++    // the tail of the running log.
++    private String developerReport() {
++        String log = new String(Bridge.last(), StandardCharsets.UTF_8);
++        String build = getString(R.string.app_name);
++        try {
++            build += " " + getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
++        } catch (android.content.pm.PackageManager.NameNotFoundException ignored) {
++            // Keep the plain app name.
++        }
++        String driver;
++        try {
++            driver = new String(Bridge.driver(), StandardCharsets.UTF_8);
++        } catch (LinkageError error) {
++            driver = getString(R.string.native_error);
++        }
++        return Report.make(build, Build.MODEL, Build.VERSION.RELEASE, driver, log);
++    }
++
+     private void finishGame(int result, String log, String packs) {
+         // RESULT_OK tells the launcher to read the report, even if the game failed.
+         setResult(RESULT_OK, new Intent().putExtra("result", result).putExtra("log", log)
+diff --git a/port/android/app/java/Touch.java b/port/android/app/java/Touch.java
+--- a/port/android/app/java/Touch.java
++++ b/port/android/app/java/Touch.java
+@@ -2,12 +2,22 @@
+ // The first sixteen places follow Pad.key, including the four directions.
+ package io.github.kirklandsig.halo2port;
+ 
++import android.content.Context;
++import android.content.SharedPreferences;
++
+ final class Touch {
+     static final int UP = 0, DOWN = 1, LEFT = 2, RIGHT = 3;
+     static final int START = 4, BACK = 5, CROUCH = 6, ZOOM = 7;
+     static final int A = 8, B = 9, X = 10, Y = 11;
+     static final int NEXT = 12, LIGHT = 13, GRENADE = 14, FIRE = 15;
+     static final int MOVE = 16, LOOK = 17;
++    // A second pair of triggers for the left thumb. They press the same two
++    // bits as FIRE and GRENADE but keep a place and a size of their own, so the
++    // left thumb can shoot while the right one aims or looks around.
++    static final int LEFT_FIRE = 18, LEFT_GRENADE = 19;
++    // Every place that is a button: the sixteen controls above and the two
++    // mirrors. MOVE and LOOK are zones that fire on any empty touch.
++    static final int BUTTONS = LEFT_GRENADE + 1;
+ 
+     static final class Place {
+         float x, y, radius;
+@@ -21,11 +31,16 @@ final class Touch {
+         }
+     }
+ 
+-    final Place[] places = new Place[LOOK + 1];
++    final Place[] places = new Place[BUTTONS];
++    // The places and the radii the port chose, kept so an edited layout can be
++    // applied over them and so a reset can find them again.
++    private final float[] radius = new float[BUTTONS];
+     private final Pad pad = new Pad();
+     private float middle, pixelsPerMm;
++    private float left, top, right, bottom;
+     private float dx, dy;
+     private boolean turning;
++    private float sensitivity = 1;
+     private int fingers;
+ 
+     Touch() {
+@@ -45,6 +60,10 @@ final class Touch {
+     float layout(float left, float top, float right, float bottom, float screenPixelsPerMm) {
+         middle = (left + right) / 2;
+         pixelsPerMm = screenPixelsPerMm;
++        this.left = left;
++        this.top = top;
++        this.right = right;
++        this.bottom = bottom;
+         float unit = Math.min(screenPixelsPerMm, Math.min((right - left) / 96, (bottom - top) / 60));
+         place(BACK, left + 5 * unit, top + 5 * unit, 4.5f * unit);
+         place(LIGHT, left + 16 * unit, top + 5 * unit, 4.5f * unit);
+@@ -65,12 +84,67 @@ final class Touch {
+         place(B, right - 5 * unit, bottom - 12 * unit, 5 * unit);
+         place(A, right - 13.5f * unit, bottom - 5 * unit, 5 * unit);
+         place(LOOK, right - 39 * unit, bottom - 18 * unit, 9 * unit);
++        // The left-hand triggers sit above the stick, clear of crouch.
++        place(LEFT_FIRE, left + 7 * unit, bottom - 41 * unit, 6.5f * unit);
++        place(LEFT_GRENADE, left + 22 * unit, bottom - 41 * unit, 5.5f * unit);
++        for (int i = 0; i < BUTTONS; i++)
++            radius[i] = places[i].radius;
+         return unit;
+     }
+ 
++    // Put a saved or just-edited layout over the places chosen above. A button
++    // the player moved keeps its fraction of the safe area; every button takes
++    // the size scale the player chose.
++    void applyLayout(Layout layout) {
++        for (int i = 0; i < BUTTONS; i++) {
++            Place p = places[i];
++            if (layout.set(i)) {
++                p.x = left + layout.x(i) * (right - left);
++                p.y = top + layout.y(i) * (bottom - top);
++            }
++            p.radius = radius[i] * layout.scale();
++        }
++    }
++
++    // The button nearest a finger, for the layout editor: -1 when the finger
++    // is not on one. A slightly wider reach makes small buttons easy to grab.
++    int nearest(float x, float y) {
++        int best = -1;
++        float closest = Float.MAX_VALUE;
++        for (int i = 0; i < BUTTONS; i++) {
++            float reach = Math.max(places[i].radius, 7 * pixelsPerMm);
++            float dx = x - places[i].x, dy = y - places[i].y;
++            float distance = dx * dx + dy * dy;
++            if (distance <= reach * reach && distance < closest) {
++                closest = distance;
++                best = i;
++            }
++        }
++        return best;
++    }
++
++    // Move one button while the editor drags it, kept inside the safe area.
++    void dragPlace(int index, float x, float y) {
++        Place p = places[index];
++        p.x = Math.max(left + p.radius, Math.min(right - p.radius, x));
++        p.y = Math.max(top + p.radius, Math.min(bottom - p.radius, y));
++    }
++
++    // Where a button sits now, as a fraction of the safe area.
++    float fractionX(int index) { return (places[index].x - left) / (right - left); }
++
++    float fractionY(int index) { return (places[index].y - top) / (bottom - top); }
++
++    // Put one button at a fraction of the safe area, for the preset layouts.
++    void placeAt(int index, float x, float y) {
++        Place p = places[index];
++        p.x = left + x * (right - left);
++        p.y = top + y * (bottom - top);
++    }
++
+     // Buttons take priority. Anywhere else, the left half moves and the right half looks.
+     int hit(float x, float y) {
+-        for (int i = 0; i < MOVE; i++)
++        for (int i = 0; i < BUTTONS; i++)
+             if (places[i].contains(x, y))
+                 return i;
+         return x < middle ? MOVE : LOOK;
+@@ -88,7 +162,7 @@ final class Touch {
+         if (index == MOVE) {
+             p.x = x;
+             p.y = y;
+-        } else if (index < MOVE) {
++        } else if (index != LOOK) {
+             // Keep short taps down for about two frames from the first touch.
+             // A finger still on the button holds it past that deadline.
+             p.until = now + 66;
+@@ -140,7 +214,11 @@ final class Touch {
+     // Convert drag speed to right-stick position. Each axis reaches
+     // full deflection at 80 mm/s, even on a scaled-down layout.
+     void sample(float seconds) {
++        // The slide factor lengthens or shortens the travel a full deflection
++        // needs, so the same finger speed turns further or less far.
+         float travel = pixelsPerMm * 80 * seconds;
++        if (sensitivity > 0)
++            travel /= sensitivity;
+         pad.look(dx / travel, dy / travel);
+         turning = dx != 0 || dy != 0;
+         dx = dy = 0;
+@@ -161,13 +239,28 @@ final class Touch {
+ 
+     // The next snapshot overwrites the returned array.
+     int[] snapshot(long now) {
+-        for (int i = 0; i < MOVE; i++) {
++        for (int i = 0; i < BUTTONS; i++) {
+             Place p = places[i];
+-            pad.key(i, p.owner >= 0 || now < p.until);
++            pad.key(key(i), p.owner >= 0 || now < p.until);
+         }
+         return pad.snapshot();
+     }
+ 
++    // The mirrored triggers report the key of the trigger they copy.
++    private static int key(int index) {
++        if (index == LEFT_FIRE)
++            return FIRE;
++        if (index == LEFT_GRENADE)
++            return GRENADE;
++        return index;
++    }
++
++    // How far the same finger speed turns the view. 1 keeps the port's own
++    // feel; larger values turn further, smaller ones turn less.
++    void sensitivity(float value) { sensitivity = Math.max(.25f, Math.min(4, value)); }
++
++    float sensitivity() { return sensitivity; }
++
+     void cancel() {
+         for (Place p : places) {
+             p.owner = -1;
+@@ -180,4 +273,114 @@ final class Touch {
+         pad.stick(1, 0, 0);
+         pad.look(0, 0);
+     }
++
++    // Where the player dragged each touch button and how large the buttons are.
++    static final class Layout {
++    private static final String PLACES = "places";
++    private static final String SCALE = "scale";
++    private static final String FACTOR = "factor";
++
++    private final SharedPreferences prefs;
++    private final boolean[] set = new boolean[BUTTONS];
++    private final float[] xs = new float[BUTTONS];
++    private final float[] ys = new float[BUTTONS];
++    private float scale = 1;
++    private float factor = 1;
++
++    Layout(Context context) {
++        prefs = context.getSharedPreferences("touch", Context.MODE_PRIVATE);
++        scale = prefs.getFloat(SCALE, 1);
++        if (scale < .6f || scale > 2)
++            scale = 1;
++        factor = prefs.getFloat(FACTOR, 1);
++        if (factor < .25f || factor > 4)
++            factor = 1;
++        String stored = prefs.getString(PLACES, "");
++        if (stored == null)
++            return;
++        for (String entry : stored.split(";")) {
++            if (entry.isEmpty())
++                continue;
++            String[] parts = entry.split(":");
++            if (parts.length != 3)
++                continue;
++            try {
++                int index = Integer.parseInt(parts[0]);
++                float x = Float.parseFloat(parts[1]);
++                float y = Float.parseFloat(parts[2]);
++                if (index < 0 || index >= BUTTONS)
++                    continue;
++                set[index] = true;
++                xs[index] = clamp(x);
++                ys[index] = clamp(y);
++            } catch (NumberFormatException bad) {
++                // A damaged entry is skipped; the rest of the layout still loads.
++            }
++        }
++    }
++
++    boolean set(int index) { return index >= 0 && index < BUTTONS && set[index]; }
++
++    float x(int index) { return xs[index]; }
++
++    float y(int index) { return ys[index]; }
++
++    float scale() { return scale; }
++
++    void scale(float value) { scale = Math.max(.6f, Math.min(2, value)); }
++
++    float sensitivity() { return factor; }
++
++    void sensitivity(float value) { factor = Math.max(.25f, Math.min(4, value)); }
++
++    void put(int index, float x, float y) {
++        if (index < 0 || index >= BUTTONS)
++            return;
++        set[index] = true;
++        xs[index] = clamp(x);
++        ys[index] = clamp(y);
++    }
++
++    // Forget one button, for the preset layouts that put it back where the port wants.
++    void clear(int index) {
++        if (index < 0 || index >= BUTTONS)
++            return;
++        set[index] = false;
++        xs[index] = 0;
++        ys[index] = 0;
++    }
++
++    boolean custom() {
++        for (int i = 0; i < BUTTONS; i++)
++            if (set[i])
++                return true;
++        return false;
++    }
++
++    void save() {
++        StringBuilder text = new StringBuilder();
++        for (int i = 0; i < BUTTONS; i++) {
++            if (!set[i])
++                continue;
++            if (text.length() > 0)
++                text.append(';');
++            text.append(i).append(':').append(xs[i]).append(':').append(ys[i]);
++        }
++        prefs.edit().putString(PLACES, text.toString()).putFloat(SCALE, scale)
++                .putFloat(FACTOR, factor).apply();
++    }
++
++    void reset() {
++        for (int i = 0; i < BUTTONS; i++) {
++            set[i] = false;
++            xs[i] = 0;
++            ys[i] = 0;
++        }
++        scale = 1;
++        factor = 1;
++        prefs.edit().remove(PLACES).remove(SCALE).remove(FACTOR).apply();
++    }
++
++    private static float clamp(float value) { return Math.max(0, Math.min(1, value)); }
++    }
+ }
+diff --git a/port/android/app/res/layout/main.xml b/port/android/app/res/layout/main.xml
+--- a/port/android/app/res/layout/main.xml
++++ b/port/android/app/res/layout/main.xml
+@@ -3,7 +3,7 @@
+     android:fitsSystemWindows="true" android:fillViewport="true" android:background="#142934">
+     <LinearLayout android:orientation="vertical" android:gravity="center_vertical"
+         android:layout_width="match_parent" android:layout_height="wrap_content" android:padding="28dp">
+-        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
++        <TextView android:id="@+id/title" android:layout_width="match_parent" android:layout_height="wrap_content"
+             android:text="@string/app_name" android:textSize="26sp" android:textColor="#7DE0CE"
+             android:drawableStart="@drawable/icon" android:drawablePadding="12dp" android:gravity="center_vertical" />
+         <TextView android:id="@+id/status" android:layout_width="match_parent" android:layout_height="wrap_content"
+@@ -29,5 +29,11 @@
+         <Button android:id="@+id/licences" style="?android:attr/borderlessButtonStyle"
+             android:layout_width="wrap_content" android:layout_height="wrap_content"
+             android:text="@string/licences" />
++        <Button android:id="@+id/language" style="?android:attr/borderlessButtonStyle"
++            android:layout_width="wrap_content" android:layout_height="wrap_content"
++            android:text="@string/language" />
++        <Button android:id="@+id/dev" style="?android:attr/borderlessButtonStyle"
++            android:layout_width="wrap_content" android:layout_height="wrap_content"
++            android:text="@string/dev_mode" />
+     </LinearLayout>
+ </ScrollView>
+diff --git a/port/android/app/res/values-zh/strings.xml b/port/android/app/res/values-zh/strings.xml
+new file mode 100644
+--- /dev/null
++++ b/port/android/app/res/values-zh/strings.xml
+@@ -0,0 +1,105 @@
++<resources>
++    <string name="app_name">Halo 2（原生移植）</string>
++    <string name="choose">选择游戏文件夹</string>
++    <string name="instructions">选择包含 default.xbe 和 maps 的文件夹。文件会保留在本机。</string>
++    <string name="films">包含可选的 bink 文件夹时会播放影片。轻触任意位置可跳过影片。</string>
++    <string name="no_decoder">此版本不包含音乐和影片。</string>
++    <string name="licences">许可证</string>
++    <string name="port_licence">Halo 2（原生移植）· GPL-3.0-or-later\nhttps://github.com/kirklandsig/halo2-decompiled</string>
++    <string name="missing">此副本缺少 %1$s 或文件为空。请选择包含 default.xbe 和完整 maps 文件夹的文件夹。</string>
++    <string name="level">maps 文件夹中没有关卡。请从光盘复制完整的 maps 文件夹。</string>
++    <string name="ready">副本已就绪。使用触屏或手柄。在标题界面按 Start。菜单中用方向键，A 选择、B 返回。</string>
++    <string name="move">拖动移动</string>
++    <string name="look">拖动视角</string>
++    <string-array name="controls">
++        <item>▲</item>
++        <item>▼</item>
++        <item>◀</item>
++        <item>▶</item>
++        <item>Start</item>
++        <item>返回</item>
++        <item>蹲下</item>
++        <item>瞄准</item>
++        <item>A\n跳</item>
++        <item>B\n近战</item>
++        <item>X\n使用/装弹</item>
++        <item>Y\n武器</item>
++        <item>换\n手雷</item>
++        <item>照明</item>
++        <item>LT\n手雷</item>
++        <item>RT\n开火</item>
++    </string-array>
++    <string name="preparing">正在准备图形，首次启动会久一些。</string>
++    <string name="play">开始游戏</string>
++    <string name="replace">替换游戏文件\n（地图包会替换所有旧的包）</string>
++    <string name="packs">添加地图包\n（同名文件夹会被替换）</string>
++    <string name="packs_ready">地图包：%1$d 个。在自定义游戏列表中查找它们的地图。游戏会隐藏部分地图，直到你通关到最后关卡；为其它版本制作的地图可能无法启动。</string>
++    <string name="no_packs">此文件夹中没有游戏能读取的地图包。请选择为每个包各含一个文件夹、且每个文件夹包含该包全部文件的文件夹。</string>
++    <string name="packs_left_out">已复制地图包：%1$d 个。文件夹中另有看起来像包的内容，已被排除。</string>
++    <string name="packs_faults">游戏无法使用你的全部地图包。</string>
++    <string name="pack_too_deep">%1$s：此包所在层级过深。请把它的文件夹直接放到内容文件夹中。</string>
++    <string name="pack_packed">%1$s：此文件夹中仍有未解压的文件，例如 ZIP。若是地图包，请解压到单独的文件夹。</string>
++    <string name="pack_no_list">%1$s：此文件夹有地图但缺少 patch.lvl。请带上全部文件重新复制该包。</string>
++    <string name="pack_no_map">%1$s：此包中没有地图。请带上全部文件重新复制该包。</string>
++    <string name="delete">删除游戏文件</string>
++    <string name="confirm">删除本应用的游戏文件，包括地图包、通过数据线复制的文件以及未完成的复制？你的存档会保留。</string>
++    <string name="cancel">取消</string>
++    <string name="checking">正在检查游戏文件…</string>
++    <string name="copying">复制中 · 剩余 %1$s</string>
++    <string name="stop">停止复制</string>
++    <string name="stopped">复制已停止。你可以稍后继续。</string>
++    <string name="continue_copy">继续复制</string>
++    <string name="space">请再腾出 %1$s 空间，以便完成复制并为游戏留出空间。</string>
++    <string name="unavailable">存储不可用。请确认手机有足够空间，然后重新打开应用。</string>
++    <string name="failed">无法读取或完成复制。请检查剩余空间并重新选择文件夹，使用会显示大小的本地文件。</string>
++    <string name="share">分享报告</string>
++    <string name="privacy">报告包含应用构建、手机型号、Android 版本、图形信息及最近诊断。由你决定发送到何处。</string>
++    <string name="paused">声音被中断。继续前请检查耳机和音量。</string>
++    <string name="leave">游戏已暂停。结束游戏会回到上一个存档。</string>
++    <string name="resume">继续</string>
++    <string name="exit">结束游戏</string>
++    <string name="ended">游戏已结束。</string>
++    <string name="address">Android 占用了游戏所需的内存。请重启手机后重试。若仍如此，请分享报告。</string>
++    <string name="loader">手机无法把游戏载入内存。请重启应用后重试。</string>
++    <string name="display">图形驱动无法在此屏幕上显示游戏。</string>
++    <string name="error">游戏意外停止（代码 %1$d）。请检查游戏文件或分享报告。</string>
++    <string name="native_error">Android 无法打开游戏库。请重新安装 64 位 ARM 版本。</string>
++    <string name="dev_mode">开发者模式</string>
++    <string name="dev_enabled">开发者模式已开启</string>
++    <string name="dev_disabled">开发者模式已关闭</string>
++    <string name="dev_off">关闭开发者模式</string>
++    <string name="dev_touch">显示触控开关</string>
++    <string name="dev_fps_overlay">显示帧率叠加</string>
++    <string name="dev_console_panel">显示游戏控制台</string>
++    <string name="dev_share">分享日志</string>
++    <string name="dev_overlay">在游戏中显示开发者悬浮层</string>
++    <string name="dev_help">开发者悬浮层以可拖动的 DEV 按钮显示在游戏上方。点 DEV 展开可滚动的面板：每个手柄输入都有一个命令按钮（Start、Back、A/B/X/Y、扳机键等），还有作弊开关、触控设置、分享日志、实时帧率与控制台。点「收起」或「关闭」把它收回成按钮。作弊直接作用于运行中的游戏：无敌、护盾、无限弹药、一击必杀、穿墙、全场击杀、跳关。「编辑布局」用来移动触控按钮：把每个按钮拖到想要的位置，再点「完成」。「滑动手感系数」滑块决定同样速度的滑动转多少视角；左侧两颗扳机按钮分别是 RT 开火与 LT 手雷的镜像。「存档」一行是全解存档，默认开启：它把最后一关的战役进度写进游戏能保存的每一个档案，于是不用先打通战役就能在关卡列表里看到全部关卡与全部自定义游戏地图。它只会往前加进度，关掉也不会收回档案里已有的内容。</string>
++    <string name="dev_panel_hint">下方是作弊开关、全解存档、触控设置与手柄命令，向下滑动查看更多。</string>
++    <string name="language">语言</string>
++    <string name="dev_hide">收起</string>
++    <string name="dev_close">关闭</string>
++    <string name="dev_commands">命令（点击发送）</string>
++    <string name="dev_cheats">作弊（点击开关）</string>
++    <string name="dev_touch_title">触控设置</string>
++    <string name="dev_save_title">存档</string>
++    <string name="dev_unlock_on">全解存档：开</string>
++    <string name="dev_unlock_off">全解存档：关</string>
++    <string name="dev_touch_hide">隐藏触控</string>
++    <string name="dev_touch_show">显示触控</string>
++    <string name="dev_edit_touch">编辑布局</string>
++    <string name="dev_edit_done">完成</string>
++    <string name="dev_edit_hint">拖动按钮调整位置</string>
++    <string name="dev_reset_touch">重置布局</string>
++    <string name="dev_fire_left">开火键：左手</string>
++    <string name="dev_fire_right">开火键：右手</string>
++    <string name="dev_look_sensitivity">滑动手感系数</string>
++    <string name="dev_views">屏幕显示</string>
++    <string name="dev_fps_on">FPS：开</string>
++    <string name="dev_fps_off">FPS：关</string>
++    <string name="dev_log_on">日志：开</string>
++    <string name="dev_log_off">日志：关</string>
++    <string name="dev_menu">打开游戏菜单</string>
++    <string name="dev_export">导出日志</string>
++    <string name="dev_export_done">日志已导出</string>
++    <string name="dev_export_failed">日志导出失败</string>
++</resources>
+diff --git a/port/android/app/res/values/strings.xml b/port/android/app/res/values/strings.xml
+--- a/port/android/app/res/values/strings.xml
++++ b/port/android/app/res/values/strings.xml
+@@ -65,4 +65,42 @@
+     <string name="display">The graphics driver could not show the game on this screen.</string>
+     <string name="error">The game stopped unexpectedly (code %1$d). Check the game files or share a report.</string>
+     <string name="native_error">Android could not open the game library. Reinstall the app for 64-bit ARM.</string>
++    <string name="dev_mode">Developer mode</string>
++    <string name="dev_enabled">Developer mode on</string>
++    <string name="dev_disabled">Developer mode off</string>
++    <string name="dev_off">Turn off developer mode</string>
++    <string name="dev_touch">Show the touch controls toggle</string>
++    <string name="dev_fps_overlay">Show the frame rate overlay</string>
++    <string name="dev_console_panel">Show the game console</string>
++    <string name="dev_share">Share log</string>
++    <string name="dev_overlay">Show the developer overlay in the game</string>
++    <string name="dev_help">The developer overlay sits over the game as a DEV button that can be dragged out of the way. Tap it to open a scrollable panel: one Command button for every gamepad input (Start, Back, A/B/X/Y, triggers, ...), the cheats, the touch-control settings, log sharing, the live frame rate and the console. Tap Hide or Close to fold it back into the button. The cheats change the running game directly: God, Shield, Ammo, 1-Hit, Noclip, Kill all and Skip level. Edit layout moves the touch buttons: drag each one where you want it, then tap Done. The slide sensitivity slider sets how far the same swipe turns the view, and the two left-hand trigger buttons mirror RT fire and LT grenade under the left thumb. The Progress row holds the full unlock, which starts on: it writes the last campaign map into every profile the game can save, so every campaign level and every custom game map is listed without playing through the campaign first. It only ever adds progress, and switching it off leaves what a profile already has.</string>
++    <string name="dev_panel_hint">Cheats, progress, touch and the gamepad commands are below — scroll the panel for the rest.</string>
++    <string name="language">Language / 语言</string>
++    <string name="dev_hide">Hide</string>
++    <string name="dev_close">Close</string>
++    <string name="dev_commands">Commands (tap to send)</string>
++    <string name="dev_cheats">Cheats (tap to toggle)</string>
++    <string name="dev_touch_title">Touch controls</string>
++    <string name="dev_save_title">Progress</string>
++    <string name="dev_unlock_on">Full unlock: on</string>
++    <string name="dev_unlock_off">Full unlock: off</string>
++    <string name="dev_touch_hide">Hide touch</string>
++    <string name="dev_touch_show">Show touch</string>
++    <string name="dev_edit_touch">Edit layout</string>
++    <string name="dev_edit_done">Done</string>
++    <string name="dev_edit_hint">Drag a button to move it</string>
++    <string name="dev_reset_touch">Reset layout</string>
++    <string name="dev_fire_left">Fire button: left</string>
++    <string name="dev_fire_right">Fire button: right</string>
++    <string name="dev_look_sensitivity">Look sensitivity</string>
++    <string name="dev_views">On screen</string>
++    <string name="dev_fps_on">FPS: on</string>
++    <string name="dev_fps_off">FPS: off</string>
++    <string name="dev_log_on">Log: on</string>
++    <string name="dev_log_off">Log: off</string>
++    <string name="dev_menu">Open game menu</string>
++    <string name="dev_export">Export log</string>
++    <string name="dev_export_done">Log exported</string>
++    <string name="dev_export_failed">Could not export the log</string>
+ </resources>
+diff --git a/port/cheats/cheat.c b/port/cheats/cheat.c
+new file mode 100644
+--- /dev/null
++++ b/port/cheats/cheat.c
+@@ -0,0 +1,98 @@
++/* The shared session header asks for timespec, so ask for POSIX first. */
++#ifndef _POSIX_C_SOURCE
++#define _POSIX_C_SOURCE 200809L
++#endif
++
++/* The switches the developer panel turns on. This side only reads the mask
++   the host keeps in the session both halves share; the effects live in
++   cheat_effects.cpp, where the game's own structures are in reach. */
++#include <stdio.h>
++
++#include "cheat.h"
++#include "../compat/not_x86/app_internal.h"
++
++#ifdef __ANDROID__
++#include <android/log.h>
++#endif
++
++static unsigned cheat_applied;
++
++/* The full unlock's switch lives in the host session, beside the cheat mask
++   (port/compat/not_x86/app.c), because the bridge library can only reach the
++   shared object's own symbols. It starts switched on: a fresh install lists
++   every campaign level and every custom game map. The game's side reads it
++   from the session it already shares; the PC link keeps no session, so there
++   the switch stays in this file. */
++#if defined(__ANDROID__) || defined(PORT_ANDROID_TEST)
++static int unlock_on(void)
++{
++	pthread_mutex_lock(&session->input);
++	int on = session->auto_unlock;
++	pthread_mutex_unlock(&session->input);
++	return on;
++}
++#else
++static int auto_unlock = 1;
++static int unlock_on(void) { return auto_unlock; }
++#endif
++
++static const char *const cheat_names[] = {
++	"god mode", "infinite shield", "infinite ammo", "one hit kill",
++	"noclip", "kill all", "skip level"
++};
++
++static unsigned cheat_mask(void)
++{
++#if defined(__ANDROID__) || defined(PORT_ANDROID_TEST)
++	unsigned mask;
++	pthread_mutex_lock(&session->input);
++	mask = session->cheats;
++	pthread_mutex_unlock(&session->input);
++	return mask;
++#else
++	return 0; /* the PC link has no pads or switches to read */
++#endif
++}
++
++void port_cheat_tick(void)
++{
++	unsigned mask = cheat_mask();
++	unsigned turned_on = mask & ~cheat_applied;
++	unsigned turned_off = cheat_applied & ~mask;
++	unsigned bit;
++
++	/* The full unlock runs before the switches are read, so the levels are
++	   already listed the first time a menu is built. */
++	if (unlock_on())
++		port_autounlock_tick();
++
++	if (mask == cheat_applied)
++	{
++		/* Steady state still needs the frame to run, so pass the mask on. */
++		port_cheat_apply(mask, 0, 0);
++		return;
++	}
++
++	for (bit = 0; bit < sizeof(cheat_names) / sizeof(cheat_names[0]); bit++)
++	{
++		if (turned_on & (1u << bit))
++		{
++#ifdef __ANDROID__
++			__android_log_print(ANDROID_LOG_INFO, "halo2-port", "cheat: %s on", cheat_names[bit]);
++#else
++			fprintf(stderr, "cheat: %s on\n", cheat_names[bit]);
++#endif
++		}
++		else if (turned_off & (1u << bit))
++		{
++#ifdef __ANDROID__
++			__android_log_print(ANDROID_LOG_INFO, "halo2-port", "cheat: %s off", cheat_names[bit]);
++#else
++			fprintf(stderr, "cheat: %s off\n", cheat_names[bit]);
++#endif
++		}
++	}
++
++	port_cheat_apply(mask, turned_on, turned_off);
++	cheat_applied = mask;
++}
+diff --git a/port/cheats/cheat.h b/port/cheats/cheat.h
+new file mode 100644
+--- /dev/null
++++ b/port/cheats/cheat.h
+@@ -0,0 +1,48 @@
++/* Developer cheat switches for the native port.
++
++   The mask lives in the host session (port/compat/not_x86/app.c), beside the
++   pads, because the bridge library can only reach the shared object's own
++   symbols. The app reads the mask from the session it already shares with the
++   host and applies the effects from its own frame, where the game's state is
++   reachable. Nothing under src/ changes, so the retail byte matching stays
++   intact. */
++#ifndef PORT_CHEAT_H
++#define PORT_CHEAT_H
++
++enum port_cheat_flag
++{
++	PORT_CHEAT_HEALTH = 1 << 0,
++	PORT_CHEAT_SHIELD = 1 << 1,
++	PORT_CHEAT_AMMO = 1 << 2,
++	PORT_CHEAT_ONE_HIT = 1 << 3,
++	PORT_CHEAT_NOCLIP = 1 << 4,
++	PORT_CHEAT_KILL_ALL = 1 << 5,
++	PORT_CHEAT_SKIP_LEVEL = 1 << 6
++};
++
++#define PORT_CHEAT_ALL 0x7fu
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Called once a frame from the Android presentation path (C side): reads the
++   mask from the session and hands the changes to the effects. */
++void port_cheat_tick(void);
++
++/* The effects themselves, written in C++ so they can call the game. */
++void port_cheat_apply(unsigned mask, unsigned turned_on, unsigned turned_off);
++
++/* The automatic full unlock: every profile the port can write is brought up to
++   the last campaign map, so every campaign level and every custom game map is
++   listed from the first start. Called from port_cheat_tick once a frame, and
++   switched from the developer panel. */
++void port_autounlock_tick(void);
++void port_autounlock_set(int on);
++int port_autounlock_state(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/port/cheats/cheat_effects.cpp b/port/cheats/cheat_effects.cpp
+new file mode 100644
+--- /dev/null
++++ b/port/cheats/cheat_effects.cpp
+@@ -0,0 +1,363 @@
++/* What the developer switches actually do.
++
++   Written in C++ because the game's own declarations are C++: the effects
++   call object_heal and friends straight out of src/, which is why nothing
++   under src/ has to change. Only the players alive in the session are
++   touched, so a mistake here cannot reach into the level's scripts. */
++#include "cheat.h"
++
++#include <stdio.h>
++#ifdef __ANDROID__
++#include <android/log.h>
++#endif
++
++#include "damage.h"
++#include "globals.h"
++#include "campaign_level_completion.h"
++#include "level_catalog.h"
++#include "object_datum.h"
++#include "object_iterator.h"
++#include "object_kinds.h"
++#include "object_lifecycle.h"
++#include "object_transforms.h"
++#include "player_datum.h"
++#include "player_slot_state.h"
++#include "real_math_types.h"
++#include "unit_cameras.h"
++#include "weapons.h"
++
++/* player_slot_state.h declares the rest of the slot calls but not this one:
++   the game's own progress_on_game_finish.cpp declares it where it uses it,
++   and so does this file. */
++void player_slot_raise_level_reached(long index, long difficulty, long map_id);
++
++namespace
++{
++const long k_player_slots = 16; /* the game's own player limit */
++
++/* The speed a flying player covers per frame, in world units (about the
++   walking speed of a biped, so flying feels like walking through walls). */
++const real k_noclip_speed = 0.12f;
++
++long player_unit(long slot)
++{
++	if (!g_player_records)
++		return NONE;
++	s_player_datum *player = (s_player_datum *)(g_player_records->data +
++		((slot) & k_player_slot_mask) * sizeof(s_player_datum));
++	if (!player)
++		return NONE;
++	return player->unit_index;
++}
++
++/* The reserve a magazine last had while the switch was off, so a shot's
++   spending can be put back instead of the magazine being refilled to a
++   number of rounds guessed from the tag. */
++struct s_ammo_memory
++{
++	long weapon_index;
++	short loaded[k_weapon_magazine_slots];
++	short reserve[k_weapon_magazine_slots];
++};
++
++const long k_ammo_memory_slots = 64;
++s_ammo_memory ammo_memory[k_ammo_memory_slots];
++
++s_ammo_memory *ammo_memory_for(long weapon_index)
++{
++	for (long memory_index = 0; memory_index < k_ammo_memory_slots; memory_index++)
++	{
++		if (ammo_memory[memory_index].weapon_index == weapon_index)
++			return &ammo_memory[memory_index];
++	}
++	for (long memory_index = 0; memory_index < k_ammo_memory_slots; memory_index++)
++	{
++		if (ammo_memory[memory_index].weapon_index == NONE)
++		{
++			ammo_memory[memory_index].weapon_index = weapon_index;
++			return &ammo_memory[memory_index];
++		}
++	}
++	return NULL;
++}
++
++bool is_player_unit(long unit_index)
++{
++	for (long slot = 0; slot < k_player_slots; slot++)
++	{
++		if (player_unit(slot) == unit_index && unit_index != NONE)
++			return true;
++	}
++	return false;
++}
++
++/* Rounds spent by a player's weapon are put back, magazine by magazine, and
++   the reserve with them: the same effect the campaign's own cheat had, kept
++   working without asking a tag how many rounds a magazine holds. */
++void cheat_ammo(void)
++{
++	static bool memory_cleared = false;
++	if (!memory_cleared)
++	{
++		for (long memory_index = 0; memory_index < k_ammo_memory_slots; memory_index++)
++			ammo_memory[memory_index].weapon_index = NONE;
++		memory_cleared = true;
++	}
++
++	s_object_table_cursor cursor;
++	object_iterator_new(&cursor, k_object_weapon_flag, k_object_header_active);
++
++	while (object_advance_walk(&cursor))
++	{
++		long weapon_index = cursor.object_index;
++		s_weapon_firing_view *weapon = (s_weapon_firing_view *)OBJECT_DATUM_AT(weapon_index);
++		if (!weapon || !is_player_unit(weapon->unit_index))
++			continue;
++
++		s_ammo_memory *memory = ammo_memory_for(weapon_index);
++		if (!memory)
++			continue;
++
++		for (short magazine_index = 0; magazine_index < k_weapon_magazine_slots; magazine_index++)
++		{
++			s_weapon_magazine *magazine = &weapon->magazines[magazine_index];
++			short loaded = magazine->rounds_loaded;
++			short reserve = magazine->rounds_unloaded;
++
++			if (loaded > memory->loaded[magazine_index] ||
++				reserve > memory->reserve[magazine_index])
++			{
++				/* A pickup or a reload went past what was remembered. */
++				memory->loaded[magazine_index] = loaded;
++				memory->reserve[magazine_index] = reserve;
++			}
++			else if (loaded < memory->loaded[magazine_index] ||
++				reserve < memory->reserve[magazine_index])
++			{
++				weapon_magazine_set_rounds(weapon_index,
++					memory->loaded[magazine_index], magazine_index,
++					memory->reserve[magazine_index]);
++			}
++		}
++	}
++}
++
++/* Every unit that is not a player's is killed outright, which is what the
++   panel's Kill all says. */
++void cheat_kill_all(void)
++{
++	s_object_table_cursor cursor;
++	object_iterator_new(&cursor, k_object_unit_mask | k_object_creature_flag, k_object_header_active);
++
++	while (object_advance_walk(&cursor))
++	{
++		long object_index = cursor.object_index;
++		if (object_index == NONE || is_player_unit(object_index))
++			continue;
++		damage_force_object_death(object_index);
++	}
++}
++
++/* Flies a player where they aim: the sticks move the camera's way, including
++   up and down, and the position is set in place of walking, so walls are not
++   in the way. */
++void cheat_noclip(void)
++{
++	if (!g_player_control_globals)
++		return;
++
++	/* Only the local users have an entry in the control globals, so the walk
++	   stops at the table's own size instead of the game's player limit. */
++	const long entry_count = (long)(sizeof(g_player_control_globals->entries) /
++		sizeof(g_player_control_globals->entries[0]));
++
++	for (long slot = 0; slot < entry_count; slot++)
++	{
++		long unit = player_unit(slot);
++		if (unit == NONE)
++			continue;
++
++		real forward_amount = 0.0f;
++		real strafe_amount = 0.0f;
++		{
++			/* g_player_control_globals->entries[slot]: the movement the pad
++			   asked for this frame, at the offset the view keeps it. */
++			s_player_control_view *entry = &g_player_control_globals->entries[slot];
++			forward_amount = *(real *)((byte *)entry + 0x18);
++			strafe_amount = *(real *)((byte *)entry + 0x1c);
++		}
++
++		if ((forward_amount > -0.001f && forward_amount < 0.001f) &&
++			(strafe_amount > -0.001f && strafe_amount < 0.001f))
++			continue;
++
++		point3f position;
++		vector3f forward;
++		camera_get_first_person_view(unit, &position, &forward);
++
++		/* Right is the camera's forward across the world's up (the game is
++		   z-up), so strafing stays level while forward follows the pitch. */
++		vector3f right;
++		right.i = forward.j * 1.0f - forward.k * 0.0f;
++		right.j = forward.k * 0.0f - forward.i * 1.0f;
++		right.k = 0.0f;
++		real right_length = right.i * right.i + right.j * right.j;
++		if (right_length > 0.000001f)
++		{
++			real inverse = 1.0f / sqrtf(right_length);
++			right.i *= inverse;
++			right.j *= inverse;
++		}
++		else
++			right.i = right.j = 0.0f;
++
++		position.x += (forward.i * forward_amount + right.i * strafe_amount) * k_noclip_speed;
++		position.y += (forward.j * forward_amount + right.j * strafe_amount) * k_noclip_speed;
++		position.z += (forward.k * forward_amount) * k_noclip_speed;
++
++		object_set_position_and_axes(unit, &position, NULL, NULL, NULL, true);
++	}
++}
++
++/* Every unit that is not a player's is left one step from death: the model's
++   vitality maxima are replaced with numbers small enough that any hit ends
++   the fight, which is the closest the port can come to scaling the player's
++   own damage without hooking the damage table. */
++void cheat_one_hit(void)
++{
++	s_object_table_cursor cursor;
++	object_iterator_new(&cursor, k_object_unit_mask | k_object_creature_flag, k_object_header_active);
++
++	while (object_advance_walk(&cursor))
++	{
++		long object_index = cursor.object_index;
++		if (object_index == NONE || is_player_unit(object_index))
++			continue;
++
++		real body_maximum = 0.5f;
++		real shield_maximum = 0.1f;
++		object_set_vitality_limits(object_index, &body_maximum, &shield_maximum);
++	}
++}
++}
++
++extern "C" void port_cheat_apply(unsigned mask, unsigned turned_on, unsigned turned_off)
++{
++	(void)turned_off;
++
++	if (mask == 0)
++	{
++		/* Switched off: forget what the magazines held, so a later game is
++		   read afresh rather than being put back to an old map's numbers. */
++		for (long memory_index = 0; memory_index < k_ammo_memory_slots; memory_index++)
++			ammo_memory[memory_index].weapon_index = NONE;
++		return;
++	}
++
++	for (long slot = 0; slot < k_player_slots; slot++)
++	{
++		long unit = player_unit(slot);
++		if (unit == NONE)
++			continue;
++
++		/* Health: healing every frame holds the body at full and keeps the
++		   shield charging, the same way a picked up health pack would. */
++		if (mask & PORT_CHEAT_HEALTH)
++			object_heal(unit);
++
++		/* Shield: the overcharge the campaign hands out for overshields. */
++		if (mask & PORT_CHEAT_SHIELD)
++			object_start_shield_overcharge(unit);
++	}
++
++	if (mask & PORT_CHEAT_AMMO)
++		cheat_ammo();
++
++	if (mask & PORT_CHEAT_KILL_ALL)
++		cheat_kill_all();
++
++	if (mask & PORT_CHEAT_ONE_HIT)
++		cheat_one_hit();
++
++	if (mask & PORT_CHEAT_NOCLIP)
++		cheat_noclip();
++
++	/* Skipping is an action, not a state: it is taken once, when the button
++	   is turned on, so holding the switch does not run through the campaign. */
++	if (turned_on & PORT_CHEAT_SKIP_LEVEL)
++		campaign_advance_to_next_map();
++}
++
++/* ---- the automatic full unlock ----
++
++   The campaign's own idea of progress is per profile: furthest_levels[difficulty]
++   holds the last map reached on each difficulty, and the level lists show
++   everything up to one past the furthest any signed-in profile reached (see
++   the campaign and custom game map lists in src/profile_and_variant_screens.cpp).
++   So the unlock writes the last campaign map into every profile the port can
++   write, which lists the whole campaign and, in passing, every custom game map.
++   The profile writer the campaign itself uses is called, so the change is a
++   real save and not a value patched into memory. */
++
++/* The progress writer and the campaign's last map come from the game's own
++   declarations below. */
++
++namespace
++{
++/* The four controller slots the profile system keeps files for. */
++const long k_unlock_slots = 4;
++
++/* The main campaign, the one the level list shows. */
++const long k_unlock_campaign = 1;
++
++/* The four difficulties a profile records. */
++const long k_unlock_difficulties = 4;
++
++/* The profile is read every so many frames instead of every frame: the check
++   walks a copy of it, and one write per profile is all it ever takes. */
++const unsigned k_unlock_interval = 20;
++
++/* Brings one slot's profile up to last_map on every difficulty. A slot without
++   a profile file (a guest, or an empty controller) is left alone, because the
++   game only keeps progress for profiles it can write. */
++void unlock_slot(long slot, long last_map, bool *wrote)
++{
++	long best_map = NONE;
++	long best_difficulty = NONE;
++
++	player_slot_get_furthest_level(slot, &best_map, &best_difficulty);
++	if (best_map == NONE || best_map >= last_map)
++		return;
++
++	for (long difficulty = 0; difficulty < k_unlock_difficulties; difficulty++)
++		player_slot_raise_level_reached(slot, difficulty, last_map);
++
++	*wrote = true;
++}
++}
++
++extern "C" void port_autounlock_tick(void)
++{
++	static unsigned frames;
++	static bool announced = false;
++	bool wrote = false;
++
++	if (frames++ % k_unlock_interval != 0)
++		return;
++
++	long last_map = level_last_campaign_map(k_unlock_campaign);
++	if (last_map == NONE)
++		return;
++
++	for (long slot = 0; slot < k_unlock_slots; slot++)
++		unlock_slot(slot, last_map, &wrote);
++
++	if (wrote && !announced)
++	{
++		announced = true;
++#ifdef __ANDROID__
++		__android_log_print(ANDROID_LOG_INFO, "halo2-port",
++			"unlock: profile progress set to the last map %ld", last_map);
++#endif
++	}
++}
+diff --git a/port/compat/not_x86/app.c b/port/compat/not_x86/app.c
+--- a/port/compat/not_x86/app.c
++++ b/port/compat/not_x86/app.c
+@@ -16,6 +16,10 @@
+ static struct port_session app = {
+ #if defined(__ANDROID__) || defined(PORT_ANDROID_TEST)
+ 	.input = PTHREAD_MUTEX_INITIALIZER, .show = port_android_show, .driver_answers = port_android_screen_driver,
++	/* The full unlock starts switched on: a fresh install lists every campaign
++	   level and every custom game map, which is what the port is played for.
++	   The developer panel can still turn it off for one session. */
++	.auto_unlock = 1,
+ #endif
+ 	.lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER
+ };
+@@ -259,6 +263,42 @@ int port_film(int tap)
+ 	return film;
+ }
+ 
++void port_cheat_set(unsigned which, int on)
++{
++	pthread_mutex_lock(&app.input);
++	if (on)
++		app.cheats |= which;
++	else
++		app.cheats &= ~which;
++	pthread_mutex_unlock(&app.input);
++}
++
++unsigned port_cheat_state(void)
++{
++	pthread_mutex_lock(&app.input);
++	unsigned cheats = app.cheats;
++	pthread_mutex_unlock(&app.input);
++	return cheats;
++}
++
++/* The full unlock lives beside the switches, in the shared session: the bridge
++   library reaches the host's own symbols, and the game's side reads it once a
++   frame through port_autounlock_state. */
++void port_autounlock_set(int on)
++{
++	pthread_mutex_lock(&app.input);
++	app.auto_unlock = on != 0;
++	pthread_mutex_unlock(&app.input);
++}
++
++int port_autounlock_state(void)
++{
++	pthread_mutex_lock(&app.input);
++	int on = app.auto_unlock;
++	pthread_mutex_unlock(&app.input);
++	return on;
++}
++
+ struct port_motors port_rumble(unsigned slot)
+ {
+ 	struct port_motors result = {0};
+diff --git a/port/compat/not_x86/app.h b/port/compat/not_x86/app.h
+--- a/port/compat/not_x86/app.h
++++ b/port/compat/not_x86/app.h
+@@ -106,6 +106,17 @@ void port_pad(unsigned slot, const struct port_pad_state *state);
+ struct port_motors port_rumble(unsigned slot);
+ /* Return whether a film is open. A tap during a film presses A for one read. */
+ int port_film(int tap);
++/* Developer cheat switches, a mask of the port's own bits. They live in
++   this session, beside the pads, because the app's own code runs from the
++   loaded image and cannot be reached through the shared object's symbols.
++   Any thread between start and stop. State is copied and the game reads
++   the mask once a frame. HALO2_PORT_CHEATS=0 disables the switches. */
++void port_cheat_set(unsigned which, int on);
++unsigned port_cheat_state(void);
++/* The full unlock switch lives in the same session and is read by the game once a
++   frame. The bridge sets it through these two, so they must stay visible here. */
++void port_autounlock_set(int on);
++int port_autounlock_state(void);
+ #endif
+ #pragma GCC visibility pop
+ #ifdef __cplusplus
+diff --git a/port/compat/not_x86/app_internal.h b/port/compat/not_x86/app_internal.h
+--- a/port/compat/not_x86/app_internal.h
++++ b/port/compat/not_x86/app_internal.h
+@@ -37,6 +37,8 @@ struct port_session
+ 	pthread_mutex_t input; /* Pads, motors and taps during films. */
+ 	struct port_pad_slot pads[4];
+ 	int film, tap;
++	unsigned cheats; /* Developer cheat switches, the port's own bits. */
++	int auto_unlock; /* The full unlock of the profiles, set from the panel. */
+ #endif
+ };
+ 
+diff --git a/port/graphics/graphics_present.c b/port/graphics/graphics_present.c
+--- a/port/graphics/graphics_present.c
++++ b/port/graphics/graphics_present.c
+@@ -13,6 +13,7 @@
+ #include "graphics_second.h"
+ #include "graphics_time.h"
+ #include "../window/window.h"
++#include "../cheats/cheat.h"
+ 
+ /* ---- the back buffer and the depth buffer ---- */
+ 
+@@ -170,6 +171,7 @@ static int port_window_show(void const *pixels, DWORD width, DWORD height, DWORD
+ 	if (!port_window_present(pixels, width, height, pitch, format))
+ 		return 0;
+ #ifdef PORT_ANDROID_APP
++	port_cheat_tick();
+ 	port_android_shown(frame, pixels, width, height, pitch);
+ #endif
+ 	port_window_frame_file(pixels, width, height, pitch, frame);

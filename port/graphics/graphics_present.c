@@ -18,6 +18,7 @@
 #include "graphics_second.h"
 #include "graphics_time.h"
 #include "../window/window.h"
+#include "../cheats/cheat.h"
 
 /* ---- the back buffer and the depth buffer ---- */
 
@@ -188,6 +189,7 @@ static void port_window_show(void const *pixels, DWORD width, DWORD height, DWOR
 	if (!port_window_present(pixels, width, height, pitch, format))
 		return;
 #ifdef PORT_ANDROID_APP
+	port_cheat_tick();
 	port_android_shown(frame, pixels, width, height, pitch);
 #endif
 	port_window_frame_file(pixels, width, height, pitch, frame);

@@ -18,6 +18,10 @@
 static struct port_session app = {
 #if defined(__ANDROID__) || defined(PORT_ANDROID_TEST)
 	.input = PTHREAD_MUTEX_INITIALIZER, .show = port_android_show, .driver_answers = port_android_screen_driver,
+	/* The full unlock starts switched on: a fresh install lists every campaign
+	   level and every custom game map, which is what the port is played for.
+	   The developer panel can still turn it off for one session. */
+	.auto_unlock = 1,
 #endif
 	.lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER
 };
@@ -275,6 +279,23 @@ void port_pad(unsigned slot, const struct port_pad_state *state)
 	pthread_mutex_unlock(&app.input);
 }
 
+/* The developer moves read the same stick the game is fed, so a switch can
+   tell which way a thumb is pushing without guessing from the movement the
+   game already turned into an action. */
+void port_pad_read(unsigned slot, struct port_pad_state *state)
+{
+	if (!state)
+		return;
+	if (slot >= 4)
+	{
+		*state = (struct port_pad_state){0};
+		return;
+	}
+	pthread_mutex_lock(&app.input);
+	*state = app.pads[slot].state;
+	pthread_mutex_unlock(&app.input);
+}
+
 int port_film(int tap)
 {
 	pthread_mutex_lock(&app.input);
@@ -304,6 +325,42 @@ int port_tilt(float right, float down)
 	}
 	pthread_mutex_unlock(&app.input);
 	return wanted;
+}
+
+void port_cheat_set(unsigned which, int on)
+{
+	pthread_mutex_lock(&app.input);
+	if (on)
+		app.cheats |= which;
+	else
+		app.cheats &= ~which;
+	pthread_mutex_unlock(&app.input);
+}
+
+unsigned port_cheat_state(void)
+{
+	pthread_mutex_lock(&app.input);
+	unsigned cheats = app.cheats;
+	pthread_mutex_unlock(&app.input);
+	return cheats;
+}
+
+/* The full unlock lives beside the switches, in the shared session: the bridge
+   library reaches the host's own symbols, and the game's side reads it once a
+   frame through port_autounlock_state. */
+void port_autounlock_set(int on)
+{
+	pthread_mutex_lock(&app.input);
+	app.auto_unlock = on != 0;
+	pthread_mutex_unlock(&app.input);
+}
+
+int port_autounlock_state(void)
+{
+	pthread_mutex_lock(&app.input);
+	int on = app.auto_unlock;
+	pthread_mutex_unlock(&app.input);
+	return on;
 }
 
 struct port_motors port_rumble(unsigned slot)

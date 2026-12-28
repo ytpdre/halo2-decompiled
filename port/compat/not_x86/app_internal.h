@@ -54,6 +54,8 @@ struct port_session
 	pthread_mutex_t input; /* Pads, motors, taps during films and the phone's turn. */
 	struct port_pad_slot pads[4];
 	int film, tap;
+	unsigned cheats; /* Developer cheat switches, the port's own bits. */
+	int auto_unlock; /* The full unlock of the profiles, set from the panel. */
 	struct port_tilt_turn tilt;
 #endif
 };

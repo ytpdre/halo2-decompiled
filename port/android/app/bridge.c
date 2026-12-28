@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include "app.h"
+#include "../../cheats/cheat.h"
 #include "heap_loan.h"
 #include "../../link/disc_copy.h"
 #include "../../runtime/host_waits.h"
@@ -260,3 +261,27 @@ METHOD(jint, rumble)(CLASS, jint slot)
 }
 
 METHOD(jboolean, tilt)(CLASS, jfloat right, jfloat down) { return port_tilt(right, down); }
+
+/* The developer cheats: the panel sends one flag (or a mask of them) and the
+   port layer applies it from the present path, on the game's own thread. */
+METHOD(void, cheat)(CLASS, jint mask, jint on)
+{
+	port_cheat_set((unsigned)mask, on != 0);
+}
+
+METHOD(jint, cheatState)(CLASS)
+{
+	return (jint)port_cheat_state();
+}
+
+/* The automatic full unlock: the panel only ever turns it off, because the port
+   starts with every campaign level and every custom game map listed. */
+METHOD(void, autoUnlock)(CLASS, jboolean on)
+{
+	port_autounlock_set(on != 0);
+}
+
+METHOD(jint, autoUnlockState)(CLASS)
+{
+	return (jint)port_autounlock_state();
+}

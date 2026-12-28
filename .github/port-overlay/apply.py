@@ -15,7 +15,7 @@ ROOT = HERE.parents[1]
 APP = ROOT / "port/android/app"
 
 COPIES = {
-    "port/android/app/java/CrashCatcher.java": APP / "java/CrashCatcher.java",
+    HERE / "port/android/app/java/CrashCatcher.java": APP / "java/CrashCatcher.java",
 }
 
 EDITS = [

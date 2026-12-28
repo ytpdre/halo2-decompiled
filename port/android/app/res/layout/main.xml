@@ -3,7 +3,7 @@
     android:fitsSystemWindows="true" android:fillViewport="true" android:background="#142934">
     <LinearLayout android:orientation="vertical" android:gravity="center_vertical"
         android:layout_width="match_parent" android:layout_height="wrap_content" android:padding="28dp">
-        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+        <TextView android:id="@+id/title" android:layout_width="match_parent" android:layout_height="wrap_content"
             android:text="@string/app_name" android:textSize="26sp" android:textColor="#7DE0CE"
             android:drawableStart="@drawable/icon" android:drawablePadding="12dp" android:gravity="center_vertical" />
         <TextView android:id="@+id/status" android:layout_width="match_parent" android:layout_height="wrap_content"
@@ -34,5 +34,11 @@
         <Button android:id="@+id/licences" style="?android:attr/borderlessButtonStyle"
             android:layout_width="wrap_content" android:layout_height="wrap_content"
             android:text="@string/licences" />
+        <Button android:id="@+id/language" style="?android:attr/borderlessButtonStyle"
+            android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:text="@string/language" />
+        <Button android:id="@+id/dev" style="?android:attr/borderlessButtonStyle"
+            android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:text="@string/dev_mode" />
     </LinearLayout>
 </ScrollView>

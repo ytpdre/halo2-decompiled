@@ -111,9 +111,24 @@ struct port_motors { uint16_t left, right; };
    are ignored. Poll motors (0..65535, zero when absent or paused).
    Cancel vibration on disconnect, pause and stop. */
 void port_pad(unsigned slot, const struct port_pad_state *state);
+
+/* The pad a slot last sent, as the bridge handed it in. A pad that never sent
+   anything reads back zeroed, so a caller can always look at the axes. */
+void port_pad_read(unsigned slot, struct port_pad_state *state);
 struct port_motors port_rumble(unsigned slot);
 /* Return whether a film is open. A tap during a film presses A for one read. */
 int port_film(int tap);
+/* Developer cheat switches, a mask of the port's own bits. They live in
+   this session, beside the pads, because the app's own code runs from the
+   loaded image and cannot be reached through the shared object's symbols.
+   Any thread between start and stop. State is copied and the game reads
+   the mask once a frame. HALO2_PORT_CHEATS=0 disables the switches. */
+void port_cheat_set(unsigned which, int on);
+unsigned port_cheat_state(void);
+/* The full unlock switch lives in the same session and is read by the game once a
+   frame. The bridge sets it through these two, so they must stay visible here. */
+void port_autounlock_set(int on);
+int port_autounlock_state(void);
 /* Hand on how far the phone was turned since the last call, in radians,
    to the right and down as the player sees the picture. The player's speed
    and directions are applied behind this call. Return 1 while the game takes

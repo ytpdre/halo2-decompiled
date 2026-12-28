@@ -43,18 +43,32 @@ public final class Main extends Activity {
     private boolean installed, busy;
     private String last = "", pendingMessage, decoder;
     private long nextUpdate;
+    private Developer developer;
+    private Lang lang;
+    private static final String[] LANGS = {
+        "English", "\u65E5\u672C\u8A9E", "Deutsch", "Fran\u00E7ais", "Espa\u00F1ol",
+        "Italiano", "\uD55C\uAD6D\uC5B4", "\u7B80\u4F53\u4E2D\u6587", "Portugu\u00EAs"
+    };
+
+    protected void attachBaseContext(Context base) {
+        super.attachBaseContext(Lang.wrap(base));
+    }
 
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         setContentView(R.layout.main);
         CrashCatcher.install(this, "launcher");
         preferences = getPreferences(MODE_PRIVATE);
+        developer = new Developer(this);
+        lang = new Lang(this);
         settings = new SettingsPage(this, preferences);
         image = new ImageChoice(getContentResolver(), preferences);
         status = findViewById(R.id.status);
         progress = findViewById(R.id.progress);
         choose = findViewById(R.id.choose);
         choose.setOnClickListener(v -> pick(PICK));
+        findViewById(R.id.dev).setOnClickListener(v -> developerDialog());
+        findViewById(R.id.language).setOnClickListener(v -> languageDialog());
         chooseImage = findViewById(R.id.image);
         chooseImage.setOnClickListener(v -> startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
@@ -130,6 +144,8 @@ public final class Main extends Activity {
         show(R.id.share, !busy);
         show(R.id.stop, busy && copy != null);
         show(R.id.progress, busy);
+        show(R.id.dev, !busy);
+        show(R.id.language, !busy);
     }
 
     private void checking() {
@@ -470,5 +486,33 @@ public final class Main extends Activity {
             Intent send = new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, report);
             runOnUiThread(() -> startActivity(Intent.createChooser(send, getString(R.string.share))));
         });
+    }
+
+    // Developer mode: an always-available entry that explains the in-game
+    // overlay and turns it on or off.
+    private void developerDialog() {
+        boolean[] checked = {developer.on()};
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.dev_mode)
+                .setMessage(R.string.dev_help)
+                .setMultiChoiceItems(new String[] {getString(R.string.dev_overlay)}, checked,
+                        (dialog, which, value) -> {
+                            developer.on(value);
+                            buttons();
+                        })
+                .setPositiveButton(android.R.string.ok, null)
+                .show();
+    }
+
+    // Pick the game's language. Choosing 简体中文 also shows the app in Chinese.
+    private void languageDialog() {
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.language)
+                .setSingleChoiceItems(LANGS, lang.game() - 1, (dialog, which) -> {
+                    lang.game(which + 1);
+                    dialog.dismiss();
+                    recreate();
+                })
+                .show();
     }
 }

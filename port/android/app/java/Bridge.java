@@ -50,6 +50,14 @@ final class Bridge {
     static native void pad(int slot, int[] state);
     // Return the stronger of the two motors, from 0 to 65535.
     static native int rumble(int slot);
+    // The developer cheats: one bit per cheat, see port/cheats/cheat.h.
+    // The port layer applies a switch from the game's own frame.
+    static native void cheat(int mask, boolean on);
+    static native int cheatState();
+    // The automatic full unlock: on unless the panel turns it off, so every
+    // campaign level and every custom game map is listed from the first start.
+    static native void autoUnlock(boolean on);
+    static native int autoUnlockState();
     // Hand on a turn of the phone in radians, to the right and down as the player sees the picture.
     // Return whether the game takes such turns now. Two zeros only ask.
     static native boolean tilt(float right, float down);

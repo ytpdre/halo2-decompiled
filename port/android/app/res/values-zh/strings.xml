@@ -1,0 +1,105 @@
+<resources>
+    <string name="app_name">Halo 2（原生移植）</string>
+    <string name="choose">选择游戏文件夹</string>
+    <string name="instructions">选择包含 default.xbe 和 maps 的文件夹。文件会保留在本机。</string>
+    <string name="films">包含可选的 bink 文件夹时会播放影片。轻触任意位置可跳过影片。</string>
+    <string name="no_decoder">此版本不包含音乐和影片。</string>
+    <string name="licences">许可证</string>
+    <string name="port_licence">Halo 2（原生移植）· GPL-3.0-or-later\nhttps://github.com/kirklandsig/halo2-decompiled</string>
+    <string name="missing">此副本缺少 %1$s 或文件为空。请选择包含 default.xbe 和完整 maps 文件夹的文件夹。</string>
+    <string name="level">maps 文件夹中没有关卡。请从光盘复制完整的 maps 文件夹。</string>
+    <string name="ready">副本已就绪。使用触屏或手柄。在标题界面按 Start。菜单中用方向键，A 选择、B 返回。</string>
+    <string name="move">拖动移动</string>
+    <string name="look">拖动视角</string>
+    <string-array name="controls">
+        <item>▲</item>
+        <item>▼</item>
+        <item>◀</item>
+        <item>▶</item>
+        <item>Start</item>
+        <item>返回</item>
+        <item>蹲下</item>
+        <item>瞄准</item>
+        <item>A\n跳</item>
+        <item>B\n近战</item>
+        <item>X\n使用/装弹</item>
+        <item>Y\n武器</item>
+        <item>换\n手雷</item>
+        <item>照明</item>
+        <item>LT\n手雷</item>
+        <item>RT\n开火</item>
+    </string-array>
+    <string name="preparing">正在准备图形，首次启动会久一些。</string>
+    <string name="play">开始游戏</string>
+    <string name="replace">替换游戏文件\n（地图包会替换所有旧的包）</string>
+    <string name="packs">添加地图包\n（同名文件夹会被替换）</string>
+    <string name="packs_ready">地图包：%1$d 个。在自定义游戏列表中查找它们的地图。游戏会隐藏部分地图，直到你通关到最后关卡；为其它版本制作的地图可能无法启动。</string>
+    <string name="no_packs">此文件夹中没有游戏能读取的地图包。请选择为每个包各含一个文件夹、且每个文件夹包含该包全部文件的文件夹。</string>
+    <string name="packs_left_out">已复制地图包：%1$d 个。文件夹中另有看起来像包的内容，已被排除。</string>
+    <string name="packs_faults">游戏无法使用你的全部地图包。</string>
+    <string name="pack_too_deep">%1$s：此包所在层级过深。请把它的文件夹直接放到内容文件夹中。</string>
+    <string name="pack_packed">%1$s：此文件夹中仍有未解压的文件，例如 ZIP。若是地图包，请解压到单独的文件夹。</string>
+    <string name="pack_no_list">%1$s：此文件夹有地图但缺少 patch.lvl。请带上全部文件重新复制该包。</string>
+    <string name="pack_no_map">%1$s：此包中没有地图。请带上全部文件重新复制该包。</string>
+    <string name="delete">删除游戏文件</string>
+    <string name="confirm">删除本应用的游戏文件，包括地图包、通过数据线复制的文件以及未完成的复制？你的存档会保留。</string>
+    <string name="cancel">取消</string>
+    <string name="checking">正在检查游戏文件…</string>
+    <string name="copying">复制中 · 剩余 %1$s</string>
+    <string name="stop">停止复制</string>
+    <string name="stopped">复制已停止。你可以稍后继续。</string>
+    <string name="continue_copy">继续复制</string>
+    <string name="space">请再腾出 %1$s 空间，以便完成复制并为游戏留出空间。</string>
+    <string name="unavailable">存储不可用。请确认手机有足够空间，然后重新打开应用。</string>
+    <string name="failed">无法读取或完成复制。请检查剩余空间并重新选择文件夹，使用会显示大小的本地文件。</string>
+    <string name="share">分享报告</string>
+    <string name="privacy">报告包含应用构建、手机型号、Android 版本、图形信息及最近诊断。由你决定发送到何处。</string>
+    <string name="paused">声音被中断。继续前请检查耳机和音量。</string>
+    <string name="leave">游戏已暂停。结束游戏会回到上一个存档。</string>
+    <string name="resume">继续</string>
+    <string name="exit">结束游戏</string>
+    <string name="ended">游戏已结束。</string>
+    <string name="address">Android 占用了游戏所需的内存。请重启手机后重试。若仍如此，请分享报告。</string>
+    <string name="loader">手机无法把游戏载入内存。请重启应用后重试。</string>
+    <string name="display">图形驱动无法在此屏幕上显示游戏。</string>
+    <string name="error">游戏意外停止（代码 %1$d）。请检查游戏文件或分享报告。</string>
+    <string name="native_error">Android 无法打开游戏库。请重新安装 64 位 ARM 版本。</string>
+    <string name="dev_mode">开发者模式</string>
+    <string name="dev_enabled">开发者模式已开启</string>
+    <string name="dev_disabled">开发者模式已关闭</string>
+    <string name="dev_off">关闭开发者模式</string>
+    <string name="dev_touch">显示触控开关</string>
+    <string name="dev_fps_overlay">显示帧率叠加</string>
+    <string name="dev_console_panel">显示游戏控制台</string>
+    <string name="dev_share">分享日志</string>
+    <string name="dev_overlay">在游戏中显示开发者悬浮层</string>
+    <string name="dev_help">开发者悬浮层以可拖动的 DEV 按钮显示在游戏上方。点 DEV 展开可滚动的面板：每个手柄输入都有一个命令按钮（Start、Back、A/B/X/Y、扳机键等），还有作弊开关、触控设置、分享日志、实时帧率与控制台。点「收起」或「关闭」把它收回成按钮。作弊直接作用于运行中的游戏：无敌、护盾、无限弹药、一击必杀、穿墙、全场击杀、跳关。「编辑布局」用来移动触控按钮：把每个按钮拖到想要的位置，再点「完成」。「滑动手感系数」滑块决定同样速度的滑动转多少视角；左侧两颗扳机按钮分别是 RT 开火与 LT 手雷的镜像。「存档」一行是全解存档，默认开启：它把最后一关的战役进度写进游戏能保存的每一个档案，于是不用先打通战役就能在关卡列表里看到全部关卡与全部自定义游戏地图。它只会往前加进度，关掉也不会收回档案里已有的内容。</string>
+    <string name="dev_panel_hint">下方是作弊开关、全解存档、触控设置与手柄命令，向下滑动查看更多。</string>
+    <string name="language">语言</string>
+    <string name="dev_hide">收起</string>
+    <string name="dev_close">关闭</string>
+    <string name="dev_commands">命令（点击发送）</string>
+    <string name="dev_cheats">作弊（点击开关）</string>
+    <string name="dev_touch_title">触控设置</string>
+    <string name="dev_save_title">存档</string>
+    <string name="dev_unlock_on">全解存档：开</string>
+    <string name="dev_unlock_off">全解存档：关</string>
+    <string name="dev_touch_hide">隐藏触控</string>
+    <string name="dev_touch_show">显示触控</string>
+    <string name="dev_edit_touch">编辑布局</string>
+    <string name="dev_edit_done">完成</string>
+    <string name="dev_edit_hint">拖动按钮调整位置</string>
+    <string name="dev_reset_touch">重置布局</string>
+    <string name="dev_fire_left">开火键：左手</string>
+    <string name="dev_fire_right">开火键：右手</string>
+    <string name="dev_look_sensitivity">滑动手感系数</string>
+    <string name="dev_views">屏幕显示</string>
+    <string name="dev_fps_on">FPS：开</string>
+    <string name="dev_fps_off">FPS：关</string>
+    <string name="dev_log_on">日志：开</string>
+    <string name="dev_log_off">日志：关</string>
+    <string name="dev_menu">打开游戏菜单</string>
+    <string name="dev_export">导出日志</string>
+    <string name="dev_export_done">日志已导出</string>
+    <string name="dev_export_failed">日志导出失败</string>
+</resources>
