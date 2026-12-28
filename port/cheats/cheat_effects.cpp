@@ -306,6 +306,36 @@ void cheat_one_hit(void)
 }
 }
 
+/* Where the engine keeps a unit's active camouflage: the flag word and the two
+   real values that follow it, in the same object the engine's effect code uses. */
+const long k_unit_camo_state = 0x134;
+const long k_unit_camo_strength = 0x2b0;
+const long k_unit_camo_fade_rate = 0x2b8;
+
+/* Holds the player's camouflage at full strength so enemies lose track of them.
+   The engine would normally fade camouflage out within four seconds, so the fade
+   rate is pinned to zero as well. The values are only written when the strength
+   field already reads like a camouflage value, which keeps a wrong offset from
+   trampling anything else. */
+void cheat_camo(void)
+{
+	for (long slot = 0; slot < k_player_slots; slot++)
+	{
+		const long unit = player_unit(slot);
+		if (unit == NONE)
+			continue;
+
+		byte *object = (byte *)OBJECT_DATUM_AT(unit);
+		const real strength = *(real *)(object + k_unit_camo_strength);
+		if (!(strength >= 0.0f && strength <= 1.0f))
+			continue;
+
+		*(dword *)(object + k_unit_camo_state) |= 1u << 3; /* has_active_camouflage */
+		*(real *)(object + k_unit_camo_strength) = 1.0f;
+		*(real *)(object + k_unit_camo_fade_rate) = 0.0f;
+	}
+}
+
 extern "C" void port_cheat_apply(unsigned mask, unsigned turned_on, unsigned turned_off)
 {
 	(void)turned_off;
@@ -346,6 +376,9 @@ extern "C" void port_cheat_apply(unsigned mask, unsigned turned_on, unsigned tur
 
 	if (mask & PORT_CHEAT_NOCLIP)
 		cheat_noclip();
+
+	if (mask & PORT_CHEAT_CAMO)
+		cheat_camo();
 
 	/* Skipping is an action, not a state: it is taken once, when the button
 	   is turned on, so holding the switch does not run through the campaign. */

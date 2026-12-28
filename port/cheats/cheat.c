@@ -38,7 +38,7 @@ static int unlock_on(void) { return auto_unlock; }
 
 static const char *const cheat_names[] = {
 	"god mode", "infinite shield", "infinite ammo", "one hit kill",
-	"noclip", "kill all", "skip level"
+	"noclip", "kill all", "skip level", "active camouflage"
 };
 
 static unsigned cheat_mask(void)

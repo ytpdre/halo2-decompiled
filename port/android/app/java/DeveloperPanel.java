@@ -68,9 +68,9 @@ final class DeveloperPanel extends LinearLayout {
     // flips the bit and repaints the label; the port layer applies it on the
     // game's own frame. The last entry flips them all at once.
     private static final String[] CHEATS = {
-        "God", "Shield", "Ammo", "1-Hit", "Noclip", "Kill all", "Skip level", "All"
+        "God", "Shield", "Ammo", "1-Hit", "Camo", "Noclip", "Kill all", "Skip level", "All"
     };
-    private static final int[] CHEAT_BITS = {1, 2, 4, 8, 16, 32, 64, 0x7f};
+    private static final int[] CHEAT_BITS = {1, 2, 4, 8, 128, 16, 32, 64, 0xff};
     // The slide factor runs from a quarter of the port's own turn rate to four
     // times it, in steps of five percent.
     private static final int LOOK_STEPS = 75;

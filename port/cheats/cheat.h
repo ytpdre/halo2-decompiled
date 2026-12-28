@@ -17,10 +17,11 @@ enum port_cheat_flag
 	PORT_CHEAT_ONE_HIT = 1 << 3,
 	PORT_CHEAT_NOCLIP = 1 << 4,
 	PORT_CHEAT_KILL_ALL = 1 << 5,
-	PORT_CHEAT_SKIP_LEVEL = 1 << 6
+	PORT_CHEAT_SKIP_LEVEL = 1 << 6,
+	PORT_CHEAT_CAMO = 1 << 7
 };
 
-#define PORT_CHEAT_ALL 0x7fu
+#define PORT_CHEAT_ALL 0xffu
 
 #ifdef __cplusplus
 extern "C" {
