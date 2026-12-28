@@ -2,7 +2,10 @@
 package io.github.kirklandsig.halo2port;
 
 import android.view.KeyEvent;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
 import java.util.*;
+import java.util.regex.*;
 
 public class SettingsPageTest {
     private static final int ZOOMED = 2, SPEED_2_5_IN_TENTHS = 25;
@@ -32,28 +35,98 @@ public class SettingsPageTest {
         return values;
     }
 
+    // A choice for the picture, with what the game's two settings and the report have to say of it.
+    private record PictureCase(boolean wide, boolean stretched, String widescreen, String fit, String report) {}
+
+    private static final PictureCase[] PICTURES = {
+        new PictureCase(true, false, "1", "any", "\nwide picture"),
+        new PictureCase(false, true, "0", "stretch", "\nnormal picture, stretched over the whole screen"),
+        new PictureCase(true, true, "1", "stretch", "\nwide picture, stretched over the whole screen"),
+        new PictureCase(false, false, "0", "any", "")
+    };
+
     // Check that all four combinations of wide and stretched survive saving without changing the tilt settings.
     // The default picture is normal and keeps its shape. The last case restores that choice.
     private static void pictures(Map<String, Object> values) {
         String[] tilt = reopened(values).forGame();
         String words = reopened(values).forReport();
-        String[][] choices = {
-            {"1", "any", "\nwide picture"},
-            {"0", "stretch", "\nnormal picture, stretched over the whole screen"},
-            {"1", "stretch", "\nwide picture, stretched over the whole screen"},
-            {"0", "any", ""}
-        };
-        for (String[] expected : choices) {
+        for (PictureCase expected : PICTURES) {
             PictureChoice picture = new PictureChoice();
             assert !picture.wide && !picture.stretched;
-            picture.wide = expected[0].equals("1");
-            picture.stretched = expected[1].equals("stretch");
+            picture.wide = expected.wide;
+            picture.stretched = expected.stretched;
             reopened(values).keep(picture);
             List<String> settings = new ArrayList<>(Arrays.asList(
-                    "HALO2_PORT_WIDESCREEN", expected[0], "HALO2_PORT_WINDOW_FIT", expected[1]));
+                    "HALO2_PORT_WIDESCREEN", expected.widescreen, "HALO2_PORT_WINDOW_FIT", expected.fit));
             Collections.addAll(settings, tilt);
             assert Arrays.asList(reopened(values).forGame()).equals(settings);
-            assert reopened(values).forReport().equals(words + expected[2]);
+            assert reopened(values).forReport().equals(words + expected.report);
+        }
+    }
+
+    // Takes the named setting out of the list and returns its value, or null if the list does not have it.
+    private static String takeOut(List<String> settings, String name) {
+        int place = settings.indexOf(name);
+        if (place < 0)
+            return null;
+        settings.remove(place);
+        return settings.remove(place);
+    }
+
+    // Check that the game gets a setting for its way of drawing only while the player has chosen one of the two ways: none at
+    // first, and none after a return to the automatic choice. The report names the choice, and the other choices stay as
+    // they are.
+    private static void shading(Map<String, Object> values) {
+        List<String> others = Arrays.asList(reopened(values).forGame());
+        String words = reopened(values).forReport();
+        assert new ShadingChoice().way == ShadingChoice.AUTOMATIC && !others.contains("HALO2_PORT_VULKAN_LIGHT");
+        for (int way : new int[] {ShadingChoice.FASTER, ShadingChoice.EXACT, ShadingChoice.AUTOMATIC}) {
+            ShadingChoice choice = new ShadingChoice();
+            choice.way = way;
+            reopened(values).keep(choice);
+            assert values.get("shading").equals(way);
+            List<String> settings = new ArrayList<>(Arrays.asList(reopened(values).forGame()));
+            String light = takeOut(settings, "HALO2_PORT_VULKAN_LIGHT");
+            assert Objects.equals(light, way == ShadingChoice.FASTER ? "1" : way == ShadingChoice.EXACT ? "0" : null);
+            assert settings.equals(others);
+            String chosen = way == ShadingChoice.FASTER ? "\nchosen: the lighter, faster way of shading" :
+                    way == ShadingChoice.EXACT ? "\nchosen: the exact way of shading" : "";
+            assert reopened(values).forReport().equals(words + chosen);
+        }
+    }
+
+    // The page shows the three ways in the order in which the choice counts them.
+    private static void shadingOnThePage() throws Exception {
+        String page = new String(Files.readAllBytes(Paths.get("res/layout/settings.xml")), StandardCharsets.UTF_8);
+        String ways = page.substring(page.indexOf("@+id/shading_ways"));
+        List<String> shown = new ArrayList<>();
+        Matcher button = Pattern.compile("<RadioButton android:id=\"@\\+id/(\\w+)\"").matcher(ways.substring(0, ways.indexOf("</RadioGroup>")));
+        while (button.find())
+            shown.add(button.group(1));
+        String[] counted = new String[3];
+        counted[ShadingChoice.AUTOMATIC] = "shading_automatic";
+        counted[ShadingChoice.FASTER] = "shading_faster";
+        counted[ShadingChoice.EXACT] = "shading_exact";
+        assert shown.equals(Arrays.asList(counted)) : shown;
+    }
+
+    // The game shows the big controller until the player ticks the slim one, and again once the tick is gone.
+    // The other choices stay as they are.
+    private static void controllerPictures(Map<String, Object> values) {
+        List<String> others = Arrays.asList(reopened(values).forGame());
+        String words = reopened(values).forReport();
+        assert !others.contains("HALO2_PORT_GAMEPAD_KIND");
+        for (boolean slim : new boolean[] {true, false}) {
+            ControllerChoice choice = new ControllerChoice();
+            assert !choice.slim;
+            choice.slim = slim;
+            reopened(values).keep(choice);
+            assert values.get("slim-controller").equals(slim);
+            List<String> settings = new ArrayList<>(Arrays.asList(reopened(values).forGame()));
+            String kind = takeOut(settings, "HALO2_PORT_GAMEPAD_KIND");
+            assert Objects.equals(kind, slim ? "slim" : "big");
+            assert settings.equals(others);
+            assert reopened(values).forReport().equals(words + (slim ? "\npictures of the slim controller" : ""));
         }
     }
 
@@ -82,11 +155,16 @@ public class SettingsPageTest {
         assert ButtonChoice.BUTTON_1 == KeyEvent.KEYCODE_BUTTON_1 && ButtonChoice.BUTTON_16 == KeyEvent.KEYCODE_BUTTON_16;
     }
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
         Map<String, Object> values = tilting();
         pictures(values);
+        shading(values);
+        shadingOnThePage();
+        controllerPictures(values);
         buttons(values);
         codes();
         System.out.println("PASS tilting, wide and stretched picture and controller buttons: off at first, kept, for the game and in the report");
+        System.out.println("PASS the slim controller's pictures: off at first, kept, for the game and in the report");
+        System.out.println("PASS the way of drawing: the game's own choice at first, faster or exact kept, for the game and in the report");
     }
 }

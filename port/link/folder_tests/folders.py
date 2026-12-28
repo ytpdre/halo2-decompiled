@@ -1,5 +1,5 @@
 """The folders and the archives: what is in them and what must not be, two builds with the same bytes, what the command
-refuses, the libraries that the Linux program needs, and the build's name and settings in the start files."""
+refuses, the libraries that the Linux program needs, and the build's name and settings in the start files. Start at check_folders."""
 
 import io
 import json
@@ -11,7 +11,7 @@ import types
 import zipfile
 from pathlib import Path
 
-from .common import COMMIT, LINUX_FILES, ROOT, SYSTEMS, WINDOWS_FILES, first, linux_program, maker, refused, script, windows_program
+from .common import COMMIT, LINUX_FILES, ROOT, SYSTEMS, WINDOWS_FILES, first, linux_program, maker, marks, refused, script, windows_program
 
 
 def written_folders(base):
@@ -78,6 +78,9 @@ def check_windows_folder(check, folder, packed, files):
     texts = [n for n in WINDOWS_FILES if not n.endswith((".exe", ".json"))]
     check("windows: line ends", files["make-report.cmd"] == b"@rem a line\r\n" and
           all(files[n].count(b"\n") == files[n].count(b"\r\n") > 0 for n in texts))
+    check("windows: no folders in it, which update.cmd does not put in place", not any("/" in name for name in files), sorted(files))
+    check("windows: the page on a newer version", "Double-click update.cmd. It says which build this folder has" in
+          " ".join(files[maker.PAGE].decode().split()))
     # the launcher starts the start file with the folder it puts the copy in and the saves' given, and nobody at a keyboard
     launcher = json.loads(files["recomplauncher.json"])
     begins, drives = launcher["start"], launcher["start"]["env"].get("HALO2_PORT_ROOT", "")
@@ -257,9 +260,8 @@ def check_needs(check):
 def check_starts(check):
     """the start files as the folders have them"""
     windows, linux = maker.windows_start(), maker.linux_start({})
-    goes = {x.split("goto ")[1].split()[0].lower() for x in windows.split("\n") if "goto " in x and not x.startswith(("rem", "echo"))}
-    marks = {x[1:].lower() for x in windows.split("\n") if x.startswith(":")}
-    check("play.cmd: plain letters, and every mark is gone to", windows.isascii() and goes == marks, goes ^ marks)
+    gone_to, there = marks(windows)
+    check("play.cmd: plain letters, and every mark is gone to", windows.isascii() and gone_to == there, gone_to ^ there)
     named = [maker.windows_start("test build 5"), maker.linux_start({}, "test build 5")]
     check("the start files: the build's name", '=port build: test build 5"\n' in named[0] and "\nbuild='test build 5'\n" in named[1] and
           "test build" not in windows and "build='" not in linux, named)

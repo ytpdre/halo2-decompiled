@@ -70,6 +70,7 @@ put your value behind the `=` and start the game again:
 | `HALO2_PORT_WINDOW_PLAYER` | `first`: the keyboard and the first gamepad are one player's; unset: each is a player of its own |  |
 | `HALO2_PORT_GAMEPADS` | `0`: no gamepad of the PC is looked for | `1` |
 | `HALO2_PORT_GAMEPAD_SWAP_XY` | `1`: X and Y the other way round; `0`: never; unset: as each kind of pad needs it |  |
+| `HALO2_PORT_GAMEPAD_KIND` | the gamepad in the pictures of the sign-in screen and of the settings: `big`, the console's first one, or `slim`, its later one. Nothing else changes | `big` |
 | `HALO2_PORT_GAMEPAD_MAP`, `HALO2_PORT_GAMEPAD_MAP_FILE` | lines for a pad of another layout, in the form of SDL's list of game controllers; the same in a file |  |
 | **Aiming by tilting a phone (`android/`)** | | |
 | `HALO2_PORT_TILT_AIM` | on a phone with a gyroscope, `always`: turning the phone turns the view by the same angle, beside touch or a gamepad; `zoomed`: only while the player is zoomed in; `off`: never, and the gyroscope stays off. The app's own page, Settings, goes before these four | `off` |
@@ -151,7 +152,7 @@ set.
 | `HALO2_PORT_VULKAN_PIPELINES` | how many pipelines are kept, and after a comma for how many seconds an unused one is (unset 2,048 and 20, fewer where the processor draws; `0`: all are) |  |
 | `HALO2_PORT_VULKAN_TEXTURE_ROOM` | how many textures are kept on the card, 8 to 1,024, and after a comma how many megabytes of them (unset 1,024 and 768) |  |
 | `HALO2_PORT_VULKAN_TEXTURE_UNREAD` | `0`: a texture let go waits for the frame the card is at, also when its last draw is long finished | `1` |
-| `HALO2_PORT_VULKAN_LIGHT` | `1`: a lighter way of shading for small graphics chips, whose pixels may lie a step or two beside the exact ones; `0`: the exact way (unset: the lighter one on a phone's small chip) |  |
+| `HALO2_PORT_VULKAN_LIGHT` | `1`: a lighter way of shading for small graphics chips, whose pixels may lie a step or two beside the exact ones; `0`: the exact way (unset: the exact one, but the lighter one on a phone whose chip works on fewer than 64 pixels at once or does not say). The app for Android has both on its page Settings |  |
 | `HALO2_PORT_VULKAN_CARD_WRITES` | `0`: the triangles' corners stay in the PC's memory, also where the card has room the processor can write to | `1` |
 | `HALO2_PORT_BUSY_PAGES` | `0`: each of the game's busy tests looks through every kept texture; `1`: only when one may lie in the memory asked about | `1` |
 | **Finding a fault: the vertices, both ways. All on; none changes a pixel (`graphics/`)** | | |

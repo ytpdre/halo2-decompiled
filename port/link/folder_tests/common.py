@@ -1,7 +1,9 @@
-"""What the parts of port/link/player_folder_test.py share: made-up programs, folders and systems, and a terminal that is read.
+"""What the parts of port/link/player_folder_test.py share: made-up programs, folders and systems, the marks of a batch file,
+and a terminal that is read.
 The folder a part works in is first.OUT."""
 
 import os
+import re
 import select
 import signal
 import struct
@@ -16,7 +18,7 @@ from first_start_tests import common as first
 ROOT = Path(__file__).resolve().parents[3]
 COMMIT = types.SimpleNamespace(name="0123456789" * 4, time=1800000000, changes=[])
 WINDOWS_FILES = {"halo2-port.exe", "play.cmd", "check-pc.exe", "by-hand.txt", "READ ME FIRST.txt", "LICENSE.txt", "built-from.txt",
-                 "recomplauncher.json", "make-report.cmd", "version.txt"}
+                 "recomplauncher.json", "make-report.cmd", "update.cmd", "version.txt"}
 LINUX_FILES = {"halo2-port", "play.sh", "check-pc.sh", "by-hand.txt", "make-report.sh", "version.txt", "READ ME FIRST.txt", "LICENSE.txt", "built-from.txt"}
 GIVEN_NONE = "The game needs your copy of its files, so it did not start."
 NAME = "a \"b\" $c `d` 100% \\e '\u0418'"                       # a folder's name that a careless script trips over
@@ -65,6 +67,13 @@ def linux_program(turn=1, libraries=("libc.so.6", "libm.so.6"), version=34, code
     struct.pack_into("<I", head, whole.ELF_SECTION_TABLE_OFFSET, len(head) + len(body))
     struct.pack_into("<3H", head, whole.ELF_SECTION_STRIDE_OFFSET, whole.ELF_SECTION_HEADER.size, len(parts), name_table)
     return bytes(head) + body + table
+
+
+def marks(text):
+    """(the marks that a batch file goes to or calls, the marks that it has), without its remarks and its words"""
+    lines = [line for line in text.splitlines() if not line.lstrip().startswith(("rem ", "echo "))]
+    return {name.lower() for line in lines for name in re.findall(r"(?:goto :?|call :)(\w+)", line)}, \
+        {line[1:].lower() for line in lines if line.startswith(":")}
 
 
 def script(path, text):

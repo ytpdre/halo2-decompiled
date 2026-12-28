@@ -1,6 +1,7 @@
 # Playing
 
-How to start the game on Linux or Windows, use the keyboard and mouse, quit and play with others.
+How to start the game on Linux or Windows, get a newer version on Windows, use the keyboard and mouse, quit and play with
+others.
 If you built and started it with `demo.py` under [Run it](../README.md#run-it), go straight to the title screen below.
 
 ## Your copy of the game
@@ -32,6 +33,12 @@ folder to put the game into the desktop's menu.
 After the film or the loading screen press Escape at the title. Press Enter to create a profile and Escape to accept the
 suggested name. Choose "Don't Sign In" to reach the main menu.
 
+## A newer version on Windows
+
+Double-click `update.cmd` in the game's folder. It asks before it fetches the newest build from the releases page and puts
+it in the place of the old one. Your saves, settings and map packs stay. If an update was stopped in the middle, the next
+start of `update.cmd` first puts the old build back, without a question. The game itself never looks for a newer build.
+
 ## The keys
 
 | To | Press |
@@ -48,7 +55,12 @@ suggested name. Choose "Don't Sign In" to reach the main menu.
 They stand for a gamepad's controls. [The controls](../window/docs/controls.md) has each one with what it does in the
 game, and [Your own keys](../window/docs/controls.md#your-own-keys) how to change them. Whoever presses Start or A
 first at the title is player one. The keyboard normally has a player of its own. With four gamepads it shares a
-player with the fourth. `HALO2_PORT_WINDOW_PLAYER=first` makes it share with the first instead.
+player with the fourth. `HALO2_PORT_WINDOW_PLAYER=first` makes it share with the first instead. The game's own pictures
+show the console's big gamepad, or with `HALO2_PORT_GAMEPAD_KIND=slim` its later, slimmer one.
+
+**To another program and back.** The game goes on behind another program, and no key, mouse or gamepad reaches it
+there. In the campaign press Escape first: the menu stops the level. When you come back, let go of a button that you
+still hold and press it again.
 
 ## Several people on one screen
 
@@ -57,8 +69,9 @@ cooperative game, or Split Screen. On the next screen everybody else presses A o
 keyboard Enter) and chooses or makes a profile. When all are there, the one who chose the game goes on to the lobby with
 A and starts the game there. A gamepad can still be plugged in on these screens.
 
-One plays with the keyboard and the mouse, the others with a gamepad each. When a gamepad goes, the game asks for it:
-plug it in again and press A on it. One player at a time can open the menu during a match, as on the console.
+One can play with the keyboard and the mouse, the others have a gamepad each. With a gamepad for everybody nobody needs
+the keyboard. When a gamepad goes, the game asks for it: plug it in again and press A on it. One player at a time can
+open the menu during a match, as on the console.
 
 ## To quit
 

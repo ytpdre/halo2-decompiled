@@ -120,25 +120,41 @@ static VkResult port_vk_instance_make(VkInstance *instance, int *version_11)
 	return vkCreateInstance(&info, NULL, instance);
 }
 
-/* Chooses lighter or exact shading. HALO2_PORT_VULKAN_LIGHT selects lighter shading with 1 and exact with 0.
-   Otherwise a small phone chip gets lighter shading if it has lazily allocated memory, lacks 64-bit shader
-   integers and reports a subgroup size below 64 or none. See "The lighter way" in ../docs/shaders.md. */
+/* whether the backend draws in a phone (a test's build on a PC plays one) */
+#ifndef PORT_VK_PHONE
+#ifdef __ANDROID__
+#define PORT_VK_PHONE 1
+#else
+#define PORT_VK_PHONE 0
+#endif
+#endif
+
+/* Chooses lighter or exact shading, and tells the app's report which one and why. HALO2_PORT_VULKAN_LIGHT selects lighter
+   shading with 1 and exact with 0. Otherwise a PC gets the exact one, and so does a phone whose chip works on 64 or more
+   pixels at once. A phone whose chip works on fewer, or does not say, gets the lighter one. The number is no measure of
+   speed: see "Which way is taken" in ../docs/shaders.md. */
 static void port_vk_light_choose(port_vk_physical_device_features const *has)
 {
 	char const *asked = getenv("HALO2_PORT_VULKAN_LIGHT");
+	int const chosen = asked && (*asked == '0' || *asked == '1') && !asked[1];
 	VkPhysicalDeviceSubgroupProperties subgroups;
-	int const narrow = !port_vk_subgroups_of(&subgroups) || subgroups.subgroupSize < 64;
-	int tiles = 0;
-	uint32_t k;
-	for (k = 0; k < port_vk_memory.memoryTypeCount; k++)
-		tiles |= (port_vk_memory.memoryTypes[k].propertyFlags & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) != 0;
-	port_vk_light = asked && (*asked == '0' || *asked == '1') && !asked[1] ? *asked == '1' :
-		tiles && narrow && !has->words[PORT_VK_FEATURE_SHADER_INT64];
+	int const says = port_vk_subgroups_of(&subgroups) && subgroups.subgroupSize;
+	int const wide = says && subgroups.subgroupSize >= 64;
+	port_vk_light = chosen ? *asked == '1' : PORT_VK_PHONE && !wide;
 	port_vk_slants = port_vk_light && has->words[PORT_VK_FEATURE_SAMPLER_ANISOTROPY];
 	port_vk_clamps = port_vk_light && has->words[PORT_VK_FEATURE_DEPTH_CLAMP];
-	if (port_vk_light)
-		port_graphics_note(asked ? "graphics: the lighter way of shading, as HALO2_PORT_VULKAN_LIGHT asks" :
-			"graphics: the lighter way of shading, for a phone's small chip (HALO2_PORT_VULKAN_LIGHT=0: the exact one)");
+	/* (The app's report knows these five lines by how they begin: port/android/app/java/Report.java. After a change look
+	   at port/android/app/test/Test.java, which reads all five out of this file, and at port/graphics/card_tests.py, which
+	   has their words. A PC writes one only when the player chose.) */
+	if (chosen)
+		port_graphics_note(port_vk_light ?
+			"graphics: the lighter way of shading, as the player chose (HALO2_PORT_VULKAN_LIGHT=1)" :
+			"graphics: the exact way of shading, as the player chose (HALO2_PORT_VULKAN_LIGHT=0)");
+	else if (PORT_VK_PHONE)
+		port_graphics_note(
+			wide ? "graphics: the exact way of shading, as the phone's chip works on 64 or more pixels at once" :
+			says ? "graphics: the lighter way of shading, as the phone's chip works on fewer than 64 pixels at once" :
+			"graphics: the lighter way of shading, as the phone's driver does not say how many pixels its chip works on at once");
 }
 
 /* Whether hidden pixels are left out before their shader has run, by the card (port_vk_nearest) and in the shader.
@@ -227,6 +243,14 @@ static void port_vk_request_queue(uint32_t family, VkDeviceQueueCreateInfo *queu
 		.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = queue };
 }
 
+/* whether the card checks each access to a buffer: on Android, as an extra check. Other builds rely on the range checks
+   before submission and save its cost. */
+#ifdef __ANDROID__
+enum { PORT_VK_CARD_CHECKS_BUFFERS = 1 };
+#else
+enum { PORT_VK_CARD_CHECKS_BUFFERS = 0 };
+#endif
+
 /* Opens the logical device with the selected features and optional extension.
    Gets its queue and records which memory types the backend can use.
    Returns 1 on success. */
@@ -244,11 +268,7 @@ static int port_vk_device_open(port_vk_physical_device_features const *has)
 	wanted.words[PORT_VK_FEATURE_OCCLUSION_QUERY_PRECISE] = (VkBool32)port_vk_query_precise;
 	wanted.words[PORT_VK_FEATURE_SAMPLER_ANISOTROPY] = (VkBool32)port_vk_slants;
 	wanted.words[PORT_VK_FEATURE_DEPTH_CLAMP] = (VkBool32)port_vk_clamps;
-#ifdef __ANDROID__
-	/* Request robust buffer access on Android as an extra check.
-	   Other builds rely on the range checks before submission to avoid its cost. */
-	wanted.words[PORT_VK_FEATURE_ROBUST_BUFFER_ACCESS] = 1;
-#endif
+	wanted.words[PORT_VK_FEATURE_ROBUST_BUFFER_ACCESS] = PORT_VK_CARD_CHECKS_BUFFERS;
 	port_vk_request_queue(port_vk_queue_family, &queue, &info);
 	info.pEnabledFeatures = &wanted;
 	if (ordered)
@@ -270,7 +290,8 @@ static int port_vk_device_open(port_vk_physical_device_features const *has)
 	return 1;
 }
 
-/* Choose shading and open the device using one set of features and memory types for this card. */
+/* Choose the card's shading and its depth format and open the device. The card is asked once for its features and once for
+   its kinds of memory, and then for each depth format that would do. Return 1 if the device is open and has its queue. */
 static int port_vk_prepare_device(void)
 {
 	port_vk_physical_device_features has = { 0 };
