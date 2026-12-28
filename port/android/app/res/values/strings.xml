@@ -142,5 +142,6 @@
     <string name="loader">The phone could not load the game into memory. Restart the app and try again.</string>
     <string name="display">The graphics driver could not show the game on this screen.</string>
     <string name="error">The game stopped unexpectedly (code %1$d). Check the game files or share a report.</string>
+    <string name="crash_saved">The app stopped last time. Its report comes with the next shared report.</string>
     <string name="native_error">Android could not open the game library. Reinstall the app for 64-bit ARM.</string>
 </resources>

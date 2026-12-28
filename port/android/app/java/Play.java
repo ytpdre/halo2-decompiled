@@ -48,6 +48,7 @@ public final class Play extends Activity implements SurfaceHolder.Callback {
 
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        CrashCatcher.install(this, "game");
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         getWindow().setDecorFitsSystemWindows(false);
         SurfaceView view = new SurfaceView(this);

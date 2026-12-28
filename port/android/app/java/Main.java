@@ -47,6 +47,7 @@ public final class Main extends Activity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         setContentView(R.layout.main);
+        CrashCatcher.install(this, "launcher");
         preferences = getPreferences(MODE_PRIVATE);
         settings = new SettingsPage(this, preferences);
         image = new ImageChoice(getContentResolver(), preferences);
@@ -150,6 +151,7 @@ public final class Main extends Activity {
         copy = null;
         checking();
         worker.execute(() -> {
+            boolean crashed = CrashCatcher.pending(this);
             State state = new State();
             state.installationStatus = getString(R.string.instructions) + " "
                     + getString(decoder.isEmpty() ? R.string.no_decoder : R.string.films);
@@ -166,7 +168,8 @@ public final class Main extends Activity {
                 busy = false;
                 installed = state.ready;
                 playFrom = state.ready ? state.image : null;
-                status.setText(pendingMessage != null ? pendingMessage : state.installationStatus);
+                status.setText(pendingMessage != null ? pendingMessage
+                        : crashed ? getString(R.string.crash_saved) : state.installationStatus);
                 pendingMessage = null;
                 buttons();
             });
@@ -461,6 +464,9 @@ public final class Main extends Activity {
             build += "\n" + settings.forReport() + (fromImage ? "\nplays from a disc image" : "");
             String log = snapshot.isEmpty() ? new LastRun(getFilesDir()).read() : snapshot;
             String report = Report.make(build, Build.MODEL, Build.VERSION.RELEASE, driver, log);
+            String crash = CrashCatcher.take(this);
+            if (!crash.isEmpty())
+                report = crash + "\n\n" + report;
             Intent send = new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, report);
             runOnUiThread(() -> startActivity(Intent.createChooser(send, getString(R.string.share))));
         });
