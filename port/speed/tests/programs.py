@@ -1,0 +1,171 @@
+"""The host tests of the drawing: C programs in host/, built with the drawing's files and run in several forms at once."""
+import collections
+import os
+import re
+import subprocess
+import threading
+
+from measure.folders import HOST as SOURCES
+from measure.folders import ROOT
+from tests.common import check, have, read, scratch
+
+GRAPHICS = os.path.join(ROOT, "port", "graphics")
+# the software drawing's files
+DRAWING_FILES = ["graphics_%s.c" % name for name in (
+    "triangles", "triangles_cut", "triangles_named", "planes", "raster", "raster_plain", "raster_list", "raster_hidden",
+    "queue", "queue_triangles", "queue_state", "queue_rows", "queue_visibility", "bands", "meets", "threads", "census",
+    "pixel", "samplers", "texel_reads", "pixel_colour", "plan", "plan_colour", "plan_levels", "plan_unchanged", "wide",
+    "combiners", "combiners_eight", "kept", "texels")]
+# and the one of the device's other files that it takes a hash from
+SHARED_FILES = ["graphics_files.c"]
+# what three of those files take in: the steps for several pixels at once, the wide file's texels and passes, and the
+# ways a color program for eight is written and kept
+DRAWING_LANES = ["graphics_%s.h" % name for name in (
+    "raster_lanes", "raster_lanes_finish", "raster_lanes_spans", "pixel_lanes", "pixel_lanes_reads", "pixel_lanes_flat",
+    "pixel_lanes_levels", "pixel_lanes_dots", "pixel_lanes_passes", "wide_texels", "wide_passes",
+    "combiners_eight_code", "combiners_eight_list", "combiners_eight_kept")]
+STAND_INS = "stand_ins.c"       # in place of the rest of the port
+CFLAGS = ["-std=c99", "-w", "-D_FILE_OFFSET_BITS=64", "-D_TIME_BITS=64", "-ffunction-sections", "-fdata-sections",
+          "-I" + os.path.join(ROOT, "port", "platform")]
+ARM_HEADERS = "/usr/aarch64-linux-gnu/include"
+ARM_FILES = os.path.join(ROOT, "port", "compat", "not_x86")
+
+Host = collections.namedtuple("Host", "name cc link start settings")      # how a test is built and started
+Run = collections.namedtuple("Run", "form code line numbers text")        # one run: its last line beginning with the test's name, and the numbers in it
+
+
+def emulated(number):
+    """Return a command that runs the ARM emulator on one processor allowed to this process.
+    Use the process ID and run number to spread runs across the available processors.
+    The drawing threads rely on a store becoming visible before the thread's next
+    read when they sleep and wake. The emulator can break that ordering across
+    processors. Keeping each run on one processor avoids the problem."""
+    allowed = sorted(os.sched_getaffinity(0))
+    return ["taskset", "-c", str(allowed[(os.getpid() + number) % len(allowed)]), "qemu-aarch64", "-L", "/usr/aarch64-linux-gnu"]
+
+
+PC = Host("pc", ["clang", "--target=i686-linux-gnu", "-O1", "-mstackrealign", "-msse2", "-mfpmath=sse"],
+          ["clang", "--target=i686-linux-gnu", "-no-pie"], lambda number: [], {})
+# (four drawing threads, as on a PC with as many processors)
+ARM = Host("arm", ["clang", "--target=aarch64-linux-gnu", "-O2", "-fsigned-char", "-ffp-contract=off", "-isystem", ARM_HEADERS,
+                   "-I" + ARM_FILES, "-include", os.path.join(ARM_FILES, "x86_names.h")],
+           ["clang", "--target=aarch64-linux-gnu", "-fuse-ld=lld", "-no-pie"], emulated, {"HALO2_PORT_RASTER_THREADS": "4"})
+CHOSEN = [PC]                   # the host the tests are for
+
+# the drawing's settings by the words the checks use
+FORMS = {
+    "as set": {},
+    "eight or four columns at a time": {"HALO2_PORT_PIXEL_WIDE": "1"},
+    "four": {"HALO2_PORT_PIXEL_WIDE": "4"},
+    "eight by halves": {"HALO2_PORT_PIXEL_WIDE": "halves"},
+    "one": {"HALO2_PORT_PIXEL_WIDE": "0"},
+    "each band both ways": {"HALO2_PORT_PIXEL_WIDE": "check"},
+    "by halves, each band both ways": {"HALO2_PORT_PIXEL_WIDE": "checkhalves"},
+    "one thread": {"HALO2_PORT_RASTER_THREADS": "1"},
+    "no queue": {"HALO2_PORT_RASTER_QUEUE": "0"},
+    "no plan": {"HALO2_PORT_PIXEL_PLAN": "0"},
+    "no level kept": {"HALO2_PORT_PIXEL_KEPT": "0"},
+    "every second row": {"HALO2_PORT_RASTER_HALF": "1"},
+    "every second row and column": {"HALO2_PORT_RASTER_HALF": "2"},
+}
+OBJECTS, OBJECTS_LOCK = {}, threading.Lock()        # {host: (the drawing's objects, what the compiler said)}
+
+
+def lacks_arm():
+    """What building and running an ARM program needs and is not here, or None."""
+    missing = [tool for tool in ("clang", "ld.lld", "qemu-aarch64", "taskset") if not have(tool)]
+    missing += [ARM_HEADERS] if not os.path.isdir(ARM_HEADERS) else []
+    return "missing: " + ", ".join(missing) if missing else None
+
+
+def compile_all(host, sources, folder, words=()):
+    """SOURCES compiled at once into FOLDER: (their objects, what the compiler said)."""
+    objects = [os.path.join(folder, os.path.basename(source)[:-2] + ".o") for source in sources]
+    going = [subprocess.Popen(host.cc + CFLAGS + list(words) + ["-c", source, "-o", built], stdout=subprocess.DEVNULL,
+                              stderr=subprocess.PIPE, text=True) for source, built in zip(sources, objects)]
+    return objects, "".join(p.communicate()[1] for p in going)
+
+
+def drawing_objects(host):
+    """Return the object paths and compiler messages for the drawing files and stand-ins.
+    Compile each file once per host. Tests link the objects they need."""
+    with OBJECTS_LOCK:
+        if host.name not in OBJECTS:
+            OBJECTS[host.name] = compile_all(host, [os.path.join(GRAPHICS, name) for name in DRAWING_FILES + SHARED_FILES] +
+                                             [os.path.join(SOURCES, STAND_INS)], scratch("objects-" + host.name))
+    return OBJECTS[host.name]
+
+
+def taken_whole(source):
+    """The drawing's files that a test takes in whole, itself or through a header beside it."""
+    text = read(os.path.join(SOURCES, source))
+    own = re.findall(r'^#include "\.\./\.\./graphics/(\w+\.c)"', text, re.M)
+    return own + [name for header in re.findall(r'^#include "(\w+\.h)"', text, re.M) for name in taken_whole(header)]
+
+
+def built(host, source, name, words, without):
+    """A host test's program: (its path even if the build fails, what the tools said)."""
+    folder = scratch("%s-%s" % (name, host.name))
+    left_out = [os.path.splitext(x)[0] + ".o" for x in list(without) + taken_whole(source)]
+    drawing, said = drawing_objects(host)
+    own, more = compile_all(host, [os.path.join(SOURCES, source)], folder, words)
+    program = os.path.join(folder, name)
+    p = subprocess.run(host.link + ["-Wl,--gc-sections"] + own + [o for o in drawing if os.path.basename(o) not in left_out] +
+                       ["-lpthread", "-lm", "-o", program], capture_output=True, text=True)
+    return program, said + more + p.stderr
+
+
+def numbers_in(line):
+    return [int(word) for word in line.replace(",", " ").replace(";", " ").split() if word.isdigit()]
+
+
+def host_test(what, source, forms, name=None, words=(), host=None, without=()):
+    """Build the host test with the port's compiler settings and run the requested forms in parallel.
+    WORDS adds compiler options. WITHOUT names drawing files to leave out of the link.
+    Each entry in forms contains the program arguments followed by a key in the FORMS settings
+    table or a (name, settings) pair.
+    Return a list of Run records in input order. Each uses the last output line that starts
+    with the test's name and a colon, or an empty string if no line matches.
+    If the build fails, record a failed check for WHAT and return an empty list."""
+    host, title = host or CHOSEN[0], source[:-len("_test.c")]
+    program, said = built(host, source, name or title, words, without)
+    if not os.path.exists(program):
+        check(what + ": the test builds", False, said[-300:] or "no program")
+        return []
+    going = []
+    for number, (*arguments, form) in enumerate(forms):
+        label, settings = (form, FORMS[form]) if isinstance(form, str) else form
+        going.append((label, subprocess.Popen(
+            host.start(number) + [program] + [str(x) for x in arguments], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, env=dict(os.environ, **dict(host.settings, **settings)))))
+    runs = []
+    for label, p in going:
+        text = p.communicate()[0]
+        line = next((line for line in reversed(text.splitlines()) if line.startswith(title + ":")), "")
+        runs.append(Run(label, p.returncode, line, numbers_in(line), text))
+    return runs
+
+
+def compared_wrong(run):
+    """What the drawing said of its own comparison, which the test's last line does not count: the line that tells of a
+    difference, or that a form that draws each band both ways compared none. Empty when all is right."""
+    compared = [line for line in run.text.splitlines() if re.match(r"graphics: .* \d+ different\b", line)]
+    differ = [line for line in compared if not re.search(r" 0 different\b", line)]
+    if not differ and "each band both ways" in run.form and not any("bands drawn both ways" in line for line in compared):
+        return "no band was compared"
+    return "".join(differ[-1:])
+
+
+def right(runs, begins, size=None):
+    """(whether every run drew all right, those that did not): its exit, a line that BEGINS so after the test's name,
+    with SIZE numbers in it when given, none wrong, and no difference in the drawing's own comparison."""
+    bad = ["%s: %s" % (r.form, compared_wrong(r) or r.line) for r in runs if r.code != 0 or " 0 wrong" not in r.line or
+           not r.line.partition(": ")[2].startswith(begins) or (size and len(r.numbers) != size) or compared_wrong(r)]
+    return not bad, "; ".join(bad)
+
+
+def told(runs, size, least):
+    """Return whether every run detects its deliberate fault, together with the runs' result lines as text.
+    Each run must exit with a nonzero status, report SIZE numbers and end with
+    an error count greater than LEAST."""
+    return all(r.code != 0 and len(r.numbers) == size and r.numbers[-1] > least for r in runs), str([r.line for r in runs])

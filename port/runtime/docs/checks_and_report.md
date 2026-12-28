@@ -1,0 +1,82 @@
+# The checks a player starts first, and the report
+
+The PC check writes `pc-check.txt`. Run it with `--report` to get `report.txt` for a helper instead.
+[When something fails](../../docs/trouble.md) tells players how to run both. This page is for changing the checks.
+
+**`check-pc.exe`** (`windows/pc_check.c`). [What only a Windows PC can show](../../docs/windows_by_hand.md) has the
+build command and both lists of checks. `pc_check.py` makes `by-hand.txt` from "What a person looks at". Keep that
+heading and the form of its numbered lines.
+
+[How the check works](#how-the-check-works), below, has what its text may hold and what it does to the PC.
+
+**The build's name.** A program that was built with one says it first in its log, `port build: NAME`, and its start file
+has the same (`HALO2_PORT_START_FILE` in `play.cmd`, `build=` in `play.sh`). If the names differ, the game does
+not start. On Linux `play.sh` checks the names. On Windows the launcher checks them. Both PC checks and `report.txt`
+also say when the files are from different builds.
+
+**The file for a helper.** `make-report.cmd` runs `check-pc.exe --report`. `make-report.sh` runs
+`check-pc.sh --report`. The report adds the build, settings and the last two logs to the check's answer.
+If the program's folder cannot be written to, look in `%TEMP%` on Windows or the saves folder on Linux.
+
+On Windows `windows/report.c` includes `version.txt`, the program's build name, size and `cksum` number, and
+`window.txt`. It lists settings that differ from their defaults and settings taken from `settings.txt` even at
+their defaults. Of a long log it keeps the first 96 KB and the last 384 KB.
+
+The Windows rules for paths are beside `may_follow` in `windows/report.c`. Below a known folder the filter allows
+only the port's own folders and at most one plain file name. It leaves out everything below the home folder.
+`report_cases.py` tests what both systems keep and leave out. Before adding a log line that quotes a name or path,
+add a case there.
+
+**`linux/check-pc.sh`** is a script, since a program of the port's own would not start just where it is needed. It looks
+at 32-bit programs and each 32-bit library the game needs, the graphics driver, the sound, the decoders, the gamepads,
+the folder of the saves and its room, how the last game went, the lines of the settings file that are of no use, and the
+player's copy of the game with its map packs. It leaves the same words in `pc-check.txt`. When it can name the packages
+to install, the command comes at the end.
+
+## How the check works
+
+This is about `check-pc.exe` (`windows/pc_check.c`).
+
+**A process for each part.** The program starts itself again with `--part NAME`, and the part writes its results to a
+pipe. A driver that crashes ends its own part only, and the text says so. A part that does not come back in its time
+ends itself, by a thread it started first. Nothing is ended from outside.
+
+**The port's own code** answers where the question is about it: the runtime's hold on the fixed places of the game's
+memory, taken before `main` as in the game, with the same new start when something sits in one (`places_windows.c`); the
+two views of the graphics memory; the host layer's files, folder lock and clocks; the system's sound calls; and the
+network's host part.
+
+**What the text file may hold.** No user name, computer name, address or folder, and nothing out of the game's files.
+Every line is a text of the program's own files with numbers in it. Besides the names of the builds, three kinds of word
+come from outside: a graphics card's name, a drive's kind of file system and the file name of what sits in the game's
+memory. Each goes through `outside_words`, which lets plain letters and digits through and leaves out a name with a
+user's or the computer's name, a folder or an address in it. Details of faults in the player's copy can name folders, so
+they appear only in the window, after the file has been written.
+
+**What it does to the PC.**
+
+- The folder of the game's saves (`saves_folder`) gets some files for a moment. It goes again when it was not there before.
+- Half a second of silence is played. A microphone is counted, never opened.
+- Sockets are opened to send only within this PC.
+- The game's files are opened. What is in them only the game's own program looks at, and its words on it stay in the
+  window. For that look the program is started three times (`HALO2_PORT_DATA_CHECK`) and ends before the game begins.
+- The two files of the films' decoder are loaded as the game loads them.
+- Three of Windows's settings are read and none is changed: the microphone's switches, the protected folders' and the
+  firewall's rules for the game's program.
+- Of the last game's `log.txt` and `window.txt` lines are counted. No word of them is given.
+
+**The list for a person** (`by-hand.txt`) has items that not every PC needs, such as the one on two displays. A part that
+sees so names the item (`needless`), and the text ends with their numbers.
+
+**Settings for the test** (`pc_check_test.py`). A text file made with any of them but the last says so. The test's own
+libraries and programs are in `windows/pc_check_stand_ins.c` and `port/sound`.
+
+| Setting | What it does |
+| --- | --- |
+| `HALO2_PORT_SOUND_WINDOWS_LIBRARY`, `HALO2_PORT_SOUND_MUSIC_LIBRARY`, `HALO2_PORT_GAMEPAD_LIBRARY` | other libraries, as for the game |
+| `PORT_PC_CHECK_GRAPHICS` | another graphics loader |
+| `PORT_PC_CHECK_NETWORK` | `none` (no network), `refused` (no socket), `two` (two networks) or `tunnel` (the one that leads out is a tunnel) |
+| `PORT_PC_CHECK_REGISTRY` | a file read in place of Windows's settings, a line `HKCU\|key\|name\|text` or `HKLM\|key\|name\|text` for each |
+| `PORT_PC_CHECK_PC` | words for other things of a PC (`stands_in`) |
+| `PORT_PC_CHECK_SECONDS` | every part's time |
+| `PORT_PC_CHECK_NAME` | one more name of the user's (`windows/report.c`) |

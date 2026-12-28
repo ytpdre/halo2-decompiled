@@ -1,0 +1,28 @@
+/* Cutscene scripts can override the glow around bright areas of the screen. */
+
+#ifndef BLOOM_OVERRIDES_H
+#define BLOOM_OVERRIDES_H
+
+#include "base_definitions.h"
+
+/* The game state keeps these settings for the bloom pass. A real value of -1 keeps the incoming
+   setting. The renderer clamps the other values except the pass count to [0, 1]. */
+struct s_bloom_overrides
+{
+	bool is_enabled;
+	bool reset_requested; /* The next cutscene bloom pass clears all overrides. */
+	byte unknown02[2];
+	real blur_pass_count; /* A fraction narrows the last pass. Negative counts other than -1 become zero. */
+	real brightness_threshold;
+	real strength;
+	real falloff; /* Each pass spreads the samples 1 + falloff times as far as the previous pass. */
+	real blur_scale; /* Gives brighter samples more weight. */
+	bool source_blending_enabled; /* Reduces the added glow over bright areas. */
+	bool discards_destination; /* Replaces the view with the glow. */
+	bool unused_script_flag; /* Built-in script function 898 (hs_bloom_set_unused_flag) sets it. The bloom pass never reads it and clears it only on reset. */
+	byte unknown1b;
+	real composite_alpha; /* Scales the glow mask. Defaults to 1. */
+	real blur_offset; /* Multiplies mean alpha in the blur by 1 + blur_offset. Defaults to 0.4. */
+};
+
+#endif

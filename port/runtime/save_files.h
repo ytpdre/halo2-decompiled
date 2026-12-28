@@ -1,0 +1,182 @@
+/* port/runtime/save_files.h: the open file and the save operations that use
+   it. Include after the host file and thread declarations and runtime.h. */
+#ifndef PORT_RUNTIME_SAVE_FILES_H
+#define PORT_RUNTIME_SAVE_FILES_H
+
+#include "disc_files.h"
+
+#define PORT_PATH_SIZE 1024
+#define PORT_SAVE_PATH_SIZE (PORT_PATH_SIZE + 32)
+
+/* what a save's folder holds beside the game's files: its display name, and
+   while a file is written its new form (this and a number behind the file's
+   name), then the same one, whole (saves.c) */
+#define PORT_SAVE_NAME_FILE "savename.port"
+#define PORT_SAVE_SIDE ".port-new-"
+#define PORT_SAVE_WHOLE ".port-whole"
+/* the game's file for the campaign in a profile's folder */
+#define PORT_SAVE_CAMPAIGN_FILE "auxilary.bin"
+
+/* Return 1 if the folder name consists of eight uppercase hex digits.
+   The runtime gives saves these names. A player's copy can have a
+   different folder name and still be a save. */
+static inline int port_save_folder_named(const char *name)
+{
+	int i;
+	for (i = 0; i < 8; i++)
+		if (!((name[i] >= '0' && name[i] <= '9') || (name[i] >= 'A' && name[i] <= 'F')))
+			return 0;
+	return !name[8];
+}
+
+struct port_file
+{
+	int write_counted; /* shutdown waits for this handle to close */
+	int descriptor; /* -1 until CreateFileA has the host's file */
+	struct port_disc_file disc; /* in_image: a file in the disc's image, by the same descriptor, which is only read, */
+	long long disc_position;    /* and the game's place in it, */
+	pthread_mutex_t disc_lock;  /* under this lock */
+	char drive; /* the console drive it is on, a small letter */
+	char *delete_path; /* FILE_FLAG_DELETE_ON_CLOSE: removed at close */
+	int is_save_write; /* flush this file before closing it */
+	int failed;      /* a write did not work */
+	int unbuffered;  /* FILE_FLAG_NO_BUFFERING: never far ahead of the disk (map_copies.c) */
+	int work;        /* what it holds, while the game waits for it (enum port_file_work) */
+	off_t copy_length; /* a map's copy: the length the game gives its file; else 0 */
+	off_t promised;  /* that length, where the file itself is shorter (port_length_costs) */
+	int beside;      /* such a file's descriptor for the flushes beside the game, or -1 */
+	char *lasting_path; /* any file but a save's: its name on the host, */
+	int lasting_flags;  /* how to open it anew after its disk was away (lost_files.c), */
+	int returns;     /* and how often a disk had come back when it was opened */
+	uint64_t sum;    /* of what the game wrote to it from its beginning on, */
+	off_t summed;    /* so many bytes; -1: not written in order, or not in whole words of 8 bytes */
+	int in_doubt;    /* it was opened anew, and what was written last may be lost */
+	int flush_failed; /* it is to be opened anew, since its disk took no flush */
+	DWORD behind;    /* under port_flusher_lock: its bytes written since its last flush began, */
+	int owed;        /* the errno of a flush that failed, for the next write to give, */
+	int no_wait;     /* and how many flushes skip the initial wait (PORT_FLUSH_NO_WAIT) */
+	char *side_target; /* set only while a side file claims this name */
+	char *save_target; /* final path, also for a save written in place */
+	/* What an in-place write replaces. WHOLE includes a file that may be
+	   whole but cannot be checked. WAITING means a complete replacement
+	   still waits beside the file. INCOMPLETE means the file fails the
+	   signature check. ABSENT means there is no file. */
+	enum { PORT_WAS_WHOLE, PORT_WAS_WAITING, PORT_WAS_INCOMPLETE, PORT_WAS_ABSENT } before;
+	int may_have_room; /* the room kept for a full disk is for this file */
+	char *gathered;  /* what one written in place is to hold, until written out; NULL without */
+	off_t gathered_size; /* stays positive until close if the lock was made */
+	pthread_mutex_t gathered_lock;
+	struct port_file *next_save; /* the open files with a side file */
+};
+
+static inline void port_writing_pause(int milliseconds)
+{
+	struct timespec time = {milliseconds / 1000, milliseconds % 1000 * 1000000L};
+	nanosleep(&time, NULL);
+}
+
+/* Flushes a file to disk and returns zero or the error number.
+   It ignores EINVAL because some file systems lack the call, and EBADF
+   because the Windows C library uses it for failures it has no word for. */
+static inline int port_file_flush(int descriptor)
+{
+	return fsync(descriptor) != 0 && errno != EINVAL && errno != EBADF ? errno : 0;
+}
+
+/* Opens a file of z: or n: that is to be written. One with a mark against
+   writing loses it (port_make_writable). */
+int port_open_own(const char *host_path, int open_flags);
+
+/* ---- what cannot be told just now ----
+
+   Another program may hold a file, and a disk or a server may fail for a
+   moment. So each question about a save has three answers: yes, no, and that
+   it cannot be told now (-1 or NULL, with errno set). On the third nothing is
+   renamed, replaced, removed or taken for missing. The next search or the
+   next start asks again, and the log says so. */
+
+/* What a stat, lstat or open says of its path: 1 where something is there, 0 where nothing is, -1 where it cannot be
+   told. Ask with errno still as the call left it. */
+static inline int port_is_there(int result)
+{
+	return result >= 0 ? 1 : errno == ENOENT || errno == ENOTDIR ? 0 : -1;
+}
+
+/* All names in a folder but "." and "..", each with its closing zero and an empty one behind the last. NULL with errno
+   set where the folder cannot be read to its end, since a part of the names would pass for all of them. The caller frees
+   them (save_contents.c). */
+char *port_folder_names(const char *folder);
+
+/* the name behind NAME among those */
+static inline const char *port_next_name(const char *name)
+{
+	return name + strlen(name) + 1;
+}
+
+/* Log what stays in a save's folder and why. The line starts with
+   "the save in the folder 00000001 " and ends with WHAT. Log up to 64
+   distinct pairs, comparing the first 31 bytes of the folder name and
+   the message pointer. Any thread may call this function (save_contents.c). */
+void port_save_say(const char *folder, const char *what);
+
+/* ---- what files.c asks the files about the saves ---- */
+
+int port_file_of_save(const char *host_path);
+/* Return a side file descriptor for a write, or -1 for the caller to
+   open the file directly. Provide PORT_SAVE_PATH_SIZE bytes in newest.
+   For a read-only open without truncation use newest, which may name a waiting
+   replacement. For any other direct open, use host_path. */
+int port_save_open(struct port_file *file, const char *host_path, int open_flags, int write_only, char *newest);
+/* a save that has to be written in place: its bytes in memory, for the game to
+   write over. Without the memory it writes to the file */
+void port_save_gather(struct port_file *file, const char *host_path);
+/* Store the write in memory and return 1 if it fits in the gathered bytes
+   and the file position can advance. Otherwise write the gathered bytes
+   to the file first. Return 0 if the caller must now write the current
+   buffer to the file, or -1 if writing the gathered bytes fails. */
+int port_save_gathered_write(struct port_file *file, const void *buffer, DWORD size);
+/* what was gathered, into the file; later writes go there too. The memory
+   goes even on failure. 0, or errno's number */
+int port_save_gathered_out(struct port_file *file);
+int port_save_release_room(struct port_file *file);
+int port_side_finish(struct port_file *file, int error);
+void port_side_forget(struct port_file *file);
+void port_save_file_end(struct port_file *file, int error);
+void port_save_remove_waiting(const char *host_path);
+/* forgets the new save that this thread could not make: what it asks to delete
+   from here on is what the player chose (save_folders.c) */
+void port_save_not_made_forget(void);
+
+/* ---- what the files about the saves ask each other ---- */
+
+/* a save's folder on the host: the newer files that a program that ended has
+   left beside the save's own put in their places (saves.c). 0, or -1 where a
+   newer one may still wait beside them: another program holds it, or the
+   folder cannot be read. What is there under the save's own names is not the
+   last word then */
+int port_save_settle(const char *folder);
+/* room for one more campaign on the disk of the saves, kept for the day the
+   disk is full (save_full_disk.c) */
+void port_save_room_keep(const char *host_root);
+/* Release the reserved space for a save file. Return 1 if the reserve
+   file was removed or 0 if it was missing or could not be removed. */
+int port_save_room_give(const char *host_path);
+/* keeps it again where it is missing, once a file of a save is closed */
+void port_save_room_again(const char *host_path);
+/* whether a file of a save ends in the signature of the rest of it, with
+   either value of the non-roamable flag: 1, 0, or -1 where it cannot be read
+   just now (save_signatures.c) */
+int port_save_file_signed(const char *host_path);
+/* AFTER, a changed copy of the bytes BEFORE of a profile's or a game type's file, gets a signature of its own: 1, or 0
+   where BEFORE was not whole. SIZE counts the signature too (save_signatures.c) */
+#define PORT_SAVE_SIGNATURE 20
+int port_save_sign_change(const unsigned char *before, unsigned char *after, size_t size);
+/* Rename FROM to TO. Retry while another program may be in the way.
+   UNTIL is a deadline in milliseconds on the monotonic clock.
+   Return 0 on success or the error number from errno (saves.c). */
+int port_rename_until(const char *from, const char *to, int64_t until);
+/* a file of a save is on the disk: the old save goes once the main file
+   is whole. Takes port_save_lock itself (save_renames.c) */
+void port_save_file_done(const char *host_path);
+
+#endif

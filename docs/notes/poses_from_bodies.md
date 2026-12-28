@@ -1,0 +1,33 @@
+# From bodies to animation nodes
+
+`havok_component_update_node_matrices` returns immediately for a single root body or an empty
+body list. The caller supplies an `updated` bit set and a height offset.
+
+The function skips links with no node and bodies whose motion follows keyframes. A set bit
+in `updated` protects a node that already has a transform. For each eligible unmarked node,
+the function copies the body's world transform, adds the offset to its height and marks it.
+
+The node of the body's first link serves as its reference. The body skips descendants of
+that node. For a node outside that subtree the game also applies the transform of the
+corresponding child shape relative to the body.
+
+A separate mask, `restore_mask`, contains eight 32-bit words. It marks each node the first
+pass writes and its ancestors at bit `node & 31` of word `node >> 5`.
+
+If the first pass writes any transform and the render model has nodes, a second pass starts
+at node 0. It leaves the root unchanged. Below the root it restores missing ancestors from
+the render model's default pose and marks them in `updated`. When the object stores poses,
+the pass saves the pose relative to the parent for both updated and restored nodes.
+
+`object_nodes_build_from_pose` leaves a biped's matrices alone if its ragdoll is frozen.
+Otherwise, if the object has a physics component and physics is active, it calls
+`havok_component_update_node_matrices` with a cleared mask. Bipeds use the ragdoll height
+offset. Other objects use zero. The pose builder then builds each unmarked descendant from
+its parent's matrix and its own local pose.
+
+The machine branch of `object_update_after_physics` skips the pose builder. It calls
+`havok_component_update_node_matrices` directly with a cleared mask and zero offset only
+if the machine has a physics component, physics is active and the component has a movable
+body.
+
+[havok_components.cpp](../../src/havok_components.cpp) · [object_memory_and_update.cpp](../../src/object_memory_and_update.cpp) · [object_transforms.cpp](../../src/object_transforms.cpp)

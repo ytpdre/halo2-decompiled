@@ -1,0 +1,114 @@
+/* port/runtime/test.h: the checks and helpers shared by the runtime's test programs. The tests
+   that use this header are compiled the way the game's objects are (Microsoft ABI, the platform
+   layer's <xtl.h>), so the game's calls go through its own declarations
+   and symbols. Each check prints one line, "PASS <call> <what>" or
+   "FAIL <call> <what> (line <number>)", which port/runtime/test.py uses to report passing and failing calls. */
+#ifndef PORT_RUNTIME_TEST_H
+#define PORT_RUNTIME_TEST_H
+
+#include <xtl.h>
+
+extern "C" int __cdecl printf(const char *format, ...);
+
+static int test_failures;
+
+#define TEST_CHECK(call, what, condition) \
+	do { \
+		if (condition) \
+			printf("PASS %s %s\n", call, what); \
+		else \
+		{ \
+			printf("FAIL %s %s (line %d)\n", call, what, __LINE__); \
+			test_failures++; \
+		} \
+	} while (0)
+
+/* small string helpers, so a test needs no C library header */
+static inline unsigned long test_length(const char *text)
+{
+	unsigned long length = 0;
+	while (text[length])
+		length++;
+	return length;
+}
+
+static inline bool test_same(const char *a, const char *b)
+{
+	while (*a && *a == *b)
+	{
+		a++;
+		b++;
+	}
+	return *a == *b;
+}
+
+static inline void test_fill(void *destination, int value, unsigned long size)
+{
+	unsigned char *bytes = (unsigned char *)destination;
+	while (size--)
+		*bytes++ = (unsigned char)value;
+}
+
+static inline void test_copy(char *destination, const char *source)
+{
+	while ((*destination++ = *source++) != 0)
+		;
+}
+
+/* The platform header names only the seek methods the game uses. */
+enum { FROM_CURRENT_POSITION = 1 };
+
+/* Opens a console path with the game's own call and leaves out what no test changes. */
+static inline HANDLE test_open(const char *path, DWORD access_mode, DWORD disposition, DWORD flags = FILE_ATTRIBUTE_NORMAL)
+{
+	return CreateFileA(path, access_mode, 0, NULL, disposition, flags, NULL);
+}
+
+/* On Linux, call test_few_files(true) to save the current open file limit
+   and set it to 64 so the test can reach it. Call test_few_files(false)
+   afterward to restore it. Resource 7 is the open file limit. The first
+   word is the current limit and the second is the maximum allowed.
+   On Windows this does nothing. The C library has a fixed number of slots. */
+#ifdef __ELF__
+#ifdef PORT_ARM64_32
+typedef unsigned long long host_limit;
+#else
+typedef unsigned long host_limit;
+#endif
+extern "C" int __cdecl getrlimit(int which, host_limit *limits);
+extern "C" int __cdecl setrlimit(int which, const host_limit *limits);
+static inline void test_few_files(bool few)
+{
+	static host_limit before[2];
+	host_limit limits[2];
+	if (few)
+		getrlimit(7, before);
+	limits[0] = few ? 64 : before[0];
+	limits[1] = before[1];
+	setrlimit(7, limits);
+}
+#else
+static inline void test_few_files(bool few) { (void)few; }
+#endif
+
+/* setting an environment variable: POSIX's setenv on Linux (ELF); a
+   Windows build (port/runtime/test.py --windows) has the C library's
+   _putenv instead (msvcrt.dll has no setenv), which ignores the overwrite
+   argument here. An empty value removes the variable, which the runtime
+   reads as unset either way */
+#ifdef __ELF__
+extern "C" int __cdecl setenv(const char *name, const char *value, int overwrite);
+#else
+extern "C" int __cdecl _putenv(const char *setting);
+static inline int setenv(const char *name, const char *value, int overwrite)
+{
+	static char setting[1200];
+	(void)overwrite;
+	test_copy(setting, name);
+	test_copy(setting + test_length(setting), "=");
+	test_copy(setting + test_length(setting), value);
+	return _putenv(setting);
+}
+#endif
+
+#endif

@@ -1,0 +1,210 @@
+/* Decodes WMA blocks for music.c with libavcodec on Linux, Android and the Mac.
+   Loads calls and sets options by name at run time, using only fields whose offsets agree across versions.
+   The Mac build translates library names in port/macos/sound/music_names.h. */
+#ifndef _WIN32
+#include "music.h"
+#include <dlfcn.h>
+#include <stdlib.h>
+#include "../runtime/host_settings.h"
+
+/* What the library's records begin with, by its public description. */
+struct av_codec { const char *name, *long_name; int type, id; };
+struct av_parameters { int type, id; uint32_t tag; uint8_t *extradata; int extradata_size; };
+struct av_packet { void *buf; int64_t pts, dts; uint8_t *data; int size; };
+struct av_frame { uint8_t *data[8]; int linesize[8]; uint8_t **extended_data; int width, height, nb_samples, format; };
+/* The sample formats: 16-bit or float, the channels together or apart. */
+enum { format_s16 = 1, format_float = 3, format_s16_planar = 6, format_float_planar = 8 };
+/* The room the library wants behind a buffer it reads. */
+enum { buffer_padding = 64 };
+
+static struct {
+    const struct av_codec *(*find_decoder_by_name)(const char *);
+    void *(*alloc_context)(const struct av_codec *);
+    void (*free_context)(void **);
+    struct av_parameters *(*parameters_alloc)(void);
+    void (*parameters_free)(struct av_parameters **);
+    int (*parameters_to_context)(void *, const struct av_parameters *);
+    int (*open)(void *, const struct av_codec *, void **);
+    struct av_packet *(*packet_alloc)(void);
+    void (*packet_free)(struct av_packet **);
+    int (*new_packet)(struct av_packet *, int);
+    void (*packet_unref)(struct av_packet *);
+    int (*send_packet)(void *, const struct av_packet *);
+    int (*receive_frame)(void *, struct av_frame *);
+    struct av_frame *(*frame_alloc)(void);
+    void (*frame_free)(struct av_frame **);
+    void *(*mallocz)(size_t);
+    int (*opt_set_int)(void *, const char *, int64_t, int);
+    int (*opt_set)(void *, const char *, const char *, int);
+    void (*log_set_level)(int);
+} library;
+
+static const struct { void *call; const char *name; } calls[] = {
+    {&library.find_decoder_by_name, "avcodec_find_decoder_by_name"}, {&library.alloc_context, "avcodec_alloc_context3"},
+    {&library.free_context, "avcodec_free_context"}, {&library.parameters_alloc, "avcodec_parameters_alloc"},
+    {&library.parameters_free, "avcodec_parameters_free"},
+    {&library.parameters_to_context, "avcodec_parameters_to_context"},
+    {&library.open, "avcodec_open2"}, {&library.packet_alloc, "av_packet_alloc"},
+    {&library.packet_free, "av_packet_free"}, {&library.new_packet, "av_new_packet"},
+    {&library.packet_unref, "av_packet_unref"}, {&library.send_packet, "avcodec_send_packet"},
+    {&library.receive_frame, "avcodec_receive_frame"}, {&library.frame_alloc, "av_frame_alloc"},
+    {&library.frame_free, "av_frame_free"}, {&library.mallocz, "av_mallocz"},
+    {&library.opt_set_int, "av_opt_set_int"}, {&library.opt_set, "av_opt_set"},
+    {&library.log_set_level, "av_log_set_level"},
+};
+
+/* 1 when LOADED has the calls and a decoder for the game's music. */
+static int usable(void *loaded)
+{
+    for (unsigned i = 0; i < sizeof(calls) / sizeof(calls[0]); ++i) {
+        void *found = dlsym(loaded, calls[i].name);
+        if (!found)
+            return 0;
+        memcpy(calls[i].call, &found, sizeof(found));
+    }
+    library.log_set_level(-8); /* none of its own lines */
+    return library.find_decoder_by_name("wmav2") != NULL;
+}
+
+/* Loads the newest supported libavcodec with the required calls and WMA v2 decoder.
+   Some distributions build libavcodec without that decoder, so the search continues after a successful load.
+   Android uses the app's library. Elsewhere HALO2_PORT_SOUND_MUSIC_LIBRARY selects a single library,
+   including the test stand-in. docs/music.md gives the package names. */
+static const char *load(void)
+{
+#ifdef __ANDROID__
+    static const char *const names[] = {"libavcodec.so"};
+    const char *path = NULL;
+#else
+    static const char *const names[] = {"libavcodec.so.63", "libavcodec.so.62", "libavcodec.so.61",
+                                        "libavcodec.so.60", "libavcodec.so.59", "libavcodec.so.58",
+                                        "libavcodec.so.58.134"};
+    const char *path = port_setting("HALO2_PORT_SOUND_MUSIC_LIBRARY");
+#endif
+    const char *const *name = path ? &path : names;
+    int found = 0;
+    for (unsigned left = name == names ? sizeof(names) / sizeof(names[0]) : 1; left; --left, ++name) {
+        void *loaded = dlopen(*name, RTLD_NOW | RTLD_LOCAL);
+        if (loaded && usable(loaded))
+            return NULL;
+        if (loaded)
+            dlclose(loaded);
+        found |= loaded != NULL;
+    }
+#ifdef __ANDROID__
+    return found ? "no suitable decoder in libavcodec" : "no libavcodec in the app";
+#elif defined(__APPLE__)
+    return found ? "the libavcodec here cannot play it. Install Homebrew's: brew install ffmpeg"
+                 : "libavcodec is not here. Install it with Homebrew: brew install ffmpeg";
+#else
+    return found ? "the 32-bit libavcodec here cannot play it. On Fedora install libavcodec-freeworld.i686 "
+                   "from RPM Fusion, elsewhere your system's full libavcodec, the 32-bit one"
+                 : "the 32-bit libavcodec is not installed. Install libavcodec60:i386 on Ubuntu 24.04 and Mint 22 "
+                   "(another number on other releases and on Debian), libavcodec-free.i686 on Fedora, "
+                   "libavcodec62-32bit on openSUSE, lib32-ffmpeg from the AUR on Arch";
+#endif
+}
+
+struct decoder { void *context; struct av_packet *packet; struct av_frame *frame; unsigned channels; };
+
+static void close_decoder(void *made)
+{
+    struct decoder *d = made;
+    if (d->context)
+        library.free_context(&d->context);
+    if (d->packet)
+        library.packet_free(&d->packet);
+    if (d->frame)
+        library.frame_free(&d->frame);
+    free(d);
+}
+
+static void *open_decoder(const struct sound_music_form *form)
+{
+    const struct av_codec *codec = library.find_decoder_by_name("wmav2");
+    struct av_parameters *given = library.parameters_alloc();
+    struct decoder *d = calloc(1, sizeof(*d));
+    int good = 0;
+    if (d && given && (given->extradata = library.mallocz(sizeof(form->settings) + buffer_padding)) != NULL) {
+        given->type = codec->type;
+        given->id = codec->id;
+        given->tag = music_kind;
+        memcpy(given->extradata, form->settings, sizeof(form->settings));
+        given->extradata_size = sizeof(form->settings);
+        d->channels = form->channels;
+        d->context = library.alloc_context(codec);
+        d->packet = library.packet_alloc();
+        d->frame = library.frame_alloc();
+        good = d->context && d->packet && d->frame && library.parameters_to_context(d->context, given) >= 0 &&
+               library.opt_set_int(d->context, "ar", form->rate, 0) >= 0 &&
+               library.opt_set_int(d->context, "b", form->bytes_a_second * 8, 0) >= 0 &&
+               library.opt_set_int(d->context, "block_align", form->block, 0) >= 0 &&
+               /* the channels by name, or in the older versions by number */
+               (library.opt_set(d->context, "ch_layout", form->channels == 2 ? "stereo" : "mono", 0) >= 0 ||
+                library.opt_set_int(d->context, "ac", form->channels, 0) >= 0) &&
+               library.open(d->context, codec, NULL) >= 0;
+    }
+    if (given)
+        library.parameters_free(&given);
+    if (d && !good) {
+        close_decoder(d);
+        d = NULL;
+    }
+    return d;
+}
+
+/* One channel's sample of a frame. */
+static int16_t sample(const struct av_frame *frame, unsigned channels, unsigned channel, unsigned i)
+{
+    switch (frame->format) {
+    case format_s16: return ((const int16_t *)frame->data[0])[channels * i + channel];
+    case format_s16_planar: return ((const int16_t *)frame->data[channel])[i];
+    case format_float: return sound_music_sample(((const float *)frame->data[0])[channels * i + channel]);
+    case format_float_planar: return sound_music_sample(((const float *)frame->data[channel])[i]);
+    }
+    return 0;
+}
+
+/* Sends one compressed block, or NULL to drain the decoder at the end.
+   Appends every available frame as stereo pairs, repeating mono samples
+   on both channels. Returns 0 if packet allocation, submission or
+   output allocation fails. A negative result from receive_frame ends
+   the loop and returns 1, even if no samples are ready. */
+static int decode(void *made, const uint8_t *bytes, unsigned count, struct sound_music_pairs *sound)
+{
+    struct decoder *d = made;
+    if (bytes) {
+        if (library.new_packet(d->packet, (int)count) < 0)
+            return 0;
+        memcpy(d->packet->data, bytes, count);
+    }
+    int sent = library.send_packet(d->context, bytes ? d->packet : NULL);
+    if (bytes)
+        library.packet_unref(d->packet);
+    if (sent < 0)
+        return 0;
+    while (library.receive_frame(d->context, d->frame) >= 0) {
+        unsigned samples = d->frame->nb_samples > 0 ? (unsigned)d->frame->nb_samples : 0;
+        int16_t (*room)[2] = sound_music_room(sound, samples);
+        if (!room)
+            return 0;
+        for (unsigned i = 0; i < samples; ++i) {
+            room[i][0] = sample(d->frame, d->channels, 0, i);
+            room[i][1] = d->channels == 2 ? sample(d->frame, d->channels, 1, i) : room[i][0];
+        }
+        sound->count += samples;
+    }
+    return 1;
+}
+
+const struct sound_music_host sound_music_host = {
+#ifdef __ANDROID__
+    "the app's libavcodec", "Install the app's newest version",
+#elif defined(__i386__)
+    "libavcodec, the 32-bit one", "Install your system's newest one",
+#else
+    "libavcodec", "Install your system's newest one",
+#endif
+    load, open_decoder, decode, close_decoder
+};
+#endif

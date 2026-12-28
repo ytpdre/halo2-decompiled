@@ -1,0 +1,22 @@
+# port/play/scripts/system-link-host.txt: a scripted gamepad (port/runtime's format)
+# for the hosting copy of a two-copy system link run on one machine: start-up,
+# the native build's sign-in offer, the main menu's system-link entry, a new
+# game's pregame lobby, and the start of the game once the joining copy
+# (system-link-join.txt) is in the lobby. For the build with port/online's
+# native families on the loopback address, each copy with a port base of its
+# own and the other's in PORT_ONLINE_LINK_BASES (port/play/docs/scripts.md, "System link
+# with two copies"). Each press waits for its own screen, and the start for the second
+# player, so the two copies need not start together nor go at one pace.
+screen:0x9     tap start-button     # title screen: start
+screen:0xa     focus 1              # choose profile: to the new profile (the first entry)
+screen:0xa:1   tap a-button         # choose profile: A on it
+screen:0xa7    tap start-button     # profile name keyboard: start (ends it with the offered name)
+maybe:0x14     tap a-button         # online sign-in offer (native build): A on the first option (no sign-in)
+screen:0x6     focus 4              # main menu: to the fourth entry (system link)
+screen:0x6:4   tap a-button         # main menu: A on it
+screen:0x1e    tap a-button         # system link's profile choice: A (the first player joins)
+screen:0xd     focus 1              # the list of games found: to its first entry (a new game)
+screen:0xd:1   tap a-button         # the list of games found: A on it; the pregame lobby follows
+players:2      mark                 # pregame lobby: the joining copy's player has come
+screen:0xe     focus 1              # pregame lobby: to the first tab (start the game)
+screen:0xe:1   tap a-button         # pregame lobby: A on it; then the countdown and the wait for the map copies

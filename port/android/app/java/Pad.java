@@ -1,0 +1,91 @@
+package io.github.kirklandsig.halo2port;
+
+// Combine a controller's keys and axes into the state the game reads.
+// Keep them separate until snapshot() so releasing one leaves the other intact.
+final class Pad {
+    private static final int DEAD_ZONE = 9000;
+    private static final int LEFT_X = 0, LEFT_Y = 1, RIGHT_X = 2, RIGHT_Y = 3, STICK_AXES = 4;
+    // Pad.key bits 8 through 15 become pressure words in bridge.c. Those below are only up or down.
+    private static final int FIRST_PRESSURE = 8, PRESSURE_COUNT = 8;
+    private static final int BUTTONS = 0, PRESSURES = 1;
+    private static final int STICKS = PRESSURES + PRESSURE_COUNT, TOUCH = STICKS + STICK_AXES;
+    private static final int FULL = 255, HALF = 128, THIRD = 85;
+
+    // keys holds all pressed buttons, including directions. hat holds the directions that some
+    // controllers report as two axes. Both use the bit positions from Touch.
+    private int keys, hat;
+    // How far each button is down, 0 to 255, that the controller reports as a trigger's axis, by its bit in key().
+    private final int[] pulls = new int[FIRST_PRESSURE + PRESSURE_COUNT];
+    private final int[] axes = new int[STICK_AXES];
+    private final int[] words = new int[TOUCH + 1];
+
+    // The touch controls send the same state as a gamepad and say so in its last word.
+    Pad(boolean touch) { words[TOUCH] = touch ? 1 : 0; }
+
+    void key(int bit, boolean down) {
+        if (down)
+            keys |= 1 << bit;
+        else
+            keys &= ~(1 << bit);
+    }
+
+    // Takes the directions that the controller reports as two axes, -1 to 1. Up and left are negative.
+    void direction(float x, float y) {
+        hat = (y < -.5f ? 1 << Touch.UP : y > .5f ? 1 << Touch.DOWN : 0) |
+                (x < -.5f ? 1 << Touch.LEFT : x > .5f ? 1 << Touch.RIGHT : 0);
+    }
+
+    // Hands a stick's axis on as it is, with Y reversed. The index is one of
+    // LEFT_X, LEFT_Y, RIGHT_X and RIGHT_Y. The game takes a dead zone off each axis, 9000
+    // of 32767, so one here would only shorten the stick's travel. A pad that
+    // drifts further than that when it is let go is no case the app looks after.
+    void stick(int index, float value) {
+        if (index == LEFT_Y || index == RIGHT_Y)
+            value = -value;
+        axes[index] = Math.round(Math.max(-1, Math.min(1, value)) * (value < 0 ? 32768 : 32767));
+    }
+
+    void look(float x, float y) {
+        axes[RIGHT_X] = lookAxis(x);
+        axes[RIGHT_Y] = lookAxis(-y);
+    }
+
+    // Offset touch input by the 9000 counts that input_gamepads.cpp
+    // removes from each stick axis. This preserves slow drags.
+    private static int lookAxis(float value) {
+        if (value == 0)
+            return 0;
+        int limit = value < 0 ? 32768 : 32767;
+        int magnitude = DEAD_ZONE + Math.round(Math.min(1, Math.abs(value)) * (limit - DEAD_ZONE));
+        return value < 0 ? -magnitude : magnitude;
+    }
+
+    // Takes how far the player pulls a trigger, 0 to 1, for the button that the trigger stands for. The console told the
+    // game how hard A, B, X, Y, white, black and its triggers were pressed, so these get it all. Start, Back and the
+    // stick buttons go down half way and come up again below a third, so that a finger at rest there does not repeat them.
+    void pull(int bit, float value) {
+        int pulled = Math.round(FULL * Math.max(0, Math.min(1, value)));
+        if (bit < FIRST_PRESSURE) {
+            int threshold = pulls[bit] == 0 ? HALF : THIRD;
+            pulled = pulled >= threshold ? FULL : 0;
+        }
+        pulls[bit] = pulled;
+    }
+
+    // Return the controller's current state as 14 words. The next snapshot
+    // overwrites the array. The native bridge copies it before returning.
+    // The words hold the button bits, eight pressures, four stick axes
+    // and a final flag that is 1 for touch and 0 for a physical controller.
+    int[] snapshot() {
+        words[BUTTONS] = hat;
+        for (int bit = 0; bit < pulls.length; bit++) {
+            int pressure = (keys & 1 << bit) != 0 ? FULL : pulls[bit];
+            if (bit >= FIRST_PRESSURE)
+                words[PRESSURES + bit - FIRST_PRESSURE] = pressure;
+            else if (pressure != 0)
+                words[BUTTONS] |= 1 << bit;
+        }
+        System.arraycopy(axes, 0, words, STICKS, STICK_AXES);
+        return words;
+    }
+}

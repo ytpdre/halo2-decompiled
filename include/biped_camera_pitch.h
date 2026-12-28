@@ -1,0 +1,23 @@
+/* Looking down draws the eye towards the camera marker, or the head marker if there is no camera marker. */
+
+#ifndef BIPED_CAMERA_PITCH_H
+#define BIPED_CAMERA_PITCH_H
+
+union vector3f;
+union vector2f;
+union point3f;
+
+/* Gives the horizontal unit vectors that point forward and left in a view. For a nearly vertical view, uses
+   the horizontal part of up as forward, reversing it when looking up. If both horizontal projections are
+   shorter than 0.0001, falls back to the positive x axis. */
+void __fastcall biped_camera_get_horizontal_axes(
+	vector3f const *forward, vector3f const *up, vector2f *forward2d, vector2f *left2d);
+
+/* Moves position toward the saved camera offset as downward pitch crosses the biped definition's range in
+   radians. The exclusion distance sets the minimum forward offset of the target. The biped definition scales
+   each axis separately. Leaves position alone without an offset or a rising pitch range. The view axes stay
+   unchanged. */
+void __fastcall biped_camera_apply_pitch_offset(
+	long unit_index, point3f *position, vector3f *forward, vector3f *up);
+
+#endif

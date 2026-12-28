@@ -1,0 +1,50 @@
+# port/menus/scripts/lobby-type-options.txt: a scripted gamepad in
+# port/runtime's format for a split screen lobby's game options after its game
+# type changed, never its start. The slow presses to the main menu (those of
+# port/play's campaign-slow.txt, at 60, 105 and 150 s, once the title screen is
+# up), then split screen to its lobby (as lobby-settings.txt); one d-pad right
+# to the lobby's second entry, A opens the squad settings; the game type
+# (0xcf), one down to the second type, A, A on its first variant: the lobby's
+# game type changes and the screens close back to the lobby. A there on the
+# second entry (it is still focused after the variant was picked) opens the
+# squad settings again; two downs to the game options (0xde, whose category
+# squad_settings_open_variant_rules takes from the session variant's game engine: the runner
+# reads it), A on the first setting, A on its current value (the game options
+# open again), B (the squad settings afresh), B to the lobby, B leaves it, B
+# back out of the sign-in to the main menu, B there (the sign-out dialog) and B
+# again (the profile stays signed in). The runner's guard stops the run if the
+# lobby is ever asked to start a game (the session's countdown). Times are
+# seconds after the game's input start-up; each step's comment names the screen
+# the press is meant for and, in brackets, the screen id the game source gives
+# it (port/menus/README.md). A d-pad move is a tap: down for exactly one of the
+# game's reads, so it moves the focus once at any frame rate (the runner
+# appends the taps to the followed script once the game runs;
+# port/menus/README.md).
+# menus: --seconds 738
+60    press start-button 8    # title screen [0x9 1/1]: start
+105   press a-button 8        # choose profile [0xa 1/2]: A on the new profile (the first entry)
+150   press start-button 8    # profile name keyboard [0xa7 41/47]: start (ends it with the offered name)
+210   tap dpad-down           # main menu [0x6 1/5]: focus to the second entry
+235   tap dpad-down           # main menu [0x6 2/5]: focus to the third entry (split screen)
+247   press a-button 8        # main menu [0x6 3/5]: A on split screen
+272   press a-button 8        # sign-in [0x1e]: A goes on (the first controller is signed in)
+297   tap dpad-right          # split screen lobby [0xe 1/2]: focus right to its second entry (the squad settings)
+309   press a-button 8        # split screen lobby [0xe 2/2]: A on the second entry
+334   tap dpad-down           # squad settings [0x17 1/4]: focus to its second entry (the game type)
+346   press a-button 8        # squad settings [0x17 2/4]: A on the game type
+371   tap dpad-down           # game types [0xcf 1/7]: focus down from the current type to the next
+383   press a-button 8        # game types [0xcf 2/7]: A on it (its variants)
+408   press a-button 8        # the type's variants [0xd0 1/5]: A on the focused (first) variant (the lobby's game type changes; back to the lobby)
+433   press a-button 8        # split screen lobby [0xe 2/2]: A on the second entry, still focused (the squad settings)
+458   tap dpad-down           # squad settings [0x17 1/4]: focus to its second entry
+483   tap dpad-down           # squad settings [0x17 2/4]: focus to its third entry (the game options)
+495   press a-button 8        # squad settings [0x17 3/4]: A on the game options
+520   press a-button 8        # game options [0xde 1/11]: A on its first setting
+545   press a-button 8        # the setting's values [0xdf 4/6]: A on the current value (the game options open again)
+570   press b-button 8        # game options [0xde 1/11]: B opens the squad settings afresh
+595   press b-button 8        # squad settings [0x17 1/4]: B back to the lobby
+620   press b-button 8        # split screen lobby [0xe 2/2]: B leaves the lobby
+645   press b-button 8        # sign-in [0x1e]: B back to the main menu
+670   press b-button 8        # main menu [0x6 3/5]: B asks whether to sign out (a dialog)
+695   press b-button 8        # dialog, sign out [0x7 2/2]: B keeps the profile signed in
+720   tap dpad-up             # main menu [0x6 3/5]: the menu still answers (focus moves up)

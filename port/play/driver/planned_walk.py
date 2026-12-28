@@ -1,0 +1,440 @@
+"""Plan and follow routes through the later levels while the game runs.
+
+Start at later_go. It asks for a route, checks for the answer and follows the route one sample at a time.
+later_blocked handles a route the unit cannot follow. later_ground and later_footing check for falls
+before the unit jumps, steps aside or moves in a fight."""
+import collections
+import math
+import os
+
+from driver import watches
+from driver.geometry import DEEP, SPEED, TO_THE_RIM, bearing, box, centre, flat, half_turn, heading, inside
+from driver.enemies import SWARM
+from driver.look import move_stick
+from planner.client import Planner
+
+ARRIVED = 0.3               # so near a place of the way counts as come to
+RUN = 0.07                  # a unit's way in a tick at a run
+OFF_THE_WAY, UNDER_IT = 2.5, 1.6            # so far beside its line, or under it, the way is planned again
+# ticks without getting nearer after which: a jump, another, a step to each side, and the way is shut
+JUMP_AFTER, JUMP_AGAIN_AFTER, ASIDE_AFTER, GIVEN_UP_AFTER = 35, 75, 110, 200
+NO_PLAN_AFTER = 240.0       # seconds after which a question to the planner is asked again
+CARRIED_OFF = 1.0           # and so far from where it was asked, for the answer leads back there
+RIM = 3                     # so many cells of the floor's map a rim is wide at the most, before the fall behind it
+# times a goal sends the unit back to its checkpoint, and ticks a way that was shut counts toward that
+SENT_BACK, SENT_BACK_FOR = 2, 1500
+WayPlace = collections.namedtuple("WayPlace", "x y z how")     # how to come there: "walk", "jump", "drop" or "carried"
+# how near the unit has come to the way's place of that number, and when
+Nearest = collections.namedtuple("Nearest", "point away tick")
+
+
+class PlannedWalk:
+    """s["later_way"] is the way asked for or followed: "key" the goal it is for, "st" the structure it was planned in,
+    "aim" the place it leads to, "way" its places as WayPlace, "end" how the plan
+    ends, "i" the place gone to now, "best" the Nearest so far, "until" the tick a jump
+    is over, "shut" the tick the way proved shut."""
+
+    # ---- the plan
+
+    def later_planner(self, tick):
+        """The planner's process, begun with its first question; None without the data's folder."""
+        s, folder = self.s, os.environ.get("HALO2_PORT_DRIVE_D")
+        if s.get("planner") is None and folder:
+            s["planner"] = Planner(folder, s["later"])
+        elif s.get("planner") is None and not s.get("no_planner"):
+            s["no_planner"] = True
+            self.log("t%d no way can be planned: HALO2_PORT_DRIVE_D is not set" % tick)
+        return s.get("planner")
+
+    def later_go(self, seconds, tick, reads, pos, fw, key, to):
+        """The walk over the planned way to a volume or a place: asked for, then followed sample by sample."""
+        s = self.s
+        if not self.later_planner(tick):
+            return
+        structure = reads.get(watches.STRUCTURE)
+        structure = structure & 0xffff if isinstance(structure, int) else 0
+        w = s.get("later_way")
+        if not w or w["key"] != key or w["st"] != structure or w["t"] > tick + 2:
+            self.ask_way(seconds, tick, reads, pos, key, to, structure)
+            return
+        w["t"] = tick
+        if w["way"] is None and not self.way_planned(seconds, tick, pos, w):
+            return
+        if w["end"] == "no floor":
+            self.no_floor(seconds, tick, reads, pos, w)
+        elif w.get("until") is None or not w["until"] - 80 < tick < w["until"]:         # (a jump goes on to its end)
+            self.later_follow(seconds, tick, pos, fw, key, w)
+
+    def ask_way(self, seconds, tick, reads, pos, key, to, structure):
+        """Asks the planner for a route from the unit to its goal. Passing near people normally costs more.
+        On some retries it ignores people, rules out jumps and allows deeper drops. A comrade can block a control,
+        and the floors may give no warning of an obstacle overhead."""
+        s, third = self.s, self.s.get("later_blocks", {}).get(key, 0) % 3 == 2
+        people = [] if third else [list(a.place) for a in s.get("actors") or () if a.squad != SWARM and
+                                   0.8 < math.dist(a.place, pos) < 15.0 and key != ("foe", a.record)]
+        volume = box(reads, to["volume"]) if "volume" in to else None
+        aim = centre(volume) if volume else to.get("point")
+        question = dict(to, at=pos, structure=structure,
+                        held=s.setdefault("later_held", {}).get((key, structure), []) + people,
+                        kill=[n for n, b in s.get("kill") or () if not inside(pos, b)],
+                        switches=self.later_switches(structure, reads, pos, aim, key),
+                        **({"no_jumps": True} if third else {}))
+        if third:
+            question.pop("most_drop", None)
+        s["later_way"] = {"aim": aim, "key": key, "st": structure, "t": tick, "ask": s["planner"].ask(**question),
+                          "asked": seconds, "asked_at": tick, "asked_from": pos, "way": None}
+        self.later_stop()
+
+    def way_planned(self, seconds, tick, pos, w):
+        """Read the planner's answer into w and return True when the caller can handle it this sample.
+        Return False while waiting. Discard the request if it times out or the answer arrives after
+        the unit moves too far from the starting point, as a car can carry it away.
+        If the planner again finds no floor for the same goal and structure, keep the answer but
+        return False. The caller handles it on the next sample."""
+        s, key, structure = self.s, w["key"], w["st"]
+        got = s["planner"].got(w["ask"])
+        if got is not None and flat(pos, w["asked_from"]) > CARRIED_OFF:
+            s.pop("later_way")
+            return False
+        if got is None:
+            if seconds - w["asked"] > NO_PLAN_AFTER:
+                s.pop("later_way")
+            return False
+        w.update(way=[WayPlace(*p) for p in got["way"]], end=got["end"], i=1 if len(got["way"]) > 1 else 0,
+                 best=None, tried=0)
+        if w["end"] == "no floor" and s.get("no_floor") == (key, structure):
+            return False
+        s["no_floor"] = (key, structure) if w["end"] == "no floor" else None
+        self.log(
+            "%.1f s t%d: the way to %s: %d places, %.0f long, %s%s, planned in %.1f s, from %s in structure %d%s" % (
+            seconds, tick, "one at %s" % self.where(w["aim"]) if isinstance(key, tuple) and w["aim"] else key,
+            len(w["way"]),
+            sum(math.dist(a[:3], b[:3]) for a, b in zip(w["way"], w["way"][1:])), w["end"],
+            " to volume %s" % got["to"] if got.get("to") is not None and w["end"] != "there" else "",
+            seconds - w["asked"], self.where(pos), structure,
+            " (%s)" % got["why"] if got.get("why") else ""))
+        s["planner"].ahead([b for _, a, b in self.later_level()["switches"] if a == structure])
+        return True
+
+    def no_floor(self, seconds, tick, reads, pos, w):
+        """Retry the route when the planner finds no floor under the unit.
+        The unit may be in the air or a scene may hold it there. If it stays within half a unit
+        of the same spot for more than 900 ticks, try the last checkpoint. This can happen beside
+        a ship or a wreck with no way out.
+        Restart the timer after a gap of more than 200 ticks, during a scene or while seeking an
+        enemy, as the unit may be waiting on a car."""
+        s, at = self.s, self.s.get("floorless")
+        if not at or at[1] > tick or math.dist(at[0], pos) > 0.5 or tick - at[2] > 200 or self.scene_plays(reads) or \
+                is_foe(w["key"]):
+            s["floorless"] = pos, tick, tick
+        elif tick - at[1] > 900:
+            s.pop("floorless")
+            self.log(
+                "%.1f s t%d: 900 ticks at %s, where there is no floor: back to the checkpoint by the pause screen" % (
+                    seconds, tick, self.where(pos)))
+            self.back_to_checkpoint(seconds)
+        else:
+            s["floorless"] = (*at[:2], tick)
+        if tick - w["asked_at"] > 90:
+            s["later_way"] = None
+
+    def later_switches(self, structure, reads, pos, aim, key):
+        """The volumes in which the level goes over from a structure to another, the best first: near the
+        unit and near what it is after, better to a structure it has not seen and away from where it went
+        over before for this same goal."""
+        s, was = self.s, self.s.get("later_structures")
+        if was is None or was[-1] != structure:
+            if was:
+                s["later_turns"] = [(goal, at) for goal, at in s.get("later_turns", []) if goal == key] + [(key, pos)]
+            s["later_structures"] = was = [x for x in was or [] if x != structure] + [structure]
+        got = []
+        for n, a, b in self.later_level()["switches"]:
+            if a != structure:
+                continue
+            volume = box(reads, n)
+            at = centre(volume) if volume else pos
+            turned = sum(1 for goal, place in s.get("later_turns", ()) if goal == key and math.dist(place, at) < 12.0)
+            got.append((math.dist(pos, at) + math.dist(at, aim or at) + (15.0 if b in was else 0.0) + 40.0 * turned, n))
+        return [n for _, n in sorted(got)]
+
+    # ---- along it
+
+    def later_follow(self, seconds, tick, pos, fw, key, w):
+        """One sample of the walk along the way."""
+        s, way = self.s, w["way"]
+        self.pass_places(pos, w)
+        if w["i"] >= len(way):
+            self.way_done(seconds, tick, pos, fw, key, w)
+            return
+        to, before = way[w["i"]], way[w["i"] - 1] if w["i"] else pos
+        d = flat(pos, to)
+        if w["best"] is None or w["best"].point < w["i"] or d < w["best"].away - 0.2:
+            w.update(best=Nearest(w["i"], d, tick), tried=0, got=tick)
+        held = tick - w["best"].tick
+        if self.left_the_way(tick, pos, key, w, before, to):
+            s["later_way"] = None
+        elif held >= GIVEN_UP_AFTER:
+            self.later_blocked(seconds, tick, pos, fw, key, w, "held before place %d of %d" % (w["i"] + 1, len(way)))
+        elif to.how == "carried":
+            # (stood in until it has carried the unit up, and then out of it)
+            aim = before if pos[2] < to[2] - 0.4 else to
+            if flat(pos, aim) > 0.12:
+                self.step_to(pos, fw, aim, 8, tick, pace=0.7)
+            s["later_moves"] = True
+        else:
+            jump = to.how == "jump" and d < 1.7 or held >= JUMP_AFTER and w["tried"] == 0 or held >= JUMP_AGAIN_AFTER and \
+                    w["tried"] == 1
+            aside = held >= ASIDE_AFTER and w["tried"] in (2, 3)
+            if (jump or aside) and tick < s.get("later_turn_ends", 0) < tick + 60:
+                self.later_stop()           # (the stick is taken from the view on: once that stands still)
+            elif jump:
+                self.way_jump(tick, pos, fw, w, to, held)
+            elif aside:
+                self.way_aside(tick, pos, fw, w, to)
+            else:
+                self.walk_along(tick, pos, fw, w, before, to)
+
+    @staticmethod
+    def pass_places(pos, w):
+        """On past every place of the way that is within reach, or just behind."""
+        way = w["way"]
+        while w["i"] < len(way) and abs(pos[2] - way[w["i"]][2]) < 1.0:
+            p, q = way[w["i"]], way[w["i"] - 1] if w["i"] else pos
+            far = flat(pos, p)
+            if far >= ARRIVED and not (far < 0.6 and (p[0] - q[0]) * (pos[0] - p[0]) +
+                                       (p[1] - q[1]) * (pos[1] - p[1]) > 0.0):
+                return
+            w["i"] += 1
+
+    def left_the_way(self, tick, pos, key, w, a, b):
+        """Whether the unit has left the line from place a to place b: a fight's steps, a fall, somebody's push; or
+        stands on another floor over or under b, carried there or fallen, which it would go round for good."""
+        # Unlike a road, a planned step can be almost vertical. Give its horizontal length a minimum
+        # and stop at the endpoint even if the unit has gone past it.
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        length = max(flat(a, b), 1e-6)
+        along = ((pos[0] - a[0]) * dx + (pos[1] - a[1]) * dy) / length ** 2
+        t = w["along"] = max(0.0, min(1.0, along))
+        w["off"] = flat((a[0] + t * dx, a[1] + t * dy), pos)
+        if w["off"] > OFF_THE_WAY or pos[2] < min(a[2], b[2]) - UNDER_IT:
+            return True
+        if flat(pos, b) < 0.8 and abs(pos[2] - b[2]) > 1.2 and b.how in ("walk", "jump"):
+            w["over"] = w.get("over", 0) + 1
+            if w["over"] >= 12:
+                self.log("t%d %.1f %s place %d of the way to %s: planned again from %s" % (
+                    tick, abs(pos[2] - b[2]), "above" if pos[2] > b[2] else "below", w["i"] + 1, key, self.where(pos)))
+                return True
+        return False
+
+    def way_done(self, seconds, tick, pos, fw, key, w):
+        """At the way's end, and not where it was to lead: the last steps straight on, since a car, a lift or a bridge
+        is not among the structure's floors; a hop where the volume begins above the floor; or another plan."""
+        way = w["way"]
+        # (never toward an enemy: one on a ship that comes in is over the water)
+        aim = None if is_foe(key) else w["aim"]
+        if w["end"] == "near" and aim and 0.6 < flat(pos, aim) < 9.0 and abs(pos[2] - aim[2]) < 3.5 and \
+                tick - w.setdefault("straight", tick) < 300:
+            self.step_to(pos, fw, aim, 10, tick)
+        elif w["end"] == "near" or not way:
+            self.later_blocked(seconds, tick, pos, fw, key, w, "the floors go no nearer")
+        elif (len(way) == 1 or len(way) == 2 and flat(way[0], way[1]) < 0.6) and not w.get("until"):
+            self.step_to(pos, fw, (pos[0] + fw[0], pos[1] + fw[1], pos[2]), 4, tick, jump="crouched")
+            w["until"] = tick + 100
+        else:
+            self.s["later_way"] = None
+
+    def way_jump(self, tick, pos, fw, w, to, held):
+        """A jump toward the next place, that the way asks for or that something held the unit for. Where the way itself
+        goes down behind a rim, it goes for the place below: a jump to the rim would end on it, or before it."""
+        w["tried"] += held >= JUMP_AFTER
+        down = next((q for q in w["way"][w["i"]:w["i"] + 2] if q.how == "drop" and flat(q, to) < 2.0), None)
+        if to.how != "jump" and not down and not self.later_safe(pos, to, 1.2):
+            return
+        aim, more = (down, 10) if down and to.how != "jump" else (to, 4)
+        self.step_to(pos, fw, aim, max(14, int(flat(pos, aim) / SPEED) + more), tick, jump="crouched")
+        w["until"] = tick + 40
+
+    def way_aside(self, tick, pos, fw, w, to):
+        """A step to the one side, then a longer one to the other."""
+        w["tried"] += 1
+        d = max(flat(pos, to), 0.01)
+        ux, uy = (to[0] - pos[0]) / d, (to[1] - pos[1]) / d
+        side, ticks = (1.0, 14) if w["tried"] == 3 else (-2.0, 26)
+        aside = pos[0] - uy * side, pos[1] + ux * side, pos[2]
+        if self.later_safe(pos, aside, abs(side)):
+            self.step_to(pos, fw, aside, ticks, tick)
+            w["until"] = tick + ticks + 2
+
+    def walk_along(self, tick, pos, fw, w, before, to):
+        """Toward the next place, the stick made again at every sample, and the view the way the walk goes. From beside
+        the way back onto it first: it may lead round a shaft."""
+        s, way, ahead, d = self.s, w["way"], to, flat(pos, to)
+        if w["off"] > 0.25 and w["i"] and to.how == "walk":
+            on = min(1.0, w["along"] + 1.2 / max(flat(before, to), 1e-6))
+            ahead = before[0] + on * (to[0] - before[0]), before[1] + on * (to[1] - before[1])
+        pace = 0.5 if self.deep_drop(pos, w) else 1.0
+        ticks = max(8, min(40, int(d / SPEED / pace) + 2))
+        off = heading(pos, ahead) - math.atan2(fw[1], fw[0])
+        stick, turn = "+0 stick left %.3f %.3f" % move_stick(-math.sin(off) * pace, math.cos(off) * pace), 0
+        look = ["+0 stick right 0 0"]       # (the last sample's turn too, whose own end is dropped)
+        yaw, pitch = s.get("view") or self.view(fw)
+        view_to = ahead if ahead is not to else way[min(w["i"] + 1, len(way) - 1)] if d < 1.5 else to
+        side = half_turn(bearing(pos, view_to) - yaw)
+        if abs(side) > 12.0 or abs(pitch) > 12.0:
+            line, turn = self.turn_by(max(-60.0, min(60.0, side)), max(-30.0, min(30.0, -pitch)), tick, yaw, pitch)
+            s.pop("turn")
+            turn = max(1, min(turn, ticks))
+            look = [line, "+%dt stick right 0 0" % turn]
+            s["later_turned"], s["later_turn_ends"] = s.get("later_turned", 0) + 1 if abs(side) > 25.0 else 0, \
+                    tick + turn + 5
+            if 1 <= s["later_turned"] <= 12:
+                stick = "+0 stick left 0 0"         # (a walk through a wide turn bends off the way)
+                if tick - w["got"] < 400:
+                    w["best"] = w["best"]._replace(tick=tick)              # (nothing holds it: it waits)
+        self.send(["+0 drop", stick] + look + ["+%dt stick left 0 0" % max(ticks - turn, 1)])
+        s["later_moves"] = True
+
+    @staticmethod
+    def deep_drop(pos, w):
+        """Whether the unit is at the rim of a deep drop of the way, or in the air over its foot."""
+        way = w["way"]
+        return any(0 < i < len(way) and way[i].how == "drop" and way[i - 1][2] - way[i][2] > DEEP and
+                   flat(pos, way[i - 1]) < TO_THE_RIM for i in (w["i"], w["i"] + 1))
+
+    # ---- where it is shut
+
+    def later_blocked(self, seconds, tick, pos, fw, key, w, why):
+        """The way is shut: the machines near to the log, a wait unless the way is to an enemy, and then
+        another plan round that place."""
+        s, way = self.s, w["way"]
+        to = way[min(w["i"], len(way) - 1)] if way else pos + ("walk",)
+        if not w.get("shut"):
+            w["shut"], blocks = tick, s.setdefault("later_blocks", {})
+            blocks[key] = blocks.get(key, 0) + 1
+            w["near"] = s["planner"].ask(machines=pos, reach=5.0)
+            self.log("%.1f s t%d: to %s, %s, at %s toward %s (%d times on this goal)" % (
+                seconds, tick, key, why, self.where(pos), self.where(to[:3]), blocks[key]))
+            self.later_stop()
+        self.tell_machines(tick, w)
+        times, foe = s["later_blocks"][key], is_foe(key)
+        if w["end"] == "near" and not foe and w["aim"] and times > 1 and not w.get("hop") and tick - w["shut"] >= 20:
+            w["hop"] = True
+            self.hop_off(tick, pos, fw, w["aim"], times)
+        # Check for a return to the checkpoint when the route first proves blocked.
+        if not foe and tick == w["shut"] and self.no_way_out(tick, pos, key, w) and \
+                self.sent_back(seconds, tick, pos, key, "ten times without a way on"):
+            s["later_blocks"][key] = 0
+            s.pop("later_pit")
+        elif foe or tick - w["shut"] > (60 if times % 3 else 300):
+            self.hold_place(pos, key, w, to)
+            if foe and times % 3 == 0:      # (twice round what held it, then another enemy first)
+                _, record = key
+                s.setdefault("later_left", {})[record] = tick
+            s["later_way"] = None
+
+    def tell_machines(self, tick, w):
+        """The planner's answer on what stands near, to the log."""
+        got = self.s["planner"].got(w["near"]) if w.get("near") else None
+        if got:
+            w["near"] = None
+            near = ["%d (object %d) %.1f away" % (n, what, far) for far, n, what, *_ in got.get("machines") or ()]
+            self.log("t%d machines near: %s" % (tick, "; ".join(near) or "none"))
+
+    def hop_off(self, tick, pos, fw, aim, times):
+        """On a rim or a wreck beside the floor that leads on: a hop toward the goal, but into no fall. From the fifth
+        time on, a quarter turn more each time, for in a crack beside the floor the goal's side is a wall."""
+        way = heading(pos, aim) + (math.radians(90.0 * (times % 4)) if times > 3 else 0.0)
+        to = pos[0] + math.cos(way), pos[1] + math.sin(way), pos[2]
+        if self.later_safe(pos, to, 1.2):
+            self.step_to(pos, fw, to, 14, tick, jump="crouched")
+
+    def no_way_out(self, tick, pos, key, w):
+        """Count this blocked route and return True if the driver should try the last checkpoint.
+        Count failures near the same spot across goals. Separately count failures for this goal
+        anywhere in the last SENT_BACK_FOR ticks.
+        If the route ends "near", require ten nearby failures and five recent ones for this goal.
+        Otherwise require six nearby and five recent failures, or eight recent failures for this goal alone."""
+        s, near, (pit, shut) = self.s, w["end"] == "near", self.s.get("later_pit") or (pos, 0)
+        pit, shut = s["later_pit"] = (pit, shut + 1) if math.dist(pit, pos) <= 3.0 else (pos, 1)
+        s["later_shut_ways"] = [(k, t) for k, t in s.get("later_shut_ways", ()) if 0 <= tick - t < SENT_BACK_FOR] + [(key, tick)]
+        late = sum(k == key for k, _ in s["later_shut_ways"])
+        return shut >= (10 if near else 6) and late >= 5 or not near and late >= 8
+
+    def sent_back(self, seconds, tick, pos, key, why):
+        """Back to the last checkpoint by the pause screen, SENT_BACK times for a goal at most. True when it
+        goes."""
+        times = self.s.setdefault("sent_back", {})
+        if times.get(key, 0) >= SENT_BACK:
+            return False
+        times[key] = times.get(key, 0) + 1
+        self.log("%.1f s t%d: %s, at %s: back to the checkpoint by the pause screen (%d)" % (
+            seconds, tick, why, self.where(pos), times[key]))
+        self.s["later_way"] = None
+        self.back_to_checkpoint(seconds)
+        return True
+
+    def hold_place(self, pos, key, w, to):
+        """The place just before the unit, kept for the next plans as one that is shut."""
+        held = self.s.setdefault("later_held", {}).setdefault((key, w["st"]), [])
+        d = max(flat(pos, to), 0.01)
+        step = min(0.6, d)
+        if w["end"] != "near" or d > 1.0:
+            held.append([pos[0] + step * (to[0] - pos[0]) / d, pos[1] + step * (to[1] - pos[1]) / d, pos[2]])
+        if len(held) > 8:
+            del held[:]
+
+    # ---- the floor round the unit
+
+    def later_ground(self, tick, reads, pos):
+        """The floor round the unit, asked for again as it goes on, in s["ground"]."""
+        s = self.s
+        if pos is None or "goal" not in s or str(self.goal).startswith("over") or not self.later_planner(tick):
+            return
+        if s.get("ground_asked"):
+            got = s["planner"].got(s["ground_asked"])
+            if got is not None:
+                s["ground"], s["ground_asked"] = got.get("ground"), None
+        g, structure = s.get("ground"), reads.get(watches.STRUCTURE)
+        if not s.get("ground_asked") and isinstance(structure, int) and (g is None or flat(g["at"], pos) > 1.5 or
+                                                                         abs(g["at"][2] - pos[2]) > 0.5):
+            s["ground_asked"] = s["planner"].ask(ground=[round(v, 2) for v in pos], structure=structure & 0xffff)
+
+    def later_footing(self, pos, way, reach):
+        """Return True if the unit can try a step in direction way without walking into a fall.
+        Check for falls within 0.4 of the line up to 0.5 past its end. A wall across the line stops the
+        check because it blocks the step, but a floor's rim is drawn like one: with a fall within RIM cells
+        behind it, it is no wall. Without a current floor map, allow only a step toward a place
+        where the unit has stood. On a car, allow only a step straight back toward its centerline.
+        The floor map does not show where the car ends."""
+        if self.middle_line():
+            back = self.back_to_middle(pos)
+            return flat(pos, back) >= reach / 2 and math.cos(way - heading(pos, back)) > 0.95
+        g = self.s.get("ground")
+        if g is None or flat(g["at"], pos) > 3.0 or abs(g["at"][2] - pos[2]) > 0.7:
+            to = pos[0] + 0.6 * math.cos(way), pos[1] + 0.6 * math.sin(way)
+            return any(flat(to, p) <= 0.5 and abs(p[2] - pos[2]) <= 0.6 for p in self.s.get("trail") or ())
+        rows, size = g["rows"], g["size"]
+
+        def ground(along, aside):
+            """The floor's letter at a place beside the line: # a wall or a narrow gap, o a fall."""
+            x = pos[0] + along * math.cos(way) - aside * math.sin(way) - g["corner"][0]
+            y = pos[1] + along * math.sin(way) + aside * math.cos(way) - g["corner"][1]
+            i, j = int(y // size), int(x // size)
+            return rows[i][j] if 0 <= i < len(rows) and 0 <= j < len(rows[i]) else "o"
+        cells = 1
+        while cells * size <= reach + 0.5:
+            if ground(cells * size, 0.0) == "#":
+                return not any(ground((cells + n) * size, 0.0) == "o" for n in range(1, RIM + 1))
+            if "o" in (ground(cells * size, aside) for aside in (0.0, 2 * size, -2 * size)):
+                return False
+            cells += 1
+        return True
+
+    def later_safe(self, pos, to, reach):
+        """Whether a jump or a step aside toward a place may be tried from here."""
+        return self.later_footing(pos, heading(pos, to), reach)
+
+
+def is_foe(key):
+    """Whether a way is for an enemy, not for a goal."""
+    return isinstance(key, tuple) and key[0] == "foe"

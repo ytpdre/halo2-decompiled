@@ -1,0 +1,346 @@
+/* port: the host side of the whole-game tests (system_link_test_host.h says
+   what each call is for): the clocks, the files that the copies of the game
+   hand each other, numbers from the environment, the program's end and the
+   report of a fault. Plain C, built with this folder's RUNTIME_CC
+   (build_test.py) on Linux and probe.py's WINDOWS_PORT_CC on Windows.
+
+   A Windows program gets the C library's names from the runtime's host layer
+   (port/runtime/windows). Windows has its own code here for retrying file
+   replacement, ending the program and reporting faults. Like every host file,
+   it imports no system call that the game's objects also define
+   (docs/how_it_works.md, "On Windows: the host side"). */
+
+#ifdef PORT_ONLINE_NATIVE
+
+#ifndef _WIN32
+#define _GNU_SOURCE
+#endif
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#ifndef _WIN32
+#include <signal.h>
+#include <ucontext.h>
+#endif
+
+#include "../runtime/host_faults.h"
+#include "system_link_test_host.h"
+
+void PORT_LINK_TEST_CALL port_link_test_sleep(int milliseconds)
+{
+	struct timespec pause;
+	pause.tv_sec = milliseconds / 1000;
+	pause.tv_nsec = (long)(milliseconds % 1000) * 1000000L;
+	while (nanosleep(&pause, &pause) && errno == EINTR)
+		;
+}
+
+unsigned int PORT_LINK_TEST_CALL port_link_test_milliseconds(void)
+{
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return (unsigned int)now.tv_sec * 1000u + (unsigned int)(now.tv_nsec / 1000000);
+}
+
+/* The wall clock in milliseconds, cut to 32 bits, for times that copies on one
+   machine compare. The steady clock above does not serve for that: under Wine
+   a Windows program's is the raw monotonic one, which drifts from the POSIX
+   programs' (by 67 s on a machine up 64 days). It is the one for waits, since
+   somebody may set the wall clock during a run. */
+unsigned int PORT_LINK_TEST_CALL port_link_test_shared_milliseconds(void)
+{
+	struct timespec now;
+	clock_gettime(CLOCK_REALTIME, &now);
+	return (unsigned int)((unsigned long long)now.tv_sec * 1000u + (unsigned long long)(now.tv_nsec / 1000000));
+}
+
+/* the file from put in the place of to, replacing it; 1 when done. On Windows
+   another program, such as a virus scanner, may hold a file for a moment, and
+   the rename fails meanwhile: it is tried again for up to 2 s */
+static int rename_whole(const char *from, const char *to)
+{
+#ifdef _WIN32
+	int tries;
+	for (tries = 0; tries < 200; tries++)
+	{
+		if (rename(from, to) == 0)
+			return 1;
+		port_link_test_sleep(10);
+	}
+	return 0;
+#else
+	return rename(from, to) == 0;
+#endif
+}
+
+/* Writes size bytes to path as a whole file. Writes to a file beside it first,
+   then renames it so that a reader never sees part of the file. */
+int PORT_LINK_TEST_CALL port_link_test_write(const char *path, const void *data, int size)
+{
+	char temporary[4096];
+	const char *bytes = (const char *)data;
+	int file;
+	if (snprintf(temporary, sizeof(temporary), "%s.part", path) >= (int)sizeof(temporary))
+		return -1;
+	file = open(temporary, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	if (file < 0)
+		return -1;
+	while (size > 0)
+	{
+		ssize_t written = write(file, bytes, (size_t)size);
+		if (written < 0 && errno == EINTR)
+			continue;
+		if (written <= 0)
+		{
+			close(file);
+			unlink(temporary);
+			return -1;
+		}
+		bytes += written;
+		size -= (int)written;
+	}
+	if (close(file) || !rename_whole(temporary, path))
+	{
+		unlink(temporary);
+		return -1;
+	}
+	return 0;
+}
+
+/* Reads up to size bytes from path and returns the count, or -1 if the file cannot be opened. */
+int PORT_LINK_TEST_CALL port_link_test_read(const char *path, void *data, int size)
+{
+	char *bytes = (char *)data;
+	int total = 0;
+	int file = open(path, O_RDONLY | O_CLOEXEC);
+	if (file < 0)
+		return -1;
+	while (total < size)
+	{
+		ssize_t count = read(file, bytes + total, (size_t)(size - total));
+		if (count < 0 && errno == EINTR)
+			continue;
+		if (count <= 0)
+			break;
+		total += (int)count;
+	}
+	close(file);
+	return total;
+}
+
+/* Reads a decimal integer from the environment, or returns fallback if the setting is missing or starts with no number. */
+int PORT_LINK_TEST_CALL port_link_test_setting_number(const char *name, int fallback)
+{
+	const char *text = getenv(name);
+	char *end = NULL;
+	long value;
+	if (!text || !*text)
+		return fallback;
+	value = strtol(text, &end, 10);
+	return end == text ? fallback : (int)value;
+}
+
+/* Reports all SSE instructions handled, including packed arithmetic, and
+   the number of distinct locations recorded (up to 64). The runtime names
+   each of those locations on its first fix-up. Keep the wording below in
+   sync with symbolize_fixups in system_link_game_test.py. */
+static void sse_fixup_summary(void)
+{
+	unsigned long places = 0, instructions = port_sse_fixup_count(&places);
+	if (instructions)
+		fprintf(stderr, "sse fix-up: %lu aligned moves made unaligned, at %lu places\n", instructions, places);
+}
+
+/* Prints possible return addresses up to the readable end or the scan limit, whichever comes first. */
+static void report_stack_addresses(const unsigned long *word, unsigned long upper, unsigned long low, unsigned long high)
+{
+	enum { STACK_WORD_LIMIT = 65536 };
+	unsigned int i;
+	if (!word || (unsigned long)word >= upper)
+		return;
+	unsigned long count = (upper - (unsigned long)word) / sizeof(*word);
+	for (i = 0; i < count && i < STACK_WORD_LIMIT; i++)
+	{
+		if (word[i] >= low && word[i] < high)
+			fprintf(stderr, "fault: stack +0x%05x 0x%08lx\n", i * (unsigned int)sizeof(*word), word[i]);
+	}
+}
+
+#ifdef _WIN32
+
+/* ---- on Windows: the end and the fault report ----
+   The port's start-up makes the same calls (port/runtime/windows/start.c). */
+
+__declspec(dllimport) __declspec(noreturn) void __stdcall ExitProcess(unsigned int status);
+__declspec(dllimport) void *__stdcall SetUnhandledExceptionFilter(long (__stdcall *filter)(void *information));
+int __cdecl _flushall(void);
+
+/* the image's first byte, where its header begins (the linker's name) */
+extern char __ImageBase[];
+
+/* Flushes the output and ends the process with the given status. Skips the
+   exit-time functions because the game's static destructors never run on the console. */
+void PORT_LINK_TEST_CALL port_link_test_exit(int status)
+{
+	sse_fixup_summary();
+	_flushall();
+	ExitProcess((unsigned int)status);
+}
+
+/* The time limit ends the program through exit, on a thread of its own
+   (port/runtime/windows/start.c), and exit would run the destructors, which
+   close the connections of a game that is still being played. As in the port's
+   own start-up (port/link/start.cpp), whose place the test takes, a function
+   registered for the end leaves before them */
+extern int __cdecl on_exit(void (__cdecl *function)(int status, void *data), void *data);
+
+static void __cdecl end_before_destructors(int status, void *data)
+{
+	(void)data;
+	port_link_test_exit(status);
+}
+
+/* the filter in place before this one: the start-up's crash report */
+static long (__stdcall *next_filter)(void *information);
+
+/* Reports an unhandled exception. Prints its code, the registers and
+   each address in the program's code found among the first 65536 words
+   on the faulting thread's stack.
+   The runtime gets the first chance to fix an unaligned SSE operand.
+   If the startup crash handler is present, it explains the fault, stops
+   the gamepad motors and ends the program with status 3. Without that
+   handler, this function ends the program with status 99. */
+static long __stdcall fault_report(void *information)
+{
+	/* two pointers. The record's words: 0 the code, 3 where it happened, 4 how
+	   many words follow, 6 the address an access violation reached for. The
+	   registers begin at 0x9c of the context: edi, esi, ebx, edx, ecx, eax,
+	   ebp, eip, cs, eflags, esp */
+	unsigned long *record = ((unsigned long **)information)[0];
+	unsigned long *r = (unsigned long *)(((unsigned char **)information)[1] + 0x9c);
+	/* where the program's code begins and ends. The image's header says it: its
+	   optional part, 24 bytes behind the signature, has the code's size at 4
+	   and its start at 20 */
+	unsigned long base = (unsigned long)__ImageBase;
+	const char *optional = __ImageBase + *(unsigned long *)(__ImageBase + 0x3c) + 24;
+	unsigned long low = base + *(const unsigned long *)(optional + 20);
+	unsigned long high = low + *(const unsigned long *)(optional + 4);
+	unsigned long *word = (unsigned long *)r[10], upper, limit;
+	/* the top and the bottom of this thread's stack, from its own block of
+	   information: the search stays between them */
+	__asm__ volatile("movl %%fs:4, %0" : "=r"(upper));
+	__asm__ volatile("movl %%fs:8, %0" : "=r"(limit));
+	fprintf(stderr, "fault: exception 0x%08lx at 0x%08lx, address 0x%08lx\n", record[0], record[3],
+		record[0] == 0xc0000005ul && record[4] >= 2 ? record[6] : 0ul);
+	fprintf(stderr, "fault: eax %08lx ebx %08lx ecx %08lx edx %08lx esi %08lx edi %08lx ebp %08lx esp %08lx\n",
+		r[5], r[2], r[4], r[3], r[1], r[0], r[6], r[10]);
+	/* where the image was loaded, so a script can name the addresses from
+	   the link's map */
+	fprintf(stderr, "fault: image base 0x%08lx\n", base);
+	if ((unsigned long)word >= limit)
+		report_stack_addresses(word, upper, low, high);
+	sse_fixup_summary();
+	_flushall();
+	if (next_filter)
+		return next_filter(information);
+	ExitProcess(99);
+}
+
+void PORT_LINK_TEST_CALL port_link_test_report_faults(void)
+{
+	next_filter = (long (__stdcall *)(void *))SetUnhandledExceptionFilter(fault_report);
+	on_exit(end_before_destructors, 0);
+}
+
+#else
+
+/* Flushes the output and ends the process with the given status. Skips the
+   exit-time functions because the game's static destructors never run on the console. */
+void PORT_LINK_TEST_CALL port_link_test_exit(int status)
+{
+	sse_fixup_summary();
+	fflush(NULL);
+	_exit(status);
+}
+
+/* the end of the memory that holds the address and can be read, or 0 where there
+   is none. By plain reads, into room of its own: the fault may have come in the
+   middle of an allocation */
+static unsigned long readable_end(unsigned long address)
+{
+	static char map[0x100000];
+	int size = port_link_test_read("/proc/self/maps", map, (int)sizeof(map) - 1);
+	char *line = map;
+	map[size < 0 ? 0 : size] = 0;
+	/* a line is "start-end rwxp ...", in hexadecimal */
+	while (line && *line)
+	{
+		char *rest;
+		unsigned long start = strtoul(line, &rest, 16), end;
+		if (*rest != '-')
+			return 0;
+		end = strtoul(rest + 1, &rest, 16);
+		if (address >= start && address < end)
+			return rest[1] == 'r' ? end : 0;
+		line = strchr(rest, '\n');
+		if (line)
+			line++;
+	}
+	return 0;
+}
+
+/* the program's code, by the linker's names */
+extern char __executable_start[], etext[];
+
+/* The report of a fault: the signal, the registers, and a line for each address
+   in the program's code among up to 65536 words on the faulting thread's stack;
+   then the end, with status 99.
+   It replaces the run image's startup handler, which lists only the first
+   64 stack words by default.
+   It runs on the stack that the runtime gives each thread for this
+   (host_faults.h). Where the thread's own stack has run out, the stack pointer is
+   outside it and there are no such lines. */
+static void fault_report(int signal_number, siginfo_t *info, void *context)
+{
+	ucontext_t *state = (ucontext_t *)context;
+	greg_t *r = state->uc_mcontext.gregs;
+	unsigned long *word = (unsigned long *)r[REG_ESP];
+	unsigned int low = (unsigned int)__executable_start, high = (unsigned int)etext;
+	unsigned long top = readable_end((unsigned long)word);
+	fprintf(stderr, "fault: signal %d at 0x%08x, address %p\n", signal_number, (unsigned int)r[REG_EIP],
+		info->si_addr);
+	fprintf(stderr, "fault: eax %08x ebx %08x ecx %08x edx %08x esi %08x edi %08x ebp %08x esp %08x\n",
+		(unsigned int)r[REG_EAX], (unsigned int)r[REG_EBX], (unsigned int)r[REG_ECX],
+		(unsigned int)r[REG_EDX], (unsigned int)r[REG_ESI], (unsigned int)r[REG_EDI],
+		(unsigned int)r[REG_EBP], (unsigned int)r[REG_ESP]);
+	report_stack_addresses(word, top, low, high);
+	sse_fixup_summary();
+	fflush(NULL);
+	_exit(99);
+}
+
+void PORT_LINK_TEST_CALL port_link_test_report_faults(void)
+{
+	struct sigaction action;
+	memset(&action, 0, sizeof(action));
+	action.sa_sigaction = fault_report;
+	action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+	sigaction(SIGILL, &action, NULL);
+	sigaction(SIGSEGV, &action, NULL);
+	sigaction(SIGFPE, &action, NULL);
+	sigaction(SIGBUS, &action, NULL);
+	port_sse_fixup_install();              /* in front of the report again */
+}
+
+#endif /* _WIN32 */
+
+#else
+
+/* an empty file is not valid C; the tests need the native families */
+typedef int port_link_test_host_offline;
+
+#endif

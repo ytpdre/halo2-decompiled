@@ -1,0 +1,47 @@
+// A message that ends early. A decoder reads on, gets zeros, and the message is refused afterwards. Single bits too are
+// read only as far as the data goes: here it ends where the memory does.
+// @with src/bitstream_reading_and_writing.cpp
+
+#include "../../../src/network_streams.cpp"
+#include "limits.h"
+
+enum { BYTES = 8 };
+
+/* A message of ones that has been read up to this bit. */
+static s_bitstream *message_read_to(long position, long mode)
+{
+	static s_bitstream stream;
+	unsigned char *data = memory_before_a_wall(BYTES);
+
+	memset(data, 0xff, BYTES);
+	stream_set_buffer(&stream, data, BYTES);
+	stream.mode = mode;
+	stream.bit_position = position;
+	return &stream;
+}
+
+/* Returns true if the packet reader starts at bit position and stops at bit read_to.
+   In skip mode it advances past each message fragment without saving it. */
+static bool packet_ends(long position, long read_to)
+{
+	static long reader[sizeof(c_network_message_stream) / sizeof(long)];
+	s_bitstream *stream = message_read_to(position, _bitstream_mode_skipping);
+	long identifier = 0;
+
+	((c_network_message_stream *)reader)->c_network_message_stream::read_packet(&identifier, stream);
+	return stream->bit_position == read_to;
+}
+
+static void port_test(void)
+{
+	enum { END = BYTES * k_stream_bits_per_byte, FRAGMENT_PREFIX_BITS = 2, FINAL_FRAGMENT_FLAG_BITS = 1 };
+
+	limit_check(bitstream_read_flag(message_read_to(END - 1, _bitstream_mode_reading)), "the last bit of a message is read");
+	limit_check(stream_read_bit(message_read_to(END - 1, _bitstream_mode_reading)), "by the short form too");
+	limit_check(!bitstream_read_flag(message_read_to(END, _bitstream_mode_reading)), "the first one behind it is 0");
+	limit_check(!stream_read_bit(message_read_to(END, _bitstream_mode_reading)), "by the short form too");
+	limit_check(packet_ends(END, END + k_fragment_end_bits), "a packet without the end of its list ends the list");
+	/* The last two ones start a fragment. The missing final flag reads as zero, so the reader skips a full block. */
+	limit_check(packet_ends(END - FRAGMENT_PREFIX_BITS, END + FINAL_FRAGMENT_FLAG_BITS + k_stream_fragment_bits + k_fragment_end_bits),
+		"and one that ends before a piece of a message");
+}

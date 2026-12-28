@@ -1,0 +1,439 @@
+/* The interpreter runs scenario scripts and individual expressions on threads. The functions that
+   start and run threads are at the end of this file. hs_thread_run is the interpreter's loop.
+   A signature describes one function that scripts can call: its result, its arguments and the code
+   that evaluates it. The signatures below follow g_hs_functions_table. The numbers in brackets are
+   function indices, with the remaining entries in hs_game_evaluators.h. */
+
+#ifndef HS_SCRIPT_EXECUTION_H
+#define HS_SCRIPT_EXECUTION_H
+
+#include "hs_scheduler.h"
+
+struct s_hs_external_global;
+struct s_hs_builtin_signature;
+struct s_hs_three_parameter_function;
+
+/* External global indices select engine bindings here. Unbound strings use the empty string. */
+extern s_hs_external_global *g_hs_builtin_global_lookup_table[k_hs_engine_global_count];
+extern char const *g_hs_empty_string_default;
+
+/* [0 to 4] Sequencing, conditions and assignment */
+extern s_hs_builtin_signature const g_hs_sequence_signature;
+extern s_hs_builtin_signature const g_hs_random_sequence_signature;
+extern s_hs_builtin_signature const g_hs_conditional_branch_signature;
+/* This signature describes the clauses but has no evaluator. */
+extern s_hs_builtin_signature const g_hs_conditional_pairs_signature;
+extern s_hs_builtin_signature const g_hs_assignment_signature;
+
+/* [5 to 18] Logic, arithmetic and comparisons */
+extern s_hs_builtin_signature const g_hs_logical_and_signature;
+extern s_hs_builtin_signature const g_hs_logical_or_signature;
+extern s_hs_builtin_signature const g_hs_addition_signature;
+extern s_hs_builtin_signature const g_hs_subtraction_signature;
+extern s_hs_builtin_signature const g_hs_multiplication_signature;
+extern s_hs_builtin_signature const g_hs_division_signature;
+extern s_hs_builtin_signature const g_hs_minimum_signature;
+extern s_hs_builtin_signature const g_hs_maximum_signature;
+extern s_hs_builtin_signature const g_hs_equality_signature;
+extern s_hs_builtin_signature const g_hs_inequality_signature;
+extern s_hs_builtin_signature const g_hs_greater_than_signature;
+extern s_hs_builtin_signature const g_hs_less_than_signature;
+extern s_hs_builtin_signature const g_hs_greater_or_equal_signature;
+extern s_hs_builtin_signature const g_hs_less_or_equal_signature;
+
+/* [19 to 24] Sleep, wake, verbose evaluation and unit selection */
+extern s_hs_builtin_signature const g_hs_script_delay_signature;
+extern s_hs_builtin_signature const g_hs_script_suspend_signature;
+extern s_hs_builtin_signature const g_hs_condition_wait_signature;
+extern s_hs_builtin_signature const g_hs_wake_script_signature;
+extern s_hs_builtin_signature const g_hs_verbose_expression_signature;
+extern s_hs_builtin_signature const g_hs_unit_filter_signature;
+
+/* A discard call evaluates its arguments for their side effects. A no-operation call skips them.
+   Both return zero. The numbered entries retain their places in compiled scripts. */
+
+/* [81] Discard an object and an integer */
+extern s_hs_builtin_signature const g_hs_discard_object_integer_signature;
+
+/* [104] Like [102], request the object definition's predicted resources, including bitmaps. */
+extern s_hs_builtin_signature const g_hs_preload_definition_alias_signature;
+
+extern s_hs_builtin_signature const g_hs_no_operation_116_signature;
+
+extern s_hs_builtin_signature const g_hs_no_operation_120_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_121_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_122_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_130_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_131_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_132_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_133_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_134_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_135_signature;
+
+extern s_hs_builtin_signature const g_hs_no_operation_147_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_148_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_149_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_150_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_151_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_152_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_153_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_154_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_155_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_156_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_157_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_158_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_159_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_160_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_161_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_162_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_163_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_164_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_165_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_166_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_167_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_168_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_169_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_170_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_171_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_172_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_173_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_174_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_175_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_176_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_177_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_178_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_179_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_180_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_181_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_182_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_183_signature;
+
+extern s_hs_builtin_signature const g_hs_no_operation_191_signature;
+
+extern s_hs_builtin_signature const g_hs_no_operation_246_signature;
+
+extern s_hs_builtin_signature const g_hs_no_operation_270_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_271_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_272_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_273_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_274_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_275_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_276_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_277_signature;
+
+extern s_hs_builtin_signature const g_hs_no_operation_282_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_283_signature;
+
+/* Evaluate and discard an AI selection. */
+extern s_hs_builtin_signature const g_hs_discard_inputs_300_signature;
+
+extern s_hs_builtin_signature const g_hs_no_operation_301_signature;
+
+/* Evaluate and discard an AI selection and a boolean. */
+extern s_hs_builtin_signature const g_hs_discard_inputs_319_signature;
+
+extern s_hs_builtin_signature const g_hs_no_operation_320_signature;
+
+/* Evaluate and discard an AI selection and a boolean. */
+extern s_hs_builtin_signature const g_hs_discard_inputs_323_signature;
+
+extern s_hs_builtin_signature const g_hs_no_operation_338_signature;
+
+extern s_hs_builtin_signature const g_hs_no_operation_357_signature;
+
+extern s_hs_builtin_signature const g_hs_no_operation_457_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_458_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_463_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_464_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_465_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_466_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_467_signature;
+
+extern s_hs_builtin_signature const g_hs_no_operation_506_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_507_signature;
+
+extern s_hs_builtin_signature const g_hs_no_operation_511_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_512_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_513_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_514_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_515_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_516_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_517_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_518_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_519_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_520_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_521_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_522_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_523_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_524_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_525_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_526_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_527_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_528_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_529_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_531_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_532_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_533_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_534_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_535_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_536_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_537_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_538_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_539_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_540_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_541_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_542_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_543_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_544_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_545_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_546_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_547_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_548_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_549_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_550_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_551_signature;
+
+extern s_hs_builtin_signature const g_hs_no_operation_564_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_565_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_572_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_573_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_574_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_575_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_578_signature;
+
+/* Evaluate and discard a string. */
+extern s_hs_builtin_signature const g_hs_discard_inputs_579_signature;
+
+extern s_hs_builtin_signature const g_hs_no_operation_580_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_581_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_582_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_583_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_584_signature;
+
+extern s_hs_builtin_signature const g_hs_no_operation_594_signature;
+
+extern s_hs_builtin_signature const g_hs_no_operation_611_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_612_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_613_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_614_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_618_signature;
+
+extern s_hs_builtin_signature const g_hs_no_operation_644_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_645_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_646_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_647_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_648_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_649_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_650_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_656_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_657_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_658_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_659_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_660_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_661_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_662_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_663_signature;
+
+extern s_hs_builtin_signature const g_hs_no_operation_673_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_674_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_675_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_676_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_677_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_678_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_679_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_680_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_681_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_682_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_683_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_684_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_685_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_686_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_687_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_688_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_689_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_690_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_691_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_692_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_693_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_694_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_695_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_696_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_697_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_698_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_699_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_700_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_701_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_702_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_703_signature;
+
+extern s_hs_builtin_signature const g_hs_discard_three_reals_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_720_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_721_signature;
+
+extern s_hs_builtin_signature const g_hs_discard_long_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_724_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_725_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_728_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_730_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_731_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_732_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_733_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_734_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_735_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_736_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_737_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_738_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_739_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_740_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_741_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_742_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_743_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_744_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_745_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_746_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_747_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_748_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_749_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_754_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_755_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_756_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_757_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_758_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_759_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_760_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_761_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_762_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_763_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_764_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_765_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_766_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_767_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_768_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_769_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_770_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_771_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_772_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_773_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_774_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_775_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_776_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_777_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_778_signature;
+
+extern s_hs_builtin_signature const g_hs_discard_real_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_783_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_784_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_785_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_786_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_787_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_788_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_789_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_790_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_791_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_792_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_793_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_794_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_795_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_796_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_797_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_798_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_799_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_800_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_801_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_802_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_803_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_804_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_805_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_806_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_807_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_808_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_809_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_810_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_811_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_812_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_813_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_814_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_815_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_816_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_817_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_818_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_819_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_820_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_821_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_822_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_823_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_824_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_825_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_826_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_827_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_828_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_829_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_830_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_831_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_832_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_833_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_834_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_835_signature;
+
+extern s_hs_builtin_signature const g_hs_no_operation_837_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_838_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_839_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_840_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_841_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_842_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_843_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_844_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_845_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_846_signature;
+
+extern s_hs_builtin_signature const g_hs_no_operation_868_signature;
+
+extern s_hs_builtin_signature const g_hs_no_operation_872_signature;
+
+extern s_hs_builtin_signature const g_hs_no_operation_903_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_904_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_905_signature;
+extern s_hs_builtin_signature const g_hs_no_operation_909_signature;
+/* This entry stores just its three parameter types after the common signature fields. */
+extern s_hs_three_parameter_function const g_hs_no_operation_910_signature;
+
+/* Creates a thread for an AI command script and starts its root expression, which the AI resumes
+   through hs_thread_run_if_due. Returns the new thread index, or NONE if the script is not a command
+   script or the thread pool is full. */
+long __fastcall hs_thread_start_command_script(short script_index);
+
+/* Evaluates a constant or global immediately or pushes a new frame for a call. The result pointer
+   cannot be null. A call saves it in the caller's frame, so the slot has to stay valid until the call
+   returns. The thread is marked so hs_thread_run initializes the new frame on its first visit. */
+void __fastcall hs_thread_evaluate_expression(long thread_index, long *result, long expression_index);
+
+/* Runs a thread until it sleeps, finishes or the scheduler stops. Only a script or command
+   thread can start with an empty stack. Other threads must already have a call to evaluate.
+   The caller checks whether the thread is due because this function clears the old sleep
+   state first. Outside a running game only negative sleep states stop the thread.
+   When a runtime expression finishes, this function releases its thread. The caller must
+   no longer use that thread index. */
+void __fastcall hs_thread_run(long thread_index);
+
+/* Evaluates an expression on a temporary thread and returns its value. Returns NONE if the scheduler is
+   stopped, the expression is NONE or the thread pool is full. Returns zero if the expression sleeps
+   before writing its result. The thread is released either way, without waiting for it to wake. */
+long __fastcall hs_evaluate_expression_immediately(long expression_index);
+
+/* Starts the script scheduler for the map. It starts empty on a distributed client or when no scenario
+   is loaded. Otherwise one thread evaluates the globals in order before startup, dormant and continuous
+   scripts get threads. */
+void __fastcall hs_scheduler_map_begin(void);
+
+/* Starts a thread to evaluate an expression. Returns the value of a constant or global. Returns NONE
+   on failure or for a call, even when it finishes on its first run. If this starts the scheduler, it
+   also stops it before returning.
+   With verbose set, verbose expressions format supported values and discard the text. */
+long __stdcall hs_start_expression_thread(long expression_index, bool verbose);
+
+/* Removes references to a deleted object from the script globals if hs_global_commit_value marked the
+   object. Direct references become NONE. Each list global loses the first matching entry. A list that
+   becomes empty is freed and its global set to NONE. */
+void __stdcall hs_on_object_deleted(long object_index);
+
+#endif

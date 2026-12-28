@@ -1,0 +1,79 @@
+"""Check how ways.py finds routes and lists objects on a made-up map."""
+import contextlib
+import io
+import math
+import os
+import re
+
+import ways
+from planner.floors import Frame
+from tests.common import check, dist3, scratch
+from tests.worlds import MadeUpMap
+
+
+def write_made_up_map(name):
+    """Write the test map and return its data folder, file path and original contents."""
+    folder = os.path.join(scratch(), name)
+    maps = os.path.join(folder, "maps")
+    os.makedirs(maps)
+    path = os.path.join(maps, "made-up")
+    data = MadeUpMap().data
+    with open(path, "wb") as f:
+        f.write(data)
+    return folder, path, data
+
+
+@check
+def ways_over_made_up_map():
+    """Checks routes and object listings from ways.py on a made-up map. Only the machine's tilted arm bridges
+    the gap between the floors, and the route must go around a wall to reach it. The listings omit map names
+    and the map file stays unchanged."""
+    folder, path, data = write_made_up_map("ways-data")
+    with open(os.path.join(folder, "maps", "a-short-one"), "wb") as f:
+        f.write(b"no map")
+
+    def told(*words):
+        """Run ways.py with these extra arguments and return its exit code and printed output."""
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = ways.main(["--data", folder, "--volumes", "3", "--frame=10,20,5,90", "--region=-1,14,-4,4,-2,4"] +
+                             list(words))
+        return code, out.getvalue()
+
+    code, text = told("--", "0.5,-1.5,0", "11.5,0,1")
+    assert code == 1 and "no way" in text and "the machines' 0 kept" in text, text
+    code, text = told("--machines", "0", "--", "0.5,-1.5,0", "11.5,0,1")
+    assert code == 0 and "the machines' 1 kept" in text, text
+    way = [tuple(float(x) for x in q.split(",")) for q in re.findall(r"\(([^()]*)\)", text.split(": ")[-1])]
+    assert dist3(way[0], (0.5, -1.5, 0.0)) < 0.3 and dist3(way[-1], (11.5, 0.0, 1.0)) < 0.3, way
+    # The wall ends at y = 1. Interpolate the route's height at x = 6, where the arm is 0.5 high.
+    assert max(q[1] for q in way if q[0] < 4.0) > 1.0, way
+    over = [a[2] + (6.0 - a[0]) / (b[0] - a[0]) * (b[2] - a[2]) for a, b in zip(way, way[1:]) if a[0] <= 6.0 < b[0]]
+    assert len(over) == 1 and 0.2 < over[0] < 0.8, (over, way)
+
+    # Volume 2 uses its machine's coordinates. Volume 1 uses the start's frame.
+    code, text = told("--boxes", "2")
+    assert "in the frame of script object 7" in text and "volume 2: (%.2f, %.2f, %.2f)" % Frame(
+        (10.0, 20.0, 5.0), math.radians(90.0)).world((2.0, 0.0, 0.0)) in text, text
+    code, text = told("--list", "--boxes", "1")
+    assert "hangs" not in text, text
+    assert code == 0 and \
+            "machine 0: type 0, script object 7, at (6.00, 0.00, 0.00), 5.0 across, not by itself" in text, text
+    assert "volume 1: (1.00, 0.00, 0.00)" in text and "1.00 high" in text, text
+    code, text = told("--boxes", "2,1", "--machines", "0,0", "--", "0.5,-1.5,0", "11.5,0,1")
+    assert code == 0 and text.index("volume 2:") < text.index("volume 1:") and "the machines' 2 kept" in text, text
+    for option in ("--boxes", "--machines"):
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            try:
+                told(option, "0,,1")
+            except SystemExit as e:
+                assert e.code == 2 and option in errors.getvalue(), errors.getvalue()
+            else:
+                raise AssertionError(option + " accepted an empty number")
+    # the weapons the level keeps, those in the region only
+    code, text = told("--weapons")
+    assert code == 0 and text == "weapon 0: type 1, script object -1, at (3.00, -1.00, 0.20)\n", text
+    assert "name" not in text
+    with open(path, "rb") as f:
+        assert f.read() == data

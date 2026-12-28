@@ -1,0 +1,136 @@
+/* port/runtime/test_clock.h: the host's steady clock, as a test moves it on.
+
+   test_clock_take(THREADS) puts the test's thread in charge of the steady
+   clock. Its Sleep advances the clock in steps of up to 5 milliseconds.
+   At each step it gives the runtime's THREADS time to finish any work
+   due and go back to sleep. This keeps the clock readings independent
+   of how busy the PC is. The test waits on the real clock for the threads
+   to catch up. If they take too long, it records a failure and stops
+   waiting for them.
+
+   A test that includes this links with the host's clock and its nanosleep
+   wrapped (test.py, CLOCK_WRAPS; windows_tests.py, CLOCK_WRAPS). */
+#ifndef PORT_TEST_CLOCK_H
+#define PORT_TEST_CLOCK_H
+
+#ifdef PORT_ARM64_32
+#define TEST_CLOCK_CALL(prefix) prefix##clock_gettime
+#define TEST_CLOCK_SLEEP(prefix) prefix##nanosleep
+#elif defined(__ELF__)
+#define TEST_CLOCK_CALL(prefix) prefix##__clock_gettime64
+#define TEST_CLOCK_SLEEP(prefix) prefix##__nanosleep64
+#else
+#define TEST_CLOCK_CALL(prefix) prefix##port_host_clock_gettime
+#define TEST_CLOCK_SLEEP(prefix) prefix##port_host_nanosleep
+#endif
+
+/* the host's timespec, on each of them. On 64-bit ARM the last word is the upper half of its nanoseconds */
+struct test_moment
+{
+	__int64 seconds;
+	long nanoseconds, zero;
+};
+extern "C" int __cdecl TEST_CLOCK_CALL(__real_)(int clock, test_moment *now);
+extern "C" int __cdecl TEST_CLOCK_SLEEP(__real_)(const test_moment *wait, test_moment *left);
+
+enum { TEST_CLOCK_STEADY = 1, TEST_CLOCK_THREADS = 4, TEST_CLOCK_STEP_MS = 5, TEST_CLOCK_MAX_WAIT_MS = 1000000000 };
+
+/* The test clock starts one millisecond past the host time saved in
+   g_test_clock_from. Zero means the host still controls the clock.
+   The owner advances it. Each sleeping runtime thread claims a free
+   slot in g_test_clock_until and stores its wake time there. Zero
+   marks a free slot. g_test_clock_threads counts the sleepers the
+   owner expects. */
+static test_moment g_test_clock_from;
+static volatile long g_test_clock, g_test_clock_until[TEST_CLOCK_THREADS];
+static unsigned long g_test_clock_owner;
+static int g_test_clock_threads;
+
+static long test_clock_now() { return __sync_fetch_and_add(&g_test_clock, 0); }
+
+enum { TEST_CLOCK_REST_NS = 300000, TEST_CLOCK_SETTLE_ATTEMPTS = 200000 };
+
+/* Sleep on the host clock while waiting for another thread. */
+static void test_clock_rest()
+{
+	const test_moment rest = {0, TEST_CLOCK_REST_NS, 0};
+	TEST_CLOCK_SLEEP(__real_)(&rest, NULL);
+}
+
+extern "C" int __cdecl TEST_CLOCK_CALL(__wrap_)(int clock, test_moment *now)
+{
+	const long gone = clock == TEST_CLOCK_STEADY ? test_clock_now() : 0;
+	if (!gone)
+		return TEST_CLOCK_CALL(__real_)(clock, now);
+	const long nanoseconds = g_test_clock_from.nanoseconds + gone % 1000 * 1000000;
+	now->seconds = g_test_clock_from.seconds + gone / 1000 + (nanoseconds >= 1000000000);
+	now->nanoseconds = nanoseconds >= 1000000000 ? nanoseconds - 1000000000 : nanoseconds;
+	now->zero = 0;
+	return 0;
+}
+
+/* how many threads sleep until later than now */
+static int test_clock_sleepers()
+{
+	int count = 0;
+	for (int i = 0; i < TEST_CLOCK_THREADS; i++)
+		count += __sync_fetch_and_add(&g_test_clock_until[i], 0) > test_clock_now();
+	return count;
+}
+
+/* Wait for all the expected threads to sleep past the current test time.
+   After about a minute of requested sleep on the real clock, record a
+   failure and skip this wait for all subsequent steps. */
+static void test_clock_settle()
+{
+	for (int i = 0; i < TEST_CLOCK_SETTLE_ATTEMPTS && test_clock_sleepers() < g_test_clock_threads; i++)
+		test_clock_rest();
+	if (test_clock_sleepers() < g_test_clock_threads)
+	{
+		TEST_CHECK("Sleep", "each of the runtime's threads comes to its next wait", false);
+		g_test_clock_threads = 0;
+	}
+}
+
+extern "C" int __cdecl TEST_CLOCK_SLEEP(__wrap_)(const test_moment *wait, test_moment *left)
+{
+	const long now = test_clock_now();
+	if (!now)
+		return TEST_CLOCK_SLEEP(__real_)(wait, left);
+	/* (a whole millisecond at least: a thread that is a rounding error early asks for no time at all, and again) */
+	const long asked = wait->seconds >= TEST_CLOCK_MAX_WAIT_MS / 1000 ? TEST_CLOCK_MAX_WAIT_MS :
+		(long)wait->seconds * 1000 + (wait->nanoseconds + 999999) / 1000000;
+	const long until = now + (asked ? asked : 1);
+	if (GetCurrentThreadId() == g_test_clock_owner)
+	{
+		test_clock_settle();
+		while (test_clock_now() < until)
+		{
+			const long to = until - test_clock_now();
+			__sync_fetch_and_add(&g_test_clock, to < TEST_CLOCK_STEP_MS ? to : TEST_CLOCK_STEP_MS);
+			test_clock_settle();
+		}
+		return 0;
+	}
+	int own = 0;
+	while (own < TEST_CLOCK_THREADS && !__sync_bool_compare_and_swap(&g_test_clock_until[own], 0, until))
+		own++;
+	while (test_clock_now() < until)
+		test_clock_rest();
+	if (own < TEST_CLOCK_THREADS)
+		__sync_lock_release(&g_test_clock_until[own]);
+	return 0;
+}
+
+/* Give the calling test thread control of the steady clock.
+   Call this before the runtime threads that sleep on this clock start.
+   Pass the number of those threads, at most TEST_CLOCK_THREADS. */
+static void test_clock_take(int threads)
+{
+	TEST_CLOCK_CALL(__real_)(TEST_CLOCK_STEADY, &g_test_clock_from);
+	g_test_clock_owner = GetCurrentThreadId();
+	g_test_clock_threads = threads;
+	__sync_fetch_and_add(&g_test_clock, 1);
+}
+
+#endif

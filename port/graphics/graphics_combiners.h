@@ -1,0 +1,96 @@
+/* port/graphics/graphics_combiners.h: shared input checks, storage and byte writers for
+   compiling a draw's colour program into machine code for four pixels
+   (graphics_combiners.c) or eight (graphics_combiners_eight.c). */
+
+#ifndef PORT_GRAPHICS_COMBINERS_H
+#define PORT_GRAPHICS_COMBINERS_H
+
+#include "graphics_plan.h"
+
+/* On 32-bit x86, port_host_code_memory supplies writable, executable
+   memory on both Linux and Windows. */
+#if defined(__i386__)
+#include "../runtime/host_memory.h"
+#define PORT_CODE_HOST 1
+#else
+#define PORT_CODE_HOST 0
+#endif
+
+/* Each plan has one code region. The first PORT_CODE_FOUR_BYTES hold
+   the four-pixel code and the rest hold the eight-pixel code. */
+#define PORT_CODE_REGION_BYTES 49152
+#define PORT_CODE_FOUR_BYTES 24576
+
+/* code being written: where the next byte goes, and whether there was no room for one */
+struct port_code
+{
+	unsigned char *at, *end;
+	int failed;
+};
+
+static inline void port_code_byte(struct port_code *c, unsigned value)
+{
+	if (c->at < c->end)
+		*c->at++ = (unsigned char)value;
+	else
+		c->failed = 1;
+}
+
+static inline void port_code_u32_le(struct port_code *c, uint32_t value)
+{
+	port_code_byte(c, value & 0xff);
+	port_code_byte(c, (value >> 8) & 0xff);
+	port_code_byte(c, (value >> 16) & 0xff);
+	port_code_byte(c, (value >> 24) & 0xff);
+}
+
+/* The code check runs the four-pixel compiler against C. The wide check
+   compares cached eight-pixel programs and their descriptions with a fresh build. */
+enum { PORT_PIXEL_CODE_CHECK = 2, PORT_PIXEL_WIDE_CHECK = 2 };
+
+/* Return 1 if the stage computes the products and sums its writes need,
+   each destination fits and each unknown input reads a valid slot.
+   The plan supplies the input parts and write source codes.
+   The eight-pixel compiler keeps only the writable registers and has fewer destinations. */
+static inline __attribute__((always_inline)) int port_code_stage_valid(
+	struct port_plan_stage const *st, unsigned destinations)
+{
+	int part, w;
+	if (st->need_sum && (!st->need_ab || !st->need_cd))
+		return 0;
+	for (w = 0; w < st->writes; w++)
+	{
+		unsigned source = st->write[w].source;
+		if (st->write[w].slot >= destinations ||
+			((source == PORT_PLAN_AB || source == PORT_PLAN_AB_BLUE) && !st->need_ab) ||
+			((source == PORT_PLAN_CD || source == PORT_PLAN_CD_BLUE) && !st->need_cd) ||
+			(source == PORT_PLAN_SUM && !st->need_sum))
+			return 0;
+	}
+	for (w = 0; w < 4; w++)
+		for (part = 0; part < 4; part++)
+			if (!st->known[w] && st->span[w][part].slot >= PORT_PLAN_SLOTS)
+				return 0;
+	return 1;
+}
+
+/* Return 1 if the final combiner can read its alpha component and every unknown input. */
+static inline __attribute__((always_inline)) int port_code_final_inputs_valid(struct port_pixel_plan const *plan)
+{
+	int input;
+	if (plan->g_slot >= PORT_PLAN_SLOTS || plan->g_lane > 3)
+		return 0;
+	for (input = 0; input < 6; input++)
+		if (!plan->final_known[input] && plan->final[input].kind == PORT_PLAN_FINAL_SLOT &&
+			plan->final[input].slot >= PORT_PLAN_SLOTS)
+			return 0;
+	return 1;
+}
+
+/* Return the plan's pool index, or PORT_PLAN_POOL for the separate
+   plan used by a draw outside the queue. */
+size_t port_plan_place(struct port_pixel_plan const *plan);
+/* Return the start of the plan's code region, or NULL if allocation fails. */
+unsigned char *port_code_region(struct port_pixel_plan const *plan);
+
+#endif

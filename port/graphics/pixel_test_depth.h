@@ -1,0 +1,454 @@
+/* port/graphics/pixel_test_depth.h tests depth stored as w, visibility counts, depth offsets, writes to the
+   stencil byte through a color target and the sky in split-screen views.
+   Start at draw_depth_frame at the end. The visibility tests use the depth buffer left by the earlier draws.
+   The stencil test clears the frame. The sky test clears it again and draws both views. */
+#ifndef PORT_GRAPHICS_PIXEL_TEST_DEPTH_H
+#define PORT_GRAPHICS_PIXEL_TEST_DEPTH_H
+
+#include "pixel_test.h"
+
+/* A cleared frame under the states of the game's 3D draws: the depth test on w, whose word holds w itself, as the clip
+   planes reach to its last step (16777215, as depth_range_apply_parameters sets them). The vertex program is the
+   test's own and ends as the game's do (own_program_tail). Each corner is given before the division, with the w the
+   test wants there */
+static void set_depth_states(void)
+{
+	set_viewport(0, 0, g_width, g_height);
+	D3DDevice_Clear(0, NULL, CLEAR_ALL, 0xff000000, 1.0f, 0);
+	expect_rectangle(0, 0, g_width, g_height, 0xffffffffu, 0xff000000);
+	set_text_registers(1.0f, 1.0f);
+	load_own_program(NULL, 0);
+	plain_program(0, VERTEX_COLOR_REGISTER);
+	D3DDevice_SetTexture(0, NULL);
+	D3DDevice_SetRenderState(D3DRS_COLORWRITEENABLE, WRITE_ALL);
+	D3DDevice_SetRenderState(D3DRS_ALPHABLENDENABLE, 0);
+	D3DDevice_SetRenderState(D3DRS_ALPHATESTENABLE, 0);
+	D3DDevice_SetRenderState(D3DRS_CULLMODE, 0);
+	D3DDevice_SetRenderState(D3DRS_ZENABLE, D3DZB_USEW);
+	D3DDevice_SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+	D3DDevice_SetRenderState(D3DRS_ZWRITEENABLE, 1);
+	D3DDevice_SetDepthClipPlanes(100.0f, DEPTH_STEPS, D3DSDCP_SET_VERTEXPROGRAM_PLANES);
+}
+
+static void test_nearest_wins(void)
+{
+	/* far, nearer, then farther than both: the nearest wins wherever they meet */
+	quad(40, 40, 200, 140, 4000, 4000, 0xffc02020);
+	quad(120, 80, 280, 180, 2000, 2000, 0xff20c020);
+	quad(20, 20, 300, 200, 6000, 6000, 0xff2020c0);
+	expect_rectangle(20, 20, 300, 200, 0xffffffffu, 0xff2020c0);
+	expect_rectangle(40, 40, 200, 140, 0xffffffffu, 0xffc02020);
+	expect_rectangle(120, 80, 280, 180, 0xffffffffu, 0xff20c020);
+	TEST_CHECK("pixel", "the depth test (w, less or equal, written): the nearest of three quads wins wherever they "
+		"meet, drawn far, near, farther", drawn_as_expected());
+	/* a second pass over the same corners under the equal test, writing no depth, as the game draws a surface's
+	   later passes */
+	D3DDevice_SetRenderState(D3DRS_ZFUNC, D3DCMP_EQUAL);
+	D3DDevice_SetRenderState(D3DRS_ZWRITEENABLE, 0);
+	quad(120, 80, 280, 180, 2000, 2000, 0xffe0e020);
+	quad(20, 20, 300, 200, 5999, 5999, 0xffffffff);
+	expect_rectangle(120, 80, 280, 180, 0xffffffffu, 0xffe0e020);
+	TEST_CHECK("pixel", "a second pass with the equal test over the same corners draws exactly the first pass's "
+		"visible pixels; another depth draws none", drawn_as_expected());
+}
+
+/* Check depth interpolation across a quad, clipping at both depth planes and the depth words read back.
+   The test interpolates 1/w across the screen. A quad with w from 1000 at the left edge to 9000 at the
+   right crosses a flat quad at w 3000 three quarters of the way across. Interpolating w itself would
+   put the crossing one quarter of the way across. */
+static void test_depth_across_quads(void)
+{
+	unsigned bytes = g_width * g_height * 4;
+	D3DDevice_SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+	D3DDevice_SetRenderState(D3DRS_ZWRITEENABLE, 1);
+	quad(100, 300, 300, 360, 3000, 3000, 0xff20c0c0);
+	quad(100, 300, 300, 360, 1000, 9000, 0xffc020c0);
+	expect_rectangle(100, 300, 250, 360, 0xffffffffu, 0xffc020c0);
+	expect_rectangle(250, 300, 300, 360, 0xffffffffu, 0xff20c0c0);
+	/* one beyond the far plane, one nearer than the near plane: not drawn */
+	quad(400, 300, 500, 360, 20000000.0f, 20000000.0f, 0xffffffff);
+	quad(520, 300, 600, 360, 50, 50, 0xffffffff);
+	/* a triangle across the near plane (w 100): its left edge at w 2000 from 300, 409.5 to 300, 430.5 in the window,
+	   its third corner behind the eye (w -100). That corner is placed so that the other two edges reach w 100 at 340,
+	   400 and 340, 440: cut there, the triangle is the trapezoid of these four points. No pixel centre lies on an
+	   edge */
+	float const along = (100.0f - 2000.0f) / (-100.0f - 2000.0f);
+	float const ax = (300.0f - 320.5f) * 2000.0f / 320.0f, ay = (409.5f - 240.5f) * 2000.0f / -240.0f;
+	float const by = (430.5f - 240.5f) * 2000.0f / -240.0f;
+	float const px = (340.0f - 320.5f) * 100.0f / 320.0f, py = (400.0f - 240.5f) * 100.0f / -240.0f;
+	float const cx = ax + (px - ax) / along, cy = ay + (py - ay) / along;
+	DWORD const color = 0xff80c040;
+	D3DDevice_Begin(D3DPT_TRIANGLELIST);
+	D3DDevice_SetVertexDataColor(9, color);
+	D3DDevice_SetVertexData4f(D3DVSDE_VERTEX, ax, ay, 0.0f, 2000.0f);
+	D3DDevice_SetVertexDataColor(9, color);
+	D3DDevice_SetVertexData4f(D3DVSDE_VERTEX, ax, by, 0.0f, 2000.0f);
+	D3DDevice_SetVertexDataColor(9, color);
+	D3DDevice_SetVertexData4f(D3DVSDE_VERTEX, cx, cy, 0.0f, -100.0f);
+	D3DDevice_End();
+	for (long row = 395; row < 446; row++)
+		for (long column = 295; column < 346; column++)
+		{
+			float x = (float)column + 0.5f, y = (float)row + 0.5f;
+			float top = 409.5f - (x - 300.0f) * 9.5f / 40.0f, bottom = 430.5f + (x - 300.0f) * 9.5f / 40.0f;
+			if (x > 300.0f && x < 340.0f && y > top && y < bottom)
+				expect_pixel(column, row, 0xffffffffu, color);
+		}
+	TEST_CHECK("pixel", "w weighed through its reciprocal across a slanted quad; w beyond the depth clip planes draws "
+		"nothing; a triangle across the near plane is cut where its w reaches it", drawn_as_expected("depth"));
+	static unsigned char depth_words[g_width * g_height * 4];
+	bool depth_ok = port_backend_read_depth_buffer(depth_words, bytes) == bytes;
+	/* the word at a pixel of each visible flat quad, and the clear's outside them and where nothing may be drawn */
+	struct check { long x, y; DWORD word; } const checks[] = {
+		{ 10, 10, CLEARED_DEPTH }, { 30, 30, 6000u << 8 }, { 60, 60, 4000u << 8 }, { 150, 100, 2000u << 8 },
+		{ 260, 320, 3000u << 8 }, { 450, 330, CLEARED_DEPTH }, { 560, 330, CLEARED_DEPTH }, { 450, 430, CLEARED_DEPTH },
+		{ 20, 420, CLEARED_DEPTH } };
+	for (unsigned i = 0; depth_ok && i < sizeof(checks) / sizeof(checks[0]); i++)
+	{
+		DWORD word = depth_buffer_word(depth_words, checks[i].x, checks[i].y);
+		if (word != checks[i].word)
+		{
+			printf("depth word at %ld %ld: %08lx, not %08lx\n", checks[i].x, checks[i].y, (unsigned long)word,
+				(unsigned long)checks[i].word);
+			depth_ok = false;
+		}
+	}
+	/* in the cut triangle, w between the near plane and 2000 */
+	if (depth_ok)
+	{
+		DWORD word = depth_buffer_word(depth_words, 320, 420) >> 8;
+		depth_ok = word > 100 && word < 2000;
+	}
+	TEST_CHECK("pixel", "the depth words hold w (24 bits above the stencil byte) where the test wrote it, the clear "
+		"elsewhere", depth_ok);
+}
+
+struct visibility_test
+{
+	DWORD index;
+	long x0, y0, x1, y1;
+	float w;
+	bool stencil;
+	UINT expected;
+};
+
+/* Count the pixels that pass the quad's tests and return whether the device ended the test with S_OK. */
+static inline __attribute__((always_inline)) bool issue_visibility_test(visibility_test const &test)
+{
+	if (test.stencil)
+	{
+		D3DDevice_SetRenderState(D3DRS_STENCILENABLE, 1);
+		D3DDevice_SetRenderState(D3DRS_STENCILFUNC, D3DCMP_ALWAYS);
+		D3DDevice_SetRenderState(D3DRS_STENCILREF, 0);
+		D3DDevice_SetRenderState(D3DRS_STENCILMASK, 0xffffffff);
+		D3DDevice_SetRenderState(D3DRS_STENCILWRITEMASK, 0xffffffff);
+		D3DDevice_SetRenderState(D3DRS_STENCILZFAIL, D3DSTENCILOP_KEEP);
+		D3DDevice_SetRenderState(D3DRS_STENCILFAIL, D3DSTENCILOP_REPLACE);
+		D3DDevice_SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_REPLACE);
+	}
+	begin_pixel_count(PORT_LOAD(void *, D3D__pDevice));
+	quad((float)test.x0, (float)test.y0, (float)test.x1, (float)test.y1, test.w, test.w, 0xffffffff);
+	bool const ended = D3DDevice_EndVisibilityTest(test.index) == S_OK;
+	if (test.stencil)
+		D3DDevice_SetRenderState(D3DRS_STENCILENABLE, 0);
+	return ended;
+}
+
+/* Read both results in reverse order and report every wrong count or failed read. */
+static void check_visibility_results(visibility_test const tests[2])
+{
+	bool counted = true;
+	for (int t = 1; t >= 0; t--)
+	{
+		UINT pixels = 0;
+		ULONGLONG timestamp = 0;
+		HRESULT status = D3DDevice_GetVisibilityTestResult(tests[t].index, &pixels, &timestamp);
+		if (status != S_OK || pixels != tests[t].expected)
+		{
+			printf("visibility test %lu: %08lx, %u pixels, not %u\n", (unsigned long)tests[t].index,
+				(unsigned long)status, pixels, tests[t].expected);
+			counted = false;
+		}
+	}
+	TEST_CHECK("pixel", "each visibility test's result is the pixels its draw passed the depth test with (60,800 "
+		"and, with the stencil on, 2,800), read in the other order than they ended; a draw after the end adds none", counted);
+}
+
+/* A card that counts exactly must read every query without loss.
+   With the check enabled the software path also counts and both paths must agree. */
+static void check_visibility_counts(unsigned long const before[PORT_VISIBILITY_COUNTS])
+{
+	/* In the order returned by port_visibility_counts in graphics_visibility.c. */
+	enum
+	{
+		TESTS_ENDED, RESULTS_READ, DISAGREEMENTS, LARGEST_DIFFERENCE, QUERIES_MADE, QUERIES_READ, COUNTS_LOST
+	};
+	unsigned long after[PORT_VISIBILITY_COUNTS];
+	port_visibility_counts(after);
+	unsigned long const made = after[QUERIES_MADE] - before[QUERIES_MADE];
+	unsigned long const read = after[QUERIES_READ] - before[QUERIES_READ];
+	bool const backend_counted = g_counting ?
+		made >= 2 && read == made && after[COUNTS_LOST] == before[COUNTS_LOST] : made == 0;
+	TEST_CHECK("pixel", g_counting ? "the backend counted the tests' pixels with host queries, every one read and none "
+		"lost; with the check the two paths' counts are the same" : "without the backend, or a card that counts "
+		"exactly, no query is made",
+		backend_counted && after[DISAGREEMENTS] == before[DISAGREEMENTS] &&
+		after[TESTS_ENDED] - before[TESTS_ENDED] == 2 && after[RESULTS_READ] - before[RESULTS_READ] == 2);
+	printf("visibility tests: %lu ended, %lu read, %lu different (largest %lu), queries %lu made %lu read %lu "
+		"lost\n", after[TESTS_ENDED], after[RESULTS_READ], after[DISAGREEMENTS], after[LARGEST_DIFFERENCE],
+		after[QUERIES_MADE], after[QUERIES_READ], after[COUNTS_LOST]);
+}
+
+/* Two visibility tests over this depth buffer, as visibility_slots_draw makes them: the count cleared and begun by two
+   words in the push buffer, the slot's draw, the end with the index slot * 3 + set, and the result read later. No draw
+   writes a colour or a depth.
+
+   The first uses lens_flare_draw_test_quad's depth test over 0, 0 to 320, 240 at w 3000. It passes everywhere but
+   over the 160 x 100 pixels at w 2000: 76,800 - 16,000 = 60,800 pixels.
+   The second also uses water_draw_visibility_quad's stencil test (always, replaced by 0) over 100, 60 to 200,
+   120 at w 3500. It lies before the quad at w 4000, but behind the one at w 2000 in 120, 80 to 200, 120: 6,000 - 3,200
+   = 2,800 pixels */
+static void test_visibility_tests(void)
+{
+	unsigned bytes = g_width * g_height * 4;
+	visibility_test const tests[] = {
+		{ 4 * 3 + 1, 0, 0, 320, 240, 3000.0f, false, 60800 },
+		{ 7 * 3 + 2, 100, 60, 200, 120, 3500.0f, true, 2800 } };
+	unsigned long before[PORT_VISIBILITY_COUNTS];
+	port_visibility_counts(before);
+	static unsigned char depth_before[g_width * g_height * 4], depth_after[g_width * g_height * 4];
+	bool depth_kept = port_backend_read_depth_buffer(depth_before, bytes) == bytes;
+	bool ended = true;
+	D3DDevice_SetRenderState(D3DRS_COLORWRITEENABLE, 0);
+	D3DDevice_SetRenderState(D3DRS_ZWRITEENABLE, 0);
+	D3DDevice_SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+	for (visibility_test const &test : tests)
+		if (!issue_visibility_test(test))
+			ended = false;
+	/* a draw after the end counts for no test */
+	quad(0, 0, 320, 240, 3000.0f, 3000.0f, 0xffffffff);
+	TEST_CHECK("pixel", "the visibility tests end with S_OK", ended);
+	check_visibility_results(tests);
+	depth_kept = depth_kept && port_backend_read_depth_buffer(depth_after, bytes) == bytes &&
+		memcmp(depth_before, depth_after, bytes) == 0;
+	TEST_CHECK("pixel", "the visibility tests' draws (no colour, no depth write) leave every pixel and depth word "
+		"as it was", depth_kept && drawn_as_expected());
+	check_visibility_counts(before);
+	D3DDevice_SetRenderState(D3DRS_COLORWRITEENABLE, WRITE_ALL);
+}
+
+/* The w at a column of a floor from w 4000 at column 340 to 12000 at 620: 1/w runs evenly across the screen */
+static float slanted_floor_w(float x)
+{
+	float const along = (x - 340.0f) / 280.0f;
+	return 1.0f / (1.0f / 4000.0f + along * (1.0f / 12000.0f - 1.0f / 4000.0f));
+}
+
+/* A mark on a surface, as decal_layer_set_render_state draws one: the depth test on w, no depth written, and the depth
+   offset on at -200.0 with the slope 0.0, so that the mark is tested 200 steps of the depth word nearer than it lies.
+   Over a floor at w 6000 a mark 150 steps behind it is drawn and one 250 steps behind is not; with the offset off the
+   first is not drawn either */
+static void test_depth_offset(void)
+{
+	D3DDevice_SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+	D3DDevice_SetRenderState(D3DRS_ZWRITEENABLE, 1);
+	quad(340, 20, 620, 120, 6000, 6000, 0xff303030);
+	expect_rectangle(340, 20, 620, 120, 0xffffffffu, 0xff303030);
+	D3DDevice_SetRenderState(D3DRS_ZWRITEENABLE, 0);
+	D3DDevice_SetRenderState(D3DRS_SOLIDOFFSETENABLE, 1);
+	set_depth_offset(-200.0f, 0.0f);
+	quad(350, 30, 430, 110, 6150, 6150, 0xffd0a020);
+	expect_rectangle(350, 30, 430, 110, 0xffffffffu, 0xffd0a020);
+	quad(440, 30, 520, 110, 6250, 6250, 0xffffffff);
+	D3DDevice_SetRenderState(D3DRS_SOLIDOFFSETENABLE, 0);
+	quad(530, 30, 610, 110, 6150, 6150, 0xffffffff);
+	TEST_CHECK("pixel", "the depth offset with the depth test on w (decal_layer_set_render_state: -200.0, the slope "
+		"0.0): what lies 150 steps behind a surface is drawn on it, but not once the offset is off, and what lies "
+		"250 behind is not", drawn_as_expected("depth offset on w"));
+	/* the offset is exact to the step, near and far, on both depth formats: over floors at five w a mark 200 steps
+	   behind is drawn, as its word is then the floor's, and one 201 behind is not. (No floor lies past w 2^22, where a
+	   float's reciprocal of a reciprocal is no longer exact to a step) */
+	static float const floors[5] = { 300, 6000, 70000, 1000003, 4000000 };
+	for (int i = 0; i < 5; i++)
+	{
+		float const w = floors[i];
+		int const x = 340 + 56 * i;
+		D3DDevice_SetRenderState(D3DRS_ZFUNC, D3DCMP_ALWAYS);
+		D3DDevice_SetRenderState(D3DRS_ZWRITEENABLE, 1);
+		quad(x, 20, x + 56, 120, w, w, 0xff505050);
+		expect_rectangle(x, 20, x + 56, 120, 0xffffffffu, 0xff505050);
+		D3DDevice_SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+		D3DDevice_SetRenderState(D3DRS_ZWRITEENABLE, 0);
+		D3DDevice_SetRenderState(D3DRS_SOLIDOFFSETENABLE, 1);
+		quad(x + 4, 24, x + 52, 64, w + 200, w + 200, 0xffd0a020);
+		expect_rectangle(x + 4, 24, x + 52, 64, 0xffffffffu, 0xffd0a020);
+		quad(x + 4, 70, x + 52, 110, w + 201, w + 201, 0xffffffff);
+		D3DDevice_SetRenderState(D3DRS_SOLIDOFFSETENABLE, 0);
+	}
+	TEST_CHECK("pixel", "the depth offset of -200.0 on w is 200 steps of the depth word, to the step, over floors at "
+		"five w: a mark 200 steps behind is drawn, one 201 behind is not", drawn_as_expected("200 steps"));
+	/* a mark in the plane of a slanted floor, from other corners than the floor's: at some pixels the two depths are a
+	   last bit apart, either way, and with the offset on every pixel of the mark is drawn all the same */
+	D3DDevice_SetRenderState(D3DRS_ZWRITEENABLE, 1);
+	quad(340, 140, 620, 250, 4000, 12000, 0xff404040);
+	expect_rectangle(340, 140, 620, 250, 0xffffffffu, 0xff404040);
+	D3DDevice_SetRenderState(D3DRS_ZWRITEENABLE, 0);
+	D3DDevice_SetRenderState(D3DRS_SOLIDOFFSETENABLE, 1);
+	quad(377, 150, 583, 240, slanted_floor_w(377.0f), slanted_floor_w(583.0f), 0xff20a0d0);
+	expect_rectangle(377, 150, 583, 240, 0xffffffffu, 0xff20a0d0);
+	D3DDevice_SetRenderState(D3DRS_SOLIDOFFSETENABLE, 0);
+	TEST_CHECK("pixel", "a mark in its surface's own plane, from other corners, is drawn at every pixel with the "
+		"depth offset on w", drawn_as_expected("mark in the plane"));
+}
+
+/* the depth buffer's word at a pixel, as the last read of the whole buffer has it */
+static DWORD g_depth_words[g_width * g_height];
+
+/* whether every depth word in a rectangle is this one; the first other one is told */
+static bool words_are(long x0, long y0, long x1, long y1, DWORD word)
+{
+	for (long y = y0; y < y1; y++)
+		for (long x = x0; x < x1; x++)
+			if (g_depth_words[y * (long)g_width + x] != word)
+			{
+				printf("depth word at %ld %ld: %08lx, not %08lx\n", x, y, (unsigned long)g_depth_words[y * (long)g_width + x],
+					(unsigned long)word);
+				return false;
+			}
+	return true;
+}
+
+/* the depth buffer as a color target over its own memory, with its own depth test, and blue alone written: how the
+   game takes it for its fog's coverage (_render_target_depth_as_color, k_color_write_blue) */
+static void select_stencil_target(D3DSurface *colour)
+{
+	memcpy(colour, g_depth, sizeof(*colour));
+	colour->Format = COLOR_SURFACE;
+	D3DDevice_SetRenderTarget(colour, g_depth);
+	set_viewport(0, 0, g_width, g_height);
+	D3DDevice_SetRenderState(D3DRS_COLORWRITEENABLE, WRITE_BLUE);
+	D3DDevice_SetRenderState(D3DRS_ZWRITEENABLE, 0);
+}
+
+/* Restore the back buffer and enable all four color channels. */
+static void select_color_target(void)
+{
+	D3DDevice_SetRenderTarget(g_back, g_depth);
+	set_viewport(0, 0, g_width, g_height);
+	D3DDevice_SetRenderState(D3DRS_COLORWRITEENABLE, WRITE_ALL);
+}
+
+/* The game saves its drifting fog's coverage in the stencil byte while something see-through is in view: over the whole
+   view as it is (fog_sheets_depth_begin), then for each part of a camouflaged figure times what is there, where the depth
+   is the part's own. Then the stencil test, a clear of some of the stencils and another draw meet those bytes */
+static void test_stencils_drawn_as_colours(void)
+{
+	static D3DSurface colour;
+	unsigned const bytes = g_width * g_height * 4;
+	unsigned long before[8], after[8];
+	D3DDevice_Clear(0, NULL, CLEAR_ALL, 0xff000000, 1.0f, 7);
+	expect_rectangle(0, 0, g_width, g_height, 0xffffffffu, 0xff000000);
+	D3DDevice_SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+	D3DDevice_SetRenderState(D3DRS_ZWRITEENABLE, 1);
+	quad(100, 100, 300, 200, 3000, 3000, 0xff305070);
+	expect_rectangle(100, 100, 300, 200, 0xffffffffu, 0xff305070);
+	port_backend_counts(before);
+	/* behind the wall at w 3000: the coverage goes round it */
+	select_stencil_target(&colour);
+	quad(50, 50, 400, 300, 5000, 5000, 0xffffff80);
+	/* at the wall's own depth: over its right half as it is, then over a part of that times what is there */
+	D3DDevice_SetRenderState(D3DRS_ZFUNC, D3DCMP_EQUAL);
+	quad(200, 100, 300, 200, 3000, 3000, 0xff0000c8);
+	D3DDevice_SetRenderState(D3DRS_ALPHABLENDENABLE, 1);
+	D3DDevice_SetRenderState(D3DRS_SRCBLEND, PORT_BLEND_DEST_COLOR);
+	D3DDevice_SetRenderState(D3DRS_DESTBLEND, PORT_BLEND_ZERO);
+	D3DDevice_SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+	quad(250, 100, 300, 200, 3000, 3000, 0xffffff33);
+	D3DDevice_SetRenderState(D3DRS_ALPHABLENDENABLE, 0);
+	/* the stencil test on the picture, where those bytes are 0x80 and not 0 */
+	select_color_target();
+	D3DDevice_SetRenderState(D3DRS_ZFUNC, D3DCMP_ALWAYS);
+	D3DDevice_SetRenderState(D3DRS_STENCILENABLE, 1);
+	D3DDevice_SetRenderState(D3DRS_STENCILFUNC, D3DCMP_EQUAL);
+	D3DDevice_SetRenderState(D3DRS_STENCILREF, 0x80);
+	D3DDevice_SetRenderState(D3DRS_STENCILMASK, 0xff);
+	D3DDevice_SetRenderState(D3DRS_STENCILWRITEMASK, 0xff);
+	D3DDevice_SetRenderState(D3DRS_STENCILFAIL, D3DSTENCILOP_KEEP);
+	D3DDevice_SetRenderState(D3DRS_STENCILZFAIL, D3DSTENCILOP_KEEP);
+	D3DDevice_SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_KEEP);
+	quad(0, 0, 640, 80, 1000, 1000, 0xff60c060);
+	expect_rectangle(50, 50, 400, 80, 0xffffffffu, 0xff60c060);
+	D3DDevice_SetRenderState(D3DRS_STENCILENABLE, 0);
+	/* a clear of some stencils, with the bytes drawn into before it and after */
+	select_stencil_target(&colour);
+	quad(420, 50, 520, 150, 1000, 1000, 0xff000011);
+	select_color_target();
+	set_viewport(440, 70, 60, 60);
+	D3DDevice_Clear(0, NULL, CLEAR_STENCIL, 0, 1.0f, 0x22);
+	select_stencil_target(&colour);
+	quad(460, 90, 480, 110, 1000, 1000, 0xff000033);
+	select_color_target();
+	port_backend_counts(after);
+	bool words = port_backend_read_depth_buffer((unsigned char *)g_depth_words, bytes) == bytes;
+	DWORD const wall = 3000u << 8;
+	words = words && words_are(0, 0, 640, 50, CLEARED_DEPTH | 7) && words_are(50, 50, 400, 100, CLEARED_DEPTH | 0x80) &&
+		words_are(300, 100, 400, 200, CLEARED_DEPTH | 0x80) && words_are(100, 100, 200, 200, wall | 7) &&
+		words_are(200, 100, 250, 200, wall | 0xc8) && words_are(250, 100, 300, 200, wall | 0x28);
+	TEST_CHECK("pixel", "blue drawn into the depth buffer's own memory is its stencil byte: round what is nearer, where "
+		"the depth is equal, and times what is there; no depth changes", words);
+	TEST_CHECK("pixel", "a stencil test after it finds the bytes drawn", drawn_as_expected("stencils drawn as colours"));
+	TEST_CHECK("pixel", "a clear of some of the stencils between two such draws leaves each its own",
+		words && words_are(420, 50, 520, 70, CLEARED_DEPTH | 0x11) && words_are(440, 70, 500, 90, CLEARED_DEPTH | 0x22) &&
+		words_are(460, 90, 480, 110, CLEARED_DEPTH | 0x33) && words_are(480, 90, 500, 130, CLEARED_DEPTH | 0x22));
+	TEST_CHECK("pixel", g_drawing ? "the card does all of it, with no copy back to the memory" :
+		"without the backend the memory has the bytes",
+		!g_drawing || after[COPIES_BACK] == before[COPIES_BACK]);
+}
+
+/* Checks that the sky fills both views of a split screen when each view clears its own part of the shared depth
+   buffer. The left sky crosses the largest depth the buffer can store. The right sky lies entirely beyond it.
+   D3DRS_DEPTHCLIPCONTROL 0x10 disables the far plane, as in render_model_draw_with_nodes. Pixels beyond the
+   limit get the largest depth word. It equals the cleared depth, so they pass the test.
+   The initial draw on z makes the lighter shading path store depth words as fractions of the maximum instead
+   of storing their reciprocals (port_vk_depth_kind). */
+static void test_sky_in_views(void)
+{
+	D3DDevice_Clear(0, NULL, CLEAR_ALL, 0xff000000, 1.0f, 0);
+	D3DDevice_SetRenderState(D3DRS_ZENABLE, 1);
+	D3DDevice_SetRenderState(D3DRS_ZWRITEENABLE, 0);
+	quad(300, 200, 340, 240, 1000, 1000, 0xffffffff);
+	D3DDevice_SetRenderState(D3DRS_ZENABLE, D3DZB_USEW);
+	D3DDevice_SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+	D3DDevice_SetRenderState(D3DRS_DEPTHCLIPCONTROL, 0x10);
+	for (long view = 0; view < 2; view++)
+	{
+		long const left = view * 320;
+		DWORD const color = view ? 0xff4060a0 : 0xff80a0e0;
+		set_viewport(left, 0, 320, g_height);
+		D3DDevice_Clear(0, NULL, CLEAR_ALL, 0xff000000, 1.0f, 0);
+		quad((float)left, 0, (float)left + 320.0f, (float)g_height, view ? 30000000.0f : 9000000.0f,
+			view ? 30000000.0f : 50000000.0f, color);
+		expect_rectangle(left, 0, left + 320, g_height, 0xffffffffu, color);
+	}
+	set_viewport(0, 0, g_width, g_height);
+	D3DDevice_SetRenderState(D3DRS_DEPTHCLIPCONTROL, 1);
+	TEST_CHECK("pixel", "two views cleared one by one: a sky that lies past the largest depth word fills both",
+		drawn_as_expected("sky"));
+}
+
+/* Runs the depth tests and presents the frame. The tests through test_depth_offset share the earlier draws.
+   test_stencils_drawn_as_colours and test_sky_in_views each start with a clear. */
+static void draw_depth_frame(void)
+{
+	set_depth_states();
+	test_nearest_wins();
+	test_depth_across_quads();
+	test_visibility_tests();
+	test_depth_offset();
+	test_stencils_drawn_as_colours();
+	test_sky_in_views();
+	D3DDevice_SetRenderState(D3DRS_ZENABLE, 0);
+	present();
+}
+
+#endif

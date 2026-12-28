@@ -1,0 +1,114 @@
+/* A stream's two oscillators and its envelope. They run on the frames that
+   are rendered for the stream, so a stream that is paused keeps its place in
+   them. The game's writers give the units and the limits
+   (sound_driver_channels.cpp, sound_stream_codecs.cpp). */
+#include "state.h"
+#include <math.h>
+
+/* The frames of one step: 1,500 steps a second for the oscillators, 93.75 for
+   the envelope. */
+enum { control_frames = 32, envelope_frames = 512 };
+enum { max_delay_ticks = 65535, max_phase_increment = 1023, phase_units_per_turn = 65536,
+       phase_mask = phase_units_per_turn - 1 };
+/* What a depth of 1 stands for: 32 of the 4,096 pitch steps in an octave, a
+   sixteenth of an octave of the filter's corner, a sixteenth of a decibel. */
+enum { pitch_steps = 32, octave_depth = 16, decibel_depth = 16 };
+/* The game's limits of a depth. The level's upper one is 128. */
+enum { least_depth = -128, most_depth = 127, most_level_depth = 128 };
+
+/* Whether an envelope of the level is set, the one kind that the game uses. */
+static int amplitude_envelope(const DSENVELOPEDESC *e)
+{
+    return e->dwEG == DSEG_AMPLITUDE && e->dwMode == DSEG_MODE_ATTACK;
+}
+
+/* Converts the envelope's attack time to output frames before the gain or block length is computed. */
+static inline __attribute__((always_inline)) uint64_t attack_frames(const DSENVELOPEDESC *envelope)
+{
+    return (uint64_t)envelope->dwAttack * envelope_frames;
+}
+
+/* The envelope's gain at the stream's frame AGE: a straight rise, then the
+   level that it holds. 1 without an envelope. */
+double sound_attack_gain(LPDIRECTSOUNDSTREAM s, uint64_t age)
+{
+    const DSENVELOPEDESC *e = &s->envelope;
+    if (!amplitude_envelope(e))
+        return 1;
+    uint64_t attack = attack_frames(e);
+    uint64_t elapsed = age - s->envelope_start;
+    double sustain = (e->dwSustain < 255 ? e->dwSustain : 255) / 255.0;
+    return elapsed < attack ? sustain * elapsed / attack : sustain;
+}
+
+/* The wave, -1 to 1, ELAPSED frames after the oscillator's start: a sine that
+   begins after dwDelay steps and goes on by dwDelta, of 65,536 to a turn, in
+   each. It stands still within a step, so COUNT is cut to the step's end. */
+static double oscillator(const DSLFODESC *lfo, uint64_t elapsed, unsigned *count)
+{
+    unsigned until = control_frames - elapsed % control_frames;
+    if (*count > until)
+        *count = until;
+    uint64_t tick = elapsed / control_frames;
+    unsigned delay = lfo->dwDelay < max_delay_ticks ? lfo->dwDelay : max_delay_ticks;
+    unsigned delta = lfo->dwDelta < max_phase_increment ? lfo->dwDelta : max_phase_increment;
+    if (tick <= delay)
+        return 0;
+    unsigned phase = ((tick - delay) * delta) & phase_mask;
+    return sin(phase * (6.2831853071795864769 / phase_units_per_turn));
+}
+
+/* Sets the pitch, the filter's corner and the level that the oscillators give
+   the stream now, and gives for how many of the next COUNT frames they hold.
+   A rise of the envelope ends a block too: its line has a corner there. */
+unsigned sound_modulate(LPDIRECTSOUNDSTREAM s, unsigned count)
+{
+    if ((!s->first && !s->source_tail) || s->pause)
+        return count;
+    const DSLFODESC *pitch = &s->lfo[1], *combined = &s->lfo[0];
+    if (pitch->dwDelta && pitch->lPitchModulation) {
+        double wave = oscillator(pitch, s->age - s->lfo_start[1], &count);
+        double depth = fmax(least_depth, fmin(most_depth, pitch->lPitchModulation));
+        s->player.step = sound_rate(s->pitch + wave * depth * pitch_steps);
+    }
+    s->cutoff_shift = 0;
+    s->amplitude = 1;
+    if (combined->dwDelta && (combined->lFilterCutOffRange || combined->lAmplitudeModulation)) {
+        double wave = oscillator(combined, s->age - s->lfo_start[0], &count);
+        s->cutoff_shift = wave * fmax(least_depth, fmin(most_depth, combined->lFilterCutOffRange)) / octave_depth;
+        s->amplitude = pow(10, wave * fmax(least_depth, fmin(most_level_depth, combined->lAmplitudeModulation)) /
+                               (20 * decibel_depth));
+    }
+    if (amplitude_envelope(&s->envelope)) {
+        uint64_t attack = attack_frames(&s->envelope);
+        uint64_t age = s->age - s->envelope_start;
+        if (!s->flushing && age < attack && count > attack - age)
+            count = (unsigned)(attack - age);
+    }
+    return count;
+}
+
+/* Applies the envelope and the oscillator's level to a block of samples.
+   The envelope changes in a straight line from its gain at the start
+   of this block to its gain at the start of the next. The oscillator's
+   level stays fixed within this block. During release the envelope falls
+   from its gain at release to zero at flush_at. */
+void sound_shape(LPDIRECTSOUNDSTREAM s, struct sound_pair *samples, unsigned count)
+{
+    double first = sound_attack_gain(s, s->age);
+    double last = sound_attack_gain(s, s->age + count);
+    if (s->flushing && s->release_frames && amplitude_envelope(&s->envelope)) {
+        uint64_t remaining = s->flush_at - sound_device.frame;
+        first = s->release_gain * remaining / s->release_frames;
+        last = s->release_gain * (remaining - count) / s->release_frames;
+    }
+    if (first == 1 && last == 1 && s->amplitude == 1)
+        return;
+    double start = first * s->amplitude;
+    double slope = (last - first) * s->amplitude / count;
+    for (unsigned i = 0; i < count; ++i) {
+        double gain = start + i * slope;
+        samples[i].left *= gain;
+        samples[i].right *= gain;
+    }
+}

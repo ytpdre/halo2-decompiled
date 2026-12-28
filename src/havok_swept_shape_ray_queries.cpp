@@ -1,0 +1,61 @@
+// @flags /O2 /GL-
+// Ray casts test the child shape directly, without applying the sweep offset.
+// cast_ray returns the result to the caller. collect_ray_hits sends hits to a collector callback.
+
+#include "havok_swept_shape.h"
+
+class c_havok_ray_target_shape;
+
+class c_havok_child_shape_query
+{
+public:
+	c_havok_ray_target_shape *shape;
+	long key;
+	long placement;
+	const s_havok_swept_ray_body *parent;
+
+	__forceinline c_havok_child_shape_query(const s_havok_swept_ray_body *body)
+	{
+		parent = body;
+		placement = body->key_placement.placement;
+	}
+
+	__forceinline void set_shape(c_havok_ray_target_shape *value)
+	{
+		key = parent->key_placement.key;
+		shape = value;
+	}
+};
+
+// This view extends the child base through the two ray queries.
+class c_havok_ray_target_shape
+{
+public:
+	virtual void destructor_slot() = 0;
+	virtual void copy_name_slot() = 0;
+	virtual void set_name_slot() = 0;
+	virtual void get_type_descriptor_slot() = 0;
+	virtual void add_referenced_object_slot() = 0;
+	virtual void shape_kind_slot() = 0;
+	virtual void get_bounds_slot() = 0;
+	virtual void reach_slot() = 0;
+	virtual s_havok_swept_ray_result cast_ray(long ray, long hit) = 0;
+	virtual void collect_hit(long ray, const c_havok_child_shape_query *body, long collector) = 0;
+};
+
+// Returns the child's ray result unchanged, as four floats in this view.
+// @retail 0x2dbe90
+s_havok_swept_ray_result c_havok_swept_shape::cast_ray(long ray, long hit)
+{
+	return ((c_havok_ray_target_shape *)child)->cast_ray(ray, hit);
+}
+
+// Passes the ray and hit collector to the child shape without applying the sweep offset.
+// The child body inherits the parent's key and placement and links back to the parent.
+// @retail 0x2dbeb0
+void c_havok_swept_shape::collect_ray_hits(long ray, const s_havok_swept_ray_body *body, long collector)
+{
+	c_havok_child_shape_query query(body);
+	query.set_shape((c_havok_ray_target_shape *)child);
+	((c_havok_ray_target_shape *)child)->collect_hit(ray, &query, collector);
+}

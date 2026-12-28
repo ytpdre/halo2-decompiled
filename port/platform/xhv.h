@@ -1,0 +1,274 @@
+/* port: the voice chat engine header, as the game uses it: the engine the
+   game creates and drives, the callback interface the game implements for
+   it (c_voice_xhv), its startup parameters, voice masks, processing modes
+   and talker status. The engine is port/online/voice_engine.cpp. A build
+   without the port's native network has a stand-in instead
+   (port/online/online_offline.cpp), whose answers let the game carry on
+   without voice. The notes at XHVEngineCreate, below, have both.
+
+   Every layout and constant here was read from the game's own code: the
+   matched voice functions named beside them (in our own build, which is
+   byte-identical to retail for those functions) and the game's own voice
+   tables. Types the game only passes through by pointer are opaque. */
+#ifndef PORT_XHV_H
+#define PORT_XHV_H
+
+#include "xonline.h"
+
+/* ---- startup ---------------------------------------------------------- */
+
+/* voice_xhv_get_runtime_parameters (0x55780) clears it as nine dwords and
+   fills every field: 0x24 bytes */
+typedef struct port_xhv_runtime_params
+{
+	DWORD dwMaxRemoteTalkers;     /* +0x00: 15 in mode 2, else 0 */
+	DWORD dwMaxLocalTalkers;      /* +0x04: 4 */
+	DWORD dwMaxCompressedBuffers; /* +0x08: 5 in mode 2, else 0 */
+	DWORD dwFlags;                /* +0x0c: 0 */
+	void *pEffectImageDesc;       /* +0x10: the sound effect image description
+	                                 (the sound layer's type; passed through) */
+	DWORD dwEffectsStartIndex;    /* +0x14: 11 */
+	DWORD dwOutOfSyncThreshold;   /* +0x18: 32 */
+	BOOL bCustomVADProvided;      /* +0x1c: FALSE */
+	BOOL bHeadphoneAlwaysOn;      /* +0x20: FALSE */
+} XHV_RUNTIME_PARAMS;
+
+/* ---- voice masks ------------------------------------------------------ */
+
+/* c_voice_xhv holds four masks from +0x14 to +0x54. Each mask holds
+   four floats in 0x10 bytes. The game copies whole masks and sets all
+   four fields to the same value in voice_xhv_reset_masks (0x556a0).
+   Neither operation depends on field order. The native engine reads
+   pitch and whisper separately, so their positions matter.
+   The layout follows the stores in voice_xhv_reset_masks, which writes
+   the fields at +0x0c, +0x08, +0x04, +0x00 in the order its source
+   names them. */
+typedef struct port_xhv_voice_mask
+{
+	float fSpecEnergyWeight; /* +0x00 */
+	float fPitchScale;       /* +0x04 */
+	float fWhisperValue;     /* +0x08 */
+	float fRoboticValue;     /* +0x0c */
+} XHV_VOICE_MASK;
+
+/* voice_xhv_reset_masks loads 0xbf800000 */
+#define XHV_VOICE_MASK_PARAM_DISABLED (-1.0f)
+
+/* the game's mask table (voice_apply_player_voice_mask, 0x53810, indexes it at
+   0x85efb8 in our build): the first entry is four 0xbf800000, the second
+   0x3f733333 0x3f000000 0x3eb33333 0xbf800000, in field order */
+#define XHV_VOICE_MASK_NONE { -1.0f, -1.0f, -1.0f, -1.0f }
+#define XHV_VOICE_MASK_ANONYMOUS { 0.95f, 0.5f, 0.35f, -1.0f }
+
+/* ---- processing modes and talkers ------------------------------------- */
+
+/* the game's table of four modes (g_voice_processing_mode_table) is an array of void pointers;
+   the game only passes its entries back to the engine */
+typedef void *XHV_PROCESSING_MODE;
+
+/* c_voice_xhv::CommunicatorStatusUpdate (0x555b0) tests 0 then 1;
+   voice_xhv_create (0x55810) tests the local status against 0 */
+typedef enum port_xhv_voice_communicator_status
+{
+	XHV_VOICE_COMMUNICATOR_STATUS_INSERTED = 0,
+	XHV_VOICE_COMMUNICATOR_STATUS_REMOVED = 1
+} XHV_VOICE_COMMUNICATOR_STATUS;
+
+/* voice_xhv_create reads only the first dword */
+typedef struct port_xhv_local_talker_status
+{
+	XHV_VOICE_COMMUNICATOR_STATUS communicatorStatus; /* +0x00 */
+} XHV_LOCAL_TALKER_STATUS;
+
+/* the game passes 0 and -1 (pushed as a dword) */
+typedef DWORD XHV_PLAYBACK_PRIORITY;
+
+/* only passed to the game by pointer (c_voice_xhv::SpeechRecognized,
+   which returns E_NOTIMPL without reading it) */
+typedef struct port_xhv_sr_item XHV_SR_ITEM;
+
+/* ---- the callback interface ------------------------------------------- */
+
+/* c_voice_xhv derives from it; the game's vtable for c_voice_xhv
+   (0x45095c) has exactly these six slots in this order, with no slots
+   before them */
+class ITitleXHV
+{
+public:
+	virtual HRESULT __stdcall LocalChatDataReady(DWORD port, DWORD size, void *data) = 0;
+	virtual HRESULT __stdcall CommunicatorStatusUpdate(DWORD port, XHV_VOICE_COMMUNICATOR_STATUS status) = 0;
+	virtual HRESULT __stdcall SpeechRecognized(DWORD port, XHV_SR_ITEM *items, DWORD item_count) = 0;
+	virtual HRESULT __stdcall MicrophoneRawDataReady(DWORD port, DWORD size, void *data, BOOL *voice_detected) = 0;
+	virtual HRESULT __stdcall VoiceMailDataReady(DWORD port, DWORD duration, DWORD size) = 0;
+	virtual HRESULT __stdcall VoiceMailStopped(DWORD port) = 0;
+};
+
+/* ---- the engine ------------------------------------------------------- */
+
+/* the game keeps only a pointer to it (c_voice_xhv +0x10) and calls these
+   methods through it; in the game's compiled code each one is a direct
+   call, not a virtual one, so they are plain member functions here. Each
+   call pushes its arguments and then the engine pointer, and the caller
+   never takes them off the stack again, so each method is __stdcall (the
+   engine pointer is the first stack argument, as in a __stdcall member
+   function). Results the game tests are HRESULTs (sign-tested) except
+   IsTalking, which it compares with FALSE. */
+struct XHVEngine
+{
+	HRESULT __stdcall EnableProcessingMode(XHV_PROCESSING_MODE mode);             /* voice_xhv_create */
+	HRESULT __stdcall SetCallbackInterface(ITitleXHV *callback);                  /* voice_xhv_create */
+	HRESULT __stdcall SetMaxPlaybackStreamsCount(DWORD count);                    /* 15, result unused */
+	HRESULT __stdcall RegisterLocalTalker(DWORD port);                            /* result unused */
+	HRESULT __stdcall UnregisterLocalTalker(DWORD port);                          /* result unused */
+	HRESULT __stdcall SetProcessingMode(DWORD port, XHV_PROCESSING_MODE mode);    /* voice_set_port_mode */
+	HRESULT __stdcall GetLocalTalkerStatus(DWORD port, XHV_LOCAL_TALKER_STATUS *status);
+	HRESULT __stdcall GetRemoteTalkers(DWORD *count, XUID *talkers);              /* the game passes room for 30 */
+	HRESULT __stdcall RegisterRemoteTalker(XUID xuid);
+	HRESULT __stdcall UnregisterRemoteTalker(XUID xuid);
+	BOOL __stdcall IsTalking(XUID xuid);
+	HRESULT __stdcall SetVoiceMask(DWORD port, const XHV_VOICE_MASK *mask);
+	HRESULT __stdcall SetMixBinMapping(XUID xuid, DWORD port, const void *bins);  /* the sound layer's mix bins */
+	HRESULT __stdcall SetPlaybackPriority(XUID xuid, DWORD port, XHV_PLAYBACK_PRIORITY priority);
+	HRESULT __stdcall SubmitIncomingVoicePacket(XUID xuid, void *data, DWORD size);
+	HRESULT __stdcall VoiceMailPlay(DWORD port, DWORD size, const BYTE *data, BOOL force);
+	HRESULT __stdcall VoiceMailRecord(DWORD port, DWORD maximum_time, DWORD buffer_size, BYTE *buffer);
+	HRESULT __stdcall VoiceMailStop(DWORD port);                                  /* result unused */
+	HRESULT __stdcall DoWork(void);                                               /* result unused */
+	unsigned long __stdcall Release(void);                                        /* result unused */
+};
+
+/* XHVEngineCreate returns S_OK and writes the engine pointer to *engine.
+   The native implementation resets its one engine each time. The
+   offline implementation gives the game a stand-in.
+
+   Offline, the game creates the engine at the main menu even without
+   sign-in. There the voice pool's mode is 2
+   (voice_memory_initialize 0x53310, stage 1 from game_memory_select_stage 0x18eeb0), and
+   voice_start_engine 0x53510 runs once the sound layer has loaded its
+   effects image (sound_effects_image.cpp) and again after sign-in attempts.
+   voice_xhv_create 0x55810 calls XHVEngineCreate only when the sound
+   layer gave an effects image description (voice_xhv_get_runtime_parameters
+   0x55780); without one, voice stays uninitialised and nothing below is
+   called.
+   With one, XHVEngineCreate must succeed and hand back a stand-in engine
+   (any non-NULL object). A failure does not leave voice off: retail's
+   voice_xhv_create (matched) then still returns true, so voice is marked
+   initialised with no engine, and voice_do_work 0x53580 (from the voice
+   update, voice_run_frame 0x53610) then calls DoWork through the null
+   pointer. The stand-in returns S_OK from its HRESULT methods except
+   VoiceMailPlay and VoiceMailRecord, which return E_FAIL.
+   GetLocalTalkerStatus reports XHV_VOICE_COMMUNICATOR_STATUS_REMOVED
+   because there is no headset, so communicator_present stays false.
+   GetRemoteTalkers reports a count of 0. IsTalking returns FALSE.
+   Release returns 0.
+
+   The stand-in never needs to call the game's ITitleXHV callbacks.
+   That is why both voice mail requests must return a negative HRESULT.
+   On success the game sets voice_mail_active (voice_xhv_play_voice_mail 0x554c0,
+   voice_xhv_record_voice_mail 0x55520), which the VoiceMailStopped
+   and VoiceMailDataReady callbacks or an explicit stop clear, and the voice message screen
+   (c_voice_message_record_screen::update_tree 0x2c93ca) waits for it to clear
+   before it leaves its playing state.
+
+   Natively (PORT_ONLINE_NATIVE), from the same callers and the ones that
+   only a headset brings into play. The headset is the port's own
+   (port/online/online_host.h: settings name the controller ports that
+   have one, and whether it carries numbered frames for a test or sound.
+   Without those settings no local headset is present).
+   - GetLocalTalkerStatus reports INSERTED for a port with a headset.
+     voice_xhv_create keeps it in communicator_present, and the game then
+     marks the port's player as one that can talk (voice_port_can_talk
+     0x536b0, voice_update_local_talker 0x541a0) and publishes that with the
+     player's properties. A headset put in or taken out later reaches the
+     game through CommunicatorStatusUpdate (0x555b0), made from DoWork.
+   - RegisterRemoteTalker and UnregisterRemoteTalker keep a list; the
+     game registers each other player that can talk, under the player's
+     index as the id (voice_update_remote_talker 0x54410), after looking
+     for it in GetRemoteTalkers (voice_xhv_has_remote_talker 0x55130,
+     which compares user ids and guest numbers). Registering a talker
+     already on the list succeeds. Adding a new one fails when the list
+     reaches dwMaxRemoteTalkers or the limit of 30 the game has room for.
+   - DoWork calls LocalChatDataReady (0x555f0) once for each frame a
+     headset has ready, with 10 bytes: the only size the game queues
+     (voice_channels_add_packet 0x56130) and the size it hands back at
+     the far end (voice_channel_read_entries 0x55e10). It makes at most 8 calls a
+     port in one DoWork, since a channel's queue holds 15 frames between
+     two sends (voice_channel_add_packet 0x55b40).
+   - The engine puts a sequence number for the port in the first byte
+     of each frame. The headset supplies the other nine bytes. The game
+     copies all 10 bytes without adding a sequence number of its own
+     (voice_channel_write_entries 0x55c40).
+   - SubmitIncomingVoicePacket accepts a 10-byte frame from a registered
+     talker. It returns E_FAIL for an unknown talker, a null data pointer
+     or the wrong size. The game only notes the failure
+     (voice_xhv_submit_packet 0x553b0).
+     With three or more machines the game relays some frames through the
+     host, so frames can arrive out of order. The engine uses the sequence
+     number to put each talker's frames in order for playback. It holds
+     an early frame until the missing frames arrive or it stops waiting
+     (voice_engine.cpp gives the time limit). It can discard a late frame.
+     S_OK means the engine accepts the frame, even if it waits or drops it.
+   - IsTalking is TRUE while a registered talker's last frame is no more
+     than a quarter of a second old (voice_xhv_is_talking 0x551c0, which
+     voice_player_is_speaking 0x53750 asks for the game's talker marks).
+   - EnableProcessingMode accepts any mode. SetProcessingMode accepts
+     any mode on a valid controller port and fails on an invalid port.
+     Both ignore the mode. The game's table of modes
+     (g_voice_processing_mode_table) holds the library's
+     own objects on the console and stays empty in a build from source
+     (src/view_limits.cpp), so the engine reads nothing behind a mode:
+     the game itself drops the frames of a port that is off or not allowed
+     (voice_send_local_chat_data 0x53a20).
+   - SetVoiceMask keeps the mask of the player's profile (the game's table
+     of masks, g_voice_port_mask_table), and what the port's microphone picks up is sent
+     changed by it: the pitch and the whisper are used. The first field
+     (0.95 in the one mask that does anything) is not, since nothing in
+     the game says what it did, and the last is off in both masks. The
+     listener's side needs nothing.
+   - SetMaxPlaybackStreamsCount succeeds and ignores the count.
+     A headset can play several talkers at once. SetCallbackInterface
+     keeps the callbacks.
+   - SetPlaybackPriority turns a talker on or off separately for each
+     headset (ports 0 to 3) and the speakers (port 4). The game passes
+     0 for on and -1 for off. These are the only values it uses.
+     SetMixBinMapping supplies the talker's speaker mix. The game passes
+     a count and a pointer to pairs of a sound destination, called a mix
+     bin, and a volume. Both calls succeed
+     (voice_talker_apply_routes 0x57eb0, voice_talker_set_speaker_mix 0x58590,
+     voice_talker_set_headset_listeners). The engine passes both on to the sound device's
+     voice source, and every frame of the talker's that carries speech
+     goes there too, decoded; the voice source plays it only while the
+     talker is on. Voice mail the game forces onto the speakers goes the
+     same way. When the game turns a talker on there (measured
+     in the game test): in the lobby, for a listener with no headset
+     (voice_player_settings_update_passive 0x57960, route 2, bins 0 to 2); in a game, for any
+     listener the talker is in reach of (voice_talker_update_active_routes 0x56df0, route
+     3, bins from the talker's place).
+   - Voice mail (the voice message screen, voice_message_record_screen.cpp, through
+     voice_xhv_record_voice_mail 0x55520 and voice_xhv_play_voice_mail
+     0x554c0). VoiceMailRecord requires a port with a headset and no
+     voice mail playing or recording. The game must supply a buffer
+     with room for the header and at least one frame. The engine
+     directs the port's frames into that buffer instead of chat until it
+     holds the longest time it was given (15000 ms from the screen), the
+     buffer is full, or that time and a quarter of a second have gone by;
+     then, or at VoiceMailStop, the engine makes VoiceMailDataReady
+     (0x55640) with the time in milliseconds and the size. That callback
+     never comes from VoiceMailRecord itself: the game sets the pointers
+     it writes through only after VoiceMailRecord returns. At a stop it
+     comes from within VoiceMailStop, since the game clears the flag
+     itself before it waits (voice_mail_stop_if_present 0x539e0) and then
+     plays the size it was given (0x2c961d). The buffer is a RIFF file,
+     which the game checks before it plays or sends one ("RIFF", "WAVE",
+     "fmt " at 0, 8 and 12: voice_data_is_wave 0x53db0), with the port's
+     own frame format. VoiceMailPlay keeps the buffer until playback ends,
+     on the port's headset or on the speakers when the game forces it.
+     VoiceMailStopped (0x55680) comes at the end, at VoiceMailStop or when
+     another playback replaces it. A buffer
+     in another format fails, as offline. VoiceMailStop with nothing under
+     way makes no callback.
+   - Release clears the engine's state and returns 0. Headset and speaker
+     settings live outside the engine. */
+extern "C" HRESULT __stdcall XHVEngineCreate(XHV_RUNTIME_PARAMS *parameters, XHVEngine **engine);
+
+#endif

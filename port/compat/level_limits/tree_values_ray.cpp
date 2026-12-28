@@ -1,0 +1,49 @@
+// Tests that a ray, such as a shot, reaches the same surfaces when the level's
+// search tree sets any of the four values carried along the ray.
+
+#include "../../../src/havok_surface_tree_raycast.cpp"
+#include "tree_values.h"
+
+/* A surface that the ray misses. */
+class c_test_leaf : public c_havok_raycast_leaf
+{
+public:
+	virtual s_havok_ray_test_result cast_closest(s_havok_filtered_ray const *, s_havok_closest_ray_hit *)
+	{
+		s_havok_ray_test_result result;
+		result.value = false;
+		return result;
+	}
+	virtual void cast_reporting(s_havok_filtered_ray const *, void const *, c_query_callback *) {}
+};
+class c_test_surfaces : public c_havok_raycast_collection
+{
+public:
+	c_test_leaf leaf;
+	virtual c_havok_raycast_leaf *leaf_at_key(long key, void *)
+	{
+		record_leaf(key);
+		return &leaf;
+	}
+};
+
+c_havok_tree_ray_cast::c_havok_tree_ray_cast() {}
+
+/* Casts a ray between opposite corners of the tree and records the surface keys it visits.
+   Each surface reports a miss so the ray can continue to the other end. */
+static void walk_along_ray(void)
+{
+	static c_havok_tree_ray_cast cast;
+	static c_test_surfaces surfaces;
+	static s_havok_filtered_ray ray;
+	static s_havok_closest_ray_hit closest;
+
+	ray.from = _mm_set_ps1(0.0f);
+	ray.to = _mm_set_ps1(MAX_TREE_COORDINATE);
+	cast.havok_tree_cast_ray(&surfaces, tree, &ray, &closest);
+}
+
+static void port_test(void)
+{
+	check_walk(walk_along_ray, ROOM_OF(s_havok_ray_walk_state));
+}

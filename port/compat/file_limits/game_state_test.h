@@ -1,0 +1,47 @@
+/* Set up the running game for the checkpoint and campaign tests and check its contents after a load. */
+
+enum { IN_THE_GAME = 0x03030303 };
+static dword game[k_game_state_size / sizeof(dword)];
+
+static long loads, told;
+static s_current_game running;
+
+s_current_game *g_current_game = &running;
+s_main_globals main_globals;
+
+/* Accept the level and count how often the game starts a load and reports a problem. */
+bool __stdcall version_is_compatible(char const *) { return true; }
+bool __stdcall session_options_are_valid(s_game_options const *) { return true; }
+bool __stdcall session_options_match(s_game_options const *, s_game_options const *) { return true; }
+bool __stdcall structure_change(short, bool) { return true; }
+void game_state_modules_call_before_load(dword) { loads++; }
+void game_state_modules_call_after_load(dword) {}
+extern "C" void __cdecl port_game_note(char const *) { told++; }
+
+/* Fill the running game with a known pattern and give it a valid arena header. */
+static s_arena_header *begin_level(void)
+{
+	s_arena_header *header = (s_arena_header *)game;
+
+	for (dword i = 0; i < NUMBEROF(game); i++)
+		game[i] = IN_THE_GAME;
+	memset(header, 0, sizeof(*header));
+	strcpy(header->map_name, "scenarios\\a\\level");
+	header->base_address = (long)game;
+	g_game_state_globals.base_address = (byte *)game;
+	g_game_state_globals.arena = header;
+	running.is_running = true;
+	loads = told = 0;
+	return header;
+}
+
+/* Return true if every word after the arena header has the expected value. */
+static bool body_is_filled_with(dword value)
+{
+	for (dword i = sizeof(s_arena_header) / sizeof(dword); i < NUMBEROF(game); i++)
+	{
+		if (game[i] != value)
+			return false;
+	}
+	return true;
+}

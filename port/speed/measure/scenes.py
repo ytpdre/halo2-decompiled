@@ -1,0 +1,114 @@
+"""Find matching scenes by draw calls per frame and rank slow sections by processor time per frame.
+Different runs can reach the same scene at different times."""
+import argparse
+import collections
+import re
+
+from measure import run_files
+from measure.source_lines import count_samples
+from measure.symbols import NAME_MOST
+from measure.text_table import table
+
+SCENE_NEAR = 0.02               # Allowed difference as a fraction of the requested draw count.
+SCENE_SECONDS = 2.0             # Window length for matching scenes.
+SLOWEST_FRAMES = 3              # Skip windows with too few frames to rank, such as loads or films.
+SLOWEST_FUNCTIONS, SLOWEST_NAME = 5, 60         # the functions of a slow place, and the characters of a name
+
+Window = collections.namedtuple("Window", "name start end draws")
+
+
+def parse_window(text):
+    """NAME:FROM-TO, seconds of the run; or NAME:DRAWS (NAME:=DRAWS too), the scene with about so many draws a frame."""
+    found = re.match(r"^([^:]+):(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)$", text)
+    if found and float(found.group(2)) < float(found.group(3)):
+        return Window(found.group(1), float(found.group(2)), float(found.group(3)), None)
+    found = re.match(r"^([^:]+):=?(\d+(?:\.\d+)?)$", text)
+    if found:
+        return Window(found.group(1), None, None, float(found.group(2)))
+    raise argparse.ArgumentTypeError("a window is NAME:FROM-TO in seconds or NAME:DRAWS, not %r" % text)
+
+
+def in_scene(draws, wanted):
+    """Return True if DRAWS is within SCENE_NEAR times WANTED of the requested draw count per frame."""
+    return abs(draws - wanted) <= SCENE_NEAR * wanted
+
+
+def find_scene(run, draws):
+    """Combine full windows whose average draw calls per frame match DRAWS. Return None if none match.
+    Report frame totals and processor time per frame, with the main thread's time split by owner and function."""
+    windows, frames, seconds, triangles = set(), 0.0, 0.0, 0.0
+    for index, (_, a, b) in enumerate(run_files.slices(run.last_progress_second, SCENE_SECONDS)):
+        new_frames, new_draws, new_triangles = run.added(a, b)
+        if b - a < SCENE_SECONDS or new_frames <= 0 or not in_scene(new_draws / float(new_frames), draws):
+            continue
+        windows.add(index)
+        frames += new_frames
+        seconds += b - a
+        triangles += new_triangles
+    if not windows:
+        return None
+
+    # Full windows start at multiples of SCENE_SECONDS. Walk the file in order to break ties in the rankings.
+    window_ms = int(SCENE_SECONDS * 1000)
+    main, others = [], 0
+    for sample in run.samples:
+        if sample[0] // window_ms not in windows:
+            continue
+        if sample[1] == run.main_thread:
+            main.append(sample)
+        else:
+            others += 1
+    readable, owners, functions = count_samples(run, main)
+    ms = run.sample_ms / frames         # what one sample comes to a frame
+    return {"draws": draws, "windows": len(windows),
+            "first": min(windows) * SCENE_SECONDS, "last": (max(windows) + 1) * SCENE_SECONDS,
+            "frames": int(frames), "seconds": seconds, "fps": frames / seconds, "triangles a frame": triangles / frames,
+            "main ms a frame": len(main) * ms, "others processor-seconds a frame": others * ms / 1000.0,
+            "owners": sorted(((owner, n * ms) for owner, n in owners.items()), key=lambda x: -x[1]),
+            "functions": sorted(((readable[name][:NAME_MOST], stage, n * ms) for (name, stage), n in functions.items()),
+                                key=lambda x: -x[2])}
+
+
+def scene_lines(name, scene, top=30):
+    """The table of one run's scene."""
+    return ["# port/speed: %s, the scene of about %g draw calls a frame" % (name, scene["draws"]), "",
+            "%d windows of the run between %g and %g s: %d frames in %g s, %.2f frames a second, %.0f triangles a "
+            "frame. The main thread's processor time: %.2f ms a frame; the other sampled threads': %.3f "
+            "processor-seconds a frame." % (
+                scene["windows"], scene["first"], scene["last"], scene["frames"], scene["seconds"], scene["fps"],
+                scene["triangles a frame"], scene["main ms a frame"], scene["others processor-seconds a frame"]), "",
+            "## The main thread by owner", ""] + table(
+                ["Owner", "Milliseconds a frame"], [(owner, "%.2f" % ms) for owner, ms in scene["owners"]]) + [
+            "", "## The main thread's functions (the %d largest)" % top, ""] + table(
+                ["Function", "Stage", "Milliseconds a frame"],
+                [("`%s`" % name, stage, "%.3f" % ms) for name, stage, ms in scene["functions"][:top]]) + [""]
+
+
+def slowest(run, count=10, every=10.0):
+    """Return up to COUNT full windows of EVERY seconds, highest processor time per frame first.
+    Include all sampled threads and list the functions that cost the most in each window."""
+    rows = []
+    for _, a, b in run_files.slices(run.last_progress_second, every):
+        frames, draws, triangles = run.added(a, b)
+        if frames < SLOWEST_FRAMES or b - a < every:
+            continue
+        samples, ms = run.between(a, b), run.sample_ms / frames
+        rows.append({"from": a, "to": b, "frames": frames, "fps": frames / (b - a), "work": len(samples) * ms,
+                     "main": sum(1 for s in samples if s[1] == run.main_thread) * ms, "draws": draws / float(frames),
+                     "triangles": triangles / float(frames), "samples": samples})
+    rows = sorted(rows, key=lambda r: (-r["work"], r["from"]))[:count]
+    named, readable = run.names([s for r in rows for s in r["samples"]])
+    for r in rows:
+        functions = collections.Counter(named[s[2]][1] for s in r.pop("samples"))
+        r["functions"] = [(readable[name][:SLOWEST_NAME], n * run.sample_ms / r["frames"])
+                          for name, n in functions.most_common(SLOWEST_FUNCTIONS)]
+    return rows
+
+
+def slowest_lines(name, rows):
+    return ["# port/speed: %s, its slowest places" % name, ""] + table(
+        ["Seconds", "Work a frame, ms", "Main thread, ms", "Frames a second", "Draws a frame", "Triangles a frame",
+         "Its largest functions, ms a frame"],
+        [("%g-%g" % (r["from"], r["to"]), "%.1f" % r["work"], "%.1f" % r["main"], "%.1f" % r["fps"],
+          "%.0f" % r["draws"], "%.0f" % r["triangles"], ", ".join("%s %.1f" % f for f in r["functions"]))
+         for r in rows]) + [""]

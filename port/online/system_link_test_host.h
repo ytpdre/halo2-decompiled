@@ -1,0 +1,41 @@
+/* port: what the whole-game tests ask of the host (system_link_test_host.c).
+   They are built as game files, and the game's own headers declare no steady clock, no
+   environment and no end without destructors. The convention is written out,
+   since a game file's own is another. */
+#ifndef PORT_ONLINE_SYSTEM_LINK_TEST_HOST_H
+#define PORT_ONLINE_SYSTEM_LINK_TEST_HOST_H
+
+#define PORT_LINK_TEST_CALL __attribute__((cdecl))
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+void PORT_LINK_TEST_CALL port_link_test_sleep(int milliseconds);
+/* a steady clock, for waits; it comes round after 49.7 days */
+unsigned int PORT_LINK_TEST_CALL port_link_test_milliseconds(void);
+/* the clock that every copy on this machine shares, Windows programs under
+   Wine too */
+unsigned int PORT_LINK_TEST_CALL port_link_test_shared_milliseconds(void);
+
+/* Writes the whole file so it appears at once under its name.
+   Returns 0 on success or -1 on failure. */
+int PORT_LINK_TEST_CALL port_link_test_write(const char *path, const void *data, int size);
+/* at most size bytes of a file: how many, or -1 when it cannot be opened */
+int PORT_LINK_TEST_CALL port_link_test_read(const char *path, void *data, int size);
+
+/* a whole number from the environment, or fallback when the name is not set,
+   is empty or does not start with a number */
+int PORT_LINK_TEST_CALL port_link_test_setting_number(const char *name, int fallback);
+
+/* ends the process without the game's exit-time destructors */
+void PORT_LINK_TEST_CALL port_link_test_exit(int status);
+/* faults are reported with code addresses from the stack.
+   On Windows, exit also skips the game's destructors */
+void PORT_LINK_TEST_CALL port_link_test_report_faults(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

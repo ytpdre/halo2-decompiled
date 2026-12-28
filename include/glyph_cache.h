@@ -1,0 +1,57 @@
+/* The font cache keeps a ring of characters and their pixels in one bitmap. It evicts the oldest
+   entries to make room. Returning to the top of the bitmap clears all remaining entries. */
+
+#ifndef GLYPH_CACHE_H
+#define GLYPH_CACHE_H
+
+#include "layout_checks.h"
+#include "base_definitions.h"
+#include "font_render_cache.h"
+
+enum
+{
+	k_glyph_entry_count = 512,
+	k_glyph_entry_mask = k_glyph_entry_count - 1,
+	k_glyph_bitmap_size = 256,  /* pixels a side */
+};
+
+struct s_bitmap_view;
+
+/* The font cache advances the ring index and the pixel column together. */
+union s_font_render_cursor
+{
+	dword pair;
+	struct
+	{
+		short next;
+		short x;
+	} fields;
+};
+
+/* Cached entries run from oldest up to but excluding cursor.fields.next. One slot stays free so
+   equal indices mean the ring is empty. The cursor's x and the row's y give the next position in
+   the bitmap. Both coordinates start at 1. line_height includes one pixel below the tallest character. */
+struct s_glyph_cache
+{
+	byte active;
+	byte unknown_1[0x1];
+	short oldest;
+	s_font_render_cursor cursor;
+	short y;
+	short line_height;
+	s_bitmap_view *bitmap;
+	s_font_render_entry entries[k_glyph_entry_count];
+};
+
+CHECK_OFFSET(s_glyph_cache, active, 0x0);
+CHECK_OFFSET(s_glyph_cache, oldest, 0x2);
+CHECK_OFFSET(s_glyph_cache, cursor, 0x4);
+CHECK_OFFSET(s_glyph_cache, y, 0x8);
+CHECK_OFFSET(s_glyph_cache, line_height, 0xa);
+CHECK_OFFSET(s_glyph_cache, bitmap, 0xc);
+CHECK_OFFSET(s_glyph_cache, entries, 0x10);
+CHECK_SIZE(s_glyph_cache, 0x1010);
+
+extern s_glyph_cache g_glyph_cache;
+
+#endif

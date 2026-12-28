@@ -1,0 +1,358 @@
+"""Play the second campaign level with a saved gamepad script and help from the driver.
+
+The level has 7 trigger volumes, three control tests, a lift and the floor above.
+Start with Level2.second_level, which handles each sample. Level2.level2 chooses what to do in the current phase.
+
+The script times its steps in ticks. The driver takes over where the timing or position depends on the run.
+It answers the look tests as they come and walks into the device test's box (volume 5), onto the lift (0)
+and back off it (3). In between, it gives the script its held lines one part at a time."""
+import math
+import re
+
+from driver import watches
+from driver.geometry import SPEED, box, centre, flat, inside
+from driver.look import LET_GO
+from driver.walk import WALK_STATE
+
+VOLUMES = 7
+START_UP = 76               # the number of the script that the level begins with
+LOOK_UP, LOOK_DOWN, WALK_TEST, LIFT_WAIT = 61, 62, 69, 72     # scripts called by START_UP
+WAIT_FUNCTION = 21          # a call to this function means the script is waiting
+ABSOLUTE_TIME = re.compile(r"^\d+(\.\d+)?$")
+# the ways into volumes 0 and 3, as places of the level's start frame, and the places to come at volume 5 by for a
+# unit that something holds
+WAYS = {0: [(0.32, -5.29), (0.26, -4.92), (0.63, -4.76), (0.68, -4.55), (0.90, -4.36), (1.42, -4.35), (2.17, -4.35),
+            (2.89, -4.25), (2.88, -3.97), (2.87, -3.58), (2.99, -3.31), (3.56, -2.73), (4.47, -1.75)],
+        3: [(4.4, -2.75), (2.5, -2.75), (0.9, -2.75)]}
+CONTROL_ROUND = ((-0.45, -3.7), (-0.4, -4.75))
+
+
+def step_ticks(text):
+    """Return (second, ticks, plain) for the part of the script after its last absolute time.
+    second is that time in seconds from the start of input. ticks is the sum of the following tick delays.
+    plain is True if every following command uses a tick delay.
+    Without an absolute time, return None, the sum of all tick delays and True."""
+    second, ticks, plain = None, 0, True
+    for line in text.split("\n"):
+        when = line.split("#")[0].split()[:1]
+        if not when:
+            continue
+        if ABSOLUTE_TIME.match(when[0]):
+            second, ticks, plain = float(when[0]), 0, True
+        elif re.match(r"^\+\d+t$", when[0]):
+            ticks += int(when[0][1:-1])
+        elif second is not None:
+            plain = False
+    return second, ticks, plain
+
+
+def look_part(text):
+    """Return (first_look_line, remaining_lines, first_look_second) for the script's look tests.
+    The first right-stick command timed in seconds supplies the line number, starting at 1, and the time.
+    The remaining lines start at the last command timed in seconds, with its time changed to +0.
+    Return None if there is no such right-stick command or the last timed command uses no left stick.
+    Ignore the driver's lines from the first `now mark` onward."""
+    lines = text.split("\n")
+    first_look = None
+    for i, line in enumerate(lines):
+        if line == "now mark":
+            lines = lines[:i]
+            break
+        words = line.partition("#")[0].split()
+        if not words or not ABSOLUTE_TIME.match(words[0]):
+            continue
+        last = i, words
+        if first_look is None and words[1:3] == ["stick", "right"]:
+            first_look = last
+    if first_look is None:
+        return None
+    index, words = last
+    if words[1:3] != ["stick", "left"]:
+        return None
+    first, look = first_look
+    after = ["+0 " + " ".join(words[1:])]
+    after.extend(line for line in lines[index + 1:] if line.strip())
+    return first + 1, after, float(look[0])
+
+
+def short_push_ticks(distance, most):
+    """Return the ticks to walk 80% of the distance to the control or lift centre, rounded to the nearest tick."""
+    return max(2, min(most, int(distance / SPEED * 0.8 + 0.5)))
+
+
+class Level2:
+    """The second level's play. What it keeps is in s["l2"]; its "phase" is "wait" (for the script's steps),
+    "looks" (the look tests), "walk" (to the device test's box), "wait0" and "walk0" (the lift), "wait3" and
+    "walk3" (off it again), "done"."""
+
+    def second_level(self, seconds, tick, count, reads, pos, fw, scripts):
+        """Start or advance level 2 on each sample with a readable position, facing and tick.
+        If a level with more trigger volumes loads before play finishes, return all remaining lines
+        to the gamepad script."""
+        l2 = self.s.get("l2")
+        if count == VOLUMES and None not in (pos, fw, tick):
+            if l2 is None:
+                self.begin_level2(seconds, tick, pos, fw)
+            elif l2["phase"] != "done":
+                self.level2(seconds, tick, reads, pos, fw, scripts)
+            self.level2_trace(seconds, tick, scripts, pos)
+        elif l2 and l2.get("phase") != "done" and isinstance(count, int) and count > VOLUMES:
+            self.give_back(tick or 0, "the second level is over", last=True)
+
+    def record_start_frame(self, pos, fw):
+        """Use the current position and facing as the origin and forward direction for this level's routes."""
+        self.s["origin"], self.s["start_facing"] = pos, math.atan2(fw[1], fw[0])
+
+    def begin_level2(self, seconds, tick, pos, fw):
+        s = self.s
+        second, ticks, plain = step_ticks(self.script())
+        s["l2"] = {"phase": "wait", "rest": pos, "secs": second, "ticks": ticks, "walks": 0}
+        self.record_start_frame(pos, fw)
+        self.log("%.1f s t%d: the second level (7 volumes); its start frame taken at world %.2f %.2f %.2f; the held "
+                 "lines (%d) wait for the script's steps: %s ticks after its step at %s s%s" % (
+                     (seconds, tick) + tuple(pos) + (len(self.held), ticks, second,
+                                                     "" if plain else " (and later steps not in ticks)")))
+        if not self.held:
+            s["l2"]["phase"] = "done"
+        elif second is None or not self.o["level2"]:
+            self.give_back(tick, "no step in seconds" if second is None else "the option level2 is 0", last=True)
+
+    def level2(self, seconds, tick, reads, pos, fw, scripts=None):
+        """Handle one sample of the current phase.
+        Answer a look test, wait for the script or walk to the device or lift.
+        Give the script its next part if the required volume cannot be read."""
+        l2 = self.s["l2"]
+        if l2["phase"] == "looks" or l2["phase"] == "wait" and "moved_at" not in l2 and not l2.get("looked"):
+            if self.look_tests(seconds, tick, scripts, pos, fw):
+                return
+        n = {"wait0": 0, "walk0": 0, "wait3": 3, "walk3": 3}.get(l2["phase"], 5)
+        volume = box(reads, n)
+        if l2["phase"] == "wait" and not self.script_has_run(seconds, tick, pos, fw):
+            return
+        if volume is None:
+            self.give_back(tick, "volume %d unread" % n)
+        elif n == 5:
+            self.to_device(seconds, tick, volume, pos, fw)
+        elif n == 0:
+            self.onto_lift(seconds, tick, volume, pos, fw)
+        else:
+            self.off_lift(seconds, tick, volume, pos, fw)
+
+    def look_tests(self, seconds, tick, scripts, pos, fw):
+        """The look tests, answered as they come: the script's own pushes for them, which are timed in seconds, are
+        dropped before the first is made, and each test gets a full push while the level's start-up thread (script 76)
+        waits in it, up in script 61 and down in 62, again after 60 ticks. The rest of the script goes on once the
+        thread waits in script 69, the walk test, or after 6,000 ticks. True while the driver has the view."""
+        l2, (_, running) = self.s["l2"], scripts or (None, None)
+        if l2["phase"] == "wait":
+            line, lines_after, second = look_part(self.script()) or (None, None, None)
+            # (with the menus by their screens the driver's own lines, after the script's in the file, have been made
+            # long before: there the push's second says whether it is still to come)
+            if line is None or self.made_line is None or not running or \
+                    self.made_line >= line and not (self.o["menus"] and seconds < second - 2.0):
+                return False
+            l2.update(phase="looks", rest_lines=lines_after, looks=0, looks_from=tick)
+            self.send(["+0 drop"])
+            self.log("%.1f s t%d: the script's look pushes (from its line %d) are dropped: the look tests are answered "
+                     "as they come" % (
+                seconds, tick, line))
+        calls = [call for thread in running or () if thread.script == START_UP for call in watches.calls_of(thread)]
+        at, inner = next(((i, n) for i, (kind, n) in enumerate(calls) if kind == "script"), (len(calls), None))
+        waits = ("function", WAIT_FUNCTION) in calls[:at]
+        late = tick - l2["looks_from"] > 6000
+        if inner == WALK_TEST and waits or late:
+            _, ticks, _ = step_ticks("\n".join(l2["rest_lines"]))
+            l2.update(phase="wait", looked=True, secs=seconds, rest=pos, ticks=ticks)
+            # (the facing had not settled at the level's first sample)
+            self.record_start_frame(pos, fw)
+            self.log("%.1f s t%d: %s after %d look pushes: the script goes on" % (
+                seconds, tick, "no walk test in 6,000 ticks" if late else "the walk test waits", l2["looks"]))
+            self.send(l2["rest_lines"])
+        elif inner in (LOOK_UP, LOOK_DOWN) and waits and (
+                l2.get("look_in") != inner or tick >= l2.get("look_at", 0) + 60):
+            l2.update(looks=l2["looks"] + 1, look_in=inner, look_at=tick)
+            self.log("%.1f s t%d: look test in script %d: a full push %s" % (
+                seconds, tick, inner, "up" if inner == LOOK_UP else "down"))
+            self.send(["+0 stick right 0 %d" % (1 if inner == LOOK_UP else -1), "+%dt stick right 0 0" % (
+                8 if l2["looks"] == 1 else 12)])
+        return True
+
+    def script_has_run(self, seconds, tick, pos, fw):
+        """Whether the script's steps up to its hand-over are made: their ticks after the walk test's step, which is
+        seen as the unit's first move from its start, are over, and the unit stands."""
+        l2 = self.s["l2"]
+        last, l2["last"] = l2.get("last"), pos
+        if "moved_at" not in l2:
+            if seconds < l2["secs"] - 30:
+                # (the frame from the last sample over 30 seconds before the step, for the facing takes a while to settle)
+                l2["rest"] = pos
+                self.record_start_frame(pos, fw)
+            elif flat(pos, l2["rest"]) >= 0.3:
+                l2["moved_at"] = tick
+                self.log("%.1f s t%d: the unit's first move from its rest (%.2f): the script's step at %s s" % (
+                    seconds, tick, flat(pos, l2["rest"]), l2["secs"]))
+            return False
+        return tick >= l2["moved_at"] + l2["ticks"] + 20 and last is not None and flat(pos, last) <= 0.05
+
+    def to_device(self, seconds, tick, volume, pos, fw):
+        """The walk to within 0.25 of volume 5's middle, which lies across the console's face: a walk at it ends
+        against the console, inside. One that something stopped short of the box goes back and round by the
+        places of CONTROL_ROUND."""
+        s, l2, c = self.s, self.s["l2"], centre(volume)
+        there, away = inside(pos, volume), flat(pos, c)
+        if l2["phase"] == "wait":
+            l2["phase"] = "walk"
+            self.log("%.1f s t%d: the script's steps are made; volume 5 is %.2f from the unit at %s (inside: %s)" % (
+                seconds, tick, away, self.where(pos), there))
+        pend = s.get("pending")
+        if pend and tick < pend["t0"] + pend["n"] + 8:
+            return
+        if pend:
+            s.pop("pending", None)
+            self.log("t%d %s ended at %s: moved %.2f" % (tick, pend["why"], self.where(pos), flat(pos, pend["from"])))
+        if there and away <= 0.25:
+            self.give_back(tick, "inside volume 5 at %s, %.2f from its middle, after %d walks" % (
+                self.where(pos), away, l2["walks"]))
+        elif l2["walks"] >= 24:
+            self.give_back(tick, "%s volume 5 after %d walks (at %s, %.2f from its middle)" % (
+                "inside" if there else "not inside", l2["walks"], self.where(pos), away))
+        else:
+            l2["walks"] += 1
+            if pend and flat(pos, pend["from"]) < 0.05 and not there:
+                l2["round"] = [self.unframe(q) for q in CONTROL_ROUND]
+            to = l2["round"].pop(0) if l2.get("round") else c
+            self.push(pos, fw, to, short_push_ticks(flat(pos, to), 40), tick, "volume 5")
+
+    def forget_walk(self):
+        """The walk to a volume begins again."""
+        for k in WALK_STATE:
+            self.s.pop(k, None)
+
+    def onto_lift(self, seconds, tick, volume, pos, fw):
+        """The way into volume 0 once the lines given back are made, then on to its middle, or the lift's top leaves the
+        unit short of volume 3, and a stand of 30 ticks; then the next held lines."""
+        s, l2, c = self.s, self.s["l2"], centre(volume)
+        if l2["phase"] == "wait0":
+            why = self.lines_are_made(tick, pos)
+            if why:
+                l2["phase"] = "walk0"
+                self.forget_walk()
+                s["moved_once"] = True
+                self.log("%.1f s t%d: the lines given back are made (%s); volume 0 is %.2f from the unit at %s" % (
+                    seconds, tick, why, flat(pos, c), self.where(pos)))
+            return
+        if not self.approach(0, volume, pos, fw, tick, seconds, WAYS):
+            self.give_back_late("walk0_from", tick, "not inside volume 0 after 6,000 ticks (at %s)" % self.where(pos))
+            return
+        pend = s.get("pending")
+        if pend and tick < pend["t0"] + pend["n"] + 8:
+            return
+        s.pop("pending", None)
+        if flat(pos, c) > 0.35 and l2.get("centre0", 0) < 3:
+            l2["centre0"] = l2.get("centre0", 0) + 1
+            self.push(pos, fw, c, short_push_ticks(flat(pos, c), 30), tick, "centre")
+            s["inside_since"] = tick
+        elif tick - s["inside_since"] >= 30:
+            self.forget_walk()
+            l2["z0"] = pos[2]
+            self.give_back(tick, "inside volume 0 at %s, %.2f from its middle" % (self.where(pos), flat(pos, c)))
+
+    def lines_are_made(self, tick, pos):
+        """Return the reason the driver can leave the device test, or None to keep waiting.
+        The unit must be still. The runtime's line count shows when the returned commands are complete.
+        Without that count, accept five still samples while the thread is in script 72.
+        After 20 ticks in script 72, drop any unfinished commands because the device test is over."""
+        s, l2 = self.s, self.s["l2"]
+        last, l2["last0"], over = l2.get("last0"), pos, s.get("l2_script") == LIFT_WAIT
+        l2["still"] = l2["still"] + 1 if last is not None and flat(pos, last) <= 0.05 else 0
+        made = self.made_line is not None and self.made_line >= l2["until_line"]
+        if over and not l2.get("dropped"):
+            l2["at72"] = l2.get("at72") or tick
+            if tick - l2["at72"] >= 20 and not made:
+                l2["dropped"] = tick
+                self.send(LET_GO)
+        why = "script 72: the rest of them dropped" if l2.get("dropped") else \
+            "the runtime made line %d of %d" % (self.made_line, l2["until_line"]) if made else \
+            "script 72 and the unit still for five samples" if self.made_line is None and over and \
+                l2["still"] >= 5 else None
+        return why if l2["still"] >= 1 else None
+
+    def off_lift(self, seconds, tick, volume, pos, fw):
+        """Once the lift is up (the unit 3.5 or more above where it stood in volume 0, and still) the way back off its
+        top into volume 3, and a stand of 40 ticks; or until the car carries the unit away, for the box's floor is where
+        the unit stands, and it is counted after a few ticks."""
+        s, l2, away = self.s, self.s["l2"], flat(pos, centre(volume))
+        up = pos[2] - l2.get("z0", pos[2])
+        if l2["phase"] == "wait3":
+            last, l2["last0"] = l2.get("last0"), pos
+            l2["still"] = l2["still"] + 1 if last is not None and flat(pos, last) <= 0.05 and \
+                    abs(pos[2] - last[2]) <= 0.02 else 0
+            if up < 3.5 or l2["still"] < 2:
+                self.give_back_late("wait3_from", tick, "no lift 6,000 ticks after volume 0 (at %s)" % self.where(pos))
+                return
+            l2["phase"] = "walk3"
+            self.forget_walk()
+            self.log(
+                "%.1f s t%d: the lift is up (%.2f above volume 0's stand); volume 3 is %.2f from the unit at %s" % (
+                seconds, tick, up, away, self.where(pos)))
+            return
+        if l2.get("seen3") and up >= 3.5 and away >= 5.0:
+            self.forget_walk()
+            self.give_back(tick, "carried %.1f from volume 3: the ride has begun (at %s)" % (away, self.where(pos)))
+            return
+        l2["seen3"] = l2.get("seen3") or inside(pos, volume)
+        if not self.approach(3, volume, pos, fw, tick, seconds, WAYS):
+            self.give_back_late("walk3_from", tick, "not inside volume 3 after 6,000 ticks (at %s)" % self.where(pos))
+        elif tick - s["inside_since"] >= 40:
+            self.forget_walk()
+            self.give_back(tick, "inside volume 3 at %s" % self.where(pos))
+
+    def level2_trace(self, seconds, tick, scripts, pos):
+        """Logs changes of script in the start-up thread and samples the unit's place during the look tests and
+        after the first hand-back. Script 70 is the device test, 72 the wait for the lift and 73 the level above."""
+        s = self.s
+        if s.get("l2", {}).get("phase") in (None, "wait", "walk"):
+            return
+        _, running = scripts or (None, None)
+        for thread in running or ():
+            if thread.script == START_UP:
+                now = next((n for kind, n in watches.calls_of(thread) if kind == "script"), None)
+                if s.get("l2_script", "?") != now:
+                    s["l2_script"] = now
+                    self.log("%.1f s t%d: the start-up thread in script %s at %s" % (
+                        seconds, tick, now, self.where(pos)))
+        if tick - s.get("l2_traced", -1000) >= 100:
+            s["l2_traced"] = tick
+            self.log("t%d at %s" % (tick, self.where(pos)))
+
+    # ---- the held lines
+
+    def next_part(self):
+        """(the held lines to give back now, the hand-over that follows them or None). Both are taken off self.held."""
+        end = next((i for i, line in enumerate(self.held) if line.strip().startswith("# drive: hand over")),
+                   len(self.held))
+        lines, after = self.held[:end], self.held[end].strip() if end < len(self.held) else None
+        self.held = self.held[end + 1:]
+        return lines, after
+
+    def give_back(self, tick, why, last=False):
+        """Send the next part of the held script and wait for the next recognized hand-over.
+        Skip unrecognized hand-overs. With last=True, send all remaining parts and mark the driver done
+        with this level."""
+        lines, after = self.next_part()
+        if lines:
+            self.send(lines)
+        l2, volume = self.s.setdefault("l2", {}), re.search(r"hand over volume (\d+)", after or "")
+        self.log("t%d the held lines (%d) given back to the script: %s%s" % (
+            tick, len(lines), why, "; the next hand-over: volume %s" % volume.group(1) if volume else ""))
+        if volume and volume.group(1) in ("0", "3") and not last:
+            l2.update(phase="wait" + volume.group(1), until_line=self.script().count("\n"), still=0, last0=None)
+        elif after:
+            self.give_back(tick, "a hand-over the driver does not know (%s)" % after, last)
+        else:
+            l2["phase"] = "done"
+
+    def give_back_late(self, since, tick, why):
+        """give_back once 6,000 ticks are over since the first call for this wait."""
+        if tick - self.s["l2"].setdefault(since, tick) > 6000:
+            self.give_back(tick, why)

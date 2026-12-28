@@ -1,0 +1,38 @@
+/* Collision agents append contacts to a shared list. An agent that swaps the two shapes reverses
+   the normals of just the points it added. */
+
+#ifndef HAVOK_COLLISION_OUTPUT_H
+#define HAVOK_COLLISION_OUTPUT_H
+
+#include <xmmintrin.h>
+
+/* A point in the output list. The fourth lane of the position holds the signed separation.
+   Negative values mean the shapes overlap. s_havok_sphere_capsule_kept_contact wraps
+   the normal to scale it to unit length before handing the point to the contact manager. */
+struct s_havok_agent_contact_point
+{
+	union
+	{
+		__m128 position;
+		float position_and_distance[4];
+	};
+	__m128 normal;
+	unsigned short id; // Assigned by the contact manager when it accepts the point
+	unsigned char pad22[0xe];
+};
+
+/* Swapping a pair needs only the data and count of the growable array in havok_sphere_triangle_contacts.cpp.
+   The count on entry tells the agent where its own contacts start. */
+struct s_havok_agent_contact_points
+{
+	s_havok_agent_contact_point *data;
+	long count;
+};
+
+/* The caller passes the same list through each child query. */
+struct s_havok_collision_output
+{
+	s_havok_agent_contact_points *points;
+};
+
+#endif

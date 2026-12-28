@@ -1,0 +1,119 @@
+/* Host clock, serialization and the formats and mix lists shared by voices. */
+#define _GNU_SOURCE
+#include "state.h"
+#include "waits.h"
+#include <pthread.h>
+#include "../runtime/monotonic.h"
+
+/* A completion can immediately submit another packet through the game. */
+static pthread_mutex_t mutex = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+
+void sound_lock_and_mix(void)
+{
+    pthread_mutex_lock(&mutex);
+    sound_mix_update(0);
+}
+
+void sound_pump(void)
+{
+    sound_waits_here();
+    pthread_mutex_lock(&mutex);
+    sound_mix_update(1);
+    pthread_mutex_unlock(&mutex);
+}
+
+void sound_unlock(void)
+{
+    pthread_mutex_unlock(&mutex);
+}
+
+/* Process exit may follow the lifetime of borrowed samples. Finalize only
+   the frames already rendered and serialize with any active writer. */
+void sound_close_at_exit(void)
+{
+    pthread_mutex_lock(&mutex);
+    sound_mix_stop();
+    pthread_mutex_unlock(&mutex);
+}
+
+uint64_t sound_now(void)
+{
+    return port_monotonic_ns();
+}
+
+/* sound_driver_get_stream_format places the extra word only after a compressed format. */
+void sound_copy_format(struct sound_format *out, const WAVEFORMATEX *wave)
+{
+    memset(out, 0, sizeof(*out));
+    if (!wave)
+        return;
+    out->wave = *wave;
+    if (wave->wFormatTag == WAVE_FORMAT_XBOX_ADPCM && wave->cbSize >= sizeof(WORD))
+        memcpy(&out->samples_per_block, (const BYTE *)wave + sizeof(*wave), sizeof(WORD));
+}
+
+/* Convert all stored volumes, including the unused slots, so replacing a list leaves no stale gains. */
+static void update_route_gains(struct voice_settings *voice)
+{
+    for (unsigned i = 0; i < glide_routes; ++i)
+        voice->levels[i] = sound_level(voice->pairs[i].lVolume);
+}
+
+/* Replaces the voice's routes and copies up to eight bin and volume
+   pairs. A null list clears the routing flag. An empty list keeps
+   the flag set with no routes. The game compares the order and all
+   eight possible pairs. */
+void sound_set_bins(struct voice_settings *voice, const DSMIXBINS *bins)
+{
+    sound_lock_and_mix();
+    voice->routed = bins != NULL;
+    voice->count = bins && PORT_LOAD(DSMIXBINVOLUMEPAIR *, bins->lpMixBinVolumePairs) ? bins->dwMixBinCount : 0;
+    if (voice->count > glide_routes)
+        voice->count = glide_routes;
+    memset(voice->pairs, 0, sizeof(voice->pairs));
+    if (voice->count)
+        memcpy(voice->pairs, PORT_LOAD(DSMIXBINVOLUMEPAIR *, bins->lpMixBinVolumePairs), voice->count * sizeof(voice->pairs[0]));
+    update_route_gains(voice);
+    sound_unlock();
+}
+
+/* Updates every route whose bin matches a supplied volume. The game
+   sends one volume per distinct bin, so repeated routes get the same
+   volume. The identity and order of the routes stay intact. */
+void sound_set_levels(struct voice_settings *voice, const DSMIXBINS *bins)
+{
+    sound_lock_and_mix();
+    if (bins && PORT_LOAD(DSMIXBINVOLUMEPAIR *, bins->lpMixBinVolumePairs)) {
+        for (DWORD i = 0; i < bins->dwMixBinCount; ++i) {
+            const DSMIXBINVOLUMEPAIR *pair = &PORT_LOAD(DSMIXBINVOLUMEPAIR *, bins->lpMixBinVolumePairs)[i];
+            for (DWORD j = 0; j < voice->count; ++j)
+                if (voice->pairs[j].dwMixBin == pair->dwMixBin)
+                    voice->pairs[j].lVolume = pair->lVolume;
+        }
+        update_route_gains(voice);
+    }
+    sound_unlock();
+}
+
+/* Stores the voice's volume and the gain it represents (state.h).
+   A new voice has zero in both fields. When the volume is zero,
+   routing.c uses a gain of 1 regardless of the stored gain. */
+void sound_set_volume(struct voice_settings *voice, LONG volume)
+{
+    sound_lock_and_mix();
+    voice->volume = volume;
+    voice->gain = sound_level(volume);
+    sound_unlock();
+}
+
+/* Writes the route count followed by its bin and volume pairs.
+   The rest of the record is zero. sound_driver_channel_update reads
+   the count and pairs directly from this 0x5c-byte record. */
+void sound_voice_properties(const struct voice_settings *voice, DSVOICEPROPS *properties)
+{
+    sound_lock_and_mix();
+    memset(properties, 0, sizeof(*properties));
+    properties->dwMixBinCount = voice->count;
+    memcpy(properties->aMixBinVolumePairs, voice->pairs, voice->count * sizeof(voice->pairs[0]));
+    sound_unlock();
+}

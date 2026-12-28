@@ -1,0 +1,156 @@
+# What a desktop does, and what the window does about it
+
+How the window behaves on Windows and on Linux desktops. On Linux the window uses the SDL 2 library.
+On Windows it calls the system directly.
+
+Newer Linux systems have an SDL 2 that is only a layer over SDL 3. The third number of its version is
+50 or more, as in 2.32.70, and the log's opening line has it. It behaves differently in a few places. The
+window works with both, and this page says where the two differ.
+
+## What it does
+
+- **Hidden or minimised**, the window draws nothing and still answers; the first frame
+  after it comes back is whole. A minimised window lets the display rest. A Wayland desktop
+  does not tell a program that its window is minimised: there the window goes on drawing,
+  and lets the display rest whenever it does not have the focus.
+- **The display stays on** while the window is open, since a gamepad does not count as the
+  user's input for a screen saver.
+- **Scaled displays.** On Windows the program is marked aware of each display's scale, so
+  sizes are the display's own pixels and the picture is not softened. On a Wayland
+  desktop the window's sizes are in the desktop's units, and a graphics card draws the
+  picture in the display's own pixels. Where the processor draws, that would take four
+  times as long at a scale of 200 %, so there the desktop enlarges the picture, which
+  softens it.
+- **Signals.** The library's handlers for the interrupt and the termination signal are off. A
+  handler the program sets for the interrupt is run by the close as Ctrl+C would run it.
+- **One read of each gamepad.** Only the library's video part is started, never its gamepad
+  part: the runtime reads gamepads, through its own backends, in ports of their own.
+
+## What a real Windows PC does
+
+Windows's own calls (`window_system*.c`) take care of what a PC does and Wine does not show.
+The window works on real PCs with Windows 11. The tests put stand-ins in the place of the
+system's calls, and no player has reported yet on most of the cases below.
+
+- *Displays.* A window moved to a display of another scale takes the place the system
+  suggests and keeps its size to the eye. When the display of a full-screen or minimised
+  window is unplugged, the way back puts the window on a display that is there, in reach and
+  with that size.
+- *Keys.* A key with no scan code (a keyboard on the screen, a remote desktop) is known by its
+  virtual key. Pause and Num Lock share a code and are told apart. The left control key that
+  many layouts make up before the right Alt key is left out. Of two Shift keys held at once,
+  the release of the first is noticed though no message tells it.
+- *Shortcuts.* While the window has the focus it turns off the shortcuts for Sticky Keys,
+  Toggle Keys and Filter Keys, leaving each one the player uses alone. It puts them back when
+  it loses focus or the program ends. Ctrl+Escape opens the Start menu. The window infers
+  the shortcut from losing focus with Ctrl held and gives the game a press of Escape.
+  With the usual keys that pauses the game. The Windows key and Alt+Tab work as usual.
+- *The mouse.* One that reports places and not motion (a remote desktop, a virtual machine)
+  turns the view by the way between them. A button let go outside the window is not lost.
+- *The pointer.* If another program frees the pointer, or the window failed to hold it
+  inside, the window tries again within about a second. A click on the title bar that makes
+  the window active leaves the pointer free until the button is up.
+- *The program's text window* can come up after the game's on a busy PC and take the front, and
+  with it the keys and gamepads. For its first 30 seconds the game's window takes the front
+  back from the text window, three times at most. It stops trying at the first key or mouse
+  button pressed in the game's window.
+- *Answering.* The queue is asked at least once a second even when it says it is empty, and the
+  system puts no "not responding" picture over the window. The input method editor is off.
+- *Signing out or shutting down Windows* [ends the game at once](closing.md#closed-in-a-campaign-level).
+  The window allows up to 4 s for the program's exit-time functions before answering Windows.
+- *Another program's hook* may hold the window's thread for good. No call of the game's waits for
+  that thread longer than 2 s, so the game still comes to its end.
+
+## Held by its title bar
+
+While a player holds a window by its title bar or a border, or has its system menu open,
+Windows keeps the messages of the window's thread in a loop of its own until the button is
+up. With the game's thread there, the game, its sound and a network game's other machines
+would stand still that long. So with Windows's own calls the window has a thread of its own,
+which opens it, takes its messages and does nothing else.
+
+- The game's thread draws each frame straight into the window. What it asks of the window (a
+  size, full screen, the mouse, the title) goes to the window's thread as a message, and that
+  thread never waits for the game's.
+- The last frame is kept, and the window's thread draws it again when the window is uncovered
+  or resized and no frame has come for a tenth of a second, as while a level loads.
+- The loop takes the release of the button that began it, so everything is let go as it
+  begins, and what is pressed within it is not the game's. A key still down afterwards counts
+  from its next press. The pointer is the player's until the loop ends.
+- The full-screen key and the close are answered at once, whatever the game does.
+
+With `HALO2_PORT_WINDOW_THREAD=0`, or where no thread can be started (one line says so), the
+game's thread does it all, and a hold stops the game. The window library wants its window and
+its drawing on one thread: on Linux nothing is lost by it, since the desktop moves windows
+itself.
+
+## Answered within a long frame
+
+The window takes its events at each presented frame and at each of the game's reads of its
+gamepad. A frame that takes seconds, as the processor's drawing or a load can, would leave it
+unanswered, and a desktop offers to end such a program after about five. So the graphics device
+calls `port_window_answer()` at each of the game's draws. It takes the waiting events at most
+every 50 ms, draws nothing, and keeps the title up to date. With no window open it reads one
+flag and returns.
+
+When the game's thread takes the events, the [counts](scripts_and_counts.md#the-windows-own-cost)
+give the longest gap between checks for events and the number of gaps of half a second or more.
+The Vulkan code checks for events while it waits for drawing to finish. A single call to the
+driver, such as making a pipeline, can still hold up the game's thread. On Windows the window's
+own thread takes its messages meanwhile.
+
+## Full screen and the display's size
+
+Full screen covers the display the window is on, at the desktop's own mode. With the window
+library that is the library's own full-screen mode. Windows's own calls read the display's
+place from the first that gives one: the display the system names for the window, the desktop
+window's rectangle, the screen's width and height, the last reading that gave a size.
+
+On Windows the window's thread checks the bounds of the display every 50 ms outside the
+system's move, resize and menu loops. Without that thread the checks follow the events.
+If the full-screen window no longer fits, it is fitted again once the bounds have held for
+250 ms, or at the next check after a display change message. Under Wine the display can
+report no size while another program starts in the same prefix. If the system cuts the
+window's size then, the window asks for its size again up to three times once the display
+reports a size.
+
+## A player's first hour
+
+What a desktop does to a player of keyboard and mouse, and what the window does about it
+(found on GNOME with Wayland and its X server, with SDL 2.30 and with one made on SDL 3):
+
+| What happens | What the window does | Test |
+| --- | --- | --- |
+| the way back from full screen puts an X window lower by its title bar's height each time | the place from before is kept, and a shift of at most 100 pixels undone | `place` |
+| a Wayland desktop holds the pointer only for a mouse that was there when it was taken. Of one that is plugged in later the library tells one motion, hundreds of pixels long, and then none: the view leaps aside and stands still for good | the mouse is taken again at the first motion after the capture, after a new size of the window, after a display came or went and after an input device did, which changes the folder `/dev/input`. That motion does not count. At other motions it is not taken, as that loses some hundredths of a second of the hand's way | `late-mouse` |
+| the same with an SDL 2 made on SDL 3. It gives no motion at all of a mouse that is plugged in later: the view stands still for good | the mouse is taken again when the pointer's place changes and no motion was told, and at no other time | `late-mouse` |
+| GNOME 46 crashes, with everything open in it, when the mouse is unplugged within some hundredths of a second of being let go and taken again | the mouse is never taken while the hand rests, only at a motion: then it is there | `late-mouse` |
+| at each switch to full screen and back, and when a display comes or goes, a Wayland desktop tells the captured pointer's new place with the mouse's next motion. The library makes a motion of hundreds of pixels of it, and the view leaps aside | after such a change no motion counts until that place has been told: the first one 0.3 s later or more, and what comes in one go with it | `placed-pointer` |
+| keyboard and mouse were gone and come back together, as behind a switch for two PCs: the library makes a motion of the pointer's new place on a Wayland desktop, and the view leaps aside | the first motion after the mouse was taken does not count there | `placed-pointer` |
+| the click that brings the window back would fire a shot | a press within 50 ms of the focus coming back is left out; Windows is told to drop it | `return-click`, `pc` |
+| a Wayland desktop puts the window back at its old place after full screen, also when that display was unplugged meanwhile: nobody can reach it | with fewer displays than when full screen began, the window is hidden and shown once, and the desktop gives it a new place | `unplugged` |
+| a display is unplugged or goes to sleep on Wayland. SDL 2.30.0 can read the freed display record and free it again | from that event until the next check for events, the window delays freeing memory on that thread and ignores a second request to free the same block | `display-gone` |
+| on GNOME, when a window of the X server moves, the pointer it holds moves as far the other way. After F11 the pointer can be outside the window or on another display: the view stands still, and a click goes to another program | the mouse is let go before the change and taken again after it, and meanwhile its pointer is where the small window's middle is | `freed-pointer` |
+| the same, whatever moves the window | a library from version 2.30 on is asked for its Wayland driver first, where the pointer stays (`HALO2_PORT_WINDOW_DRIVER=x11` goes back) | `wayland` |
+| the Windows program under Wine: GNOME maximizes a window that gets its frame back while it covers the display, so after full screen it stayed that large | the window gets its old size before its frame | `system` |
+| OpenGL is not there in its 32-bit form, which SDL's package does not ask for. On a Wayland desktop SDL 2.30 then ends the program as the window opens, and one made on SDL 3 can leave the window empty | the library is asked for OpenGL before the window opens. Without it the window is the X server's, which needs none, and one line of the log says so. Where no X server's window opens either, there is no window, and the line names both reasons | `wayland` |
+
+Known and left:
+
+- A key held through Alt+Tab and back has to be pressed again.
+- When the display's scale is changed under a full-screen window, GNOME's desktop answers nobody
+  while it draws itself anew, some seconds where the processor draws. No program's window gets a
+  frame through meanwhile.
+- On a Wayland desktop the mouse turns the view only once the pointer has been over the window. After F11 back
+  to a window the pointer can lie beside it: when the game began in full screen, or when another window was in
+  front meanwhile. Moving it over the window is enough.
+- When GNOME's own keys move a window of its X server (Super and an arrow), the mouse can be lost as
+  above, since the window hears of the move too late. A click in the window or F11 twice brings it back.
+- The Windows program under Wine on GNOME can lose the mouse at F11 in the same way. It can also miss an F11
+  right after a maximized window came back from full screen: GNOME takes the focus for a moment, and Wine
+  misses the key's release. The next press works. The Linux program has neither fault.
+- With an SDL 2 made on SDL 3, a window of GNOME's X server stands still when a key and a mouse
+  button are held as the desktop's overview opens, until the overview is closed.
+- GNOME 46 can crash, with everything open in it, when keyboard and mouse are unplugged together
+  while an SDL 2 made on SDL 3 holds the pointer. That is between the library and the desktop;
+  newer GNOME versions were not tried with such an SDL.

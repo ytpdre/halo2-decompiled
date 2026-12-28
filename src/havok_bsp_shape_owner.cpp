@@ -1,0 +1,30 @@
+// @flags /O2 /Ob1 /Gr
+// Builds the shape that joins the collection of the level's surfaces with its search tree.
+#include "base_definitions.h"
+#include "physics_allocator.h"
+#include "havok_bsp_shape_owner.h"
+#include <new>
+#include "havok_bsp_surface_shapes.h"
+
+// Builds the level tree shape from the surface collection and the tree code.
+// The base holds one reference to the collection. level_collection owns a second one.
+// The level tree destructor in havok_bsp_surface_shapes.cpp releases the second reference.
+inline c_havok_level_tree_shape::c_havok_level_tree_shape(c_havok_reference_counted *collection, long tree_code)
+	: c_havok_tree_shape(collection, tree_code), level_collection(collection)
+{
+	++collection->reference_count;
+}
+
+// Pairs the level's surface collection with the collision tree from the structure BSP.
+// g_havok_bsp_shape_owner points to the new shape without taking another reference.
+// @retail 0x1c3b20
+c_havok_level_tree_shape *havok_bsp_create_shape_owner(c_havok_reference_counted *collection)
+{
+	void *block = ((c_havok_allocator *)g_havok_memory_allocator)->allocate_block(
+		sizeof(c_havok_level_tree_shape), k_havok_shape_memory_tag);
+	((c_havok_tree_shape *)block)->size_and_flags = sizeof(c_havok_level_tree_shape);
+	c_havok_level_tree_shape *owner = new (block) c_havok_level_tree_shape(
+		collection, g_loaded_level_section->collision_tree_code);
+	g_havok_bsp_shape_owner = owner;
+	return owner;
+}

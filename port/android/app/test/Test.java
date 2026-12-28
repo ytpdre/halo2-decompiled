@@ -1,0 +1,595 @@
+// Test on the host what the app does around the game: the copy of the player's files, map packs, disc images, saved
+// reports, the touch controls, the choice of buttons and the gamepads. Then start, pause, resume and stop a game through
+// the native bridge, and check what reaches it and what its report tells.
+// Folder stands in for the player's files. game.c stands in for the game across JNI.
+// Start at main() for the order of the tests. resume() continues the copy that copy() interrupts.
+package io.github.kirklandsig.halo2port;
+
+import java.io.*;
+import java.nio.file.Files;
+import java.util.*;
+
+public class Test {
+    private static final int LEVEL_BYTES = 900_000;
+    // Folder supplies one byte for each required file in addition to the level.
+    private static final int GAME_BYTES = LEVEL_BYTES + GameFiles.required.length;
+    private static final int RESUME_BYTES = 800_000;
+    private static final int ENOUGH_SPACE = 1_000_000;
+
+    // Offsets in Pad.snapshot() shared by the controller and touch tests.
+    static final int BUTTONS = 0, A_PRESSURE = 1, X_PRESSURE = 3, NEXT_PRESSURE = 5;
+    static final int LEFT_TRIGGER = 7, RIGHT_TRIGGER = 8;
+    static final int LEFT_X = 9, LEFT_Y = 10, RIGHT_X = 11, RIGHT_Y = 12, TOUCH_FLAG = 13;
+
+    private static final class Folder implements GameFiles.Tree {
+        final Map<String, byte[]> files = new HashMap<>();
+        final Map<String, Long> sizes = new HashMap<>();
+        String extra;
+        long skipped;
+        boolean shortRead;
+
+        Folder() {
+            for (String path : GameFiles.required)
+                files.put(path, new byte[] {1});
+            files.put("maps/level.map", new byte[LEVEL_BYTES]);
+            files.put("other", new byte[] {42});
+        }
+
+        public String name(String folder) {
+            return folder.isEmpty() ? "Chosen" : new File(folder).getName();
+        }
+
+        public List<GameFiles.Entry> children(String folder) {
+            List<GameFiles.Entry> list = new ArrayList<>();
+            Set<String> names = new HashSet<>();
+            for (String path : files.keySet()) {
+                if (!path.startsWith(folder))
+                    continue;
+                String name = path.substring(folder.length()).split("/")[0];
+                if (!names.add(name))
+                    continue;
+                boolean directory = !path.equals(folder + name);
+                list.add(new GameFiles.Entry(name.toUpperCase(Locale.ROOT), folder + name + (directory ? "/" : ""),
+                        directory, sizes.getOrDefault(path, (long)files.get(path).length), 0));
+            }
+            list.add(new GameFiles.Entry(null, "empty", false, 0, 0));
+            list.add(new GameFiles.Entry("no-id", null, true, 0, 0));
+            if (folder.equals("maps/") && extra != null)
+                list.add(new GameFiles.Entry(extra, extra, false, 1, 0));
+            return list;
+        }
+
+        public InputStream open(String file) {
+            byte[] data = files.get(file);
+            return new ByteArrayInputStream(data, 0, shortRead ? 0 : data.length) {
+                public long skip(long n) {
+                    skipped += n;
+                    return super.skip(n);
+                }
+            };
+        }
+    }
+
+    // Check that scanning the selection fails before copying can begin.
+    private static void expectInvalidFolder(Folder folder) {
+        try {
+            new GameFiles(folder, "");
+            throw new AssertionError("accepted an invalid folder");
+        } catch (IOException expected) {}
+    }
+
+    // Check required files, names, file sizes and free space before copying.
+    // Interrupt the copy with an InterruptedIOException and leave it for resume().
+    private static void copy(File parent) throws IOException {
+        Folder folder = new Folder();
+        for (String missing : GameFiles.required) {
+            byte[] saved = folder.files.remove(missing);
+            assert new GameFiles(folder, "").missing().equals(missing);
+            folder.files.put(missing, saved);
+        }
+        for (String unsafe : new String[] {"..", "a/b", "foo\\bar", "mainmenu.map"}) {
+            folder.extra = unsafe;
+            expectInvalidFolder(folder);
+        }
+        folder.extra = null;
+        for (long invalid : new long[] {-1, Long.MAX_VALUE}) {
+            folder.sizes.put("maps/shared.map", invalid);
+            expectInvalidFolder(folder);
+        }
+        folder.sizes.clear();
+
+        // The 512-character limit includes the slashes around the folder name.
+        String prefix = "maps/";
+        String longest = prefix + "a".repeat(512 - prefix.length() - 1);
+        folder.files.put(longest + "/file", new byte[1]);
+        assert new GameFiles(folder, "").files.containsKey(longest + "/file");
+        folder.files.remove(longest + "/file");
+        folder.files.put(longest + "b/file", new byte[1]);
+        expectInvalidFolder(folder);
+        folder.files.remove(longest + "b/file");
+
+        byte[] level = folder.files.remove("maps/level.map");
+        assert new GameFiles(folder, "").missing().equals("maps/*.map");
+        folder.files.put("maps/level.map", level);
+        GameFiles source = new GameFiles(folder, "");
+        assert source.missing() == null;
+        Copy first = new Copy(parent);
+        File game = first.installed();
+        int available = 10;
+        try {
+            first.installGame(source, "one", () -> available, (total, left) -> {});
+            throw new AssertionError();
+        } catch (Copy.NoRoom expected) {
+            assert expected.shortfall == GAME_BYTES - available;
+        }
+        assert game.equals(new File(parent, "game")) && game.equals(Copy.gameFolder(parent));
+        assert !game.exists();
+        System.out.println("PASS missing files, unsafe names, duplicates, optional films and free space");
+
+        first.installGame(source, "one", () -> ENOUGH_SPACE, (total, left) -> {
+            if (left < RESUME_BYTES)
+                first.stopRequested = true;
+        });
+    }
+
+    private static void resume(File parent) throws IOException {
+        Folder folder = new Folder();
+        Copy next = new Copy(parent);
+        File game = next.installed();
+        assert !game.exists();
+        assert !new File(parent, "incoming/ready/maps/level.map").exists();
+        long[] previous = {RESUME_BYTES};
+        next.installGame(new GameFiles(folder, ""), "one", () -> RESUME_BYTES, (total, left) -> {
+            assert total == GAME_BYTES && left <= previous[0];
+            previous[0] = left;
+        });
+        assert previous[0] == 0 && folder.skipped > 0;
+        assert GameFiles.check(game) == null && !new File(game, "other").exists();
+        File level = new File(game, "maps/level.map");
+        assert Arrays.equals(folder.files.get("maps/level.map"), Files.readAllBytes(level.toPath()));
+        System.out.println("PASS cancellation, byte resume, progress, cable check and published files");
+
+        folder.shortRead = true;
+        folder.files.put("bink/movie.bik", new byte[] {1,2,3});
+        try {
+            next.installGame(new GameFiles(folder, ""), "two", () -> ENOUGH_SPACE, (total, left) -> {});
+            throw new AssertionError();
+        } catch (EOFException expected) {}
+        assert level.exists() && !new File(game, "bink").exists();
+        assert game.renameTo(new File(parent, "previous"));
+        assert next.installed().exists();
+        folder.shortRead = false;
+        File discarded = new File(parent, "incoming/parts/bink/movie.bik");
+        assert discarded.isFile();
+        next.installGame(new GameFiles(folder, ""), "three", () -> discarded.exists() ? 0 : ENOUGH_SPACE,
+                (total, left) -> {});
+        assert new File(game, "bink/movie.bik").length() == 3;
+        next.delete();
+        assert parent.list().length == 0;
+        System.out.println("PASS interrupted replacement, rollback, films and deletion");
+    }
+
+    // Install two packs with the game and check the exact space needed for all three.
+    private static void installWithPacks(Copy copy, File game) throws IOException {
+        Folder folder = new Folder();
+        folder.files.put("content/one/patch.lvl", new byte[] {1});
+        folder.files.put("content/one/map.map", new byte[] {1, 2});
+        folder.files.put("content/bundle/inner/patch.lvl", new byte[] {3});
+        folder.files.put("content/bundle/inner/map.map", new byte[] {3});
+        folder.files.put("content/bundle/inner/pictures/photo.jpg", new byte[] {3});
+        folder.files.put("content/note.txt", new byte[] {4});
+        folder.files.put("content/pictures/photo.jpg", new byte[] {5});
+        GameFiles source = new GameFiles(folder, "");
+        assert source.missing() == null && source.packs().size() == 2;
+        assert source.files.containsKey("content/one/map.map") && !source.files.containsKey("content/note.txt");
+        assert !source.files.containsKey("content/pictures/photo.jpg") && source.leftOut.isEmpty();
+        assert !source.files.containsKey("content/bundle/inner/pictures/photo.jpg");
+        int withPacks = GAME_BYTES + 3 + 2;  // three bytes in one, two in bundle/inner
+        try {
+            copy.installGame(source, "whole", () -> LEVEL_BYTES, (total, left) -> {});
+            throw new AssertionError();
+        } catch (Copy.NoRoom expected) {
+            assert expected.shortfall == withPacks - LEVEL_BYTES;
+        }
+        copy.installGame(source, "whole", () -> withPacks, (total, left) -> {});
+        assert GameFiles.installed(game).packs().size() == 2;
+    }
+
+    // Check that a file size near Long.MAX_VALUE cannot make the shortfall negative.
+    // Subtracting the reserve can leave less than zero bytes available.
+    private static void checkSpaceOverflow(Copy copy) throws IOException {
+        Folder huge = new Folder();
+        huge.files.put("content/one/patch.lvl", new byte[] {1});
+        huge.files.put("content/one/map.map", new byte[0]);
+        huge.sizes.put("content/one/patch.lvl", Long.MAX_VALUE);
+        GameFiles oversized = GameFiles.packs(huge, "");
+        try {
+            copy.installPacks(oversized, "huge", () -> -1, (total, left) -> {});
+            throw new AssertionError();
+        } catch (Copy.NoRoom error) {
+            assert error.shortfall > 0;
+        } catch (IOException expected) {}
+    }
+
+    // Add packs separately and retry a failed replacement without copying the game again.
+    private static void addPacks(File parent, Copy copy, File game) throws IOException {
+        Folder later = new Folder();
+        later.files.clear();
+        later.files.put("downloads/x.jpg", new byte[] {1});
+        later.files.put("one/patchXlvl", new byte[] {2});
+        GameFiles emptySelection = GameFiles.packs(later, "");
+        assert emptySelection.packs().isEmpty();
+        assert emptySelection.files.isEmpty();
+        try {
+            copy.installPacks(emptySelection, "later", () -> 900, (total, left) -> {});
+            throw new AssertionError();
+        } catch (IOException expected) {}
+        later.files.put("one/patch.lvl", new byte[] {7});
+        later.files.put("one/new.map", new byte[] {7});
+        later.files.remove("one/patchXlvl");
+        later.files.put("two/patch.lvl", new byte[] {8});
+        later.files.put("two/new.map", new byte[] {8});
+        later.files.put("two/inner/patch.lvl", new byte[] {9});
+        assert GameFiles.packs(later, "").packs().size() == 2;
+        later.files.remove("two/inner/patch.lvl");
+        later.files.put("bundle/patchXlvl", new byte[] {6});
+        // Make the rename that puts the first replacement in place fail.
+        GameFiles addition = GameFiles.packs(later, "");
+        File staged = new File(parent, "incoming/ready/content/one");
+        try {
+            copy.installPacks(addition, "later", () -> 4, (total, left) -> {
+                if (left == 0)
+                    assert staged.renameTo(new File(parent, "incoming/lost"));
+            });
+            throw new AssertionError();
+        } catch (IOException expected) {}
+        assert new File(game, "content/one/map.map").length() == 2;
+        assert Files.readAllBytes(new File(game, "content/one/patch.lvl").toPath())[0] == 1;
+        long modified = new File(game, "maps/level.map").lastModified();
+        copy.installPacks(addition, "later", () -> 4, (total, left) -> {
+            assert total == 4;      // the maps are not copied again
+        });
+        assert new File(game, "maps/level.map").lastModified() == modified;
+        assert GameFiles.installed(game).packs().size() == 3 && GameFiles.check(game) == null;
+        assert Files.readAllBytes(new File(game, "content/one/patch.lvl").toPath())[0] == 7;
+        assert !new File(game, "content/one/map.map").exists() && !new File(parent, "incoming").exists();
+
+        later.files.clear();
+        later.files.put("content/three/patch.lvl", new byte[] {9});
+        later.files.put("content/three/map.map", new byte[] {9});
+        later.files.put("maps/level.map", new byte[5]);
+        copy.installPacks(GameFiles.packs(later, ""), "game folder", () -> 2, (total, left) -> {});
+        assert GameFiles.installed(game).packs().size() == 4;
+    }
+
+    // Recover packs after interruptions between the directory renames in Copy.
+    private static void recoverInterruptedReplacements(File parent, File game) throws IOException {
+        // The new game is in place, but the old one still holds the packs.
+        File old = new File(parent, "previous");
+        assert old.mkdir();
+        File content = new File(game, "content");
+        assert content.renameTo(new File(old, "content"));
+        assert GameFiles.installed(new Copy(parent).installed()).packs().size() == 4;
+
+        // Interrupt a single pack replacement on either side of the last rename.
+        File backup = new File(parent, "incoming/previous/one");
+        assert backup.getParentFile().mkdirs();
+        File one = new File(content, "one");
+        assert one.renameTo(backup);
+        assert GameFiles.installed(new Copy(parent).installed()).packs().size() == 4;
+        assert Files.readAllBytes(new File(one, "patch.lvl").toPath())[0] == 7;
+        assert backup.mkdirs();
+        Files.write(new File(backup, "patch.lvl").toPath(), new byte[] {1});
+        new Copy(parent).installed();
+        assert !backup.exists() && Files.readAllBytes(new File(one, "patch.lvl").toPath())[0] == 7;
+        System.out.println("PASS pack names, nested markers and recovery during game and pack replacement");
+    }
+
+    // Replacing the game without supplying new packs must keep all four installed packs.
+    private static void replaceGameKeepingPacks(Copy copy, File game) throws IOException {
+        Folder replacement = new Folder();
+        replacement.files.put("content", new byte[] {1});
+        copy.installGame(new GameFiles(replacement, ""), "again", () -> ENOUGH_SPACE, (total, left) -> {});
+        assert GameFiles.installed(game).packs().size() == 4;
+    }
+
+    // Test installing map packs with the game and adding them later.
+    // Replacing the game without new packs must keep the installed packs.
+    private static void packs(File parent) throws IOException {
+        Copy copy = new Copy(parent);
+        File game = copy.installed();
+        installWithPacks(copy, game);
+        checkSpaceOverflow(copy);
+        addPacks(parent, copy, game);
+        recoverInterruptedReplacements(parent, game);
+        replaceGameKeepingPacks(copy, game);
+        severalMaps(copy, game);
+        placesOfPacks();
+        copy.delete();
+        assert parent.list().length == 0;
+        System.out.println("PASS map packs with the game's files, added later and kept");
+    }
+
+    // Check that adding the same packs twice preserves the file names and sizes
+    // of the pack with five maps and leaves the pack count unchanged on the second pass.
+    // The pack includes patch_v3.lvl for later versions of the game.
+    private static void severalMaps(Copy copy, File game) throws IOException {
+        String[] names = {"patch.lvl", "patch_v3.lvl", "ContentImage.xbx", "contentmeta.xbx",
+                "First.map", "second.map", "third.map", "fourth.map", "fifth.map"};
+        Folder packs = new Folder();
+        packs.files.clear();
+        for (int i = 0; i < names.length; i++)
+            packs.files.put("4d53006400000003/" + names[i], new byte[i + 1]);
+        packs.files.put("4d53006400000004/PATCH_V3.LVL", new byte[] {1});
+        packs.files.put("4d53006400000004/sixth.map", new byte[] {1});
+        for (int time = 0; time < 2; time++) {
+            GameFiles source = GameFiles.packs(packs, "");
+            assert source.packs().size() == 2 && source.files.size() == names.length + 2;
+            copy.installPacks(source, "several maps", () -> 1000, (total, left) -> {});
+            for (int i = 0; i < names.length; i++)
+                assert new File(game, "content/4d53006400000003/" + names[i].toLowerCase(Locale.ROOT)).length() == i + 1;
+            assert new File(game, "content/4d53006400000003").list().length == names.length;
+            assert GameFiles.installed(game).packs().size() == 6;
+        }
+    }
+
+    private static GameFiles found(String... paths) throws IOException {
+        Folder folder = new Folder();
+        folder.files.clear();
+        for (String path : paths)
+            folder.files.put(path, new byte[] {1});
+        return GameFiles.packs(folder, "");
+    }
+
+    // The app takes the packs that the game finds and says why it leaves a folder out.
+    private static void placesOfPacks() throws IOException {
+        String source = new String(Files.readAllBytes(new File("../../runtime/map_packs.c").toPath()), "UTF-8");
+        assert source.contains("PACK_DEPTH = " + GameFiles.packDepth + ",");
+        assert found("a/b/c/pack/patch.lvl", "a/b/c/pack/x.map").packs().contains("content/a/b/c/pack");
+
+        GameFiles faulty = found("good/patch.lvl", "good/x.map", "a/b/c/d/deep/patch.lvl", "a/b/c/d/deep/x.map",
+                "zipped/Pack.ZIP", "no list/x.map", "no map/patch_v3.lvl", ".hidden/patch.lvl", ".hidden/x.map",
+                "photos/1.jpg", "good.zip");
+        assert faulty.packs().size() == 1 && faulty.packs().contains("content/good") && faulty.files.size() == 2;
+        SortedMap<String, GameFiles.Fault> faults = new TreeMap<>();
+        faults.put("a/b/c/d/deep", GameFiles.Fault.TOO_DEEP);
+        faults.put("zipped", GameFiles.Fault.PACKED);
+        faults.put("no list", GameFiles.Fault.NO_LIST);
+        faults.put("no map", GameFiles.Fault.NO_MAP);
+        assert faulty.leftOut.equals(faults);
+        assert found("downloads/x.jpg", "x.jpg").leftOut.isEmpty();
+        assert found("x.zip").leftOut.get("chosen") == GameFiles.Fault.PACKED;
+        // A folder may be called as a map or a packed file is.
+        GameFiles named = found("pack.map/patch.lvl", "pack.map/x.map", "pictures.zip/1.jpg");
+        assert named.packs().equals(Collections.singleton("content/pack.map")) && named.leftOut.isEmpty();
+
+        // The player may choose the pack's own folder. The folder content can be a pack and hold others.
+        GameFiles chosen = found("patch.lvl", "x.map");
+        assert chosen.packs().equals(Collections.singleton("content/chosen")) && chosen.leftOut.isEmpty();
+        GameFiles both = found("content/patch.lvl", "content/x.map", "content/two/patch.lvl", "content/two/y.map");
+        assert both.packs().equals(new TreeSet<>(Arrays.asList("content/content", "content/two"))) && both.files.size() == 4;
+        System.out.println("PASS packs where the game finds them, and why a folder is left out");
+    }
+
+    // Check that all four stick axes preserve every signed 16-bit value
+    // after the pad reverses the Y axes. The game applies its own dead zone.
+    // A second dead zone would reduce the range of speeds near the center.
+    private static void stickPlaces(Pad pad) {
+        for (int expectedAxis = -32768; expectedAxis <= 32767; expectedAxis++) {
+            float normalizedPosition = expectedAxis / (expectedAxis < 0 ? 32768f : 32767f);
+            for (int index = 0; index < 4; index++)
+                pad.stick(index, index % 2 == 0 ? normalizedPosition : -normalizedPosition);
+            int[] snapshot = pad.snapshot();
+            for (int index = 0; index < 4; index++)
+                assert snapshot[LEFT_X + index] == expectedAxis;
+        }
+        pad.stick(0, 1.5f);
+        assert pad.snapshot()[LEFT_X] == 32767;
+    }
+
+    // Check controller slots and return the tested snapshot for the native bridge.
+    private static int[] pads() {
+        Slots slots = new Slots(() -> {});
+        for (int i = 0; i < 4; i++)
+            assert slots.connect(i + 10, "pad" + i) == i;
+        assert slots.connect(80, "extra") == -1;
+        slots.remove(11);
+        slots.remove(13);
+        assert slots.connect(77, "pad3") == 3;
+        assert slots.connect(80, "extra") == 1;
+        assert slots.find(12) == 2 && slots.find(11) == -1;
+        Pad pad = new Pad(false);
+        stickPlaces(pad);
+        pad.stick(0, 0);
+        pad.stick(1, -1);
+        pad.stick(2, -1);
+        pad.stick(3, 1);
+        pad.direction(1, 1);
+        assert pad.snapshot()[BUTTONS] == ((1 << Touch.DOWN) | (1 << Touch.RIGHT));
+        pad.direction(-1, -1);
+        assert pad.snapshot()[BUTTONS] == ((1 << Touch.UP) | (1 << Touch.LEFT));
+        pad.direction(-1, 0);
+        pad.key(Touch.UP, true);
+        pad.key(Touch.A, true);
+        pad.key(Touch.NEXT, true);
+        pad.pull(Touch.GRENADE, .5f);
+        pad.pull(Touch.FIRE, 1);
+        pad.key(Touch.GRENADE, true);
+        assert pad.snapshot()[LEFT_TRIGGER] == 255;
+        pad.key(Touch.GRENADE, false);
+        int[] snapshot = pad.snapshot();
+        int[] expected = new int[TOUCH_FLAG + 1];
+        expected[BUTTONS] = (1 << Touch.UP) | (1 << Touch.LEFT);
+        expected[A_PRESSURE] = expected[NEXT_PRESSURE] = 255;
+        expected[LEFT_TRIGGER] = 128;
+        expected[RIGHT_TRIGGER] = 255;
+        expected[LEFT_Y] = 32767;
+        expected[RIGHT_X] = expected[RIGHT_Y] = -32768;
+        assert Arrays.equals(snapshot, expected);
+        System.out.println("PASS four slots, reconnection, hats, keys, triggers, the sticks' places and signs");
+        return snapshot;
+    }
+
+    // Start the stand-in game with a path containing a four-byte UTF-8 character and the player's settings, if any.
+    private static void startGame(String... settings) {
+        Bridge.load();
+        assert Bridge.start("/game/🎮", "/saves", settings) == 0;
+    }
+
+    // Check the default tilt settings and the report text before and after a choice.
+    // Return the settings for aiming while zoomed at speed 2.5 with vertical motion reversed.
+    private static String[] tiltSettings() {
+        TiltChoice tilt = new TiltChoice();
+        assert Arrays.equals(tilt.settings(), new String[] {"HALO2_PORT_TILT_AIM", "off", "HALO2_PORT_TILT_AIM_SPEED", "1.0",
+                "HALO2_PORT_TILT_AIM_INVERT_HORIZONTAL", "0", "HALO2_PORT_TILT_AIM_INVERT_VERTICAL", "0"});
+        assert tilt.words().equals("tilt aiming off");
+        tilt.mode = 2;
+        tilt.speed = 25;
+        tilt.invertVertical = true;
+        assert tilt.words().equals("tilt aiming zoomed, speed 2.5, up and down swapped");
+        return tilt.settings();
+    }
+
+    // Check the default picture and return the settings in the order that game.c expects.
+    // The tilt settings come first, followed by a wide picture stretched over the whole screen.
+    private static String[] playersSettings() {
+        PictureChoice picture = new PictureChoice();
+        assert Arrays.equals(picture.settings(), new String[] {"HALO2_PORT_WIDESCREEN", "0", "HALO2_PORT_WINDOW_FIT", "any"});
+        assert picture.words().isEmpty();
+        picture.wide = picture.stretched = true;
+        List<String> settings = new ArrayList<>(Arrays.asList(tiltSettings()));
+        Collections.addAll(settings, picture.settings());
+        return settings.toArray(new String[0]);
+    }
+
+    // Check the settings, pad delivery, film taps, vibration, tilting and the game's lifecycle across JNI.
+    private static void checkBridge(int[] snapshot) {
+        startGame(playersSettings());
+        assert Bridge.tilt(0, 0) && Bridge.tilt(.25f, -.5f);
+        Bridge.pad(2, snapshot);
+        assert !Bridge.stoppingOrEnded() && !Bridge.preparing();
+        assert !Bridge.film(true) && Bridge.preparing();
+        assert Bridge.film(true) && !Bridge.preparing();
+        assert Bridge.rumble(2) == 65535;
+        Bridge.pad(2, null);
+        assert Bridge.rumble(2) == 0 && !Bridge.heapTooNear();
+        assert Bridge.pause() == 0 && Bridge.resume() == 0;
+        assert Bridge.stop() == 0 && Bridge.stoppingOrEnded() && Bridge.result() == 2;
+        assert !Bridge.tilt(.25f, -.5f);
+    }
+
+    // Check the words on the memory below 4 GB: what lay on the game's places comes first, and a list of any length is
+    // whole and comes last. The library's own list, which it cuts, is left out beside a whole one.
+    private static void checkLowMemory() {
+        String bridge = new String(Bridge.last(), java.nio.charset.StandardCharsets.UTF_8);
+        String[] lines = Report.tail(bridge, 2).split("\n");
+        String first = "port app: fixed place 0x80060000+3fa0000: ", second = "port app: fixed place 0xf3144000+ebc000: ";
+        assert lines[0].startsWith(first) && lines[1].startsWith(second);
+        assert lines[lines.length - 1].matches("port app: memory below 4 GB: .*") && !String.join("\n", lines).contains("low map");
+
+        String heap = first + "main space (region space) 7b000000+20000000 rw-p, not lent, too near the start of the Java heap";
+        StringBuilder ranges = new StringBuilder("port app: memory below 4 GB: 10000+30000000(free list large object space)");
+        for (int i = 0; i < 5000; i++)
+            ranges.append(' ').append(Integer.toHexString(0x40000000 + i * 0x10000)).append("+1000");
+        ranges.append(" 7b000000+20000000(main space (region space))");
+        String log = heap + "\nlow map (hex start+bytes) 10000+30000000 ...\n" + ranges + "\n";
+        assert Report.tail(log, 2).equals(heap + "\n" + ranges + "\n");
+        assert Report.tail(log, 0).equals(heap + "\n");
+        assert Report.tail("port app: no room for virtual pages\n" + log, 125).contains("low map");
+        for (String wrong : new String[] {" 7150f", " 10000+1000(/Private/a)", " Private", " 10000+1000 Private 20000+1000"})
+            assert !Report.tail(heap + "\n" + ranges + wrong + "\n", 2).contains("memory below");
+        assert Report.tail(first + "/Private/a, not lent\n", 2).isEmpty();
+
+        String file = second + "a file f3200000+1000 r--p, not lent, not a part of the Java heap";
+        assert Report.javaHeapInTheWay(heap) && !Report.javaHeapInTheWay(heap + "\n" + file) && !Report.javaHeapInTheWay(file);
+        assert !Report.javaHeapInTheWay(first + "free\nport app: ended with status 2");
+        assert Report.javaHeapInTheWay(first + "free list large object space 7e000000+20000000 rw-p, left to the game's library");
+        System.out.println("PASS the game's places first, the whole list of ranges last, and when a restart can help");
+    }
+
+    // Check which diagnostics survive filtering and which names stay private.
+    private static void checkReportPrivacy() {
+        String log = Report.tail(new String(Bridge.last(), java.nio.charset.StandardCharsets.UTF_8), 2);
+        assert log.contains("fixed place 0x1+2");
+        String fixed = "port app: no room for fixed place ";
+        assert Report.tail(fixed, 2).isEmpty() && Report.tail(fixed + " 0x1+2", 2).isEmpty();
+        assert Report.tail(fixed + "0x1+2", 2).equals(fixed + "0x1+2\n");
+        String list = "low map (hex start+bytes) 123+abc 1000000+2000000(free list - test)";
+        assert Report.tail(list + "\n", 2).equals(list + "\n") && log.contains("ended with status 2");
+        assert Report.tail(list + " ...\n", 2).equals(list + " ...\n") && Report.tail(list + " 7150f\n", 2).isEmpty();
+        assert log.contains("tilting aims always, speed 1");
+        assert !Report.tail(log, 0).contains("low map");
+        String report = Report.make("build", "phone", "17", "driver", log);
+        assert !report.contains("Private") && report.contains("driver") && report.contains("phone");
+        String packs = "port runtime: map packs: 1 found with 1 map, 1 of them good.\n" +
+                "port runtime: map packs: pack 1: patch_v3.lvl has 185340 bytes (1 records and 0 bytes), " +
+                "there is no patch.lvl; 1 map file.";
+        String record = "port runtime: map packs: pack 1, byte 0: type 2, kind 1, sum right, map 70001. " +
+                "Its file has 4096 bytes, version 8, this game's build, goes with the shared files here. The menu lists it.";
+        String gaveUp = "port link: game data: the map of a map pack is missing, and the game wanted to play it.";
+        assert Report.tail(packs + " The folder: /storage/Private/content/two\n" + record + "\n" + gaveUp + "\n" +
+                "port link: game data: Private.map is cut short.\n", 0).equals(packs + "\n" + record + "\n" + gaveUp + "\n");
+        String fault = "port runtime: map packs: fault: pack 2: its file is not whole. The folder: /storage/content/a b/two";
+        assert Report.packFaults(packs + " The folder: /storage/content/one\n" + fault + "\n" + record)
+                .equals("\n\ntwo: its file is not whole.");
+        assert Report.packFaults("port runtime: map packs: fault: no map. The folder: one").equals("\n\none: no map.");
+        assert Report.packFaults("The folder: /x\nport runtime: map packs: fault: \n").isEmpty();
+        assert Report.tail(fault, 0).equals("port runtime: map packs: fault: pack 2: its file is not whole.\n");
+        System.out.println("PASS JNI UTF-8, settings, lifecycle, film tap, pad bytes, motors, tilting, report privacy and low map");
+    }
+
+    private static void reports(File folder) throws IOException {
+        startGame();
+        LastRun run = new LastRun(folder);
+        assert run.read().isEmpty();
+        run.start();
+        String saved = new LastRun(folder).read();
+        assert saved.startsWith("Run cut off") && !saved.contains("Private");
+        assert saved.contains("Pictures 17, menus 3 mean 17 ms, levels 2 mean 34 ms");
+        assert saved.contains("Time in ms, game 32, vertex 7, drawing 35, driver 22, chip wait 15, showing 6, pacing 1");
+        assert saved.contains("Waiting in ms, checkpoint 3, level data 9, map copy 4, saves 1, files 2, memory 8, processor 11, pictures held 14");
+        assert saved.contains("First picture pending, programs 5");
+        assert Bridge.stop() == 0;
+        String end = run.finish(LastRun.Ending.PLAYER, Bridge.result());
+        assert end.startsWith("Run ended by the player") && end.contains("First picture 3500 ms, programs 5");
+        File file = new File(folder, "last-run.txt");
+        assert !new String(Files.readAllBytes(file.toPath()), "UTF-8").contains("Private");
+        try (FileWriter out = new FileWriter(file, true)) {
+            out.write("Pictures 1, menus Private, levels 0\nTime in ms, game 0, vertex Player\nWaiting in ms, checkpoint Player\n" +
+                    "First picture 3500 ms, programs 5 level.map\nwindow: /Private/maps\n");
+        }
+        assert new LastRun(folder).read().equals(end);
+        String game = new LastRun(folder).finish(LastRun.Ending.GAME, 2);
+        assert game.startsWith("Run ended by itself") && new LastRun(folder).read().equals(game);
+        String negative = "Run ended by itself (status -999999999)\n";
+        Files.write(file.toPath(), negative.getBytes("UTF-8"));
+        assert run.read().equals(negative);
+        for (String invalid : new String[]{"Run ended by itself (status 1000000000)", "Run cut off (status 0)",
+                "Run ended by the player (status +1)", "Run ended by someone (status 0)"}) {
+            Files.write(file.toPath(), (invalid + "\n").getBytes("UTF-8"));
+            assert run.read().isEmpty();
+        }
+        Files.delete(file.toPath());
+        System.out.println("PASS saved cut-off, player and game endings, picture times and privacy on write and read");
+    }
+
+    // The first word is the folder with the disc images that discs.py made.
+    public static void main(String[] args) throws Exception {
+        File parent = Files.createTempDirectory("copy").toFile();
+        try {
+            copy(parent);
+            throw new AssertionError();
+        } catch (InterruptedIOException stopped) {}
+        resume(parent);
+        packs(parent);
+        DiscTest.run(new File(args[0]), parent);
+        reports(parent);
+        Files.delete(parent.toPath());
+        TouchTest.run();
+        ButtonChoiceTest.run();
+        int[] snapshot = pads();
+        checkBridge(snapshot);
+        checkLowMemory();
+        checkReportPrivacy();
+    }
+}

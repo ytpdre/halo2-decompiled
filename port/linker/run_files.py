@@ -1,0 +1,285 @@
+"""Prepare the run's console drives and report the files, log and picture it leaves.
+Start with run_root for the drives and traced_files for file open attempts.
+write_run_log saves the output streams. frame_numbers reads the picture.
+remove_run_files cleans up new drive folders and any extra files the caller supplies."""
+
+import collections
+import os
+import re
+import shutil
+import struct
+from dataclasses import dataclass
+from pathlib import Path
+
+from .common import ROOT, from_root, plural
+
+
+# the system calls --trace-files records: the ones that open a file by name
+TRACE_CALLS = ("open", "openat", "openat2", "creat")
+TRACE_STRING_BYTES = 4096  # Maximum string length strace prints with -s.
+TRACE_RE = re.compile(r'^(\d+)\s+(open|openat|openat2|creat)\((?:AT_FDCWD|-?\d+), "((?:[^"\\]|\\.)*)"'
+                      r'(?:, ([A-Z_|0-9]+))?.*?\)\s+=\s+(-?\d+)(?: (E[A-Z]+))?')
+TRACE_UNFINISHED_RE = re.compile(r'^(\d+)\s+(.*) <unfinished \.\.\.>$')
+TRACE_RESUMED_RE = re.compile(r'^(\d+)\s+<\.\.\. \w+ resumed>(.*)$')
+
+
+def drive_folders(proot):
+    """{letter: folder} of the run's console drives: what HALO2_PORT_DRIVE_<LETTER> names, else <root>/<letter>."""
+    got = {}
+    for i in range(26):
+        letter = chr(ord("a") + i)
+        named = os.environ.get("HALO2_PORT_DRIVE_" + letter.upper())
+        got[letter] = os.path.realpath(named) if named else os.path.join(os.path.realpath(str(proot)), letter)
+    return got
+
+
+def traced_files(trace, proot):
+    """Summarize the file open attempts that TRACE_RE recognizes by console drive path.
+    The pattern requires a directory argument before the path, so ordinary open and creat calls do not count.
+    Return (rows, count), where count is the number of distinct other host paths. Order rows by the first
+    completed call and include paths that never opened successfully.
+    The columns are drive, relative path, attempts, failures, write attempts, first error, current size and kind."""
+    # When drive folders overlap, the longest matching path identifies the drive.
+    folders = drive_folders(proot)
+    longest_first = sorted(folders.items(), key=lambda item: -len(item[1]))
+    rows, other = {}, set()
+    pending = {}
+    try:
+        with open(trace, errors="replace") as calls:
+            lines = calls.read().splitlines()
+    except OSError:
+        return [], 0
+    for line in lines:
+        # strace can split a call across two lines with other threads' calls in between. Match the halves by ID.
+        u = TRACE_UNFINISHED_RE.match(line)
+        if u:
+            pending[u.group(1)] = u.group(1) + " " + u.group(2)
+            continue
+        r = TRACE_RESUMED_RE.match(line)
+        if r and r.group(1) in pending:
+            line = pending.pop(r.group(1)) + r.group(2)
+        m = TRACE_RE.match(line)
+        if not m:
+            continue
+        path = m.group(3).encode("latin-1", "replace").decode("unicode_escape", "replace") \
+            if "\\" in m.group(3) else m.group(3)
+        full = os.path.normpath(os.path.join(ROOT, path))
+        flags = m.group(4) or ""
+        failed = int(m.group(5)) < 0
+        drive = next((d for d, f in longest_first if full == f or full.startswith(f + os.sep)), None)
+        if drive is None:
+            other.add(full)
+            continue
+        rel = os.path.relpath(full, folders[drive])
+        row = rows.setdefault((drive, rel), [0, 0, 0, ""])
+        row[0] += 1
+        if failed:
+            row[1] += 1
+            row[3] = row[3] or (m.group(6) or "")
+        if m.group(2) == "creat" or any(f in flags for f in ("O_WRONLY", "O_RDWR", "O_CREAT")):
+            row[2] += 1
+    got = []
+    for (drive, rel), row in rows.items():
+        host = os.path.join(folders[drive], rel)
+        try:
+            size = os.stat(host).st_size
+            kind = "folder" if os.path.isdir(host) else "file"
+        except OSError:
+            size, kind = -1, "missing"
+        got.append((drive, rel) + tuple(row) + (size, kind))
+    return got, len(other)
+
+
+@dataclass
+class DriveTotals:
+    """Count each traced path once per category, even if it was opened several times."""
+    opened_files: int = 0
+    opened_bytes: int = 0
+    failed_paths: int = 0
+    write_paths: int = 0
+    folders: int = 0
+
+
+def files_summary(rows):
+    """Summarize traced paths by drive for run.txt. Omit byte totals for drives set by HALO2_PORT_DRIVE_<LETTER>.
+    The individual sizes still appear in files.tsv."""
+    by_drive = collections.defaultdict(DriveTotals)
+    for drive, rel, opens, failed, writes, why, size, kind in rows:
+        totals = by_drive[drive]
+        if failed < opens and kind == "folder":
+            totals.folders += 1
+        elif failed < opens:
+            totals.opened_files += 1
+            totals.opened_bytes += max(size, 0)
+        if failed:
+            totals.failed_paths += 1
+        if writes:
+            totals.write_paths += 1
+    parts = []
+    for drive, totals in by_drive.items():
+        size = totals.opened_bytes
+        parts.append("%s: %d file%s opened%s%s%s%s" % (
+            drive, totals.opened_files, plural(totals.opened_files),
+            "" if os.environ.get("HALO2_PORT_DRIVE_" + drive.upper()) else
+            " (%.1f KB)" % (size / 1e3) if size < 1e6 else " (%.1f MB)" % (size / 1e6) if size < 1e9
+            else " (%.2f GB)" % (size / 1e9),
+            ", %d folder%s listed" % (totals.folders, plural(totals.folders)) if totals.folders else "",
+            ", %d not found or refused" % totals.failed_paths if totals.failed_paths else "",
+            ", %d for writing" % totals.write_paths if totals.write_paths else ""))
+    return ", ".join(parts)
+
+
+def drive_directories(proot):
+    """List the one-character directory names under the run root in order, or none if the scan fails."""
+    try:
+        with os.scandir(proot) as entries:
+            return sorted(e.name for e in entries if e.is_dir() and len(e.name) == 1)
+    except OSError:
+        return []
+
+
+def drive_summary(proot):
+    """Summarize the files and bytes in each one-character directory under the run root.
+    If an environment variable maps that drive elsewhere, list the variable instead of the totals.
+    A drive with no directory under the run root does not appear."""
+    parts = []
+    for letter in drive_directories(proot):
+        if os.environ.get("HALO2_PORT_DRIVE_" + letter.upper()):
+            parts.append("%s: HALO2_PORT_DRIVE_%s" % (letter, letter.upper()))
+            continue
+        count = size = 0
+        for top, dirs, names in os.walk(os.path.join(proot, letter)):
+            for n in names:
+                try:
+                    size += os.lstat(os.path.join(top, n)).st_size
+                except OSError:
+                    pass
+                count += 1
+        parts.append("%s: %s" % (letter, "empty" if not count else "%d file%s, %s nominal" % (
+            count, plural(count), "%.1f MB" % (size / 1e6) if size < 1e9 else "%.2f GB" % (size / 1e9))))
+    return ", ".join(parts)
+
+
+def fresh_folder(folder):
+    """Delete the folder and its contents, then make it anew."""
+    if folder.exists():
+        shutil.rmtree(folder)
+    folder.mkdir()
+
+
+def run_root(port_root, rdir):
+    """(the folder the console's drives lie in, the names it held before the run, how the report names it): --port-root's or a
+    new one in the run's folder. One outside the tree is named by the option alone."""
+    root = Path(port_root).resolve() if port_root else rdir / "root"
+    root.mkdir(parents=True, exist_ok=True)
+    shown = from_root(root) if str(root).startswith(str(ROOT) + os.sep) else "--port-root"
+    return root, set(os.listdir(root)), shown
+
+
+def run_made_folders(proot, before):
+    """The drives' folders the run made under its root. One that was there before is the user's and is never touched."""
+    return [n for n in drive_directories(proot) if n not in before and not os.environ.get("HALO2_PORT_DRIVE_" + n.upper())]
+
+
+def companion_file(frame_file):
+    """The file the drawing layer writes its counts to, beside its picture."""
+    return Path(str(frame_file) + ".txt")
+
+
+RUN_LOG_KEEP = 20000              # maximum bytes of each stream run.log keeps (the last ones)
+
+
+def log_tail(text):
+    """Returns the end of the stream that run.log keeps, at most RUN_LOG_KEEP bytes represented one byte per character.
+    Skips UTF-8 continuation bytes at the cut to avoid starting inside a character."""
+    if len(text) <= RUN_LOG_KEEP:
+        return text
+    at = len(text) - RUN_LOG_KEEP
+    while at < len(text) - RUN_LOG_KEEP + 3 and "\x80" <= text[at] <= "\xbf":
+        at += 1
+    return text[at:]
+
+
+def write_log(path, head, rest):
+    """Writes a run's log: head, link.py's own words, in UTF-8, then the run's streams with the bytes it wrote."""
+    Path(path).write_bytes(head.encode("utf-8", "surrogateescape") + rest.encode("latin-1", "backslashreplace"))
+
+
+def write_run_log(out, head, outs, errs):
+    """Writes run.log: head, a line on what ran and how it ended, then the end of each stream. A stream longer than that is
+    written whole as run-stdout.txt or run-stderr.txt. Returns the summary's words for those."""
+    parts, note = keep_streams(out, (("standard output", "run-stdout.txt", outs),
+                                     ("standard error", "run-stderr.txt", errs)))
+    write_log(out / "run.log", head + "\n", "\n".join("# %s\n%s" % part for part in parts))
+    return note
+
+
+def keep_streams(out, streams):
+    """Prepares the streams for run.log and saves long ones in full beside it. Removes an earlier copy when a stream fits.
+    Takes (label, filename, text) triples and returns (log sections, summary note).
+    Each section pairs a heading with the text kept in run.log. Other programs use the heading to find the full file."""
+    whole, parts = [], []
+    for label, name, text in streams:
+        path = out / name
+        if len(text) > RUN_LOG_KEEP:
+            path.write_text(text, encoding="latin-1")
+            whole.append("%s (%d lines)" % (name, text.count("\n")))
+            parts.append(("%s (its last %d characters; the whole of it in %s)" % (label, RUN_LOG_KEEP, name),
+                          log_tail(text)))
+        else:
+            if path.exists():
+                path.unlink()
+            parts.append((label, text))
+    return parts, ("the whole of a stream longer than run.log keeps: " + ", ".join(whole)) if whole else ""
+
+
+def remove_run_files(proot, before, extra=()):
+    """Try to remove the drive folders the run created and the extra files the caller supplies.
+    The drives hold about 1.5 GB of caches, saves and preferences. The extra files are the
+    picture and its counts. Ignore removal errors. The returned message lists every drive
+    selected for removal and mentions the picture if at least one extra file was removed.
+    Return an empty string if there is nothing to report."""
+    gone = []
+    for n in run_made_folders(proot, before):
+        shutil.rmtree(os.path.join(proot, n), ignore_errors=True)
+        gone.append(n + ":")
+    files = 0
+    for p in extra:
+        try:
+            os.unlink(p)
+            files += 1
+        except OSError:
+            pass
+    if not gone and not files:
+        return ""
+    return "deleted after reading: %s%s" % (
+        "the drive folder%s %s" % (plural(len(gone)), ", ".join(gone)) if gone else "",
+        "%sthe frame file" % (" and " if gone else "") if files else "")
+
+
+BMP_HEADER_BYTES = 54
+# Byte offsets in the bitmap file, measured from its BM signature.
+BMP_PIXEL_OFFSET = 10
+BMP_WIDTH_OFFSET = 18
+BMP_HEIGHT_OFFSET = 22
+BMP_BITS_OFFSET = 28
+
+
+def frame_numbers(path):
+    """(width, height, pixels not black, distinct colours) of the drawing layer's picture, a 32-bit bitmap; None without one."""
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return None
+    if len(data) < BMP_HEADER_BYTES or data[:2] != b"BM":
+        return None
+    off = struct.unpack_from("<I", data, BMP_PIXEL_OFFSET)[0]
+    width = struct.unpack_from("<i", data, BMP_WIDTH_OFFSET)[0]
+    height = abs(struct.unpack_from("<i", data, BMP_HEIGHT_OFFSET)[0])
+    bits = struct.unpack_from("<H", data, BMP_BITS_OFFSET)[0]
+    if bits != 32 or width <= 0 or len(data) < off + width * height * 4:
+        return None
+    px = struct.unpack_from("<%dI" % (width * height), data, off)
+    colours = set(p & 0xffffff for p in px)
+    lit = sum(1 for p in px if p & 0xffffff)
+    return width, height, lit, len(colours)
