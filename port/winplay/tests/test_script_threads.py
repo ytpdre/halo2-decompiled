@@ -1,4 +1,7 @@
-"""port/winplay/tests/test_script_threads.py: the level's script threads, read from a made-up program's memory."""
+"""Test how the harness reads a level's script threads from simulated program memory.
+
+Start with script_reader for a thread that changes from waiting to sleeping. script_world builds the memory
+it reads. The last two checks cover command options and requests for Windows thread locations."""
 
 import os
 import re
@@ -10,7 +13,7 @@ from winplay import image, script_threads, session
 from winplay.paths import ROOT
 from winplay.tests.support import Skip, capture, check, scratch_folder
 from winplay.tests.stage import Stage
-from winplay.tests.worlds import ScriptMemory
+from winplay.tests.worlds import LONG_INTEGER, SHORT_INTEGER, ScriptMemory
 
 
 SCRIPT_MAP = """ image
@@ -31,6 +34,18 @@ SCRIPT_MAP = """ image
 """
 
 
+CALL_NODE, VALUE_NODE = 0, 1
+GLOBAL_NODE = VALUE_NODE | 4
+GAME_CLOCK = 0x500000
+THREAD_SALT = 0x1234           # high half of the thread ID, with pool index 0 in the low half
+THREAD_ID = f"0x{THREAD_SALT << 16:08x}"
+
+
+def set_game_tick(link, mem, tick):
+    """Set the simulated game clock to the tick the script reader should see."""
+    mem.word(GAME_CLOCK + link.GAME_TIME_OFFSET, tick)
+
+
 def script_world(link, mem, base, waiting=True):
     """Populate mem with a script runtime at image base base using the layout read by port/link.py.
     The scenario has two script bodies. The single thread runs script 7 at tick 900.
@@ -40,13 +55,16 @@ def script_world(link, mem, base, waiting=True):
     addresses = dict((n, a + delta) for n, a in (
         ("g_hs_threads", 0x410000), ("g_hs_expression_nodes", 0x410004), ("g_game_time_globals", 0x410008),
         (link.SCENARIO_GLOBAL, 0x410010), ("g_hs_functions_table", 0x410100)))
-    mem.word(addresses["g_game_time_globals"], 0x500000)
-    mem.word(0x500000 + link.GAME_TIME_OFFSET, 900)
+    mem.word(addresses["g_game_time_globals"], GAME_CLOCK)
+    set_game_tick(link, mem, 900)
 
     # Call 0 points to name 1, which links to arguments 2 and 3.
     # Call 4 points to name 5, which links to argument 6. Node 7 is unused.
-    nodes = [(34, 0, -1, 1), (34, 0, 2, 0), (7, 1, 3, 3), (0, 5, -1, 5),
-             (12, 0, -1, 5), (12, 0, 6, 0), (8, 1, -1, 60), (0, 1, -1, 0)]
+    # Each node holds a function or type, flags, the next node and a value.
+    nodes = [(34, CALL_NODE, -1, 1), (34, CALL_NODE, 2, 0),
+             (SHORT_INTEGER, VALUE_NODE, 3, 3), (0, GLOBAL_NODE, -1, 5),
+             (12, CALL_NODE, -1, 5), (12, CALL_NODE, 6, 0),
+             (LONG_INTEGER, VALUE_NODE, -1, 60), (0, VALUE_NODE, -1, 0)]
     mem.word(addresses["g_hs_expression_nodes"], 0x510000)
     mem.word(0x510000 + link.POOL_SIZE, link.HS_NODE_SIZE)
     mem.word(0x510000 + link.POOL_HIGH_WATER, len(nodes))
@@ -60,8 +78,11 @@ def script_world(link, mem, base, waiting=True):
     mem.word(0x530000 + link.POOL_DATA, 0x540000)
     frame = 0x540000 + link.HS_THREAD_STACK
     thread = bytearray(link.HS_THREAD_SIZE)
-    struct.pack_into("<hBBiiiI", thread, 0, 0x1234, 0, 0, 7, 0 if waiting else 960, 0, frame)
-    struct.pack_into("<Ii", thread, link.HS_THREAD_STACK, 0, 0 if waiting else 4)
+    kind, flags, script = 0, 0, 7
+    sleep_until, saved_sleep_until = (0 if waiting else 960), 0
+    previous_frame, root_node = 0, (0 if waiting else 4)
+    struct.pack_into("<hBBiiiI", thread, 0, THREAD_SALT, kind, flags, script, sleep_until, saved_sleep_until, frame)
+    struct.pack_into("<Ii", thread, link.HS_THREAD_STACK, previous_frame, root_node)
     mem.put(0x540000, bytes(thread))
     # the function table: the global itself, each entry's evaluator at +4
     for fi, entry, evaluator in ((34, 0x550000, 0x401100 + delta), (12, 0x550010, 0x401200 + delta)):
@@ -78,13 +99,19 @@ def script_world(link, mem, base, waiting=True):
 SCRIPTS_BASE = 0x10000000       # where the made-up image lies
 
 
+def require_script_link():
+    """Load the link module or skip the check if its script reader is unavailable."""
+    link = image.load_link()
+    if link is None:
+        raise Skip("port/link.py is not there, or lacks the Windows run's script reader")
+    return link
+
+
 class ReaderStage:
     """A folder with the map of a made-up image, the image's memory, and the clock of the run that reads it."""
 
     def __init__(self, folder):
-        self.link = image.load_link()
-        if self.link is None:
-            raise Skip("port/link.py is not there, or lacks the Windows run's script reader")
+        self.link = require_script_link()
         self.folder, self.map, self.now = folder, os.path.join(folder, "image.map"), 1000.0
         self.mem = ScriptMemory()
         script_world(self.link, self.mem, SCRIPTS_BASE)
@@ -98,7 +125,7 @@ class ReaderStage:
         """READER's look at the running image, MEM its open memory, at the run's SECOND."""
         watcher = types.SimpleNamespace(mem=mem, base=SCRIPTS_BASE, pid=None)
         with mock.patch("time.time", lambda: self.now + second), mock.patch("time.monotonic", lambda: self.now + second):
-            reader.poll(watcher, self.now + second, second)
+            reader.poll_and_sample(watcher, second)
 
     def written(self, name):
         with open(os.path.join(self.folder, name)) as f:
@@ -108,9 +135,7 @@ class ReaderStage:
 @check
 def script_thread_kinds():
     """The word for each kind of script thread is the one that the game's own list of kinds has."""
-    link = image.load_link()
-    if link is None:
-        raise Skip("port/link.py is not there, or lacks the Windows run's script reader")
+    link = require_script_link()
     with open(os.path.join(ROOT, "include", "hs_scheduler.h"), encoding="utf-8") as f:
         kinds = re.findall(r"^\s*_hs_thread_kind_(\w+)", f.read(), re.M)
     assert [kind.replace(" ", "_") for kind in link.HS_THREAD_KINDS] == kinds, kinds
@@ -142,21 +167,21 @@ def script_reader():
         bodies, samples = stage.written("script-bodies.txt"), stage.written("samples.tsv")
     assert got["reads"] == 3 and got["faults"] == 0 and got["bodies"] and samples, got
     idx, kind, script, sleep, frames, expr = got["last"][0]
-    assert (idx, kind, script) == ("0x12340000", "script", 7) and sleep.startswith("until tick 960"), got["last"]
+    assert (idx, kind, script) == (THREAD_ID, "script", 7) and sleep.startswith("until tick 960"), got["last"]
     assert "function_test_sleep" in frames and "(function 12)" in frames and \
         re.search(r"function_test_sleep\S* \(function 12\)\[0x3c\]$", expr), (frames, expr)
     assert got["spans"] == [[7, "script", 1.0, 5.0, 3]], got["spans"]
     assert len(rows) == 3 and re.search(r"function_test_inside\S* \(function 34\)\[0x3, global 5\]", rows[1]) \
         and "due" in rows[1] and "until tick 960" in rows[2], rows
     # (as the run goes: the thread's first read and its change, not the read between them that saw the same)
-    assert len(live_rows) == 3 and live_rows[1].startswith("1.0\t900\t0x12340000\tscript\t7\tdue\t") and \
-        "(function 34)[0x3, global 5]" in live_rows[1] and live_rows[2].startswith("5.0\t900\t0x12340000") and \
+    assert len(live_rows) == 3 and live_rows[1].startswith(f"1.0\t900\t{THREAD_ID}\tscript\t7\tdue\t") and \
+        "(function 34)[0x3, global 5]" in live_rows[1] and live_rows[2].startswith(f"5.0\t900\t{THREAD_ID}") and \
         "until tick 960" in live_rows[2], live_rows
     assert bodies.count("== script ") == 2 and "short_integer 3" in bodies and "global 0x5" in bodies and \
         "long_integer 60" in bodies, bodies
     text = "\n".join(script_threads.scripts_text(got))
     assert "3 reads" in text and "script 7, script: 1.0 to 5.0 s, 3 reads" in text and \
-        "0x12340000 script, script 7, until tick 960" in text, text
+        f"{THREAD_ID} script, script 7, until tick 960" in text, text
     return "3 reads, a thread's wait and its change, 2 bodies"
 
 
@@ -168,7 +193,7 @@ def script_time_back():
         stage = ReaderStage(d)
         reader = stage.reader()
         for second, tick in ((11.0, 900), (13.0, 2), (15.0, 40)):
-            stage.mem.word(0x500000 + stage.link.GAME_TIME_OFFSET, tick)
+            set_game_tick(stage.link, stage.mem, tick)
             stage.poll(reader, second, stage.mem)
         got = reader.write(d)
     assert got["reads"] == 3 and got["game time back"] == [[13.0, 900, 2]], got
@@ -179,6 +204,13 @@ def script_time_back():
 @check
 def script_reader_faults():
     """Check that sampling stops at FAULTS_MOST reader faults and that a missing script global gets a diagnostic."""
+    with mock.patch.object(image, "load_link", return_value=None):
+        try:
+            require_script_link()
+        except Skip as skipped:
+            assert "port/link.py" in str(skipped), skipped
+        else:
+            raise AssertionError("missing script reader did not skip the check")
     with scratch_folder() as d:
         stage = ReaderStage(d)
         bad = ScriptMemory()
@@ -190,10 +222,12 @@ def script_reader_faults():
         assert faulty.faults == script_threads.FAULTS_MOST and "made-up fault" in faulty.fault, faulty.fault
         with open(stage.map, "w") as f:
             f.write(SCRIPT_MAP.replace("g_hs_threads", "g_0f9384"))
-        none = stage.reader()
-        stage.poll(none, 1.0, stage.mem)
-        assert none.problem and "g_hs_threads" in none.problem and not none.sampler.samples, none.problem
-        assert "lacks the script runtime's globals" in "\n".join(script_threads.scripts_text(none.write(d)))
+        reader_missing_threads = stage.reader()
+        stage.poll(reader_missing_threads, 1.0, stage.mem)
+        problem = reader_missing_threads.problem
+        assert problem and "g_hs_threads" in problem and not reader_missing_threads.sampler.samples, problem
+        text = "\n".join(script_threads.scripts_text(reader_missing_threads.write(d)))
+        assert "lacks the script runtime's globals" in text, text
     return "a bare map and %d faults" % script_threads.FAULTS_MOST
 
 

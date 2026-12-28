@@ -52,9 +52,9 @@ struct s_sphere_shape
 	real radius;
 };
 
-/* A slab that rises by thickness from a plane, with a convex polygon on that plane as its outline. The
-   polygon is flattened onto two axes: axis is the one left out, and side is 1 if the plane's normal points
-   along it. */
+/* A prism extends a convex polygon along the plane normal by thickness.
+   The projected vertices in points must run counterclockwise. axis is the coordinate left out
+   of the projection. side is 1 if the normal's component along that axis is positive, otherwise 0. */
 struct s_prism_shape
 {
 	s_shape_header header;
@@ -106,9 +106,15 @@ CHECK_SIZE(s_collision_shape_collection, 0xb808);
 
 struct s_shape_result;
 
-/* Finds the shape that the point lies deepest in, and writes its header, the penetration depth and the plane.
+/* Returns true if the point lies inside a shape and writes the header, depth and plane of the deepest hit.
+   Depth measures the distance to the sphere's surface, the cylinder's curved side or the prism's outer face.
+   Within 0.0001 world units of the cylinder's axis, the test uses the full radius as the depth
+   and points the normal straight up.
+   A cylinder's flat ends and a prism's sides and base affect whether the point is inside but do not
+   limit its depth.
    Equal depths favor the first shape tested, in sphere, cylinder, then prism order. Returns false and
-   leaves the result untouched if the point is outside all shapes. */
+   leaves the result untouched if the point is outside all shapes.
+   The caller supplies space for the full s_shape_result defined in collision_shape_tests.cpp. */
 bool __fastcall collision_find_deepest_penetration(
 	s_collision_shape_collection const *shapes, point3f const *point, s_shape_result *result);
 

@@ -20,28 +20,31 @@ public:
 class c_havok_stream_reader : public c_sized_reference_base
 {
 public:
-	/* A buffered reader stays readable while it has unread bytes or its source is readable.
+	/* Returns a status whose value field is true if the reader is marked readable.
+	   A buffered reader stays readable while it has unread bytes or its source is readable.
 	   A file reader stays marked unreadable after a zero-byte read, even after a successful seek. */
 	virtual s_havok_stream_status status() = 0;
 	/* Returns the number of bytes read into data. Zero stops a skip. */
 	virtual int read(void *data, int count) = 0;
-	/* The default implementation reads and discards up to count bytes in chunks of at most 512.
-	   Returns the number skipped. A buffered reader can count bytes still readable after a failed refill. */
+	/* Skips up to count bytes and returns the number skipped. The default implementation
+	   reads and discards at most 512 bytes at a time. A buffered reader can count bytes
+	   still readable after a failed refill. */
 	virtual long skip(long count);
 
 	virtual c_havok_reader_mark_support mark_supported() = 0;
-	/* Saves the current position. A buffered reader drops the mark on refill if more than limit bytes
-	   have passed. It sets the mark even if limit exceeds capacity, returning 1 in that case, otherwise 0.
+	/* Saves the current position. A buffered reader sets the mark even if limit exceeds capacity.
+	   It returns 1 in that case and 0 otherwise. On refill, an unreadable source leaves the mark
+	   intact. Otherwise the reader drops the mark if it has advanced more than limit bytes past it.
 	   A file reader ignores limit and returns 1 if it cannot get the position, otherwise 0. */
 	virtual long set_mark(long limit) = 0;
-	/* Returns zero on success, 1 on failure. */
+	/* Restores the position saved by set_mark. Returns zero on success, 1 on failure. */
 	virtual long rewind_mark() = 0;
 
 	virtual s_havok_stream_status seek_supported() = 0;
 	/* Seeks from the start, current position or end. Returns zero on success, 1 on failure.
 	   For a seek from the current position, a buffered reader uses the source position,
-	   which is ahead by the number of unread bytes. Every seek discards the buffer and mark,
-	   even on failure. */
+	   which is ahead by the number of unread bytes. A buffered reader discards its buffer
+	   and mark on every seek, even on failure. A file reader keeps its mark. */
 	virtual long seek(long offset, long origin) = 0;
 	/* Returns the position of the next byte, or -1 if unavailable. */
 	virtual long tell() = 0;

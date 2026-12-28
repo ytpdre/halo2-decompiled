@@ -88,10 +88,9 @@ it, deletes the run's temporary `root` folder and writes no report. For a report
 
 ## How far a player gets today
 
-On easy the driver has reached the end of the seventh level without help, playing the seventh in parts from
-kept saves. The later levels needed test settings or extra rules from [port/winplay](../winplay/README.md).
-[How far each level was played](docs/levels.md#how-far-each-level-was-played) says what each run showed and
-where the driver still gets stuck.
+On easy the driver has reached the end of the seventh level without help, the seventh in one run from its start.
+The later levels needed test settings or extra rules from [port/winplay](../winplay/README.md).
+[How far play has got](docs/reached.md) says what each run showed and where the driver still gets stuck.
 
 ## What is surprising here
 
@@ -122,7 +121,7 @@ run side by side, four by default. The last line counts passes, failures and ski
 | `driver_menus.py` | the menu presses on made-up screens (`menu_worlds.py`), each of them lost once, for one to four players, and the films |
 | `driver_begins.py`, `driver_walk.py`, `driver_view.py` | the driver through a made-up second and third level: every goal in order, a start from a save, a set back, the way and the search, where the view goes |
 | `driver_state.py` | the list of what the driver keeps of its run, against the code |
-| `driver_fight.py`, `driver_aim.py`, `driver_weapons.py`, `driver_retreat.py` | whom it fights and when, its steps, its aim against the game's sums, its rounds, its cover |
+| `driver_fight.py`, `driver_aim.py`, `driver_weapons.py`, `driver_both_hands.py`, `driver_swarms.py`, `driver_retreat.py` | whom it fights and when, its steps, its aim against the game's sums, its rounds, a weapon in each hand, small creatures, its cover |
 | `driver_levels.py`, `driver_level4.py`, `driver_level5.py`, `driver_level6.py`, `driver_level7.py`, `driver_level7_top.py`, `driver_vehicles.py` | the third to the seventh level: each one's start, its known ways one after the other, and its waits on made-up readings; riding and tipping over |
 | `driver_later.py`, `driver_later_walk.py`, `driver_flights.py` | the eighth to the fifteenth: every goal once, every step and condition a known one; the walk over the planner's answers, its jumps and its wide turns; the flight, for one and for two |
 | `driver_second.py` | the other players: the second one round a wall, over a curb, in a scene, after a fall and a set back, and in a vehicle |
@@ -138,4 +137,5 @@ used it.
 | [A run, its options and its report](docs/running.md) | several runs at once, port bases, what a run leaves; [Several runs at once](docs/running.md#several-runs-at-once), [Settings](docs/running.md#settings), [The report](docs/running.md#the-report), [Watching the game from outside](docs/running.md#watching-the-game-from-outside) |
 | [The scripts](docs/scripts.md) | screens, seconds, reads or ticks; the menus by their screens; [The other menu paths](docs/scripts.md#the-other-menu-paths), [The campaign for two and more players on one copy](docs/scripts.md#the-campaign-for-two-and-more-players-on-one-copy), [System link with two copies](docs/scripts.md#system-link-with-two-copies), [The lobby's wait for the map copies](docs/scripts.md#the-lobbys-wait-for-the-map-copies) |
 | [The driver](docs/driver.md) | [The driver's files](docs/driver.md#the-drivers-files), [The driver's rules](docs/driver.md#the-drivers-rules), [The driver's options](docs/driver.md#the-drivers-options), [Runs from a kept save](docs/driver.md#runs-from-a-kept-save) and [From a level's start by the level list](docs/driver.md#runs-from-a-kept-save), [Planning a way (`ways.py`)](docs/driver.md#planning-a-way-wayspy) |
-| [The campaign, level by level](docs/levels.md) | [The first and the second level](docs/levels.md#the-first-and-the-second-level), [The third level](docs/levels.md#the-third-level), [The fourth level](docs/levels.md#the-fourth-level), [The fifth level](docs/levels.md#the-fifth-level), [The sixth level](docs/levels.md#the-sixth-level), [The seventh level](docs/levels.md#the-seventh-level), [The eighth to the fifteenth level](docs/levels.md#the-eighth-to-the-fifteenth-level), [How far each level was played](docs/levels.md#how-far-each-level-was-played) |
+| [The campaign, level by level](docs/levels.md) | [The first and the second level](docs/levels.md#the-first-and-the-second-level), [The third level](docs/levels.md#the-third-level), [The fourth level](docs/levels.md#the-fourth-level), [The fifth level](docs/levels.md#the-fifth-level), [The sixth level](docs/levels.md#the-sixth-level), [The seventh level](docs/levels.md#the-seventh-level), [The eighth to the fifteenth level](docs/levels.md#the-eighth-to-the-fifteenth-level) |
+| [How far play has got](docs/reached.md) | [How far each level was played](docs/reached.md#how-far-each-level-was-played), [What a player's hands do](docs/reached.md#what-a-players-hands-do), [The hidden modifiers](docs/reached.md#the-hidden-modifiers), [Open places](docs/reached.md#open-places) |

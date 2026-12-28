@@ -2,20 +2,22 @@
    being written (files.c, port_files_finish): the player closes the window
    in the middle of a save.
 
-   A thread writes a save the way the game does (signed_file_write_work,
-   saved_game_file_tasks.cpp): opened for writing alone over the old one, its
-   pieces in place, its mark last, then closed; then a new save, whose
-   folder comes first and whose file a moment later. When it is half way
-   through the first, the main thread ends the program.
+   In the window and exit tests, a thread writes a save the way the game
+   does (signed_file_write_work in saved_game_file_tasks.cpp). It opens
+   the old save for writing only. After writing the ninth of 16 pieces,
+   it signals the main thread to begin shutdown. The writer finishes
+   the pieces, writes the mark last and closes the file. It then tries
+   to make a new save, with the folder first and the file a moment later.
    HALO2_PORT_TEST_MODE says how, and what else is going on:
 
    - window: through the program's own interrupt, as the window's close;
    - exit: through exit;
    - again: through exit, while the thread saves one file after another
      without end;
-   - copy: through exit, while the thread writes a file that is open for
-     reading and writing, as the game's copies of its maps are, and no
-     save: nothing to wait for;
+   - copy: through exit, while the thread repeatedly writes a file open
+     for reading and writing, as the game's map copies are. Shutdown can
+     wait for a write in progress. It need not wait for a pause between
+     saves because the thread writes no save.
    - stuck: through exit, while a save's file is open and nobody goes on
      with it, as on a disk that hangs;
    - late: through exit, and nothing was written before: an exit-time
@@ -36,7 +38,7 @@ extern "C" void __cdecl exit(int status);
 
 /* the save: PIECES pieces of the save's number, then its mark; output_checks.py has
    the same numbers */
-enum { PIECES = 16, WORDS = 64 };
+enum { PIECES = 16, WORDS = 64, TEST_EXIT_STATUS = 38 };
 static const char save_mark[] = "WHOLE SAVE";
 
 static volatile bool g_ready_to_end;
@@ -44,7 +46,7 @@ static DWORD g_end_begins;
 
 static bool save(const char *path, DWORD number, DWORD pause)
 {
-	HANDLE file = CreateFileA(path, GENERIC_WRITE, 0, NULL, OPEN_ALWAYS, 0, NULL);
+	HANDLE file = test_open(path, GENERIC_WRITE, OPEN_ALWAYS, 0);
 	DWORD piece[WORDS], written = 0;
 	if (file == INVALID_HANDLE_VALUE)
 		return false;
@@ -74,8 +76,9 @@ static DWORD WINAPI late_writer(void *)
 	return 0;
 }
 
-/* (the thread's save may never be made: the C library may hold the thread
-   until the process ends) */
+/* Starts a thread to save the profile and writes a separate save during exit.
+   The profile may never be written because the C library may hold the thread
+   until the process ends. */
 static void __cdecl late(void)
 {
 	CreateThread(NULL, 0, late_writer, NULL, 0, NULL);
@@ -89,7 +92,7 @@ static DWORD WINAPI writer(void *)
 	DWORD count;
 	if (mode_is("copy"))
 	{
-		HANDLE map = CreateFileA("z:\\copy.bin", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+		HANDLE map = test_open("z:\\copy.bin", GENERIC_READ | GENERIC_WRITE, CREATE_ALWAYS, 0);
 		static char bytes[0x1000];
 		for (;;)
 		{
@@ -100,7 +103,7 @@ static DWORD WINAPI writer(void *)
 	}
 	if (mode_is("stuck"))
 	{
-		CreateFileA("u:\\stuck.bin", GENERIC_WRITE, 0, NULL, OPEN_ALWAYS, 0, NULL);
+		test_open("u:\\stuck.bin", GENERIC_WRITE, OPEN_ALWAYS, 0);
 		g_ready_to_end = true;
 		return 0;
 	}
@@ -124,7 +127,8 @@ static DWORD WINAPI writer(void *)
 	return 0;
 }
 
-/* registered before the first write, so it runs once the end has waited */
+/* Prints the elapsed time since shutdown began. Registration before the
+   first write lets this function run after the runtime waits for saves. */
 static void __cdecl waited(void)
 {
 	printf("the end waited %lu ms\n", GetTickCount() - g_end_begins);
@@ -141,7 +145,7 @@ int main()
 		printf("done ok\n");
 		fflush(NULL);
 		g_end_begins = GetTickCount();
-		exit(38);
+		exit(TEST_EXIT_STATUS);
 	}
 	TEST_CHECK("port_host_saves_rest", "no save was written yet", port_host_saves_rest() == -1);
 	TEST_CHECK("CreateFileA", "the old save is there before the new one", save("u:\\profile", 1, 0));
@@ -166,5 +170,5 @@ int main()
 		for (;;)
 			Sleep(1000);
 	}
-	exit(38);
+	exit(TEST_EXIT_STATUS);
 }

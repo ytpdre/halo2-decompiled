@@ -1,10 +1,12 @@
-/* port/graphics/graphics_texel_reads.c: a texel of any format, a whole level of
-   them, and the filtered reads by a sampler (graphics_samplers.c): a flat texture, a
-   volume, a cube map, a depth map through the shadow compare. One pixel at a time:
-   the plain way, which graphics_wide.c is held against. */
+/* port/graphics/graphics_texel_reads.c decodes texture data and filters samples for one pixel at a time.
+   Start at port_texel for one texture element (texel) of any supported format or port_sampler_decode
+   for a whole level of a flat texture, a cube face or a volume slice.
+
+   For filtered reads, start at port_sample_flat, port_sample_volume, port_sample_cube or port_sample_shadow.
+   The last compares depth texels with a reference. graphics_samplers.c sets up the samplers.
+   These reads provide the reference for graphics_wide.c. */
 
 #include <math.h>
-#include <stdlib.h>
 #include <string.h>
 
 #include "graphics_plan.h"
@@ -36,33 +38,31 @@ __attribute__((constructor)) static void port_pixel_tables(void)
    graphics_target.c's swizzled targets use it too) */
 DWORD port_swizzle(DWORD x, DWORD y, DWORD width, DWORD height)
 {
-	DWORD offset, out;
-	DWORD wbits = port_size_bits(width), hbits = port_size_bits(height), common;
-	common = wbits < hbits ? wbits : hbits;
-	/* the shorter side's bits from each, x on the even bits and y on the
-	   odd ones, spread at once rather than bit by bit */
-	if (common <= 16)
-	{
-		DWORD mask = (1u << common) - 1u;
-		offset = port_spread_bits(x & mask) | (port_spread_bits(y & mask) << 1);
-		out = 2 * common;
-	}
-	else
-	{
-		DWORD bit;
-		offset = 0;
-		out = 0;
-		for (bit = 0; bit < common; bit++)
-		{
-			offset |= ((x >> bit) & 1u) << out++;
-			offset |= ((y >> bit) & 1u) << out++;
-		}
-	}
+	/* Each dimension has a four-bit exponent in the texture header, so even the
+	   longer side needs at most 15 bits. Interleave the bits common to both
+	   sides (x even, y odd), then append the longer side's remaining bits. */
+	DWORD const wbits = port_size_bits(width), hbits = port_size_bits(height);
+	DWORD const common = wbits < hbits ? wbits : hbits;
+	DWORD const mask = (1u << common) - 1u, out = 2 * common;
+	DWORD offset = port_spread_bits(x & mask) | (port_spread_bits(y & mask) << 1);
 	if (wbits > common)
 		offset |= (x >> common) << out;
 	else if (hbits > common)
 		offset |= (y >> common) << out;
 	return offset;
+}
+
+void port_swizzled_row(DWORD *image, DWORD row, DWORD width, DWORD height, DWORD *pixels, int back)
+{
+	/* SIDE has the bits a column's number is spread over: a subtraction of it
+	   under that mask goes on to the next column */
+	DWORD *const at = image + port_swizzle(0, row, width, height), side = port_swizzle(width - 1, 0, width, height);
+	DWORD column, across = 0;
+	for (column = 0; column < width; column++, across = (across - side) & side)
+		if (back)
+			at[across] = pixels[column];
+		else
+			pixels[column] = at[across];
 }
 
 /* the offset of a texel in a swizzled volume level, as the public
@@ -74,13 +74,8 @@ DWORD port_swizzle(DWORD x, DWORD y, DWORD width, DWORD height)
    two colours in turn. */
 DWORD port_swizzle3(DWORD x, DWORD y, DWORD z, DWORD width, DWORD height, DWORD depth)
 {
-	DWORD offset = 0, bit, out = 0, wbits = 0, hbits = 0, dbits = 0;
-	while ((1u << wbits) < width)
-		wbits++;
-	while ((1u << hbits) < height)
-		hbits++;
-	while ((1u << dbits) < depth)
-		dbits++;
+	DWORD offset = 0, bit, out = 0;
+	DWORD const wbits = port_size_bits(width), hbits = port_size_bits(height), dbits = port_size_bits(depth);
 	for (bit = 0; bit < wbits || bit < hbits || bit < dbits; bit++)
 	{
 		if (bit < wbits)
@@ -93,61 +88,123 @@ DWORD port_swizzle3(DWORD x, DWORD y, DWORD z, DWORD width, DWORD height, DWORD 
 	return offset;
 }
 
-/* a texel of a compressed level: the 4 x 4 block holding it, decoded as the
-   public block formats give it */
-static void port_block_texel(struct port_sampler const *s, DWORD x, DWORD y, float out[4])
+/* Read a little-endian halfword from a possibly unaligned texel or block. */
+static inline __attribute__((always_inline)) unsigned port_texel_u16(BYTE const *p)
 {
-	DWORD block_bytes = s->kind == PORT_TEXEL_DXT1 ? 8 : 16;
-	BYTE const *block = s->bits + (y / 4) * s->pitch + (x / 4) * block_bytes;
-	BYTE const *colors = s->kind == PORT_TEXEL_DXT1 ? block : block + 8;
-	unsigned c0 = colors[0] | (colors[1] << 8), c1 = colors[2] | (colors[3] << 8);
-	unsigned index = (colors[4 + (y & 3)] >> (2 * (x & 3))) & 3;
-	unsigned a[3], b[3], rgb[3], alpha = 255, i;
-	port_565(c0, a);
-	port_565(c1, b);
+	return p[0] | (p[1] << 8);
+}
+
+/* Read a little-endian colour or depth word without assuming alignment. */
+static inline __attribute__((always_inline)) unsigned port_texel_u32(BYTE const *p)
+{
+	return port_texel_u16(p) | (port_texel_u16(p + 2) << 16);
+}
+
+/* Locate a 4 by 4 block of compressed texels. DXT3 and DXT5 put eight bytes of alpha before the colours. */
+static inline __attribute__((always_inline)) BYTE const *port_dxt_block(struct port_sampler const *s, DWORD bx, DWORD by)
+{
+	DWORD const bytes = s->kind == PORT_TEXEL_DXT1 ? 8 : 16;
+	return s->bits + by * s->pitch + bx * bytes;
+}
+
+struct port_dxt_palette
+{
+	unsigned a[3], b[3];
+	int four_colors;
+};
+
+/* Expand the two endpoints and return the four rows of colour indices. */
+static inline __attribute__((always_inline)) BYTE const *port_dxt_endpoints(BYTE const *block, int kind,
+	struct port_dxt_palette *palette)
+{
+	BYTE const *colors = kind == PORT_TEXEL_DXT1 ? block : block + 8;
+	unsigned const c0 = port_texel_u16(colors), c1 = port_texel_u16(colors + 2);
+	port_565(c0, palette->a);
+	port_565(c1, palette->b);
+	palette->four_colors = kind != PORT_TEXEL_DXT1 || c0 > c1;
+	return colors + 4;
+}
+
+/* Decode one colour index. In three-colour DXT1 blocks the last index is transparent black. */
+static inline __attribute__((always_inline)) void port_dxt_color(struct port_dxt_palette const *palette,
+	unsigned index, unsigned rgb[3])
+{
+	unsigned const *a = palette->a, *b = palette->b;
+	unsigned i;
 	for (i = 0; i < 3; i++)
 	{
 		if (index == 0)
 			rgb[i] = a[i];
 		else if (index == 1)
 			rgb[i] = b[i];
-		else if (s->kind != PORT_TEXEL_DXT1 || c0 > c1)
+		else if (palette->four_colors)
 			rgb[i] = index == 2 ? (2 * a[i] + b[i]) / 3 : (a[i] + 2 * b[i]) / 3;
 		else
 			rgb[i] = index == 2 ? (a[i] + b[i]) / 2 : 0;
 	}
-	if (s->kind == PORT_TEXEL_DXT1 && c0 <= c1 && index == 3)
-		alpha = 0;
-	else if (s->kind == PORT_TEXEL_DXT3)
-	{
-		unsigned nibble = (block[(y & 3) * 2 + (x & 3) / 2] >> (4 * (x & 1))) & 15;
-		alpha = nibble * 17;
-	}
-	else if (s->kind == PORT_TEXEL_DXT5)
-	{
-		unsigned a0 = block[0], a1 = block[1], bitpos = 3 * ((y & 3) * 4 + (x & 3));
-		unsigned long long bits = 0;
-		unsigned code;
-		for (i = 0; i < 6; i++)
-			bits |= (unsigned long long)block[2 + i] << (8 * i);
-		code = (unsigned)(bits >> bitpos) & 7;
-		if (code == 0)
-			alpha = a0;
-		else if (code == 1)
-			alpha = a1;
-		else if (a0 > a1)
-			alpha = ((8 - code) * a0 + (code - 1) * a1) / 7;
-		else if (code == 6)
-			alpha = 0;
-		else if (code == 7)
-			alpha = 255;
-		else
-			alpha = ((6 - code) * a0 + (code - 1) * a1) / 5;
-	}
+}
+
+/* Expand the texel's four alpha bits to a byte. */
+static inline __attribute__((always_inline)) unsigned port_dxt3_alpha(BYTE const *block, unsigned x, unsigned y)
+{
+	return ((block[y * 2 + x / 2] >> (4 * (x & 1))) & 15) * 17;
+}
+
+/* Read the sixteen three-bit alpha codes, starting just past the two endpoints. */
+static inline __attribute__((always_inline)) uint64_t port_dxt5_codes(BYTE const *block)
+{
+	uint64_t bits = 0;
+	unsigned i;
+	for (i = 0; i < 6; i++)
+		bits |= (uint64_t)block[2 + i] << (8 * i);
+	return bits;
+}
+
+/* Decode a DXT5 alpha code. Endpoint order selects sevenths or fifths with explicit transparent and opaque values. */
+static inline __attribute__((always_inline)) unsigned port_dxt5_alpha(unsigned a0, unsigned a1, unsigned code)
+{
+	if (code == 0)
+		return a0;
+	if (code == 1)
+		return a1;
+	if (a0 > a1)
+		return ((8 - code) * a0 + (code - 1) * a1) / 7;
+	if (code == 6)
+		return 0;
+	if (code == 7)
+		return 255;
+	return ((6 - code) * a0 + (code - 1) * a1) / 5;
+}
+
+/* Convert the decoded RGB and alpha bytes to four fractions of 255. */
+static inline __attribute__((always_inline)) void port_dxt_channels(unsigned const rgb[3], unsigned alpha, float out[4])
+{
 	out[0] = port_over_255[rgb[0] & 255];
 	out[1] = port_over_255[rgb[1] & 255];
 	out[2] = port_over_255[rgb[2] & 255];
 	out[3] = port_over_255[alpha & 255];
+}
+
+/* Decode just the requested texel of a compressed block. */
+static void port_block_texel(struct port_sampler const *s, DWORD x, DWORD y, float out[4])
+{
+	BYTE const *block = port_dxt_block(s, x / 4, y / 4);
+	struct port_dxt_palette palette;
+	BYTE const *indices = port_dxt_endpoints(block, s->kind, &palette);
+	unsigned const index = (indices[y & 3] >> (2 * (x & 3))) & 3;
+	unsigned rgb[3], alpha = 255;
+	port_dxt_color(&palette, index, rgb);
+	if (!palette.four_colors && index == 3)
+		alpha = 0;
+	else if (s->kind == PORT_TEXEL_DXT3)
+		alpha = port_dxt3_alpha(block, x & 3, y & 3);
+	else if (s->kind == PORT_TEXEL_DXT5)
+	{
+		unsigned const bit = 3 * ((y & 3) * 4 + (x & 3));
+		unsigned const code = (unsigned)(port_dxt5_codes(block) >> bit) & 7;
+		alpha = port_dxt5_alpha(block[0], block[1], code);
+	}
+	port_dxt_channels(rgb, alpha, out);
 }
 
 /* the shadow compare of a depth texel: the texel's 24-bit depth against
@@ -161,18 +218,19 @@ static void port_block_texel(struct port_sampler const *s, DWORD x, DWORD y, flo
    front of, where the texel holds the clear or the offset depth of the
    place itself, gives 1, lit (a choice the game's own passes support; see
    docs/picture_rules.md) */
+#define PORT_SHADOW_LESS 0x201
 static int port_shadow_test(DWORD function, DWORD depth, float reference)
 {
 	float d = (float)depth;
 	switch (function)
 	{
-	case 0x201: return d < reference;
-	case 0x202: return d == reference;
-	case 0x203: return d <= reference;
-	case 0x204: return d > reference;
-	case 0x205: return d != reference;
-	case 0x206: return d >= reference;
-	case 0x207: return 1;
+	case PORT_SHADOW_LESS: return d < reference;
+	case D3DCMP_EQUAL: return d == reference;
+	case D3DCMP_LESSEQUAL: return d <= reference;
+	case D3DCMP_GREATER: return d > reference;
+	case D3DCMP_NOTEQUAL: return d != reference;
+	case D3DCMP_GREATEREQUAL: return d >= reference;
+	case D3DCMP_ALWAYS: return 1;
 	}
 	return 0;
 }
@@ -195,13 +253,13 @@ void port_texel_bytes(struct port_sampler const *s, BYTE const *p, float out[4])
 	{
 	case PORT_TEXEL_ARGB8888:
 	case PORT_TEXEL_XRGB8888:
-		v = p[0] | (p[1] << 8) | (p[2] << 16) | ((unsigned)p[3] << 24);
+		v = port_texel_u32(p);
 		port_word_color(v, out);
 		if (s->kind == PORT_TEXEL_XRGB8888)
 			out[3] = 1.0f;
 		break;
 	case PORT_TEXEL_ARGB4444:
-		v = p[0] | (p[1] << 8);
+		v = port_texel_u16(p);
 		out[0] = port_over_15[(v >> 8) & 15];
 		out[1] = port_over_15[(v >> 4) & 15];
 		out[2] = port_over_15[v & 15];
@@ -209,14 +267,14 @@ void port_texel_bytes(struct port_sampler const *s, BYTE const *p, float out[4])
 		break;
 	case PORT_TEXEL_ARGB1555:
 	case PORT_TEXEL_XRGB1555:
-		v = p[0] | (p[1] << 8);
+		v = port_texel_u16(p);
 		out[0] = port_over_31[(v >> 10) & 31];
 		out[1] = port_over_31[(v >> 5) & 31];
 		out[2] = port_over_31[v & 31];
 		out[3] = s->kind == PORT_TEXEL_XRGB1555 || (v & 0x8000) ? 1.0f : 0.0f;
 		break;
 	case PORT_TEXEL_RGB565:
-		v = p[0] | (p[1] << 8);
+		v = port_texel_u16(p);
 		out[0] = port_over_31[(v >> 11) & 31];
 		out[1] = port_over_63[(v >> 5) & 63];
 		out[2] = port_over_31[v & 31];
@@ -238,7 +296,7 @@ void port_texel_bytes(struct port_sampler const *s, BYTE const *p, float out[4])
 		out[3] = port_over_255[p[1]];
 		break;
 	case PORT_TEXEL_DEPTH24:
-		v = p[0] | (p[1] << 8) | (p[2] << 16) | ((unsigned)p[3] << 24);
+		v = port_texel_u32(p);
 		/* the drawing backend's image: the depth itself (24 bits: a float
 		   holds it whole), which its shaders compare */
 		if (s->shadow_function == PORT_SHADOW_RAW)
@@ -282,13 +340,20 @@ static __attribute__((noinline)) void port_texel_signs(unsigned signs, float out
 void port_texel(struct port_sampler const *s, DWORD x, DWORD y,
 	float out[4])
 {
-	/* a swizzled volume read as a flat texture: its first slice, in the
-	   volume's order */
 	if (s->kind >= PORT_TEXEL_DXT1)
 		port_block_texel(s, x, y, out);
 	else
-		port_texel_bytes(s, s->bits + (s->swizzled ? (s->depth > 1 ? port_swizzle3(x, y, 0, s->width, s->height,
-			s->depth) : port_swizzle(x, y, s->width, s->height)) * s->bytes : y * s->pitch + x * s->bytes), out);
+	{
+		DWORD offset;
+		if (!s->swizzled)
+			offset = y * s->pitch + x * s->bytes;
+		else if (s->depth > 1)
+			/* A volume read as a flat texture uses its first slice in volume order. */
+			offset = port_swizzle3(x, y, 0, s->width, s->height, s->depth) * s->bytes;
+		else
+			offset = port_swizzle(x, y, s->width, s->height) * s->bytes;
+		port_texel_bytes(s, s->bits + offset, out);
+	}
 	if (s->signs)
 		port_texel_signs(s->signs, out);
 }
@@ -421,80 +486,34 @@ void port_sampler_level_of(struct port_sampler const *sampler, DWORD level, stru
 	}
 }
 
-/* a compressed block's 16 texels at once, port_block_texel's steps for
-   each (its colours and alphas worked out once for the block, by the same
-   sums), row by row: the same numbers */
+/* Decode sixteen texels in row order, computing the colour and DXT5 alpha tables once per block. */
 static void port_block_texels(struct port_sampler const *s, DWORD bx, DWORD by, float out[16][4])
 {
-	DWORD block_bytes = s->kind == PORT_TEXEL_DXT1 ? 8 : 16;
-	BYTE const *block = s->bits + by * s->pitch + bx * block_bytes;
-	BYTE const *colors = s->kind == PORT_TEXEL_DXT1 ? block : block + 8;
-	unsigned c0 = colors[0] | (colors[1] << 8), c1 = colors[2] | (colors[3] << 8);
-	unsigned a[3], b[3], rgb[4][3], alphas[8], i, t;
-	unsigned long long bits = 0;
-	port_565(c0, a);
-	port_565(c1, b);
+	BYTE const *block = port_dxt_block(s, bx, by);
+	struct port_dxt_palette palette;
+	BYTE const *indices = port_dxt_endpoints(block, s->kind, &palette);
+	unsigned rgb[4][3], alphas[8], t;
+	uint64_t bits = 0;
 	for (t = 0; t < 4; t++)
-		for (i = 0; i < 3; i++)
-		{
-			if (t == 0)
-				rgb[t][i] = a[i];
-			else if (t == 1)
-				rgb[t][i] = b[i];
-			else if (s->kind != PORT_TEXEL_DXT1 || c0 > c1)
-				rgb[t][i] = t == 2 ? (2 * a[i] + b[i]) / 3 : (a[i] + 2 * b[i]) / 3;
-			else
-				rgb[t][i] = t == 2 ? (a[i] + b[i]) / 2 : 0;
-		}
+		port_dxt_color(&palette, t, rgb[t]);
 	if (s->kind == PORT_TEXEL_DXT5)
 	{
-		unsigned a0 = block[0], a1 = block[1], code;
-		for (i = 0; i < 6; i++)
-			bits |= (unsigned long long)block[2 + i] << (8 * i);
+		unsigned code;
+		bits = port_dxt5_codes(block);
 		for (code = 0; code < 8; code++)
-		{
-			if (code == 0)
-				alphas[code] = a0;
-			else if (code == 1)
-				alphas[code] = a1;
-			else if (a0 > a1)
-				alphas[code] = ((8 - code) * a0 + (code - 1) * a1) / 7;
-			else if (code == 6)
-				alphas[code] = 0;
-			else if (code == 7)
-				alphas[code] = 255;
-			else
-				alphas[code] = ((6 - code) * a0 + (code - 1) * a1) / 5;
-		}
+			alphas[code] = port_dxt5_alpha(block[0], block[1], code);
 	}
 	for (t = 0; t < 16; t++)
 	{
-		unsigned x = t & 3, y = t >> 2, index = (colors[4 + y] >> (2 * x)) & 3, alpha = 255;
-		if (s->kind == PORT_TEXEL_DXT1 && c0 <= c1 && index == 3)
+		unsigned x = t & 3, y = t >> 2, index = (indices[y] >> (2 * x)) & 3, alpha = 255;
+		if (!palette.four_colors && index == 3)
 			alpha = 0;
 		else if (s->kind == PORT_TEXEL_DXT3)
-			alpha = ((block[y * 2 + x / 2] >> (4 * (x & 1))) & 15) * 17;
+			alpha = port_dxt3_alpha(block, x, y);
 		else if (s->kind == PORT_TEXEL_DXT5)
-			alpha = alphas[(unsigned)(bits >> (3 * (y * 4 + x))) & 7];
-		out[t][0] = port_over_255[rgb[index][0] & 255];
-		out[t][1] = port_over_255[rgb[index][1] & 255];
-		out[t][2] = port_over_255[rgb[index][2] & 255];
-		out[t][3] = port_over_255[alpha & 255];
+			alpha = alphas[(unsigned)(bits >> (3 * t)) & 7];
+		port_dxt_channels(rgb[index], alpha, out[t]);
 	}
-}
-
-/* Returns the texture decoding mode selected by HALO2_PORT_PIXEL_DECODE.
-   The default allows whole blocks and direct decoding to bytes. Setting it to 0 disables both.
-   With check, port_sampler_bytes also compares its bytes with the decoded values. */
-int port_decode_blocks(void)
-{
-	static int value = -1;
-	if (value < 0)
-	{
-		char const *asked = getenv("HALO2_PORT_PIXEL_DECODE");
-		value = asked && !strcmp(asked, "0") ? 0 : asked && !strcmp(asked, "check") ? 2 : 1;
-	}
-	return value;
 }
 
 void port_sampler_decode(struct port_sampler const *sampler, DWORD level, DWORD face, float *out)
@@ -549,6 +568,28 @@ void port_sampler_face_level(struct port_sampler const *s, DWORD level, size_t f
 	}
 }
 
+/* For a positive level of detail, return the first mip level and the weight of the next.
+   Each mip level halves the texture dimensions down to a minimum of one texel.
+   At the last level or without linear mip filtering the first level supplies the whole sample. */
+static inline __attribute__((always_inline)) DWORD port_first_mip(struct port_sampler const *s, float lod, float *part)
+{
+	DWORD first = (DWORD)lod;
+	if (first >= s->mip_levels)
+		first = s->mip_levels - 1;
+	*part = s->mip_filter == D3DTEXF_LINEAR && first + 1 < s->mip_levels ? lod - (float)first : 0.0f;
+	return first;
+}
+
+/* Blend the next smaller mip level into the first sample and count the blend. */
+static inline __attribute__((always_inline)) void port_blend_mips(struct port_pixel_state const *state,
+	float out[4], float const next[4], float part)
+{
+	int c;
+	for (c = 0; c < 4; c++)
+		out[c] = out[c] + (next[c] - out[c]) * part;
+	state->counts->mip_weighed++;
+}
+
 /* a texture at u, v through a level of detail: a flat texture, or one
    face of a cube map. u and v are in texels for a linear texture and in
    fractions of the size otherwise. The level of detail (a triangle's or a
@@ -579,15 +620,8 @@ void port_sample_lod(struct port_pixel_state const *state, struct port_sampler c
 	}
 	{
 		int linear = s->min_filter == D3DTEXF_LINEAR;
-		DWORD first = (DWORD)lod;
-		float part = lod - (float)first;
-		if (first >= s->mip_levels)
-		{
-			first = s->mip_levels - 1;
-			part = 0.0f;
-		}
-		if (s->mip_filter != D3DTEXF_LINEAR || first + 1 >= s->mip_levels)
-			part = 0.0f;
+		float part;
+		DWORD const first = port_first_mip(s, lod, &part);
 		if (first || s->cube)
 		{
 			port_sampler_face_level(s, first, face_offset, &level);
@@ -600,12 +634,9 @@ void port_sample_lod(struct port_pixel_state const *state, struct port_sampler c
 		if (part > 0.0f)
 		{
 			float next[4];
-			int c;
 			port_sampler_face_level(s, first + 1, face_offset, &level);
 			port_sample(&level, u * (float)level.width, v * (float)level.height, linear, next);
-			for (c = 0; c < 4; c++)
-				out[c] = out[c] + (next[c] - out[c]) * part;
-			state->counts->mip_weighed++;
+			port_blend_mips(state, out, next, part);
 		}
 	}
 }
@@ -641,19 +672,11 @@ void port_sample_volume(struct port_pixel_state const *state, struct port_sample
 	struct port_sampler level;
 	DWORD first = 0;
 	float part = 0.0f;
-	int linear = s->mag_filter == D3DTEXF_LINEAR, c;
+	int linear = s->mag_filter == D3DTEXF_LINEAR;
 	if (lod > 0.0f)
 	{
 		linear = s->min_filter == D3DTEXF_LINEAR;
-		first = (DWORD)lod;
-		part = lod - (float)first;
-		if (first >= s->mip_levels)
-		{
-			first = s->mip_levels - 1;
-			part = 0.0f;
-		}
-		if (s->mip_filter != D3DTEXF_LINEAR || first + 1 >= s->mip_levels)
-			part = 0.0f;
+		first = port_first_mip(s, lod, &part);
 	}
 	port_sampler_level_of(s, first, &level);
 	port_sample3(&level, s->linear ? u : u * (float)level.width, s->linear ? v : v * (float)level.height,
@@ -663,9 +686,7 @@ void port_sample_volume(struct port_pixel_state const *state, struct port_sample
 		float next[4];
 		port_sampler_level_of(s, first + 1, &level);
 		port_sample3(&level, u * (float)level.width, v * (float)level.height, w * (float)level.depth, linear, next);
-		for (c = 0; c < 4; c++)
-			out[c] = out[c] + (next[c] - out[c]) * part;
-		state->counts->mip_weighed++;
+		port_blend_mips(state, out, next, part);
 	}
 	state->counts->volume_lookups++;
 }
@@ -695,7 +716,9 @@ void port_sample_cube(struct port_pixel_state const *state, DWORD stage, float c
 	state->counts->cube_lookups++;
 }
 
-/* a flat stage's read at the pixel, or the mean of its reads */
+/* Samples a flat texture at the pixel. With a limit of one sample, use the stage's level of detail.
+   Otherwise port_spread_of supplies the sample count, level of detail and step in u and v.
+   Average the samples at the offsets in port_spread_at along that step. */
 void port_sample_flat(struct port_pixel_state const *state, struct port_sampler const *s, DWORD stage, float u,
 	float v, float out[4])
 {

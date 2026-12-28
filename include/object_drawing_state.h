@@ -16,11 +16,13 @@ enum
 	k_object_tint_limit = 4,
 	k_render_view_limit = 4,
 	k_model_region_limit = 16,
+	k_default_region_damage_state = 0,
+	k_region_state_flags_clear = 0,
+	k_sky_model_cache_bytes = 0x6a8,
 	k_view_stamp_frame_bits = 30,
 	k_view_stamp_frame_mask = (1 << k_view_stamp_frame_bits) - 1,
 	k_view_stamp_view_bits = 2,
-	k_scripted_lighting_flag_byte = offsetof(s_object_common_datum, object_flags) +
-		(_object_uses_scripted_lighting_bit >> 3),
+	k_scripted_lighting_flag_byte = _object_uses_scripted_lighting_bit >> 3,
 	k_scripted_lighting_byte_mask = 1 << (_object_uses_scripted_lighting_bit & 7)
 };
 
@@ -59,7 +61,7 @@ struct s_lighting_record
 	};
 	vector3f secondary_direction;
 	/* The renderer copies this short but never tests it. */
-	short unknown50;  /* Context and scripted light set NONE. No drawing code reads it. */
+	short unused_lighting_value;  /* Context and scripted light set NONE. No drawing code reads it. */
 	byte unknown52[2];
 };
 CHECK_SIZE(s_lighting_record, 0x54);
@@ -104,8 +106,10 @@ CHECK_OFFSET(s_shader_input_context, lighting, 0x10);
 CHECK_OFFSET(s_shader_input_context, tints, 0x64);
 CHECK_OFFSET(s_shader_input_context, camouflage, 0x76);
 
-/* One slot in g_object_lighting_cache_pool. The current light approaches the last sample,
-   target_light. The renderer builds inputs.lighting from the current light. */
+/* One slot in g_object_lighting_cache_pool. A root object's current light approaches its last
+   sample, target_light. The renderer builds inputs.lighting from the current light.
+   An attached object that shares the root's lighting copies the finished record and puts
+   the root's current light in both light and target_light. */
 struct s_object_drawing_state
 {
 	short identifier;  /* high half of the cache index */
@@ -118,7 +122,7 @@ struct s_object_drawing_state
 	s_light_sample light;
 	s_light_sample target_light;
 	s_shader_input_context inputs;
-	signed char detail_levels[k_render_view_limit];  /* NONE where the view has not shown the object */
+	signed char detail_levels[k_render_view_limit];  /* NONE before the first draw or when neither the requested nor the previous level can be drawn */
 	signed char permutations[k_render_view_limit][k_model_region_limit];  /* per region, NONE to omit it */
 };
 CHECK_SIZE(s_object_drawing_state, 0x100);
@@ -128,13 +132,17 @@ CHECK_OFFSET(s_object_drawing_state, inputs, 0x44);
 CHECK_OFFSET(s_object_drawing_state, detail_levels, 0xbc);
 CHECK_OFFSET(s_object_drawing_state, permutations, 0xc0);
 
-/* Read the scripted lighting bit as a byte. All objects with this bit set share the same lights. */
+/* Returns a nonzero value if the object uses the shared scripted lights.
+   Some callers have only an s_object pointer. The test reads one byte of the common object's flags. */
 #define OBJECT_IS_LIT_BY_SCRIPT(object) \
-	(((byte const *)(object))[k_scripted_lighting_flag_byte] & k_scripted_lighting_byte_mask)
+	(((byte const *)&((s_object_common_datum const *)(object))->object_flags)[k_scripted_lighting_flag_byte] \
+		& k_scripted_lighting_byte_mask)
+/* The shared lighting record spans ambient_color and scripted_lighting_tail. */
 #define SCRIPTED_LIGHTING_GET() \
-	((s_lighting_record *)((byte *)g_object_globals + (long)offsetof(s_object_globals, ambient_color)))
+	((s_lighting_record *)&g_object_globals->ambient_color)
 
-/* Requires a live slot in the drawing cache declared in object_render_cache.h. */
+/* Returns a pointer to the drawing state at this cache index.
+   The caller must supply a live slot in the drawing cache declared in object_render_cache.h. */
 #define OBJECT_RENDER_STATE_AT(cache_index) \
 	((s_object_drawing_state *)(g_object_lighting_cache_pool->data + \
 		((cache_index) & k_object_pool_index_mask) * (long)sizeof(s_object_drawing_state)))

@@ -15,7 +15,7 @@ enum e_havok_stream_result
 class c_havok_buffered_reader : public c_havok_stream_reader
 {
 public:
-	REFERENCED_NEW_WITH_RELEASE(k_havok_stream_memory_class, void, havok_stream_free_block)
+	HAVOK_REFERENCED_NEW(k_havok_stream_memory_class)
 	c_havok_stream_reader *source;
 	char *buffer;
 	int position;  /* Next unread byte. */
@@ -24,11 +24,13 @@ public:
 	int mark;  /* -1 if there is no mark. */
 	int mark_limit;
 
-	/* Allocates size_ bytes aligned to 64 bytes. The first read or skip can trigger a refill. */
+	/* Creates a buffered reader and takes a reference to source_.
+	   The buffer holds size_ bytes and starts on a 64-byte boundary.
+	   The first read or skip can trigger a refill. */
 	c_havok_buffered_reader(c_havok_stream_reader *source_, long size_);
 	virtual ~c_havok_buffered_reader();
 
-	/* True while bytes remain in the buffer or the source is readable. */
+	/* Returns a status whose value is true while the buffer has unread bytes or the source is readable. */
 	virtual s_havok_stream_status status();
 
 	/* Returns the number of bytes copied, possibly short if a refill fails. A valid mark at zero
@@ -50,19 +52,20 @@ public:
 	/* Returns 0 on rewind or 1 if the mark is absent. Only a refill checks the limit. */
 	virtual long rewind_mark();
 
-	/* Seeking requires a source that supports it. */
+	/* Returns a status whose value is true if the reader has a source and that source supports seeking. */
 	virtual s_havok_stream_status seek_supported();
 
-	/* Discards the buffer and mark even on failure. A relative seek starts at the source position. */
+	/* Seeks the source and returns 0 on success or 1 on failure.
+	   Discards the buffer and mark even on failure. A relative seek starts at the source position. */
 	virtual long seek(long offset, long origin);
 
 	/* Position of the next unread byte, or -1 if the source cannot tell. */
 	virtual long tell();
 
-	/* Refills the buffer and returns 0 on success. A short read succeeds if it supplies any bytes.
-	   Returns 1 if the source is unreadable or a read supplies no bytes.
-	   Drops a mark when position - mark exceeds mark_limit.
-	   Returns 0 without reading if the saved bytes fill the buffer. */
+	/* Refills the buffer and returns 0 on success. An unreadable source returns 1 before
+	   the reader checks the mark. Otherwise the reader drops the mark if position - mark
+	   exceeds mark_limit. It returns 0 without reading if the saved bytes fill the buffer.
+	   A short read succeeds if it supplies any bytes. An empty read returns 1. */
 	int havok_buffered_reader_refill();
 };
 

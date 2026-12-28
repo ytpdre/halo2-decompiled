@@ -127,8 +127,9 @@ long unit_animation_get_overlay_name(long unit_index)
 	return name;
 }
 
-/* Moves the base animation to a time in seconds from its start or, with from_end, back from its end. Returns
-   false if there is no base clip. */
+/* Moves the base animation to the given time and returns true if the unit has a graph and a base clip.
+   Measures seconds from the start or, with from_end, back from the end. Returns false without a graph
+   or a base clip. */
 // @retail 0x10f930
 bool unit_animation_seek(long unit_index, real time, bool from_end)
 {
@@ -148,8 +149,10 @@ bool unit_animation_seek(long unit_index, real time, bool from_end)
 	return result;
 }
 
-// Tells whether the base animation has reached its primary or secondary event, using the nearest
-// whole frame. Returns _animation_event_absent if there is no clip or no such event.
+// Returns the phase of the base animation relative to its primary or secondary event.
+// Using the nearest whole frame, it returns _before_animation_event before the event and
+// _animation_event_reached from the event frame onward. It returns _animation_event_absent
+// if there is no clip or no such event.
 // @retail 0x10f720
 long unit_animation_get_event_phase(long unit_index, bool primary)
 {
@@ -339,12 +342,13 @@ byte unit_animation_supports_weapon(long unit_index, long mode, long weapon_clas
 /* the contents of a tag */
 #define TAG_GET(index) (g_tag_instances[(index) & k_tag_index_mask].bytes)
 
-/* Gets the matrix of the root node at the start of the animation for a mode and set. any_weapon looks it up
-   for the default weapon class instead of the unit's. lookup_flags can allow a fallback to idle.
-   Returns false if the lookup finds no animation. */
+/* Returns true if it finds an animation for the mode and set and fills in the root node's matrix at the
+   start of the animation. use_default_weapon_class selects the default class instead of the unit's.
+   Both searches use the default weapon type. lookup_flags can allow a fallback to idle. Returns false if
+   the lookup finds no animation. */
 // @retail 0x10f9b0
 bool unit_animation_get_start_matrix(long unit_index, long mode, long set, long lookup_flags,
-	transform4x3f *matrix, bool any_weapon)
+	transform4x3f *matrix, bool use_default_weapon_class)
 {
 	s_animated_unit *unit = ANIMATED_UNIT_GET(unit_index);
 	s_animation_state *state = UNIT_ANIMATION_STATE(unit);
@@ -353,7 +357,7 @@ bool unit_animation_get_start_matrix(long unit_index, long mode, long set, long 
 	s_animation_names found;
 	s_animation_names names;
 
-	state->animation_lookup(&names, &found, mode, any_weapon ? _string_id_default : _string_id_current,
+	state->animation_lookup(&names, &found, mode, use_default_weapon_class ? _string_id_default : _string_id_current,
 		_string_id_default, set, lookup_flags, &animation_id);
 	if (animation_id.index != NONE)
 	{
@@ -366,8 +370,8 @@ bool unit_animation_get_start_matrix(long unit_index, long mode, long set, long 
 	return result;
 }
 
-/* Returns true if playback has not started, is paused or has ended. This is the same test as
-   animation_channel_is_stopped, written out to match the original's code. */
+/* Returns true if playback is disabled, paused or ended. A start delay alone does not count.
+   This is the same test as animation_channel_is_stopped, written out to match the original's code. */
 PRIVATE inline long channel_stopped(c_animation_channel const *channel)
 {
 	long playing = (channel->flags & k_channel_plays_flag) && !(channel->status_flags & k_channel_stands_still_mask);
@@ -377,6 +381,7 @@ PRIVATE inline long channel_stopped(c_animation_channel const *channel)
 
 // Tells whether the animation state has finished. A frozen state is finished. Otherwise checks
 // whether the transition has stopped, or the base animation if there is no transition.
+// Without either clip, only a frozen state counts as finished.
 // @retail 0x10ee20
 bool unit_animation_state_finished(s_animation_state *state)
 {
@@ -392,10 +397,12 @@ bool unit_animation_state_finished(s_animation_state *state)
 	return result;
 }
 
-/* Returns true if it fills in the times in ticks and the requested movement sums to the primary event
-   and to the end of an animation. Tries an overlay in the current stance if the base lookup fails.
-   Without a primary event, event_ticks is NONE and event_distance is zero. A missing clip or an
-   unfinished awake countdown leaves the outputs alone. */
+/* Gets the timing of an animation and returns true if it finds a clip, even without a primary event.
+   Tries an overlay in the current stance if the base lookup fails. Both tick outputs are required.
+   event_ticks measures ticks to the primary event and duration_ticks measures ticks to the end.
+   Either distance pointer can be null. Each requested distance sums movement values up to the
+   corresponding time. Without a primary event, event_ticks is NONE and event_distance is zero.
+   A missing clip or an unfinished awake countdown returns false and leaves the outputs alone. */
 // @retail 0x10fa80
 bool unit_animation_get_timing(long unit_index, long mode, long set, short *event_ticks, real *event_distance,
 	short *duration_ticks, real *total_distance)

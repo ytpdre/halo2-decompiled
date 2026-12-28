@@ -19,10 +19,11 @@ ENTRY(IDirectSoundBuffer_Play, 16);
 ENTRY(IDirectSoundBuffer_Release, 4);
 ENTRY(IDirectSound_Release, 4);
 
-enum { rate = sound_output_rate, frames = rate / 2, sounds = 6 };
+enum { rate = sound_output_rate, sound_ms = 500, frames = rate * sound_ms / 1000, sounds = 6,
+       work_interval_ms = 50, wait_ms = sound_ms + 300 };
 
-/* Sound C's sample I: none zero, the odd ones below zero, far enough
-   apart that no two sounds share a run of samples. */
+/* Return sample I of sound C. Every sample is negative for odd C and
+   positive for even C. No two sounds share a run of samples. */
 static int16_t sample(unsigned c, unsigned i)
 {
     int value = (int)(1000 * (c + 1) + (i * (7919u + 104729u * c)) % 3000u);
@@ -67,8 +68,8 @@ static int speakers(void)
             return 1;
         }
     /* the game's work call every 50 ms, until the sounds are over */
-    for (unsigned spent = 0; spent < 800; spent += 50) {
-        test_pause_ms(50);
+    for (unsigned spent = 0; spent < wait_ms; spent += work_interval_ms) {
+        test_pause_ms(work_interval_ms);
         DirectSoundDoWork();
     }
     for (unsigned c = 0; c < sounds; ++c)

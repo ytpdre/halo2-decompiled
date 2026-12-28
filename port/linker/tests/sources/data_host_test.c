@@ -1,9 +1,9 @@
-/* A stand-in for the host runtime used by the data folder tests.
-   It looks for d:\\maps in the configured drive folder or in $PORT_TEST_ROOT/d,
-   ignoring case in the folder name. Even a path cut short counts as a success. */
-/* A test program for the data folder. Its drive mapping knows the maps
-   folder and no more. Its clock outside Windows, with PORT_TEST_SLOW,
-   goes on that many seconds at each reading */
+/* This program stands in for the host runtime in the data folder tests.
+   It accepts only the console path d:\\maps. It looks for maps in the configured
+   drive folder or in $PORT_TEST_ROOT/d, ignoring case in the host folder name.
+   Even a path cut short counts as a success.
+   Outside Windows, PORT_TEST_SLOW sets how many seconds the clock advances
+   between readings. */
 #ifdef _WIN32
 #include "port/runtime/host_windows.h"
 #else
@@ -38,8 +38,10 @@ int PORT_HOST_CALL port_host_path(const char *console_path, char *host_path, siz
 	DIR *directory;
 	if (strcmp(console_path, "d:\\maps") != 0)
 		return -1;
-	snprintf(drive, sizeof(drive), "%s%s", folder && *folder ? folder : root ? root : "",
-		folder && *folder ? "" : "/d");
+	if (folder && *folder)
+		snprintf(drive, sizeof(drive), "%s", folder);
+	else
+		snprintf(drive, sizeof(drive), "%s/d", root ? root : "");
 	snprintf(host_path, size, "%s/maps", drive);
 	if ((directory = opendir(drive)) != NULL)
 	{
@@ -50,7 +52,8 @@ int PORT_HOST_CALL port_host_path(const char *console_path, char *host_path, siz
 	}
 	return 0;
 }
-/* the library's answer: why it has no start-up values */
+/* Return the library's reason for missing startup values from PORT_TEST_VALUES.
+   If the setting is absent, return 0 to report no missing values. */
 int port_startup_values_missing(void);
 int port_startup_values_missing(void)
 {

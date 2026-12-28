@@ -1,6 +1,7 @@
 // @flags /O2 /Ob1 /Gr /arch:SSE
 /* Prepares lights and shadows for drawing. Start at light_mark_shadow_casters, near the end, which marks the
-   geometry that a light illuminates and the geometry that casts shadows. The functions from
+   geometry that a light illuminates and the geometry that casts shadows.
+   object_shadow_bounds_extend fits a cylinder around a family of attached objects. The functions from
    light_shadow_caster_pass_variant on choose the shader variant of each lighting pass.
    object_shadow_marker_set picks the places on objects that get a finer shadow. The functions from
    render_sphere_get_screen_bounds on project spheres, points and displacements to the screen. */
@@ -35,14 +36,15 @@ PRIVATE inline real bounds_vector_length(vector3f const *vector)
 }
 
 // Expands a cylinder centered at origin along a unit axis to enclose the bounding spheres of this object,
-// its following siblings and their descendants. The outputs are the radius and half length.
+// its following siblings and their descendants. The caller supplies the initial radius and half length.
+// The function increases each only as needed.
 // @retail 0x31f50
 void __stdcall object_shadow_bounds_extend(
 	long object_index, point3f const *origin, vector3f const *axis, real *radius, real *half_length)
 {
 	if (object_index != NONE)
 	{
-		s_object_common_datum *object = (s_object_common_datum *)OBJECT_DATUM_AT(object_index);
+		s_object_common_datum *object = OBJECT_DATUM_AT(object_index);
 		vector3f perpendicular;
 		vector3f parallel;
 		vector3f delta;
@@ -109,9 +111,9 @@ void render_sphere_get_screen_bounds(point3f const *center, s_view const *view, 
 		half_bounds.x1 = view->bounds.right * 0.5f;
 		half_bounds.y1 = view->bounds.bottom * 0.5f;
 
-		// Compute the left and right limits in the xz plane, where two lines from the eye touch the sphere's
-		// circle, at (xa, za) on the left and (xb, zb) on the right. If the eye is inside the circle,
-		// or the squared tangent length is too small, leave both limits unbounded.
+		// Compute the left and right limits in the xz plane. Project (xa, za) for the left limit
+		// and (xb, zb) for the right. If the eye is inside the circle or the squared tangent
+		// length is too small, leave both limits unbounded.
 		real distance_xz_squared = delta.i * delta.i + center_z * center_z;
 		real radius_squared = radius_value * radius_value;
 		real tangent_xz_squared = distance_xz_squared - radius_squared;
@@ -251,6 +253,7 @@ bool render_project_displacement(vector3f const *displacement, point3f const *po
 		scale = &g_render_view_storage.projection.scale;
 
 	// Both ends of the displacement move into camera space.
+	// The vector addition treats the three coordinates of each point as a displacement from the origin.
 	point3f moved_point;
 	vector3f_add_scaled((vector3f const *)point, displacement, 1.f, (vector3f *)&moved_point);
 
@@ -344,7 +347,9 @@ long light_shadow_caster_pass_variant(bool for_first_person, bool is_model)
 	return _shadow_caster_level;
 }
 
-// Selects the shader variant for the shadow receiver pass (_shadow_receiver_*), which can run without a shadow, or NONE.
+// Selects the shader variant for geometry that receives a shadow (_shadow_receiver_*).
+// NONE skips the pass. First-person lighting or a second color can require the pass
+// even when it draws no shadow.
 // @retail 0x30d10
 long light_shadow_receiver_pass_variant(bool uses_secondary_color, bool allows_shadows, bool for_first_person)
 {
@@ -392,8 +397,8 @@ long light_color_pass_variant(bool uses_secondary_color, bool allows_shadows)
 	return _light_color_plain;
 }
 
-// Selects the shader variant for the extra pass that adds an omnidirectional light's second color.
-// Returns NONE if the light has no second color, shines in only one direction or the material skips that color.
+// Returns shader variant 0 for the extra pass that adds an omnidirectional light's second color.
+// Returns NONE if the light is not omnidirectional, has no second color or the material skips that color.
 // @retail 0x30e00
 long light_second_color_pass_variant(bool uses_secondary_color)
 {
@@ -464,8 +469,12 @@ real vector3f_make_perpendicular_to_axis(vector3f const *axis, vector3f *vector)
 
 #define SET_FLAG(flags, flag, value) ((value) ? ((flags) |= (flag)) : ((flags) &= ~(flag)))
 
-/* Marks what a light found as lit or not and as casting a shadow or not: the clusters and instances with
-   update_geometry, and with refresh_objects the objects with one of the two indices, or all for NONE. */
+/* Sets or clears the lighting and shadow casting flags on entries in the light's visibility lists.
+   update_geometry selects all clusters and instances. A cluster is a region of the level.
+   An instance is a copy of a piece of level geometry.
+   refresh_objects selects the objects at parent_index and root_index. If either index is NONE,
+   it selects all objects. */
+// The word pointers let the flag operations work on the bits of signed short entries.
 static __forceinline void light_update_visibility_flags(s_visibility_object_lists *lists, long parent_index,
 	long root_index, bool refresh_objects, bool update_geometry, bool casts_shadow, bool is_lit)
 {
@@ -474,22 +483,22 @@ static __forceinline void light_update_visibility_flags(s_visibility_object_list
 		for (long i = 0; i < lists->objects->count; ++i)
 			if (parent_index == NONE || parent_index == lists->objects->item_indices[(short)i])
 			{
-				word *value = (word *)&lists->objects->entry_flags[(short)i];
-				short flags = *value;
+				word *flag_word = (word *)&lists->objects->entry_flags[(short)i];
+				short flags = *flag_word;
 				SET_FLAG(flags, k_visible_item_casts_shadow_flag, casts_shadow);
 				SET_FLAG(flags, k_visible_item_is_lit_flag, is_lit);
-				*value = flags;
+				*flag_word = flags;
 			}
 		if (parent_index != root_index)
 		{
 			for (long i = 0; i < lists->objects->count; ++i)
 				if (root_index == NONE || root_index == lists->objects->item_indices[(short)i])
 				{
-					word *value = (word *)&lists->objects->entry_flags[(short)i];
-					short flags = *value;
+					word *flag_word = (word *)&lists->objects->entry_flags[(short)i];
+					short flags = *flag_word;
 					SET_FLAG(flags, k_visible_item_casts_shadow_flag, casts_shadow);
 					SET_FLAG(flags, k_visible_item_is_lit_flag, is_lit);
-					*value = flags;
+					*flag_word = flags;
 				}
 		}
 	}
@@ -497,28 +506,31 @@ static __forceinline void light_update_visibility_flags(s_visibility_object_list
 	{
 		for (long i = 0; i < lists->clusters->count; ++i)
 		{
-			word *value = (word *)&lists->clusters->entry_flags[(short)i];
-			short flags = *value;
+			word *flag_word = (word *)&lists->clusters->entry_flags[(short)i];
+			short flags = *flag_word;
 			SET_FLAG(flags, k_visible_item_casts_shadow_flag, casts_shadow);
 			SET_FLAG(flags, k_visible_item_is_lit_flag, is_lit);
-			*value = flags;
+			*flag_word = flags;
 		}
 		for (long i = 0; i < lists->instances->count; ++i)
 		{
-			word *value = (word *)&lists->instances->entry_flags[(short)i];
-			short flags = *value;
+			word *flag_word = (word *)&lists->instances->entry_flags[(short)i];
+			short flags = *flag_word;
 			SET_FLAG(flags, k_visible_item_casts_shadow_flag, casts_shadow);
 			SET_FLAG(flags, k_visible_item_is_lit_flag, is_lit);
-			*value = flags;
+			*flag_word = flags;
 		}
 	}
 }
 
-// Marks which level geometry and objects the light illuminates and which of them cast shadows. The light's
-// carrier is parent_index, the object it hangs on, together with root_index, that object's topmost parent, or
-// all objects if either index is NONE. Any carrier flag of the light marks the carrier anew, also where the
-// light excludes object shadows. The carrier then gets both light and shadow. Only with
-// k_light_treats_carrier_apart_flag do the other two carrier flags take away its light or its shadow.
+// Marks which level geometry and objects the light illuminates and which of them cast shadows.
+// The carrier consists of parent_index, the object the light hangs on, and root_index, its topmost parent.
+// If either index is NONE, the carrier rules apply to all objects.
+// Any of k_light_spares_carrier_flag, k_light_without_carrier_shadow_flag or k_light_treats_carrier_apart_flag
+// marks the carrier again, even when the light excludes object shadows. The carrier gets both light and
+// shadow unless k_light_treats_carrier_apart_flag lets the first two flags remove one or both.
+// A full shadow over several clusters sets shadow opacity to one. The caller must pass a nonnull
+// casts_shadow pointer. The value it points to stays unchanged.
 // @retail 0x31660
 void light_mark_shadow_casters(long light_index, long light_tag_index, s_visibility_object_lists *lists,
 	long parent_index, long root_index, bool is_spherical, bool *casts_shadow)
@@ -533,10 +545,10 @@ void light_mark_shadow_casters(long light_index, long light_tag_index, s_visibil
 	if (definition->flags & (k_light_spares_carrier_flag | k_light_without_carrier_shadow_flag | k_light_treats_carrier_apart_flag))
 	{
 		byte lights_carrier = (byte)~(definition->flags >> _light_spares_carrier_bit);
-		byte is_like_others = (byte)~(definition->flags >> _light_treats_carrier_apart_bit);
+		byte ignores_carrier_exclusions = (byte)~(definition->flags >> _light_treats_carrier_apart_bit);
 		byte shadows_carrier = (byte)~(definition->flags >> _light_without_carrier_shadow_bit);
-		byte is_lit = (lights_carrier | is_like_others) & 1;
-		byte has_shadow = (shadows_carrier | is_like_others) & 1;
+		byte is_lit = (lights_carrier | ignores_carrier_exclusions) & 1;
+		byte has_shadow = (shadows_carrier | ignores_carrier_exclusions) & 1;
 		light_update_visibility_flags(lists, parent_index, root_index, true, false, has_shadow != 0, is_lit != 0);
 	}
 	if (lists->clusters->count > 0 && (definition->flags & k_light_has_full_shadow_flag) && lists->clusters->count > 1)
@@ -547,8 +559,8 @@ void light_mark_shadow_casters(long light_index, long light_tag_index, s_visibil
 		{
 			for (long i = 0; i < lists->clusters->count; ++i)
 			{
-				word *value = (word *)&lists->clusters->entry_flags[(short)i];
-				*value |= k_visible_item_is_lit_flag | k_visible_item_casts_shadow_flag;
+				word *flag_word = (word *)&lists->clusters->entry_flags[(short)i];
+				*flag_word |= k_visible_item_is_lit_flag | k_visible_item_casts_shadow_flag;
 			}
 			*casts_shadow = true;
 		}

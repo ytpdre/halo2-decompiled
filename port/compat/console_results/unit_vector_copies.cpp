@@ -1,5 +1,6 @@
-// Check the other routines that turn a vector into a unit vector.
-// Use the same inputs for all three 3D routines and a separate set for 2D.
+// Check that three more 3D normalization routines and the 2D length and normalization routines
+// give the console's results. All three 3D routines use the same inputs as unit_vector.cpp.
+// The 2D routines use a separate set.
 
 #include "../../../src/polygon_clip_and_projection.cpp"
 #include "../../../include/normalize3d.h"
@@ -13,9 +14,6 @@ static real port_with_fallback(vector3f *v)
 	static vector3f const fallback = { 0.0f, 0.0f, 0.0f };
 	return vector3f_normalize_or_default(v, &fallback);
 }
-
-static real port_shared(vector3f *v) { return normalize3d(v); }
-static real port_inline(vector3f *v) { return normalize_inline(v); }
 
 static void port_test(void)
 {
@@ -31,13 +29,14 @@ static void port_test(void)
 		{ 0x3f240b78, 0x3ee75f40, 0x3f48bbc9, 0x3f5135c5, 0x3f138979 },
 		{ 0x3e9c946c, 0xbee8588b, 0x3f0c1745, 0x3f0f10d6, 0xbf544aed },
 	};
+	int const pair_count = NUMBEROF(pairs);
 	int wrong_normalizations = 0, wrong_magnitudes = 0;
 
 	port_normal(port_with_fallback, "a vector made unit length, or the fallback");
-	port_normal(port_shared, "the shared header's copy");
-	port_normal(port_inline, "the copy for files that expand it");
+	port_normal(normalize3d, "the shared header's copy");
+	port_normal(normalize_inline, "the copy for files that expand it");
 
-	for (int i = 0; i < (int)(sizeof(pairs) / sizeof(pairs[0])); i++)
+	for (int i = 0; i < pair_count; i++)
 	{
 		point2f p = *(point2f const *)pairs[i];
 		real volatile length = magnitude2d((vector2f const *)pairs[i]);
@@ -45,6 +44,6 @@ static void port_test(void)
 		length = planar_normalize(&p);
 		wrong_normalizations += *(unsigned long *)&length != pairs[i][2] || memcmp(&p, &pairs[i][3], sizeof(p));
 	}
-	printf("%d and %d of 8 pairs otherwise than the console's\n", wrong_normalizations, wrong_magnitudes);
+	printf("%d and %d of %d pairs otherwise than the console's\n", wrong_normalizations, wrong_magnitudes, pair_count);
 	port_check(!wrong_normalizations && !wrong_magnitudes, "the same in a plane");
 }

@@ -1,9 +1,13 @@
 // @flags /O2 /Ob1 /Gr
 /* The session client is the match host's queue of requests to join. The host builds the game roster here.
+   A member is one machine, which can have several players.
    The session manager (session_states.h) sets up matchmaking, handles lost connections and moves players
-   to another session, alone or with their party. To follow a join, start at session_state_joining_update_lookup
-   for a friend's session, session_state_joining_update_alone for a machine without a party or
-   session_state_joining_update_with_party, at the end, for a whole party. */
+   to another session, alone or with their party.
+   To follow a join, start at c_session_state_joining::update in session_states.cpp.
+   For a friend's session it first calls session_state_joining_update_lookup here to find the target.
+   Once the destination is known, it calls session_state_joining_update_alone for a machine without
+   a party or session_state_joining_update_with_party for a whole party. Both are near the end.
+   online_connection_lost_leave_sessions and network_sessions_on_link_lost handle disconnects. */
 
 #include "network_session_description.h"
 #include "base_definitions.h"
@@ -50,7 +54,7 @@ void __stdcall session_client_remove_party(c_session_client *client, const s_ses
 		s_session_member_identity members[MAXIMUM_PLAYERS_PER_SESSION];
 		for (long i = 0; i < count; i++)
 		{
-			if (i != local_index && !memcmp(&session->members[i].id, id, sizeof(*id)))
+			if (i != local_index && !memcmp(&session->members[i].party_session_id, id, sizeof(*id)))
 			{
 				memcpy(&members[found], &session->members[i].identity, sizeof(members[found]));
 				found++;
@@ -86,9 +90,10 @@ void __stdcall session_client_remove_party(c_session_client *client, const s_ses
 
 // Fills in a player's entry in the game roster. It combines the session player's machine, controller,
 // name and appearance with the level and rating from matchmaking, if a playlist (hopper) is selected.
-// The flag at k_game_variant_rule_flags_offset is s_game_variant::teams_enabled.
-// With teams, an assigned team is held within the eight that exist. Without them default_team, the
-// player's index, replaces it. An unassigned team stays unassigned.
+// The session stores its game variant as bytes. The team test reads only the low byte of rule_flags.
+// With teams, an assigned team is limited to the eight available teams. Without teams, default_team
+// replaces it. The caller passes the session player record and uses its roster index as default_team.
+// The player's local user slot goes in output->index. An unassigned team stays unassigned.
 // @retail 0x6e910
 void session_player_table_build_entry(const s_network_session_player *player, const s_machine_address *machines,
 	const byte *rules, s_session_summary *summary, char default_team, s_session_player *output, long hopper_index)
@@ -98,13 +103,14 @@ void session_player_table_build_entry(const s_network_session_player *player, co
 	output->machine = machines[player->member_index];
 	output->index = (short)player->slot;
 	output->controller = player->controller_index;
-	// The session player begins with its XUID. Its address also serves for the lookup by XUID below.
+	// The online user ID (XUID) spans user_id and user_flags at the start of the record.
+	// The lookup below takes the address of the first field as a long.
 	memcpy(&output->id, player, sizeof(output->id));
 	// The assigned properties fill the roster entry from name through hopper_rating.
 	memcpy(output->name, player->assigned_properties, sizeof(player->assigned_properties));
 	if (hopper_index != NONE)
 	{
-		long summary_index = session_summary_find_player(summary, (long)player);
+		long summary_index = session_summary_find_player(summary, (long)&player->user_id);
 		if (summary_index != NONE)
 		{
 			output->matchmaking_list_index = hopper_index;
@@ -115,7 +121,7 @@ void session_player_table_build_entry(const s_network_session_player *player, co
 	}
 	if (rules && output->team_index != k_no_team_byte)
 	{
-		if (rules[k_game_variant_rule_flags_offset] & k_variant_teams_flag)
+		if (((const s_game_variant *)rules)->teams_enabled)
 		{
 			long team;
 			if ((char)output->team_index < 0)
@@ -164,7 +170,7 @@ bool c_session_client::session_client_add_request(long address, s_session_join_r
 	return result;
 }
 
-// Returns a request's memory to the network heap and counts the block off.
+// Frees a join request on the network heap and decreases the allocation count for a nonnull request.
 static __forceinline void join_request_release_memory(s_allocator_globals *heap, s_session_request *request)
 {
 	heap->allocator->release(request, NONE);
@@ -172,7 +178,8 @@ static __forceinline void join_request_release_memory(s_allocator_globals *heap,
 		heap->count--;
 }
 
-// Takes a request out of the queue and frees it. A request that is not in the queue is left alone.
+// Takes a request out of the queue and frees it. The caller must pass a non-null request.
+// A request that is not in the queue is left alone.
 // @retail 0x6ddb0
 void session_client_remove_request(c_session_client *client, s_session_request *request)
 {
@@ -267,6 +274,7 @@ inline bool network_session_members_ready(c_network_game_session *session, dword
 // @retail 0x6f090
 void session_state_joining_initialize(c_session_state_joining *joining, s_session_owner *owner)
 {
+	// This view names the destination, local users and lookup handles stored as bytes in the joining state.
 	s_session_state_joining_view *state = (s_session_state_joining_view *)joining;
 	state->owner = (s_session_owner_view *)owner;
 	state->index = _session_manager_state_joining;
@@ -287,13 +295,15 @@ void session_state_joining_initialize(c_session_state_joining *joining, s_sessio
 	state->last_cancel_request_time = 0;
 }
 
-// Checks how the connection to the target session stands. Once live, the target can replace the
-// current party. A closed target ends the attempt in failure.
+// Checks whether the target session is ready to replace the current party.
+// A live session has a roster and settings. It can still be about to end.
+// A live target is ready to replace the party. A closed target ends the attempt in failure.
 // @retail 0x6fc80
 void session_state_joining_check_target(c_session_state_joining *state_)
 {
 	s_session_state_joining_view *state = (s_session_state_joining_view *)state_;
 	c_network_game_session *target = state->owner->joining_session;
+	// One volatile read supplies the same state to all three tests.
 	long session_state = *(volatile long *)&target->state;
 	if (session_state != _network_session_state_joining)
 	{
@@ -332,7 +342,7 @@ void c_session_state_joining::session_state_joining_clean_up()
 {
 	s_session_state_joining_view *state = (s_session_state_joining_view *)this;
 	c_network_game_session *session = state->owner->joining_session;
-	if (!state->join_result)
+	if (state->join_result == _session_join_result_pending)
 		state->join_result = _session_join_result_failed;
 	if (state->lookup_task_index != NONE)
 	{
@@ -344,18 +354,18 @@ void c_session_state_joining::session_state_joining_clean_up()
 		qos_release(state->qos_lookup_index);
 		state->qos_lookup_index = NONE;
 	}
-	if (session->state && !network_session_has_begun_leaving(session))
+	if (session->state != _network_session_state_none && !network_session_has_begun_leaving(session))
 		network_session_leave(session, false);
 	session_state_joining_reset(state);
 }
 
 /* Returns a random adjustment in milliseconds for a matchmaking timer.
    It uses the second, time-based seed. With the default limits the range is -5536 through 0. */
-static inline short session_random_range(short lower, short upper)
+static inline short session_random_range(short start, short end)
 {
 	dword *seed = &g_random_seeds->seed;
 	*seed = *seed * k_random_multiplier + k_random_increment;
-	return lower + (short)(((upper - lower) * (*seed >> 16)) >> 16);
+	return start + (short)(((end - start) * (*seed >> (long)k_random_result_shift)) >> (long)k_random_result_shift);
 }
 
 // Registers the matchmaking state with the manager and clears its search and hosting records.
@@ -405,9 +415,9 @@ void c_session_state_joining::session_state_joining_check_allowed()
 	if (manager_state != _session_manager_state_pre_game && manager_state != _session_manager_state_none &&
 		manager_state != _session_manager_state_post_game && manager_state != _session_manager_state_post_match)
 		state->join_result = _session_join_result_wrong_state;
-	if (!state->join_result)
+	if (state->join_result == _session_join_result_pending)
 	{
-		if (session->state && !network_session_local_is_leader(session))
+		if (session->state != _network_session_state_none && !network_session_local_is_leader(session))
 			state->join_result = _session_join_result_not_leader;
 	}
 }
@@ -423,7 +433,7 @@ void c_session_state_joining::session_state_joining_begin_by_id(bool can_join_pr
 	state->join_result = _session_join_result_pending;
 	state->can_join_private = can_join_private;
 	session_state_joining_check_allowed();
-	if (!state->join_result)
+	if (state->join_result == _session_join_result_pending)
 	{
 		s_session_owner *owner = (s_session_owner *)state->owner;
 		memcpy(state->target, target, sizeof(state->target));
@@ -443,6 +453,7 @@ void c_session_state_joining::session_state_joining_begin_by_id(bool can_join_pr
 void c_session_state_joining::session_state_joining_check_description(const s_session_description *description, long user_count)
 {
 	s_session_state_joining_view *state = (s_session_state_joining_view *)this;
+	// The volatile loads take both build numbers in this order before the protocol test.
 	long minimum_version = *(volatile long *)&description->compatible_build;
 	long version = *(volatile long *)&description->build;
 	if (description->protocol == k_network_session_protocol && version >= k_game_build_number &&
@@ -492,15 +503,16 @@ void c_session_state_joining::session_state_joining_begin_with_description(const
 	s_session_state_joining_view *state = (s_session_state_joining_view *)this;
 	state->join_result = _session_join_result_pending;
 	session_state_joining_check_allowed();
-	if (!state->join_result)
+	if (state->join_result == _session_join_result_pending)
 		session_state_joining_check_description(description, user_count);
-	if (!state->join_result)
+	if (state->join_result == _session_join_result_pending)
 	{
 		s_session_owner *owner = (s_session_owner *)state->owner;
 		state->user_count = user_count;
 		memset(state->users, 0, sizeof(state->users));
 		memcpy(state->users, users, user_count * (long)sizeof(XUID));
 		state->destination.uses_local_addresses = description->unlisted;
+		// The destination stores the network library's ID, key and address in byte arrays.
 		*(XNKID *)state->destination.session_id = description->session_id;
 		*(XNKEY *)state->destination.session_key = description->key;
 		*(XNADDR *)state->destination.host_address = description->host_address;
@@ -510,7 +522,7 @@ void c_session_state_joining::session_state_joining_begin_with_description(const
 	}
 }
 
-// The network clock in milliseconds.
+// Returns the network time in milliseconds. It uses the fixed time when the network clock is fixed.
 static inline long session_time_get(void)
 {
 	long time;
@@ -533,7 +545,7 @@ void session_state_joining_start_party_transfer(c_session_state_joining *state_)
 	if (party->is_session_host())
 	{
 		long target_state = target->state;
-		if (!target_state)
+		if (target_state == _network_session_state_none)
 		{
 			state->join_result = _session_join_result_failed;
 		}
@@ -636,10 +648,10 @@ static inline bool session_set_machine_limit(c_network_game_session *session, lo
 	return result;
 }
 
-// Prepares the list of machines and players for the game and returns true if this machine is hosting.
-// The host keeps an existing game roster or builds one from member addresses and players with
-// assigned controllers. If a difficulty is selected, a new roster limits play to two players
-// on one machine.
+// Prepares the game roster and returns true only in the _network_session_state_hosting state.
+// A host that is disbanding or changing hosts returns false. The host keeps an existing roster
+// or builds one from member addresses and players with assigned controllers. If a difficulty
+// is selected, a new roster limits play to two players on one machine.
 // @retail 0x6e720
 bool network_session_build_game_roster(c_network_game_session *session)
 {
@@ -674,15 +686,16 @@ bool network_session_build_game_roster(c_network_game_session *session)
 			for (long i = 0; i < MAXIMUM_PLAYERS_PER_SESSION; i++)
 			{
 				// Player slots can have gaps. The two copies match the original code.
-				dword roster;
-				memcpy(&roster, &session->player_mask, sizeof(roster));
+				dword player_mask;
+				memcpy(&player_mask, &session->player_mask, sizeof(player_mask));
 				long hopper_index;
 				memcpy(&hopper_index, &session->matchmaking_list_index, sizeof(hopper_index));
-				if ((roster & (1 << i)) && session->players[i].controller_index != NONE)
+				if ((player_mask & (1 << i)) && session->players[i].controller_index != NONE)
 					session_player_table_build_entry(&session->players[i], addresses,
 						rules, summary, (char)i, &players[i], hopper_index);
 			}
 
+			// The entire player array forms the players member of s_game_roster_players.
 			session->set_game_roster(&machines, (s_game_roster_players *)players);
 			if (session_state_is_live(session) && session->selected_difficulty != NONE)
 			{
@@ -707,9 +720,12 @@ static inline bool session_dialog_is(c_ui_screen *screen, long dialog_id)
 	return result;
 }
 
+/* Every controller can answer a connection loss dialog in the shared window. */
+#define k_dialog_all_controllers ((word)-1)
+
 // Closes all windows and both sessions when the online connection is lost and shows a dialog that every
-// controller can answer. In a solo campaign the player gets a quit prompt. Otherwise the dialog offers
-// network settings or sign-out.
+// controller can answer. In a solo campaign, acknowledging the notice quits the game.
+// Otherwise the dialog offers network settings or sign-out.
 // @retail 0x6d270
 void online_connection_lost_leave_sessions(void)
 {
@@ -729,19 +745,19 @@ void online_connection_lost_leave_sessions(void)
 	if (!session_dialog_is(g_window_manager.dialog_windows[k_window_channel_shared_window].next, dialog_id) && !is_shown)
 	{
 		if (has_choice)
-			dialog_choice_show(_window_channel_dialog, dialog_id, k_window_channel_shared_window, (word)-1, accept,
+			dialog_choice_show(_window_channel_dialog, dialog_id, k_window_channel_shared_window, k_dialog_all_controllers, accept,
 				dialog_callback_sign_out_to_main_menu, 0);
 		else
-			dialog_ok_show(_window_channel_dialog, dialog_id, k_window_channel_shared_window, (word)-1, accept, 0);
+			dialog_ok_show(_window_channel_dialog, dialog_id, k_window_channel_shared_window, k_dialog_all_controllers, accept, 0);
 	}
 	c_network_game_session *session = (c_network_game_session *)g_session_lifecycle_state.party_session;
-	if (session->state)
+	if (session->state != _network_session_state_none)
 	{
 		network_session_end_round_early(session);
 		network_session_close(session);
 	}
 	session = (c_network_game_session *)g_session_lifecycle_state.match_session;
-	if (session->state)
+	if (session->state != _network_session_state_none)
 	{
 		network_session_end_round_early(session);
 		network_session_close(session);
@@ -759,10 +775,9 @@ void __stdcall session_client_answer_all_requests(c_session_client *client, long
 		s_session_request *next = request->next;
 		long rejection = reason;
 		if (!rejection)
-			rejection = network_session_evaluate_join_request(client->session,
-				(const s_session_join_request *)&request->remote);
+			rejection = network_session_evaluate_join_request(client->session, &request->remote);
 		network_session_reply_join_request(client->session, (long)request->sender_address,
-			(const s_session_join_request *)&request->remote, rejection);
+			&request->remote, rejection);
 		session_client_remove_request(client, request);
 		request = next;
 	}
@@ -770,7 +785,7 @@ void __stdcall session_client_answer_all_requests(c_session_client *client, long
 
 // Reacts to the loss of the network link. It follows the online sign-out path when a logon task exists.
 // Otherwise, during a system link multiplayer game, it closes the party and match and shows a separate
-// warning. The controller mask of (word)-1 lets every controller answer.
+// warning that every controller can answer.
 // @retail 0x6cad0
 void __stdcall network_sessions_on_link_lost(long unused)
 {
@@ -785,18 +800,18 @@ void __stdcall network_sessions_on_link_lost(long unused)
 			g_current_game && g_current_game->is_running && g_current_game->game_type == _game_state_multiplayer)
 		{
 			c_network_game_session *session = (c_network_game_session *)g_session_lifecycle_state.party_session;
-			if (session->state)
+			if (session->state != _network_session_state_none)
 			{
 				network_session_end_round_early(session);
 				network_session_close(session);
 			}
 			session = (c_network_game_session *)g_session_lifecycle_state.match_session;
-			if (session->state)
+			if (session->state != _network_session_state_none)
 			{
 				network_session_end_round_early(session);
 				network_session_close(session);
 			}
-			dialog_ok_show(_window_channel_dialog, _dialog_network_session_lost, k_window_channel_shared_window, (word)-1, 0, 0);
+			dialog_ok_show(_window_channel_dialog, _dialog_network_session_lost, k_window_channel_shared_window, k_dialog_all_controllers, 0, 0);
 		}
 	}
 }
@@ -874,7 +889,7 @@ void session_state_joining_update_lookup(c_session_state_joining *self)
 				self->session_state_joining_check_description(description, state->user_count);
 				state->needs_target_lookup = false;
 				state->can_join_private = false;
-				if (!state->join_result)
+				if (state->join_result == _session_join_result_pending)
 				{
 					state->destination.network_mode = description->network_type;
 					state->destination.uses_local_addresses = description->unlisted;
@@ -893,11 +908,10 @@ void session_state_joining_update_lookup(c_session_state_joining *self)
 		state->qos_lookup_index = NONE;
 	}
 
-	// The first step: look the session up by its number.
+	// The first step uses the session ID in the saved copy of the friend's record.
 	else
 	{
-		state->lookup_task_index = online_match_session_find((const XNKID *)(state->target + offsetof(XONLINE_FRIEND,
-			sessionID)));
+		state->lookup_task_index = online_match_session_find(&((const XONLINE_FRIEND *)state->target)->sessionID);
 		if (state->lookup_task_index == NONE)
 			state->join_result = _session_join_result_failed;
 	}
@@ -906,8 +920,10 @@ finish_lookup_update:
 }
 
 // Starts a connection to the target session for the entire party or the saved local players and
-// returns true if it started. The manager closes any previous joining session first. If the connection
-// cannot start, this machine returns the party to the lobby only if it hosts a live party.
+// returns true if it started. The manager closes any previous joining session first.
+// With reserve set, the request asks the target to hold places for the listed players.
+// The party host reserves places for everyone. Other machines join using those reservations.
+// If the connection cannot start, this machine returns the party to the lobby only if it hosts a live party.
 // @retail 0x6fe90 standard
 bool __stdcall session_state_joining_connect(c_session_state_joining *state, bool all_players, bool reserve)
 {
@@ -915,7 +931,7 @@ bool __stdcall session_state_joining_connect(c_session_state_joining *state, boo
 	c_network_game_session *joining = state->owner->joining_session;
 	long count = 0;
 	network_session_close(joining);
-	// One XUID in each row. A session player begins with its XUID.
+	// Each row holds the first two fields of a session player, user_id and user_flags, as one XUID.
 	__declspec(align(8)) dword identities[MAXIMUM_PLAYERS_PER_SESSION][sizeof(XUID) / sizeof(dword)];
 	memset(identities, 0, sizeof(identities));
 	if (all_players)
@@ -941,15 +957,16 @@ bool __stdcall session_state_joining_connect(c_session_state_joining *state, boo
 		levels[j] = NONE;
 		ratings[j] = NONE;
 	}
-	s_session_id id;
-	memset(&id, 0, sizeof(id));
+	s_session_id party_session_id;
+	memset(&party_session_id, 0, sizeof(party_session_id));
+	// The join reads the ID, key and address from the destination's three byte arrays.
 	if (network_session_join(joining, ((s_session_state_joining_view *)state)->destination.network_mode,
 		((s_session_state_joining_view *)state)->destination.uses_local_addresses,
 		(const XNKID *)((s_session_state_joining_view *)state)->destination.session_id,
 		(const XNKEY *)((s_session_state_joining_view *)state)->destination.session_key,
 		(const s_session_member_identity *)((s_session_state_joining_view *)state)->destination.host_address,
 		count, (const XUID *)identities, levels, ratings,
-		reserve, g_network_configuration.join_reservation_time, &id, 0))
+		reserve, g_network_configuration.join_reservation_time, &party_session_id, 0))
 		return true;
 	if (SESSION_STATE_IS_LIVE(party->state))
 	{
@@ -982,8 +999,8 @@ void session_state_joining_update_alone(c_session_state_joining *self)
 	}
 }
 
-// Reserves places for all party players at the leader's destination, before the others connect.
-// Only the party's host does so.
+// Asks the leader's destination to hold places for all party players before the other machines connect.
+// Only the party host sends this request. Starting the request moves the party to the connection step.
 // @retail 0x6f940
 void session_state_joining_reserve_for_party(c_session_state_joining *self)
 {
@@ -1025,7 +1042,7 @@ void session_state_joining_transfer_party(c_session_state_joining *self)
 		{
 			if (session_state_is_live(joining))
 			{
-				if (network_session_players_match(party, joining))
+				if (network_session_all_players_in_other_session(party, joining))
 				{
 					network_session_set_mode(party, _network_session_mode_party_join_departure);
 					state->party_ready_time = g_network_time_is_fixed ? g_network_time_fixed_value : GetTickCount();
@@ -1038,7 +1055,7 @@ void session_state_joining_transfer_party(c_session_state_joining *self)
 		}
 		else
 		{
-			if (!joining->state && session_state_is_live(party) &&
+			if (joining->state == _network_session_state_none && session_state_is_live(party) &&
 				network_session_get_join_destination(party, &state->destination))
 			{
 				long local = party->local_member_index;
@@ -1048,6 +1065,7 @@ void session_state_joining_transfer_party(c_session_state_joining *self)
 				{
 					if ((party->player_mask & (1 << i)) && party->players[i].member_index == local)
 					{
+						// The XUID includes the flags that follow user_id.
 						memcpy(state->users + state->user_count * (long)sizeof(XUID), &party->players[i], sizeof(XUID));
 						state->user_count++;
 					}

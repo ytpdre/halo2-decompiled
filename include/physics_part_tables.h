@@ -85,7 +85,7 @@ public:
 	virtual long shape_kind() const = 0;
 	virtual void get_bounds(
 		s_havok_shape_transform const &transform, float tolerance, s_havok_shape_bounds &out) const = 0;
-	/* Maximum vertex projection plus the radius. */
+	/* Returns the farthest vertex's projection along the unit direction plus the radius. */
 	virtual float reach(__m128 const *direction) const;
 	virtual s_havok_sphere_cast_answer cast_ray(
 		s_havok_segment const *segment, s_havok_sphere_ray_hit *hit) const = 0;
@@ -111,7 +111,8 @@ public:
 	virtual s_havok_sphere_cast_answer cast_ray(
 		s_havok_segment const *segment, s_havok_sphere_ray_hit *hit) const;
 	virtual s_havok_shape_vertex_layout get_descriptor() const;
-	/* get_vertices returns out with the origin and the radius in the fourth lane.
+	/* get_vertices returns out with the origin in the first three components of the vector
+	   and the radius in the fourth. Each component is called a lane.
 	   The other vertex queries write zero in all four lanes, regardless of direction or index. */
 	virtual __m128 *get_vertices(__m128 *out) const;
 	virtual void get_support(__m128 const *direction, __m128 *out) const;
@@ -214,9 +215,11 @@ CHECK_OFFSET(s_physics_transformed_sphere, placement, 0x30);
 CHECK_SIZE(s_physics_transformed_sphere, 0x80);
 CHECK_SIZE(s_physics_capsule_element, 0x50);
 
-// The biped tag calls the first block dead_sphere_shapes. Each sphere element
-// holds the sphere and its placement. A capsule element holds just the capsule.
-// get_shape uses the capsules if there are any, otherwise the last block of spheres.
+// The first block holds the spheres of a fallen character. The biped tag calls it
+// dead_sphere_shapes. Each sphere element holds the sphere and its placement.
+// A capsule element holds just the capsule. For contact tests, get_shape returns
+// a capsule if there are any. Otherwise it returns the placement of a sphere
+// from the last block. It never selects a sphere from the first block.
 struct s_part_table
 {
 	byte unknown00[0x20];

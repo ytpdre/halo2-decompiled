@@ -1,4 +1,8 @@
-"""--windows-run: the Windows program under Wine, and how it ended."""
+"""Run the Windows program under Wine and report how it ends.
+
+Start at run_windows_program(). WindowsRun.link_with_stand_ins() builds the program,
+go() runs it, and report() writes the log and summarizes the results.
+"""
 
 import os
 import shutil
@@ -21,7 +25,8 @@ from .scripts import script_bodies
 from .streams import FileLines, say_data_line
 from .watches import watch_file_of
 from .windows_objects import (
-    WINDOWS_BASE, WINDOWS_GLOBAL_DEFAULT_SIZE, WINDOWS_PORT_OBJECTS, WindowsCode, windows_elf_name, windows_map
+    WINDOWS_BASE, WINDOWS_GLOBAL_DEFAULT_SIZE, WINDOWS_GLOBAL_MIN_SIZE, WINDOWS_PORT_OBJECTS, WindowsCode,
+    windows_elf_name, windows_map
 )
 from .windows_places import (
     WINDOWS_CRASH_RE, WINDOWS_FRAMES_RE, WINDOWS_PLACE_RE, WINDOWS_PLACES_FILE_SETTING, WINDOWS_STACK_WORDS_SETTING,
@@ -59,6 +64,8 @@ def windows_run_log(outs, errs, wine_errs=None):
 
 
 WINDOWS_TIME_STATUS = 5            # the start-up's exit status when HALO2_PORT_WINDOWS_SECONDS ends a run
+WINDOWS_STACK_WORD_BYTES = 4       # the Windows program has a 32-bit stack
+WINDOWS_CRASH_CALLERS = 4          # callers in the crash summary. The report lists them all.
 
 
 def windows_end_kind(missing, crashed, interrupted, waited_out, status, said_still):
@@ -77,6 +84,9 @@ def windows_end_kind(missing, crashed, interrupted, waited_out, status, said_sti
     return "exit"
 
 
+WINDOWS_GLOBAL_TYPES = "DBRGSCV"    # nm letters for data, including common and weak variables
+
+
 def missing_kinds(windows, library):
     """([(mangled, plain, group)] of the functions a program lacks, [(mangled, bytes)] of its globals), imports left out.
     Their Linux objects tell them apart and give their sizes where known."""
@@ -88,12 +98,15 @@ def missing_kinds(windows, library):
                 sizes[name] = max(sizes.get(name, 0), size or 0)
     functions, variables = [], []
     for row, libraries in windows.rows:
-        name = windows_elf_name(row.mangled)
         if library not in libraries or row.mangled.startswith("__imp_"):
             continue
-        if kinds[name] in "DBRGSCV" if name in kinds else \
-                row.mangled.startswith("?") and (MS_DATA_RE.match(row.mangled) or "(" not in row.name):
-            variables.append((row.mangled, max(16, sizes.get(name) or WINDOWS_GLOBAL_DEFAULT_SIZE)))
+        name = windows_elf_name(row.mangled)
+        if name in kinds:
+            is_global = kinds[name] in WINDOWS_GLOBAL_TYPES
+        else:
+            is_global = row.mangled.startswith("?") and (MS_DATA_RE.match(row.mangled) or "(" not in row.name)
+        if is_global:
+            variables.append((row.mangled, max(WINDOWS_GLOBAL_MIN_SIZE, sizes.get(name) or WINDOWS_GLOBAL_DEFAULT_SIZE)))
         else:
             functions.append((row.mangled, row.name, row.group))
     return functions, variables
@@ -141,7 +154,7 @@ class WindowsRun:
         env = dict(os.environ, **run_settings(self.args, self.root, script, self.picture))
         env.update(WINEDEBUG="-all", LC_ALL="C.UTF-8", HALO2_PORT_ROOT="Z:%s" % self.root,
                    HALO2_PORT_WINDOWS_SECONDS=str(self.seconds))
-        env.setdefault(WINDOWS_STACK_WORDS_SETTING, str(THREAD_STACK_BYTES // 4))
+        env.setdefault(WINDOWS_STACK_WORDS_SETTING, str(THREAD_STACK_BYTES // WINDOWS_STACK_WORD_BYTES))
         if self.requests is not None:
             env[WINDOWS_PLACES_FILE_SETTING] = str(self.requests.file)
         return windows_run_env(env)
@@ -236,7 +249,7 @@ class WindowsRun:
         self.both = self.text + self.errors
 
     def write_log(self):
-        """windows/run.log; returns its words for the streams it cut."""
+        """Write windows/run.log and return a description of the streams cut short, or an empty string if all fit."""
         first = "%s under Wine%s, %.1f s, exit %s" % (self.program.name, self.where, self.took, self.status)
         if self.desktop:
             first += " (the program's status %s; Wine's explorer exit %s)" % (
@@ -274,7 +287,7 @@ class WindowsRun:
         callers = [self.place(caller - 1, base) for caller, _ in self.code.callers_by_frames(stack, frames, at)]
         for caller in callers:
             self.row("stack", "", caller)
-        return said + ("; called from (innermost first): " + " <- ".join(callers[:4]) if callers else "")
+        return said + ("; called from (innermost first): " + " <- ".join(callers[:WINDOWS_CRASH_CALLERS]) if callers else "")
 
     def say_end(self):
         """What ended the run."""
@@ -282,14 +295,21 @@ class WindowsRun:
         still = "still running after" in self.both
         no_status = self.desktop is not None and self.whole_status is None
         kind = windows_end_kind(missing, crash, self.stopped_at is not None, no_status, self.status, still)
-        self.said = self.say_missing(missing) if missing else self.say_crash(crash) if crash else {
-            "interrupt": "interrupted (Ctrl+C) after %.0f s: %s" % (
-                self.stopped_at or 0, "the program ended with exit %s" % self.status if self.status is not None else
-                "the program had not ended %d s later (it got the interrupt too; nothing was stopped)" % WINDOWS_INTERRUPT_WAIT),
-            "no status": "no status after %.0f s: the batch on the desktop did not end (Wine's own standard error is in run.log); "
-                         "nothing was stopped" % self.took,
-            "time limit": "still going after %d s (the start-up ended it)" % self.seconds,
-            "exit": "ended with exit %s" % self.status}[kind]
+        if kind == "missing function":
+            self.said = self.say_missing(missing)
+        elif kind == "fault":
+            self.said = self.say_crash(crash)
+        elif kind == "interrupt":
+            ended = "the program ended with exit %s" % self.status if self.status is not None else \
+                "the program had not ended %d s later (it got the interrupt too; nothing was stopped)" % WINDOWS_INTERRUPT_WAIT
+            self.said = "interrupted (Ctrl+C) after %.0f s: %s" % (self.stopped_at, ended)
+        elif kind == "no status":
+            self.said = "no status after %.0f s: the batch on the desktop did not end (Wine's own standard error is in run.log); " \
+                        "nothing was stopped" % self.took
+        elif kind == "time limit":
+            self.said = "still going after %d s (the start-up ended it)" % self.seconds
+        else:
+            self.said = "ended with exit %s" % self.status
         self.started = "start-up done; calling main" in self.both
         self.row("status", str(self.status), self.said, "%.1f s" % self.took,
                  "" if self.started else "the start-up did not finish")
@@ -298,21 +318,23 @@ class WindowsRun:
             self.row("desktop", self.desktop, self.args.windows_desktop + ", no display driver", "no status written"
                      if self.whole_status is None else "the program's status 0x%08X" % self.whole_status)
 
+    def append_report_rows(self, rows, summary):
+        """Append this part of the report and keep its summary if it has one."""
+        self.rows.extend(rows)
+        if summary:
+            self.notes.append(summary)
+
     def say_streams(self, cut):
         """What the streams say beside the end: the gamepad's steps, the game's data, the threads' places at the time limit
         or at a crash."""
         steps = RUNTIME_PAD_RE.findall(self.both)
         if steps:
             self.row("pad", "runtime", "%d lines; last: %s" % (len(steps), steps[-1]))
-        rows, words = data_words(self.both)
-        self.rows += rows
-        self.notes += [words] if words else []
+        self.append_report_rows(*data_words(self.both))
         if cut:
             self.row("log", "cut", cut, "run.log")
             self.notes.append(cut)
-        rows, words = windows_thread_places(self.errors, self.code)
-        self.rows += rows
-        self.notes += [words] if words else []
+        self.append_report_rows(*windows_thread_places(self.errors, self.code))
 
     def say_progress(self):
         unread = "; " + self.unread if self.unread else ""
@@ -341,8 +363,7 @@ class WindowsRun:
             obj = function[2] or ""             # (with no owner known every name counts)
             return not obj or obj.endswith(".obj") and ":" not in obj and not obj.startswith(WINDOWS_PORT_OBJECTS)
         words, rows = write_samples(self.out, self.sampler, self.sampler.where, game_code)
-        self.rows += rows
-        self.notes.append("samples: " + words)
+        self.append_report_rows(rows, "samples: " + words)
         self.row("samples", "threads' places", self.requests.words(), "samples.tsv",
                  "%d lists in the run's standard error" % len(self.lists))
 
@@ -356,7 +377,8 @@ class WindowsRun:
         self.notes.append(words)
 
     def say_drives(self):
-        """What the run left in the console's drives; what it made there then goes, with the picture."""
+        """Report what the run leaves in the console's drives.
+        Remove the files it creates and the picture unless --keep-run-files is set."""
         drives = drive_summary(self.root) or "none"
         self.row("drives", "", drives, self.root_shown)
         self.notes.append("the drives after the run (%s): %s" % (self.root_shown, drives))

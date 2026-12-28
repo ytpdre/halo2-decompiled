@@ -5,6 +5,7 @@ import json
 import os
 
 from measure.folders import shown
+from measure.launch import INTERVAL_US
 from measure.run_tables import SPEED_JSON
 from measure.stages import JIT
 from measure.text_table import table
@@ -41,10 +42,12 @@ def window_row(label, name, w):
 
 
 def shader_line(name, run):
-    """Estimate shader time per frame from the JIT samples in the function rows saved in speed.json."""
+    """Estimate the host graphics device's shader time per frame from the function rows saved in speed.json.
+    The estimate counts samples in anonymous code classified as compiled shaders (JIT)."""
     frames = sum(w["frames"] for w in run["windows"])
     samples = sum(n for _, _, stage, n in run["functions"] if stage == JIT)
-    seconds = samples * run["header"].get("interval_us", 2000) / 1e6
+    # For a saved header without an interval, use the default shared by launch.py and host/sampler.c.
+    seconds = samples * run["header"].get("interval_us", INTERVAL_US) / 1e6
     return "%s: the host device's compiled shaders %.3f processor-seconds a frame (%d samples, %d frames)" % (
         name, seconds / frames if frames else 0.0, samples, frames)
 
@@ -76,9 +79,10 @@ def compare_scenes(named, top=30):
         ("Frames", "frames", "%d"), ("Frames a second", "fps", "%.2f"),
         ("Triangles a frame", "triangles a frame", "%.0f"), ("Main thread, ms a frame", "main ms a frame", "%.2f"),
         ("Other threads, processor-seconds a frame", "others processor-seconds a frame", "%.3f"))])
-    owners = list(dict.fromkeys(owner for scene in found for owner, _ in scene["owners"]))
+    by_owner = [dict(scene["owners"]) for scene in found]
+    owners = dict.fromkeys(owner for times in by_owner for owner in times)
     lines += [""] + table(["Main thread by owner, ms a frame"] + names, [
-        [owner] + ["%.2f" % dict(scene["owners"]).get(owner, 0.0) for scene in found] for owner in owners])
+        [owner] + ["%.2f" % times.get(owner, 0.0) for times in by_owner] for owner in owners])
 
     each, peak_ms = [collections.Counter() for _ in found], collections.Counter()
     for functions, scene in zip(each, found):

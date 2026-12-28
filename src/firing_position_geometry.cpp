@@ -52,16 +52,18 @@ bool firing_position_get_world_facing(vector3f *facing, s_reference reference)
 	local_direction.i = (real)cos(orientation->yaw) * pitch_cosine;
 	local_direction.j = (real)sin(orientation->yaw) * pitch_cosine;
 	local_direction.k = (real)sin(orientation->pitch);
-	return path_node_vector_to_world(orientation->output_index, &local_direction, facing);
+	return path_node_vector_to_world(orientation->binding_index, &local_direction, facing);
 }
 
+// Returns the edge by its index in this pathfinding mesh. The index must already be valid.
 PRIVATE __forceinline s_pathfinding_edge const *pathfinding_get_edge(s_pathfinding_data const *pathfinding, long edge_index)
 {
 	return &pathfinding->edges[edge_index];
 }
 
-// Gives the edge's horizontal unit normal, a quarter turn clockwise from the direction of the first
-// vertex to the second as seen from above. Returns false if the edge is shorter than k_real_epsilon horizontally.
+// Writes the edge's horizontal unit normal and returns true if the edge's horizontal length is at least
+// k_real_epsilon. Seen from above, the normal points a quarter turn clockwise from the direction
+// from the first vertex to the second. A shorter horizontal length gives false.
 // @retail 0x29d740
 bool pathfinding_get_edge_normal(s_pathfinding_data const *pathfinding, long edge_index, vector3f *normal)
 {
@@ -79,7 +81,7 @@ bool pathfinding_get_edge_normal(s_pathfinding_data const *pathfinding, long edg
 	return result;
 }
 
-// Snaps the nearest point on the edge to a marked corner within reach.
+// Projects the firing position onto the edge and returns true if the point snaps to a marked corner within reach.
 // The optional direction is in world space. The point and normal stay in the edge's coordinates.
 // @retail 0x29d7b0
 bool firing_position_find_cover_corner(long edge_index, s_pathfinding_data *pathfinding,
@@ -97,7 +99,7 @@ bool firing_position_find_cover_corner(long edge_index, s_pathfinding_data *path
 			bool facing = true;
 			if (direction)
 			{
-				path_node_vector_from_world(definition->output_index, direction, &local_direction);
+				path_node_vector_from_world(definition->binding_index, direction, &local_direction);
 				if (0.0f > dot3f(&edge_normal, &local_direction))
 					facing = false;
 			}

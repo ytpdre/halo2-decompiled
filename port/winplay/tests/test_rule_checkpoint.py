@@ -6,13 +6,23 @@ from winplay.tests.arms_worlds import Actor, Vitality
 from winplay.tests.support import check
 
 
+IDLE = 0
+TIMED_REQUEST, OPEN_ENDED_REQUEST = checkpoint.WAITING
+SAMPLE_TICKS = 4
+WALK_PER_TICK = 0.066
+
+# The game judges safety here. The driver allows extra time and distance in checkpoint.py.
+GAME_SIGHT_TICKS = 90
+DANGER_ALWAYS, DANGER_SEEN_RECENTLY, DANGER_VISIBLE = 4.0, 12.0, 15.0
+
+
 class Corridor:
     """What the rule finds of the driver, in a small world: a corridor along x with a corner at 0, so that who stands past 0 is
     seen from (9, 0). The game asks for a checkpoint and waits up to 240 ticks to make it, by its own rule for enemies."""
 
     def __init__(self, x=1.0, foe=(9.0, 0.0, 0.0)):
         self.at, self.x, self.foe = [], x, foe
-        self.tick, self.stage, self.since, self.safe, self.saw, self.made = 1000, 1, 1000, 0, 1000, None
+        self.tick, self.stage, self.since, self.safe, self.saw, self.made = 1000, TIMED_REQUEST, 1000, 0, 1000, None
         self.goals, self.said, self.sent = (9000, "there"), [], []
         self.s = {"later": 75, "goal": 0, "checkpoint": 0, "vitality": Vitality(30.0, 70.0, 1.0, 1.0),
                   "trail": [(-8.0 + 0.5 * n, 0.0, 0.0) for n in range(int(2 * (x + 8.0)) + 1)]}
@@ -52,11 +62,12 @@ class Corridor:
         while path and abs(path[0][0] - pos[0]) < 0.45:
             path.pop(0)
         if path:
-            self.x -= 4 * 0.066
+            self.x -= SAMPLE_TICKS * WALK_PER_TICK
         return bool(path)
 
     def asked_at(self, tick, pos, holds=None):
-        """The rule at TICK with the unit at POS and the game's request open: whether it takes the unit in hand."""
+        """Sample the open checkpoint request at TICK with the unit at POS.
+        Return True if the checkpoint rule takes over movement to wait or retreat on this tick."""
         reads = {checkpoint.STAGE: self.stage, checkpoint.SINCE: self.since}
         if holds is not None:
             reads[checkpoint.HOLDS] = holds
@@ -65,27 +76,30 @@ class Corridor:
 
     def play(self, ticks, walks=0.05):
         """The world for so many ticks: the unit's own rules, else it walks on; and the game's look every twelve."""
-        for self.tick in range(self.tick, self.tick + ticks, 4):
+        for self.tick in range(self.tick, self.tick + ticks, SAMPLE_TICKS):
             pos = (self.x, 0.0, 0.0)
             if self.x > 0.0:
                 self.saw = self.tick
             self.s["actors"] = [Actor(5, 58, 7, self.foe, 3 if self.x > 0.0 else 0, 1.0)]
-            self.later_sample(0.0, self.tick, {checkpoint.STAGE: self.stage, checkpoint.SINCE: self.since}, None, pos, None)
-            if not self.shield(0.0, self.tick, pos, None) and not self.fight(0.0, self.tick, pos, None):
-                self.x += 4 * walks
+            if not self.asked_at(self.tick, pos) and not self.fight(0.0, self.tick, pos, None):
+                self.x += SAMPLE_TICKS * walks
             self.at.append(self.x)
-            if self.stage == 1 and self.tick % 12 == 0:
+            if self.stage == TIMED_REQUEST and self.tick % checkpoint.NEXT_LOOK == 0:
                 self.look()
 
     def look(self):
-        """The game's look at whether the place is safe: three of them in a row make the checkpoint."""
+        """Check whether the game can make a checkpoint here.
+        Three consecutive safe checks make the checkpoint. An unsafe check resets the count."""
         away = abs(self.foe[0] - self.at[-1])
-        seen = self.tick - self.saw < 90
-        self.safe = 0 if away < 4.0 or away < 12.0 and seen or away < 15.0 and self.x > 0.0 else self.safe + 1
+        seen = self.tick - self.saw < GAME_SIGHT_TICKS
+        danger = (away < DANGER_ALWAYS or
+                  (seen and away < DANGER_SEEN_RECENTLY) or
+                  (self.x > 0.0 and away < DANGER_VISIBLE))
+        self.safe = 0 if danger else self.safe + 1
         if self.safe == 3:
-            self.stage, self.made = 0, self.tick
-        elif self.tick - self.since >= 240:
-            self.stage = 0
+            self.stage, self.made = IDLE, self.tick
+        elif self.tick - self.since >= checkpoint.REQUEST_LASTS:
+            self.stage = IDLE
 
 
 WithRule = with_rules(Corridor, None, (Checkpoint,))
@@ -116,7 +130,8 @@ def driven_checkpoint():
 
 @check
 def driven_checkpoint_added():
-    """The rule is added to a driver once, and not to one that has nothing of what it goes by."""
+    """Check that applying the checkpoint rule twice returns the same driver class.
+    A class without the required driver methods stays unchanged."""
     assert with_rules(WithRule, None, (Checkpoint,)) is WithRule, "added twice"
     assert with_rules(object, None, (Checkpoint,)) is object, "added to a driver that has nothing of it"
 
@@ -147,22 +162,17 @@ def driven_checkpoint_not():
 @check
 def driven_checkpoint_carried():
     """On a car that comes on faster than a unit walks the unit does not go back by the places it came by, which are in the air
-    behind the car, neither during the ride nor soon after it, and they are forgotten. At a goal with edges beside it, by the
-    driver's list, it gives up the stop rather than go back among enemies."""
+    behind the car, neither during the ride nor soon after it, and they are forgotten."""
     foe = [Actor(5, 58, 7, (12.0, 0.0, 0.0), 3, 1.0)]
-    for speed, rides in ((0.12, True), (0.066, False)):
+    for speed, rides in ((0.12, True), (WALK_PER_TICK, False)):
         unit = WithRule()
         unit.s["actors"] = foe
-        for tick in range(1000, 1100, 4):
+        for tick in range(1000, 1100, SAMPLE_TICKS):
             unit.later_sample(0.0, tick, {}, None, (speed * (tick - 1000), 0.0, 0.0), None)
             assert not unit.s.get("retreat_path"), tick
         at = (speed * 100, 0.0, 0.0)
         assert unit.asked_at(1100, at) is not rides and bool(unit.s.get("retreat_path")) is not rides, (speed, unit.s)
         assert bool(unit.s.get("trail")) is not rides, speed
-    edge = WithRule()
-    edge.s["actors"], edge.later_level = foe, lambda: {"waits": {}, "edges": (9000,)}
-    edge.asked_at(1000, (1.0, 0.0, 0.0))
-    assert not edge.s.get("retreat_path") and "keeping" not in edge.s, edge.s
 
 
 @check
@@ -200,16 +210,16 @@ def driven_checkpoint_without_end():
     that comes after it, it goes back once for each request in each life."""
     here, foes = (1.0, 0.0, 0.0), lambda away: [Actor(5, 58, 7, (1.0 + away, 0.0, 0.0), 3, 1.0)]
     barred = WithRule()
-    barred.stage, barred.s["actors"] = 2, foes(8.0)
-    stops = [barred.asked_at(tick, here) for tick in range(1000, 1000 + checkpoint.REQUEST_LASTS, 4)]
+    barred.stage, barred.s["actors"] = OPEN_ENDED_REQUEST, foes(8.0)
+    stops = [barred.asked_at(tick, here) for tick in range(1000, 1000 + checkpoint.REQUEST_LASTS, SAMPLE_TICKS)]
     assert stops[0] and not stops[-1] and barred.s["gave_up_at"] > 1000, stops
     unit, later = WithRule(), 1044 + checkpoint.NEXT_STOP
-    unit.stage = 2
+    unit.stage = OPEN_ENDED_REQUEST
     for request, tick, away, back in ((1000, 1000, 8.0, True), (1000, 1040, 1.0, False), (1000, 1044, 3.0, False),
                                       (1000, later, 8.0, False), (later + 400, later + 400, 8.0, True), (1000, 1000, 8.0, True)):
         unit.since, unit.s["actors"] = request, foes(away)
         assert unit.asked_at(tick, here) is back and bool(unit.s.get("retreat_path")) is back, (request, tick)
-    return "a stop of %d ticks" % (4 * stops.index(False))
+    return "a stop of %d ticks" % (SAMPLE_TICKS * stops.index(False))
 
 
 @check

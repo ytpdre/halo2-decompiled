@@ -1,6 +1,15 @@
-/* Microsoft-style %e, %f and %g for print.h. Round half up twice,
-   first to 17 significant digits and then to the requested precision.
-   Even the letters in a NaN or infinity pass through the second round. */
+/* Format %e, %f and %g for print.h using Microsoft's rounding rules.
+   Start at port_format_float. For finite numbers, port_float_digits
+   rounds half up to 17 significant digits. Then port_round_digits
+   rounds half up to the requested precision. Even the letters in
+   a NaN or infinity pass through the second round. */
+
+/* The float conversion checks in checks.h read the same binary64 fields. */
+#define PORT_DOUBLE_FRACTION_BITS 52
+#define PORT_DOUBLE_EXPONENT_BIAS 1023
+#define PORT_DOUBLE_EXPONENT_MASK 0x7ff
+#define PORT_DOUBLE_LEADING_BIT (1ULL << PORT_DOUBLE_FRACTION_BITS)
+#define PORT_DOUBLE_FRACTION_MASK (PORT_DOUBLE_LEADING_BIT - 1)
 
 #define PORT_FLOAT_DIGITS 17
 #define PORT_MAX_PRECISION 512
@@ -9,7 +18,7 @@
    shorter than this bound even with its five exponent characters. */
 #define PORT_FLOAT_ROOM (309 + PORT_MAX_PRECISION + 4)
 #define PORT_BIG_WORDS 84   /* 2^53 * 5^1074 needs 80 32-bit words */
-#define PORT_EXACT_DIGITS 800 /* and has at most 767 decimal digits */
+#define PORT_EXACT_DIGITS 800 /* 767 digits, padded to 774 in groups of nine, plus a terminator */
 
 /* point locates the decimal point relative to the first digit.
    For 0.0012, digits is "12" and point is -2. The string omits trailing
@@ -73,8 +82,8 @@ static int port_big_divide(unsigned int *big, int count, unsigned int divisor, u
    and move the decimal point one place left. */
 static int port_exact_digits(unsigned long long significand, int exponent, char *digits, int *point)
 {
-	unsigned int big[PORT_BIG_WORDS], nine;
-	char reversed[PORT_EXACT_DIGITS + 16];
+	unsigned int big[PORT_BIG_WORDS], digit_group;
+	char reversed[PORT_EXACT_DIGITS];
 	int words = 2, count = 0, fives, i;
 	big[0] = (unsigned int)significand;
 	big[1] = (unsigned int)(significand >> 32);
@@ -87,10 +96,10 @@ static int port_exact_digits(unsigned long long significand, int exponent, char 
 		words = port_big_multiply(big, words, 5);
 	/* to decimal, nine digits at a time from the low end */
 	while (words > 0) {
-		words = port_big_divide(big, words, 1000000000u, &nine);
+		words = port_big_divide(big, words, 1000000000u, &digit_group);
 		for (i = 0; i < 9; i++) {
-			reversed[count++] = (char)('0' + (int)(nine % 10));
-			nine /= 10;
+			reversed[count++] = (char)('0' + (int)(digit_group % 10));
+			digit_group /= 10;
 		}
 	}
 	while (count > 1 && reversed[count - 1] == '0')
@@ -102,63 +111,70 @@ static int port_exact_digits(unsigned long long significand, int exponent, char 
 	return count;
 }
 
+/* The library's texts for a number whose exponent bits are all set. */
+static const char *port_not_finite(int negative, unsigned long long significand)
+{
+	const unsigned long long quiet = 1ULL << (PORT_DOUBLE_FRACTION_BITS - 1);
+	if (!significand)
+		return "1#INF";
+	if (negative && significand == quiet)
+		return "1#IND";
+	return significand & quiet ? "1#QNAN" : "1#SNAN";
+}
+
+/* Rounds count exact digits to at most 17. A carry runs through the nines
+   and can move the decimal point, so the zeros at the end go afterwards. */
+static void port_first_rounding(const char *exact, int count, struct port_float *number)
+{
+	char *digits = number->digits;
+	const int kept = count < PORT_FLOAT_DIGITS ? count : PORT_FLOAT_DIGITS;
+	int i;
+	memcpy(digits, exact, (size_t)kept);
+	digits[kept] = 0;
+	if (count > PORT_FLOAT_DIGITS && exact[PORT_FLOAT_DIGITS] >= '5') {
+		i = PORT_FLOAT_DIGITS - 1;
+		while (i >= 0 && digits[i] == '9')
+			digits[i--] = '0';
+		if (i < 0) {
+			digits[0] = '1';
+			number->point++;
+		} else {
+			digits[i]++;
+		}
+	}
+	for (i = kept - 1; i > 0 && digits[i] == '0'; i--)
+		digits[i] = 0;
+}
+
 /* Split the double before rounding so NaNs retain their sign and kind. */
 static void port_float_digits(double value, struct port_float *number)
 {
+	char exact[PORT_EXACT_DIGITS];
 	unsigned long long bits, significand;
-	int exponent;
+	int exponent, count;
 	memcpy(&bits, &value, sizeof(bits));
 	number->negative = (int)(bits >> 63);
-	exponent = (int)(bits >> 52) & 0x7ff;
-	significand = bits & 0xfffffffffffffULL;
-	if (exponent == 0x7ff) {
-		number->point = 1;
-		if (!significand)
-			strcpy(number->digits, "1#INF");
-		else if (number->negative && significand == 0x8000000000000ULL)
-			strcpy(number->digits, "1#IND");
-		else if (significand & 0x8000000000000ULL)
-			strcpy(number->digits, "1#QNAN");
-		else
-			strcpy(number->digits, "1#SNAN");
+	exponent = (int)(bits >> PORT_DOUBLE_FRACTION_BITS) & PORT_DOUBLE_EXPONENT_MASK;
+	significand = bits & PORT_DOUBLE_FRACTION_MASK;
+	number->point = 1;
+	if (exponent == PORT_DOUBLE_EXPONENT_MASK) {
+		strcpy(number->digits, port_not_finite(number->negative, significand));
 		return;
 	}
 	if (!exponent && !significand) {
-		/* zero: one digit before the point, so %g has an exponent of 0 */
-		number->point = 1;
+		/* one digit before the point, so %g has an exponent of 0 */
 		strcpy(number->digits, "0");
 		return;
 	}
-	{
-		char exact[PORT_EXACT_DIGITS + 16];
-		int count, kept, i;
-		/* Normal numbers have an implicit leading 1. Subnormals use
-		   the smallest normal exponent without that leading bit. */
-		if (exponent)
-			significand |= 1ULL << 52;
-		else
-			exponent = 1;
-		count = port_exact_digits(significand, exponent - (1023 + 52), exact, &number->point);
-
-		/* First rounding pass. Carry through trailing nines before
-		   trimming the zeros, since a carry can move the decimal point. */
-		kept = count < PORT_FLOAT_DIGITS ? count : PORT_FLOAT_DIGITS;
-		memcpy(number->digits, exact, (size_t)kept);
-		number->digits[kept] = 0;
-		if (count > PORT_FLOAT_DIGITS && exact[PORT_FLOAT_DIGITS] >= '5') {
-			i = PORT_FLOAT_DIGITS - 1;
-			while (i >= 0 && number->digits[i] == '9')
-				number->digits[i--] = '0';
-			if (i < 0) {
-				number->digits[0] = '1';
-				number->point++;
-			} else {
-				number->digits[i]++;
-			}
-		}
-		for (i = (int)strlen(number->digits) - 1; i > 0 && number->digits[i] == '0'; i--)
-			number->digits[i] = 0;
-	}
+	/* Normal numbers have an implicit leading 1. Subnormals use
+	   the smallest normal exponent without that leading bit. */
+	if (exponent)
+		significand |= PORT_DOUBLE_LEADING_BIT;
+	else
+		exponent = 1;
+	count = port_exact_digits(significand, exponent - PORT_DOUBLE_EXPONENT_BIAS - PORT_DOUBLE_FRACTION_BITS,
+	                          exact, &number->point);
+	port_first_rounding(exact, count, number);
 }
 
 /* Round to count significant digits, padding with zeros as needed.
@@ -194,6 +210,7 @@ static char port_digit_at(const char *digits, int place)
 	return place >= 0 && place < (int)strlen(digits) ? digits[place] : '0';
 }
 
+/* Write the digits with the point at the given position and return the next write position. */
 static char *port_layout_fixed(char *p, const char *digits, int point, int decimals, int force_point)
 {
 	int i;
@@ -210,16 +227,12 @@ static char *port_layout_fixed(char *p, const char *digits, int point, int decim
 	return p;
 }
 
-/* The exponent always has a sign and three digits. */
+/* Write the number in exponential notation and return the next
+   write position. The exponent always has a sign and three digits. */
 static char *port_layout_exponent(char *p, const char *digits, int exponent, int decimals,
                                   int force_point, int upper)
 {
-	int i;
-	*p++ = port_digit_at(digits, 0);
-	if (decimals > 0 || force_point)
-		*p++ = '.';
-	for (i = 0; i < decimals; i++)
-		*p++ = port_digit_at(digits, 1 + i);
+	p = port_layout_fixed(p, digits, 1, decimals, force_point);
 	*p++ = upper ? 'E' : 'e';
 	*p++ = exponent < 0 ? '-' : '+';
 	if (exponent < 0)
@@ -247,7 +260,9 @@ static void port_crop_zeros(char *text)
 	memmove(last, end, strlen(end) + 1);
 }
 
-/* Keep these buffers off the stack for formats without floats. */
+/* Round and write one floating-point argument in the requested format.
+   Keep this function out of line so formats without floats do not
+   put these buffers on the stack. */
 static __attribute__((noinline)) void port_format_float(struct port_output *out, double value,
                                                         const struct port_spec *spec)
 {
@@ -272,8 +287,7 @@ static __attribute__((noinline)) void port_format_float(struct port_output *out,
 		p = port_layout_fixed(p, digits, point, precision, alternate);
 	} else if (conversion == 'e' || conversion == 'E') {
 		port_round_digits(&number, precision + 1, digits, &point);
-		p = port_layout_exponent(p, digits, number.digits[0] != '0' ? point - 1 : 0, precision,
-		                         alternate, conversion == 'E');
+		p = port_layout_exponent(p, digits, point - 1, precision, alternate, conversion == 'E');
 	} else {
 		/* For %g the rounded exponent picks the layout. */
 		int exponent;
@@ -285,11 +299,9 @@ static __attribute__((noinline)) void port_format_float(struct port_output *out,
 			p = port_layout_exponent(p, digits, exponent, precision - 1, alternate, conversion == 'G');
 		else
 			p = port_layout_fixed(p, digits, point, precision - 1 - exponent, alternate);
-		*p = 0;
-		if (!alternate)
-			port_crop_zeros(text);
-		p = text + strlen(text);
 	}
 	*p = 0;
+	if ((conversion == 'g' || conversion == 'G') && !alternate)
+		port_crop_zeros(text);
 	port_put_float(out, spec, text);
 }

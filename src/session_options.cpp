@@ -1,8 +1,8 @@
 // @flags /O2 /arch:SSE /Gr
-/* The game checks the map, rules and roster before starting a session or loading a saved game.
+/* The game checks the map, simulation settings and roster before starting a session or loading a saved game.
    Start with session_options_are_valid for those checks. session_options_match compares saved
-   options with those of the running game. session_options_add_local_players builds a local
-   roster from up to four controllers. */
+   options with those of the running game, including the rules for multiplayer.
+   session_options_add_local_players builds a local roster from up to four controllers. */
 
 #include "base_definitions.h"
 #include "globals.h"
@@ -14,9 +14,7 @@
 #include "session_options.h"
 #include "game_loop.h"
 #include "ai_team_sides.h"
-#if GAME_BUILD // how many players a campaign on one screen takes
 #include "campaign_players.h"
-#endif
 
 enum
 {
@@ -48,7 +46,7 @@ static inline dword string_length_bounded(const char *string, dword maximum_leng
 	return length;
 }
 
-/* Checks the map, the simulation settings and the roster against what this type of game requires.
+/* Returns true if the map, simulation settings and roster meet the requirements for this type of game.
    Machine addresses and active player IDs must be unique. An active slot still counts toward the player limit
    after its player leaves and still needs a player index from 0 to 3, but its machine address must then be empty.
    All other active players must belong to a machine in the roster. */
@@ -136,11 +134,7 @@ bool __stdcall session_options_are_valid(const s_game_options *options)
 				options->selected_difficulty < _game_difficulty_legendary + 1;
 			if (options->is_cooperative)
 			{
-#if GAME_BUILD /* three or four on one screen, where the player asks for them */
-				valid = valid && player_count > 1 && player_count <= port_campaign_players();
-#else
-				valid = valid && player_count > 1 && player_count <= k_console_campaign_player_limit;
-#endif
+				valid = valid && player_count > 1 && player_count <= CAMPAIGN_PLAYER_LIMIT;
 			}
 			else
 			{

@@ -1,9 +1,12 @@
 // @flags /O2 /Gr
 // The level's physics shape uses keys to identify surfaces, geometry instances and scenery.
 // These routines enumerate children, check which are active and walk an object's collision BSPs.
+// A BSP divides space with planes for collision tests. A permutation is a choice of geometry for one model region.
 // An inactive key gives the empty shape defined below.
 // Start at havok_surface_key_is_active for the activity test.
 #include "object_kinds.h"
+#include "object_lifecycle.h"
+#include "collision_flags.h"
 #include "havok_shape_type_names.h"
 #include <string.h>
 #include "havok_object_base.h"
@@ -11,6 +14,7 @@
 #include "collision_model_lookup.h"
 #include "object_tag_definitions.h"
 #include "model_tag.h"
+#include "layout_checks.h"
 #include "base_definitions.h"
 #include "globals.h"
 #include "havok_bsp_surface_keys.h"
@@ -29,6 +33,7 @@
 #include "collision_bsp_queries.h"
 #include "object_datum.h"
 #include "object_dispatch.h"
+#include "scenario_object_placement.h"
 #include "havok_bsp_shape_owner.h"
 #include "physics_model_body_assembly.h"
 #include "havok_tree_shape_key_queries.h"
@@ -40,9 +45,7 @@
 #define k_collision_bsp_key_region_shift 24
 #define k_collision_bsp_key_field_mask 0xff
 
-#define k_collision_surface_breakable_flag 8
-#define k_breakable_surface_structure_dwords 8
-#define k_object_header_pending_deletion_flag 0x10
+#define k_breakable_surface_structure_dwords (k_breakable_surfaces_state_size / (int)sizeof(dword))
 
 enum
 {
@@ -70,27 +73,32 @@ struct c_havok_empty_shape : c_shape_user_base
 	virtual real reach(long);
 	virtual void cast_ray(byte *, long, long);
 	virtual void collect_hit(long ray, long body, long collector) { c_havok_empty_shape::get_bounds(ray, body, collector); }
-	// The queries that shapes share end with collect_hit. The original's table has this empty function after them.
+	// Ignores all three arguments and does nothing. The original's virtual function table
+	// puts this function after collect_hit, the last query that shapes share.
 	virtual void ignore_three_arguments(long a, long b, long c) { c_havok_empty_shape::get_bounds(a, b, c); }
 };
 
+// Destroys the empty shape. It owns no child shapes.
 // @retail 0x1efaf0 deleting
 c_havok_empty_shape::~c_havok_empty_shape()
 {
 }
 
+// Identifies an inactive child as the empty shape.
 // @retail 0x1efad0
 long c_havok_empty_shape::shape_kind()
 {
 	return _havok_shape_type_empty;
 }
 
+// Returns zero for the distance the empty shape extends from its origin in any direction.
 // @retail 0x1efac0
 real c_havok_empty_shape::reach(long)
 {
 	return g_math_real_zero;
 }
 
+// Reports a miss without touching the ray hit record.
 // @retail 0x1efae0
 void c_havok_empty_shape::cast_ray(byte *answer, long, long)
 {
@@ -134,7 +142,8 @@ bool s_collision_model_lookup::initialize(long object_handle)
 	return result;
 }
 
-// Returns the collision BSP at a position of s_collision_model_walk. The lowest byte, the node, is not needed for that.
+// Returns the collision BSP selected by the region, permutation and BSP bytes of the key
+// from s_collision_model_walk. The low byte selects the node transform and is unused here.
 // @retail 0x1efd80
 void *collision_model_object_resolve_bsp_key(s_collision_model_lookup *lookup, dword bsp_key)
 {
@@ -232,24 +241,32 @@ bool s_collision_model_walk::advance()
    The collision iterator compares each index with 0xff before treating it as signed. */
 struct s_collision_permutation_mapping
 {
-	byte unknown00[5];
+	long name;
+	byte flags;
 	byte collision_index;
-	byte unknown06[2];
+	signed char physics_index;
+	byte unknown07;
 };
+CHECK_SIZE(s_collision_permutation_mapping, sizeof(s_model_permutation_mapping));
+CHECK_OFFSET(s_collision_permutation_mapping, collision_index, offsetof(s_model_permutation_mapping, collision_index));
 
 struct s_collision_region_mapping
 {
-	byte unknown00[4];
+	long name;
 	byte collision_index;
-	byte unknown05[3];
+	signed char physics_index;
+	byte unknown06[2];
 	long permutation_count;
 	s_collision_permutation_mapping *permutations;
 };
+CHECK_SIZE(s_collision_region_mapping, sizeof(s_model_region_mapping));
+CHECK_OFFSET(s_collision_region_mapping, collision_index, offsetof(s_model_region_mapping, collision_index));
+CHECK_OFFSET(s_collision_region_mapping, permutations, offsetof(s_model_region_mapping, permutations));
 
 /* The region mappings of s_model_tag_view. */
 struct s_model_collision_mappings
 {
-	byte unknown00[0x70];
+	byte fields_before_region_count[offsetof(s_model_tag_view, region_count)];
 	long region_count;
 	s_collision_region_mapping *regions;
 };
@@ -260,8 +277,9 @@ struct s_collision_permutation_choices
 	signed char values[k_model_region_limit];
 };
 
-/* The part of s_collision_model_walk that is set before the first step. Initialization writes its address and
-   key as longs and can copy all the region permutations in one assignment.
+/* This view covers the part of s_collision_model_walk set before the first step.
+   It stores the collision model's address and the BSP key as longs. It also lets
+   initialization copy all the region permutations in one assignment.
    The first call to advance supplies current_bsp. */
 struct s_collision_walk_start
 {
@@ -270,9 +288,11 @@ struct s_collision_walk_start
 	long bsp_key;
 };
 
-// Maps the selected permutations of up to 16 model regions to collision regions for s_collision_model_walk.
-// Unmapped regions are skipped. Without model_tag_data, region_permutations already refer to collision permutations.
-// Without region_permutations, the iterator starts with permutation zero in every region.
+// Prepares s_collision_model_walk to visit the collision BSPs for the chosen permutations.
+// With both inputs present, it maps the choices of up to 16 model regions to collision
+// regions and skips unmapped regions. Without model_tag_data, region_permutations already
+// refer to collision permutations. Without region_permutations, the iterator starts with
+// permutation zero in every region.
 // @retail 0x1efbd0
 void collision_model_bsp_iterator_initialize(dword collision_model, s_collision_walk_start *iterator, s_model_collision_mappings *model_tag_data, signed char *region_permutations)
 {
@@ -326,15 +346,7 @@ void collision_model_bsp_iterator_initialize(dword collision_model, s_collision_
    kind 5  one surface of an instance of the geometry; the 13 bits are the surface
    For scenery the 13 bits are the region of its model (5 bits) and above them the permutation (8 bits). */
 
-/* The list of surfaces in the structure's collision BSP. s_bsp3d has the whole record. */
-struct s_surface_list
-{
-	byte unknown00[0x28];
-	long count;
-	s_surface_flags *surfaces;
-};
-
-/* Tests whether the child of the level's shape named by the key is active. Whole instances always count.
+/* Returns true if the child named by the key is active. Whole instances always count.
    Breakable surfaces must be intact. Scenery needs a mapped object with the selected permutation and no
    pending deletion. The owner is unused. */
 // @retail 0x1ef3e0
@@ -350,7 +362,7 @@ bool havok_surface_key_is_active(void const *owner, dword key)
 			s_structure_bsp_tag *structure_bsp = g_loaded_level_section;
 			s_collision_bsp_surface_view *surface = &structure_bsp->instance_definitions[
 				structure_bsp->instances[key_index].definition_index].bsp.surfaces[key_part];
-			if ((surface->flags & k_collision_surface_breakable_flag) &&
+			if ((surface->flags & (int)k_surface_breakable_flag) &&
 				!(byte)breakable_surface_is_intact(key_index, surface->breakable_index))
 			{
 				result = false;
@@ -359,13 +371,15 @@ bool havok_surface_key_is_active(void const *owner, dword key)
 		break;
 	case _level_key_kind_structure_surface:
 		{
-			s_surface_flags *surface = &((s_surface_list *)g_structure_collision_bsp)->surfaces[key_index];
-			if (surface->flags & k_collision_surface_breakable_flag)
+			s_collision_bsp_surface_view *surface = &((s_bsp3d *)g_structure_collision_bsp)->surfaces[key_index];
+			if (surface->flags & (int)k_surface_breakable_flag)
 			{
-				// After the first byte, g_breakable_surface_state holds 256 bits per structure.
-				long bit = surface->bit;
+				// Each structure has 256 intact bits. A single word index across rows
+				// keeps the original address calculation for this unaligned load.
+				// The unsigned byte promotes to 0 through 255, so the original NONE check always passes.
+				long bit = surface->breakable_index;
 				if (bit != NONE &&
-					!(((dword *)(g_breakable_surface_state + 1))[
+					!(((dword *)((s_breakable_surface_state *)g_breakable_surface_state)->structure_bits)[
 						g_scenario_loaded_structure * k_breakable_surface_structure_dwords + (bit >> k_bit_vector_dword_shift)] &
 						(1 << (bit & k_bit_vector_dword_mask))))
 				{
@@ -388,7 +402,7 @@ bool havok_surface_key_is_active(void const *owner, dword key)
 			{
 				s_object_header_datum *header =
 					&((s_object_header_datum *)g_object_headers->data)[scenery_object_index & k_record_pool_index_mask];
-				if (header->flags & k_object_header_pending_deletion_flag)
+				if (header->flags & (int)k_object_header_pending_deletion)
 				{
 					result = false;
 				}
@@ -435,6 +449,7 @@ void havok_bsp_filter_surface_keys(s_surface_key_array *array, void *owner)
 	}
 }
 
+// Tells whether the object supplies a physics model and its transforms.
 PRIVATE inline bool surface_object_has_physics(long object_index)
 {
 	s_physics_node_matrices info;
@@ -463,6 +478,7 @@ long havok_scenery_next_collision_permutation(long object_index, long position)
 		region_index = position & k_scenery_key_region_mask;
 		choice_index = (position >> k_scenery_key_permutation_shift) & k_scenery_key_permutation_mask;
 	}
+	// For a physics model, follow both mappings and check the first body's obstacle level.
 	if (surface_object_has_physics(object_index))
 	{
 		s_physics_node_matrices transforms;
@@ -499,6 +515,7 @@ long havok_scenery_next_collision_permutation(long object_index, long position)
 	}
 	else
 	{
+		// Without a physics model, a collision mapping for both the region and its permutation suffices.
 		s_object_common_datum *object = ((s_object_header_datum *)g_object_headers->data)[object_index & k_record_pool_index_mask].object;
 		s_object_definition *definition = (s_object_definition *)g_tag_instances[object->definition_index & k_tag_index_mask].bytes;
 		s_model_tag_view *model = (s_model_tag_view *)g_tag_instances[definition->model_tag_index & k_tag_index_mask].bytes;
@@ -522,8 +539,8 @@ long havok_scenery_next_collision_permutation(long object_index, long position)
 	return result;
 }
 
-// Returns zero for scenery without collision surfaces. Otherwise counts all eligible permutations,
-// including those the object does not currently display.
+// Counts eligible scenery permutations, including those the object does not currently display.
+// Scenery without collision surfaces contributes none.
 // @retail 0x1ef8d0
 long havok_scenery_count_collision_permutations(long object_index)
 {
@@ -546,14 +563,16 @@ long havok_scenery_count_collision_permutations(long object_index)
 	return count;
 }
 
-// Returns the number of scenery placements in the scenario.
-static __forceinline long surface_object_count()
+// Returns the number of scenery placements in the scenario, including those with no mapped object.
+static __forceinline long scenery_placement_count()
 {
 	short offset = g_object_type_definition_table[_object_kind_scenery]->scenario_datums_offset;
-	return *(long *)((byte *)g_scenario + offset);
+	// The object type supplies the offset of the placement block, which starts with its count.
+	return ((s_scenario_block *)((byte *)g_scenario + offset))->count;
 }
 
-// Tells whether a place in g_havok_scenery_map has an object that supplies a shape and lies in a cluster.
+// Tells whether a place in g_havok_scenery_map has an object that supplies a shape
+// and lies in a cluster (a section of the level).
 static __forceinline bool surface_object_has_choices(long index, long *objects, s_record_pool *pool)
 {
 	long object_index = objects[index];
@@ -569,12 +588,12 @@ long havok_bsp_find_next_scenery(long index)
 	long *objects = g_havok_scenery_map;
 	s_record_pool *pool = g_object_headers;
 	++index;
-	if (index < surface_object_count())
+	if (index < scenery_placement_count())
 	{
 		long next = index + 1;
 		while (!surface_object_has_choices(index, objects, pool))
 		{
-			if (next >= surface_object_count())
+			if (next >= scenery_placement_count())
 			{
 				break;
 			}
@@ -582,25 +601,27 @@ long havok_bsp_find_next_scenery(long index)
 			++next;
 		}
 	}
-	if (index >= surface_object_count() || !surface_object_has_choices(index, objects, pool))
+	if (index >= scenery_placement_count() || !surface_object_has_choices(index, objects, pool))
 	{
 		index = NONE;
 	}
 	return index;
 }
 
-/* Advances through structure surfaces, whole instances with surfaces, then scenery permutations.
-   Only the last structure surface is checked for the exclusion flag. Tree queries can expand instances
-   small enough for individual surface keys. This walk skips the activity test. NONE ends the walk and
-   cannot start it. */
+/* Returns the key after an existing structure surface, whole instance or scenery permutation.
+   The walk visits these groups in order and skips instances without surfaces. Only the last
+   structure surface is checked for the exclusion flag. Tree queries can expand small enough
+   instances into individual surface keys. Do not pass those keys to this function.
+   This walk skips the activity test. NONE ends the walk and cannot start it. */
 // @retail 0x1ef6d0
 dword c_havok_level_surface_collection::next_key(dword key) const
 {
-	s_surface_list *collision_bsp = (s_surface_list *)g_structure_collision_bsp;
-	long count = collision_bsp->count;
-	if (collision_bsp->count > 0)
+	// The global uses a forward declaration. s_bsp3d names the surface count and array.
+	s_bsp3d *collision_bsp = (s_bsp3d *)g_structure_collision_bsp;
+	long count = collision_bsp->surface_count;
+	if (collision_bsp->surface_count > 0)
 	{
-		s_surface_flags const *last_surface = &collision_bsp->surfaces[collision_bsp->count - 1];
+		s_collision_bsp_surface_view const *last_surface = &collision_bsp->surfaces[collision_bsp->surface_count - 1];
 		if (last_surface->flags & k_collision_surface_excluded_flag)
 		{
 			--count;
@@ -626,9 +647,9 @@ dword c_havok_level_surface_collection::next_key(dword key) const
 		{
 			for (; index < structure_bsp->instance_count - 1; ++index)
 			{
-				s_structure_instance_definition *owner =
+				s_structure_instance_definition *definition =
 					&structure_bsp->instance_definitions[structure_bsp->instances[index + 1].definition_index];
-				if (owner->bsp.surface_count > 0)
+				if (definition->bsp.surface_count > 0)
 				{
 					return (index + 1) | k_level_key_instance_bits;
 				}

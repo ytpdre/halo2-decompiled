@@ -1,5 +1,6 @@
-/* Starting, updating and stopping the looping sounds of objects, effects, impacts and scripts, and the 16
-   slots for sounds that play once, with the time each has left. */
+/* Starts, updates and stops looping sounds for objects, effects, impacts and scripts.
+   Tracks the time left in 16 slots for sounds that play once. Also compares paths to
+   background sounds and sound environments by distance. */
 
 #ifndef OBJECT_LOOPING_SOUND_PLAYBACK_H
 #define OBJECT_LOOPING_SOUND_PLAYBACK_H
@@ -43,10 +44,11 @@ enum e_object_looping_sound_bit
 		(1 << _object_looping_sound_timed_fade_bit) | (1 << _object_looping_sound_fast_fade_bit)
 };
 
-/* Takes a slot for a sound that plays once and records its start tick. Also chooses one of the sound's
-   permutations, variations of the same sound, if it has a single pitch range. With several ranges playback
-   chooses later. Reuses a matching tag's slot and fades its old sound unless the slot holds a unit for
-   animation. Otherwise returns the first free or expired slot, or NONE when all are busy. */
+/* Reserves a slot for a sound that plays once and returns its index or NONE. Records the start tick.
+   Reuses a matching tag's slot. It fades the old sound unless the slot holds a unit for animation.
+   With no matching tag, it takes the first free or expired slot, or returns NONE when all are busy.
+   If the sound has a single pitch range, it also chooses a permutation (a variation of the sound).
+   With several ranges playback chooses later. */
 long __fastcall sound_impulse_slot_acquire(long tag_index);
 
 /* Returns the time left in thirtieths of a second, or zero if the slot is missing or the time is over.
@@ -67,8 +69,8 @@ word *__fastcall object_looping_sound_request_stop(long datum_index);
 /* Selects normal or alternate playback for the tracks of a looping sound. */
 void __fastcall object_looping_sound_set_alternate(long datum_index, bool use_alternate);
 
-/* Tells whether the first path is longer than the second, for sorting sound paths by distance. */
-long __stdcall sound_path_is_farther(long first_path, long second_path, real const *distances);
+/* Returns 1 if the path to the first sound source is longer, 0 otherwise. */
+long __stdcall sound_path_is_farther(long first_source_index, long second_source_index, real const *distances);
 
 /* Creates a silent loop on an object, or an ambient loop if object_index is NONE.
    attachment_index selects the object's attachment marker, or NONE for the first node.

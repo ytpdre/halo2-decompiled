@@ -8,10 +8,10 @@ from measures.games_seen import GamesSeen
 from measures.layout import (
     CONTROL, CONTROL_ANGLES, CONTROL_FIRST, CONTROL_LEVELS, CONTROL_SIZE, CONTROL_UNIT, GAMEPAD_PREFERENCES,
     MAPPED, MAPPED_SIZE)
-from measures.profile import angle_between
+from measures.profile import ACTION_COUNT, angle_between
 from measures.steps import DEEDS, LOOKS, step_measurement
 from measures.variant_steps import variant_measurement
-from runner.facts import TAGS
+from runner.facts import TAGS, TAG_DATA, TAG_SIZE
 from runner.gamepads import PADS
 from runner.memory import read_block, read_word
 
@@ -33,8 +33,11 @@ def probe_name(note):
 
 
 class Probe:
-    """One run's measurements. The step driver asks done(NAME) when the step that carries it could be made; from then on
-    look() is called at every look of the runner until the measurement is over.
+    """Run one measurement at a time for the step driver.
+    When a step is ready, the driver calls done(NAME). It starts the measurement if idle and returns True
+    only when NAME has finished. The runner calls look() at each reading to test the current wait and
+    advance the measurement. leave(NAME) clears completion or abandons an unfinished measurement of that
+    name, so a later step can run it again.
 
     ADD adds one line to the end of the script the game follows, ADDRESS gives a global's place by its name, SESSION the
     session's in the memory given, and PUT writes bytes at an address. PAGE gives the results' page on top, MEMBERS who
@@ -63,8 +66,12 @@ class Probe:
             return True
         if self.steps is None:
             self.name, self.wait, self.pad = name, None, pad
-            self.steps = variant_measurement(self) if name.startswith("variant ") else \
-                step_measurement(self, name) if " " in name else profile_measurement(self)
+            if name.startswith("variant "):
+                self.steps = variant_measurement(self)
+            elif " " in name:
+                self.steps = step_measurement(self, name)
+            else:
+                self.steps = profile_measurement(self)
         return False
 
     def leave(self, name):
@@ -99,8 +106,9 @@ class Probe:
         return self.addresses[name]
 
     def control(self, pad=None):
-        """(unit, yaw, pitch, movement ahead and aside, whether the view can level itself) of the local player
-        at the measured gamepad's slot, or at slot PAD."""
+        """Return the local player's controls at the measured gamepad's slot or at slot PAD.
+        The result is (unit, yaw, pitch, forward movement, sideways movement, whether the view
+        can level itself). Yaw and pitch are in radians. Return None if the read fails."""
         base = read_word(self.mem, self.at(CONTROL))
         raw = read_block(self.mem, base and base + CONTROL_FIRST + (self.pad if pad is None else pad) * CONTROL_SIZE,
                     CONTROL_SIZE)
@@ -132,7 +140,7 @@ class Probe:
             if abs(now[3]) > STILL_WALK or abs(now[4]) > STILL_WALK:
                 self.stirred.add("%d's walk" % (pad + 1))
             raw = self.mapped(pad)
-            if raw and any(raw[:16]):
+            if raw and any(raw[:ACTION_COUNT]):
                 self.stirred.add("%d's buttons" % (pad + 1))
             self.others[pad] = now
 
@@ -147,7 +155,8 @@ class Probe:
         return over
 
     def seconds(self, count, each):
-        """The same for COUNT real seconds, what a view's turn goes by."""
+        """Return a function that runs EACH at every check and returns True after COUNT real seconds.
+        The player's view turns according to real time."""
         start = self.now
 
         def over():
@@ -170,4 +179,4 @@ class Probe:
 
     def tag(self, index):
         tags = read_word(self.mem, self.at(TAGS))
-        return read_word(self.mem, tags + (index & 0xffff) * 16 + 8) if tags else None
+        return read_word(self.mem, tags + (index & 0xffff) * TAG_SIZE + TAG_DATA) if tags else None

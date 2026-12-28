@@ -2,7 +2,8 @@
 // Runs the simulation ticks of a frame and updates the world in each running tick. Start at game_loop_run_ticks.
 // game_loop_frame_update handles effects, looping sounds and graphics changes after the ticks.
 // This file also checks game options, counts down to a revert or the end of the game, limits ragdolls,
-// tracks visible and active parts of the map and wakes the script named in the launch file.
+// tracks visible and active parts of the map (clusters) and wakes the script named in the launch file.
+// In the campaign, game_random_seed_stir uses the players' facing angles to advance the random seed.
 
 #include "base_definitions.h"
 #include "x87_round.h"
@@ -34,6 +35,7 @@
 #include "render_lights_shadows_sky.h"
 #include "effect_instances.h"
 #include "camera_lifecycle.h"
+#include "camera_observer_motion.h"
 #include "simulation_world_and_updates.h"
 #include "player_lifecycle.h"
 #include "ai_tick.h"
@@ -86,6 +88,8 @@ real g_game_loop_frame_seconds;
 
 // Advances effects and looping sounds after the frame's ticks and reconfigures the graphics device if needed.
 // Effects also get a frame when no game time has passed.
+// After an even count of frames the new frame buffer textures would stand for each other's buffer for one frame
+// (frame_apply_parameters waits for an odd one). Nothing changes the settings during play, so it does not happen.
 // @retail 0x137ed0
 void game_loop_frame_update(real seconds)
 {
@@ -93,7 +97,7 @@ void game_loop_frame_update(real seconds)
 	{
 		contrails_advance_frame(seconds);
 		decals_frame_update();
-		object_widgets_update_frame(*(long *)&seconds);
+		object_widgets_update_frame(*(long *)&seconds);  // The widgets take the bits of the float in a long.
 		game_looping_sounds_update(seconds);
 		level_wind_update();
 		interpolators_update(seconds);
@@ -161,9 +165,9 @@ void game_clusters_update(void);
 void game_revert_countdown_update();
 void game_finish_countdown_update();
 
+// Runs the game subsystems for one running tick. The caller handles the simulation update and the clock.
 static __forceinline void game_loop_tick_update(s_simulation_block_data *block)
 {
-	// Run the game subsystems for one running tick. The caller handles the simulation update and the clock.
 	// Apply player input before AI and scripts decide what to do.
 	players_update_spawns_and_actions((byte const *)block);
 	game_random_seed_stir((s_game_input_view const *)block);
@@ -207,6 +211,7 @@ static __forceinline void game_loop_tick_update(s_simulation_block_data *block)
 	timer->field_of_view.time += g_game_time_globals->seconds_per_tick;
 }
 
+// Distributes the update and returns whether this tick advances the clock.
 static __forceinline bool game_loop_tick_end(s_simulation_block_data *block)
 {
 	simulation_distribute_tick_update((byte *)block);
@@ -214,8 +219,9 @@ static __forceinline bool game_loop_tick_end(s_simulation_block_data *block)
 }
 
 // Applies the next simulation update and runs the game subsystems if the tick is running.
-// Even a stopped simulation applies updates. The synchronous authority distributes the update.
-// The distributed authority distributes player and actor controls. Only running ticks advance the clock.
+// Even a stopped simulation applies updates. In synchronous play the host sends the update
+// to clients but keeps the running flag and actor controls local. In distributed play the host
+// sends player and actor controls. Clients send nothing here. Only running ticks advance the clock.
 // @retail 0x137fe0 standard
 void game_loop_tick(void)
 {
@@ -231,12 +237,14 @@ void game_loop_tick(void)
 
 // Game options and countdowns
 
+// Returns true only for a cooperative campaign.
 // @retail 0x138820
 bool game_is_cooperative()
 {
 	return g_current_game->game_type == _game_state_campaign && g_current_game->is_cooperative;
 }
 
+// Returns true for either host or client in a network simulation.
 // @retail 0x138840
 bool game_mode_uses_network()
 {
@@ -265,6 +273,7 @@ bool game_is_distributed_client()
 	return result;
 }
 
+// Returns true if this machine resolves events itself.
 // @retail 0x138860
 bool game_decides_own_outcomes()
 {
@@ -277,10 +286,10 @@ bool game_decides_own_outcomes()
 // @retail 0x1388a0
 bool game_allows_cooperative_respawn()
 {
-	s_current_game *options = g_current_game;
-	long game_type = options->game_type;
+	s_current_game *game = g_current_game;
+	long game_type = game->game_type;
 	return !(game_type == _game_state_campaign && g_campaign_modifiers_active[_campaign_modifier_no_cooperative_respawn]) &&
-		game_options_difficulty(options) != _game_difficulty_legendary;
+		game_options_difficulty(game) != _game_difficulty_legendary;
 }
 
 // Starts or stops the countdown to a return to the last checkpoint.
@@ -307,15 +316,16 @@ void game_revert_countdown_set(bool start)
 // @retail 0x1389c0
 void game_finish_countdown_start()
 {
-	s_current_game *options = g_current_game;
-	if (!options->finish_countdown_started)
+	s_current_game *game = g_current_game;
+	if (!game->finish_countdown_started)
 	{
-		options->finish_countdown_started = true;
-		options->finish_ticks_left = real_to_long(g_game_time_globals->ticks_per_second * k_game_finish_countdown_seconds);
-		options->finish_sound_faded = false;
+		game->finish_countdown_started = true;
+		game->finish_ticks_left = real_to_long(g_game_time_globals->ticks_per_second * k_game_finish_countdown_seconds);
+		game->finish_sound_faded = false;
 	}
 }
 
+// Returns true once the finish countdown has run out.
 // @retail 0x138a10
 bool game_finish_countdown_done()
 {
@@ -326,12 +336,12 @@ bool game_finish_countdown_done()
 // @retail 0x138eb0
 void game_finish_countdown_update()
 {
-	s_current_game *options = g_current_game;
-	if (options->finish_countdown_started && options->finish_ticks_left > 0)
+	s_current_game *game = g_current_game;
+	if (game->finish_countdown_started && game->finish_ticks_left > 0)
 	{
-		options->finish_ticks_left--;
-		if (!options->finish_sound_faded &&
-			k_game_finish_sound_fade_seconds >= options->finish_ticks_left * g_game_time_globals->seconds_per_tick)
+		game->finish_ticks_left--;
+		if (!game->finish_sound_faded &&
+			k_game_finish_sound_fade_seconds >= game->finish_ticks_left * g_game_time_globals->seconds_per_tick)
 		{
 			sound_classes_fade_on_finish();
 			g_current_game->finish_sound_faded = true;
@@ -345,27 +355,27 @@ void game_finish_countdown_update()
 // @retail 0x138e40
 void game_revert_countdown_update()
 {
-	s_current_game *options = g_current_game;
-	if (options->game_type == _game_state_campaign && options->simulation_mode != _simulation_distributed_client)
+	s_current_game *game = g_current_game;
+	if (game->game_type == _game_state_campaign && game->simulation_mode != _simulation_distributed_client)
 	{
 		bool start;
-		if (options->is_cooperative && !game_allows_cooperative_respawn())
+		if (game->is_cooperative && !game_allows_cooperative_respawn())
 		{
-			start = ((s_game_players_view *)g_local_player_assignments)->any_player_dead;
+			start = g_local_player_assignments->any_player_dead;
 		}
 		else
 		{
-			start = ((s_game_players_view *)g_local_player_assignments)->every_player_is_dead;
+			start = g_local_player_assignments->every_player_is_dead;
 		}
 		game_revert_countdown_set(start);
 
-		if (options->is_reverting)
+		if (game->is_reverting)
 		{
-			if (options->revert_ticks_left > 0)
+			if (game->revert_ticks_left > 0)
 			{
-				options->revert_ticks_left--;
+				game->revert_ticks_left--;
 			}
-			if (options->revert_ticks_left == 0)
+			if (game->revert_ticks_left == 0)
 			{
 				main_globals.revert_pending = true;
 			}
@@ -404,22 +414,23 @@ void game_focus_point_set(short point_index)
 short game_focus_cluster_get()
 {
 	short result = NONE;
-	s_current_game *options = g_current_game;
-	switch (options->focus_type)
+	s_current_game *game = g_current_game;
+	switch (game->focus_type)
 	{
 	case _game_focus_object:
-		if (object_try_get(options->focus_object_index, NONE))
+		if (object_try_get(game->focus_object_index, NONE))
 		{
 			long object_index = object_get_root(g_current_game->focus_object_index);
+			// This form stands to match the original's code.
 			s_object_location_view *object = (s_object_location_view *)OBJECT_DATUM_AT(object_index);
 			if (TEST_FIELD_BIT(object->is_in_clusters) && object->location.cluster_index != NONE)
 				result = object->location.cluster_index;
 		}
 		else
-			options->focus_type = _game_focus_none;
+			game->focus_type = _game_focus_none;
 		break;
 	case _game_focus_cluster:
-		result = options->focus_cluster_index;
+		result = game->focus_cluster_index;
 		break;
 	}
 	return result;
@@ -464,8 +475,9 @@ void game_random_seed_stir(s_game_input_view const *input)
 	}
 }
 
-// Tells whether another ragdoll may start given the number of players and active ragdolls.
-// Reserves the last slot for an undelayed lethal-region hit. Large games skip ragdolls altogether.
+// Returns true if the player count and the number of active ragdolls allow another ragdoll to start.
+// The last slot is reserved for a biped hit in a lethal region of its body whose ragdoll has no delay.
+// Games with more than eight players skip ragdolls altogether.
 // @retail 0x138fa0
 bool game_can_start_ragdoll(long lacks_ragdoll_priority)
 {
@@ -476,6 +488,7 @@ bool game_can_start_ragdoll(long lacks_ragdoll_priority)
 	iterator.data = g_player_records;
 	iterator.index = NONE;
 	iterator.datum_index = NONE;
+	// player_iterator_next takes the address of the iterator as a pointer to long.
 	while (player_iterator_next((long *)&iterator))
 	{
 		player_count++;
@@ -544,14 +557,16 @@ void game_visible_clusters_get(dword *clusters, bool local_only, long unused)
 	long const *unused_reference = &unused;
 	s_structure_bsp_tag *bsp = g_loaded_level_section;
 	memset(clusters, 0, sizeof(g_current_game->visible_clusters));
-	s_current_game *options = g_current_game;
-	if (options->game_type != _game_loop_state_main_menu)
+	s_current_game *game = g_current_game;
+	if (game->game_type != _game_loop_state_main_menu)
 	{
 		players_add_visible_clusters(clusters, local_only);
 	}
 	else
 	{
-		// Use the first occupied local slot for the menu camera. local_player_next_inline(NONE) finds the same one, but compiles differently here.
+		// Use the first occupied local slot for the menu camera. The view starts with s_view_setup,
+		// which gives the camera location a type where s_camera_observer_view has only bytes.
+		// local_player_next_inline(NONE) finds the same slot, but compiles differently here.
 		long local_index = NONE;
 		for (long i = 0; i < (int)k_local_player_limit; i++)
 		{
@@ -561,10 +576,10 @@ void game_visible_clusters_get(dword *clusters, bool local_only, long unused)
 				break;
 			}
 		}
-		s_game_local_player_location const *camera = 0;
+		s_view_setup const *camera = 0;
 		if (local_index != NONE && g_scenario_loaded_structure != NONE)
 		{
-			camera = (s_game_local_player_location const *)&g_camera_observer_cameras[local_index].view;
+			camera = (s_view_setup const *)&g_camera_observer_cameras[local_index].view;
 		}
 		// As in the original, this reads through a null camera if either requirement fails.
 		short cluster = camera->location.cluster_index;
@@ -574,7 +589,7 @@ void game_visible_clusters_get(dword *clusters, bool local_only, long unused)
 				bsp->cluster_visibility + CLUSTER_MASK_WORDS(bsp->cluster_count) * cluster, clusters, bsp->cluster_count);
 		}
 	}
-	if (options->includes_camera_visibility && *g_camera_scripting_enabled)
+	if (game->includes_camera_visibility && *g_camera_scripting_enabled)
 	{
 		short camera_cluster = (short)camera_scripting_cluster_get();
 		if (camera_cluster != NONE)

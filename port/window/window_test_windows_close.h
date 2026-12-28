@@ -2,6 +2,16 @@
    Test closing the window normally, while the player holds the title bar
    and while an overlay blocks the window thread indefinitely. */
 
+#define TEST_STYLE_VISIBLE 0x10000000u
+#define TEST_WINDOW_PROCEDURE_INDEX (-4)
+
+enum
+{
+	CLOSE_POLL_MS = 10, CLOSE_MAX_POLLS = 6000,
+	NORMAL_EXIT_WAIT_MS = 60000,
+	STUCK_EXIT_LIMIT_SECONDS = 10, STUCK_EXIT_FALLBACK_MS = 20000
+};
+
 /* The Windows runtime starts a separate thread for exit while the main
    thread continues. By then the window must be hidden, the mouse released
    and the gamepad clear, even with W and the left button pressed before the close.
@@ -9,8 +19,9 @@
    When another program starts in the same Wine prefix, the display can
    briefly report zero size. The cursor's clipping rectangle can then stay
    empty even after a successful release. Record each ClipCursor call and
-   read the rectangle immediately afterwards. An empty rectangle at exit
-   is no hold, and is reported as a MOMENT. */
+   read the rectangle immediately afterward. If the hold took effect and
+   the exit read succeeds, an empty rectangle counts as a release and
+   the test reports a MOMENT. */
 static int (TEST_SYSTEM_CALL *system_clip_now)(struct test_rect *rect);
 static int (TEST_SYSTEM_CALL *system_clip)(const struct test_rect *rect);
 static struct test_rect test_clip_held, test_clip_free;
@@ -47,12 +58,12 @@ static void close_exit_checks(void)
 {
 	struct port_window_status status;
 	struct test_rect clip;
-	int32_t style = system_get_long(test_window, -16);
+	int32_t style = system_get_long(test_window, TEST_STYLE_INDEX);
 	int read, clip_expanded;
 	char text[400];
 	port_window_read_status(&status);
 	test_check("close", "at the exit after the close: the window closed and hidden at the close (its style; the "
-		"status says so)", status.state == PORT_WINDOW_CLOSED && !(style & 0x10000000) && status.hidden_at_close == 1);
+		"status says so)", status.state == PORT_WINDOW_CLOSED && !(style & TEST_STYLE_VISIBLE) && status.hidden_at_close == 1);
 	read = read_room(&clip);
 	/* The new rectangle must contain the old one and extend beyond it
 	   on at least one side. Wine's display size can change during the test.
@@ -90,7 +101,7 @@ static void held_close(void);
 static void mode_close(int in_hold)
 {
 	struct port_window_status status;
-	int i;
+	int i, ready;
 	void *user = dlopen("user32.dll", RTLD_NOW);
 	/* the pointer's room with no hold: before the window opens (a new
 	   shown window takes the focus, and with it the mouse) */
@@ -106,11 +117,7 @@ static void mode_close(int in_hold)
 	test_check("close", "the window is open", status.state == PORT_WINDOW_OPEN && test_window != NULL);
 	if (!test_window)
 		return;
-	if (system_get_focus() != test_window)
-	{
-		system_set_focus(test_window);
-		present_test_frame();
-	}
+	focus_test_window(NULL);
 	post_key(SCAN_W, 1, 0);
 	system_post(test_window, MESSAGE_LEFT_DOWN, 0, 0);
 	/* (the window's own thread takes the input when it comes to it) */
@@ -119,11 +126,12 @@ static void mode_close(int in_hold)
 	{
 		read_pad();
 		port_window_read_status(&status);
-		test_sleep(10);
-	} while (!(status.focused == 1 && status.captured == 1 && test_pad.left_y == 32767 && test_pad.analog[7] == 255) && ++i < 6000);
+		ready = status.focused == 1 && status.captured == 1 && test_pad.left_y == 32767 &&
+			test_pad.analog[PAD_RIGHT_TRIGGER] == 255;
+		test_sleep(CLOSE_POLL_MS);
+	} while (!ready && ++i < CLOSE_MAX_POLLS);
 	test_check("close", "before the close: focused, the mouse captured, W and the left button held",
-		status.focused == 1 && status.captured == 1 && test_pad.left_y == 32767 && test_pad.analog[7] == 255 &&
-		(system_get_long(test_window, -16) & 0x10000000) != 0);
+		ready && (system_get_long(test_window, TEST_STYLE_INDEX) & TEST_STYLE_VISIBLE) != 0);
 	test_clip_took = read_room(&test_clip_held) && !empty_room(&test_clip_held) &&
 		!same_rect(&test_clip_held, &test_clip_free);
 	atexit(close_exit_checks);
@@ -137,7 +145,7 @@ static void mode_close(int in_hold)
 	system_post(test_window, MESSAGE_CLOSE, 0, 0);
 	present_test_frame();
 	/* the run must be over before this ends */
-	test_sleep(60000);
+	test_sleep(NORMAL_EXIT_WAIT_MS);
 	test_check("close", "the program ended at the close", 0);
 }
 
@@ -173,7 +181,7 @@ static void stuck_exit_checks(void)
 	snprintf(text, sizeof(text),
 		"at the exit after the close: the window's thread stands in another program's hook for good, "
 		"and the program came to its end all the same (after %.1f s)", seconds);
-	test_check("close", text, seconds < 10);
+	test_check("close", text, seconds < STUCK_EXIT_LIMIT_SECONDS);
 }
 
 static void mode_close_stuck(void)
@@ -187,14 +195,14 @@ static void mode_close_stuck(void)
 	test_check("close", "the window is open", test_window != NULL);
 	if (!test_window)
 		return;
-	own_procedure = (window_procedure)system_get_long(test_window, -4);
-	set_long(test_window, -4, (int32_t)overlay_procedure);
+	own_procedure = (window_procedure)system_get_long(test_window, TEST_WINDOW_PROCEDURE_INDEX);
+	set_long(test_window, TEST_WINDOW_PROCEDURE_INDEX, (int32_t)overlay_procedure);
 	system_post(test_window, MESSAGE_STUCK, 0, 0);
 	while (!thread_stuck)
-		test_sleep(10);
+		test_sleep(CLOSE_POLL_MS);
 	atexit(stuck_exit_checks);
 	stuck_from = test_now();
 	port_window_end();
-	test_sleep(20000);
+	test_sleep(STUCK_EXIT_FALLBACK_MS);
 	test_check("close", "the program ended at the close", 0);
 }

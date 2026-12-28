@@ -1,5 +1,6 @@
 /* port/graphics/vulkan/device.h: opens the backend's Vulkan device, chooses its features and formats
    and creates the command buffers, fences and render passes shared by all frames.
+   Start at port_vulkan_start_one to see how the backend sets up one card.
    Vulkan 1.0 is enough. "What it asks of the card" in ../docs/vulkan.md covers optional features and fallbacks.
    Part of graphics_vulkan.c. */
 
@@ -27,15 +28,37 @@ static int port_vk_image_fits(uint32_t format, VkFlags usage, VkExtent3D const *
 	return port_vk_image_kind_fits(format, VK_IMAGE_TYPE_2D, 0, usage, size, levels, layers);
 }
 
-static int port_vk_hung;                 /* (commands.h) */
+static int port_vk_hung;   /* 1: the device hangs, 2: a thread of the port hangs in its driver too */
 
-/* an image, where the card makes such a one; 1 when it did. A device that hangs
-   is not asked: the wait for what was let go to make room may have shown it */
+/* Checks whether the card supports the requested image and returns 1 if it creates the image.
+   Skip a hung device. The wait to free resources for this image may reveal the hang. */
 static int port_vk_image_make(VkImageCreateInfo const *info, VkImage *image)
 {
 	return !port_vk_hung && port_vk_image_kind_fits(info->format, info->imageType, info->flags, info->usage, &info->extent,
 		info->mipLevels, info->arrayLayers) &&
 		vkCreateImage(port_vk_device, info, NULL, image) == VK_SUCCESS;
+}
+
+/* Create an exclusive buffer and return 1 with its memory requirements on success. */
+static int port_vk_create_buffer(VkDeviceSize size, VkFlags usage, VkBuffer *buffer, VkMemoryRequirements *requirements)
+{
+	VkBufferCreateInfo info;
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	info.size = size;
+	info.usage = usage;
+	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	if (vkCreateBuffer(port_vk_device, &info, NULL, buffer) != VK_SUCCESS)
+		return 0;
+	vkGetBufferMemoryRequirements(port_vk_device, *buffer, requirements);
+	return 1;
+}
+
+/* Bind the buffer at offset zero and return 1 if the requested range maps to a usable address. */
+static int port_vk_bind_and_map(VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize size, void **mapped)
+{
+	return vkBindBufferMemory(port_vk_device, buffer, memory, 0) == VK_SUCCESS &&
+		vkMapMemory(port_vk_device, memory, 0, size, 0, mapped) == VK_SUCCESS && *mapped;
 }
 
 /* Logs the layers the loader lists before instance creation, skipping known vendor and Khronos prefixes.
@@ -74,8 +97,11 @@ static void port_vk_layers_say(void)
 			"and the graphics card: if the game ends at its start, turn it off first)\n", names);
 }
 
-/* the instance, of Vulkan 1.1 where the loader has it, for what a card is
-   asked beyond 1.0 (port_vk_ordered_ask, port_vulkan_pick) */
+/* Creates a Vulkan instance and returns the result of vkCreateInstance.
+   Requests Vulkan 1.1 when the loader supports it and 1.0 otherwise.
+   Sets *version_11 to 1 for a 1.1 request and 0 for a 1.0 request.
+   port_vk_ordered_ask and port_vulkan_pick use the version to decide
+   which features beyond 1.0 they can ask the card about. */
 static VkResult port_vk_instance_make(VkInstance *instance, int *version_11)
 {
 	VkResult (PORT_VKAPI *version_of)(uint32_t *) =
@@ -97,24 +123,19 @@ static VkResult port_vk_instance_make(VkInstance *instance, int *version_11)
 /* Chooses lighter or exact shading. HALO2_PORT_VULKAN_LIGHT selects lighter shading with 1 and exact with 0.
    Otherwise a small phone chip gets lighter shading if it has lazily allocated memory, lacks 64-bit shader
    integers and reports a subgroup size below 64 or none. See "The lighter way" in ../docs/shaders.md. */
-static void port_vk_light_choose(void)
+static void port_vk_light_choose(port_vk_physical_device_features const *has)
 {
 	char const *asked = getenv("HALO2_PORT_VULKAN_LIGHT");
-	port_vk_physical_device_features has;
-	VkPhysicalDeviceMemoryProperties memory;
 	VkPhysicalDeviceSubgroupProperties subgroups;
 	int const narrow = !port_vk_subgroups_of(&subgroups) || subgroups.subgroupSize < 64;
 	int tiles = 0;
 	uint32_t k;
-	memset(&has, 0, sizeof(has));
-	vkGetPhysicalDeviceFeatures(port_vk_physical, &has);
-	vkGetPhysicalDeviceMemoryProperties(port_vk_physical, &memory);
-	for (k = 0; k < memory.memoryTypeCount; k++)
-		tiles |= (memory.memoryTypes[k].propertyFlags & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) != 0;
+	for (k = 0; k < port_vk_memory.memoryTypeCount; k++)
+		tiles |= (port_vk_memory.memoryTypes[k].propertyFlags & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) != 0;
 	port_vk_light = asked && (*asked == '0' || *asked == '1') && !asked[1] ? *asked == '1' :
-		tiles && narrow && !has.words[PORT_VK_FEATURE_SHADER_INT64];
-	port_vk_slants = port_vk_light && has.words[PORT_VK_FEATURE_SAMPLER_ANISOTROPY];
-	port_vk_clamps = port_vk_light && has.words[PORT_VK_FEATURE_DEPTH_CLAMP];
+		tiles && narrow && !has->words[PORT_VK_FEATURE_SHADER_INT64];
+	port_vk_slants = port_vk_light && has->words[PORT_VK_FEATURE_SAMPLER_ANISOTROPY];
+	port_vk_clamps = port_vk_light && has->words[PORT_VK_FEATURE_DEPTH_CLAMP];
 	if (port_vk_light)
 		port_graphics_note(asked ? "graphics: the lighter way of shading, as HALO2_PORT_VULKAN_LIGHT asks" :
 			"graphics: the lighter way of shading, for a phone's small chip (HALO2_PORT_VULKAN_LIGHT=0: the exact one)");
@@ -128,6 +149,8 @@ static int port_vk_early_asked(void)
 	return !(asked && !strcmp(asked, "0"));
 }
 
+static VkExtent3D const port_vk_largest_target = { PORT_HOST_VIEWPORT_HALF, PORT_HOST_VIEWPORT_HALF, 1 };
+
 /* Chooses a supported depth and stencil format, normally preferring 24-bit depth.
    HALO2_PORT_VULKAN_DEPTH_FLOAT=1 or lighter shading favors floating-point depth, which can hold
    reciprocal depth (port_vulkan_depth_over). If neither fits, port_vk_depth_format stays zero
@@ -135,13 +158,12 @@ static int port_vk_early_asked(void)
 static void port_vk_depth_choose(void)
 {
 	static uint32_t const formats[2] = { VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT };
-	VkExtent3D const largest = { PORT_HOST_VIEWPORT_HALF, PORT_HOST_VIEWPORT_HALF, 1 };
 	char const *asked = getenv("HALO2_PORT_VULKAN_DEPTH_FLOAT");
 	int const first = (asked && !strcmp(asked, "1")) || port_vk_light;
 	int k;
 	port_vk_depth_format = 0;
 	for (k = 0; !port_vk_depth_format && k < 2; k++)
-		if (port_vk_image_fits(formats[k ^ first], PORT_VK_DEPTH_USES, &largest, 1, 1))
+		if (port_vk_image_fits(formats[k ^ first], PORT_VK_DEPTH_USES, &port_vk_largest_target, 1, 1))
 		{
 			port_vk_depth_format = formats[k ^ first];
 			port_vk_depth_float = (k ^ first) == 1;
@@ -157,7 +179,6 @@ static char const *port_vk_ordered_ask(VkPhysicalDeviceRasterizationOrderAttachm
 {
 	static char const *const names[2] = { "VK_EXT_rasterization_order_attachment_access",
 		"VK_ARM_rasterization_order_attachment_access" };
-	VkExtent3D const largest = { PORT_HOST_VIEWPORT_HALF, PORT_HOST_VIEWPORT_HALF, 1 };
 	void (PORT_VKAPI *features_of)(VkPhysicalDevice, port_vk_physical_device_features2 *) =
 		(void (PORT_VKAPI *)(VkPhysicalDevice, port_vk_physical_device_features2 *))dlsym(port_vulkan_library,
 			"vkGetPhysicalDeviceFeatures2");
@@ -183,10 +204,11 @@ static char const *port_vk_ordered_ask(VkPhysicalDeviceRasterizationOrderAttachm
 	features_of(port_vk_physical, &features);
 	port_vk_blend_reads = reads->rasterizationOrderColorAttachmentAccess &&
 		port_vk_image_fits(VK_FORMAT_B8G8R8A8_UNORM, PORT_VK_COLOUR_USES | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
-			&largest, 1, 1);
+			&port_vk_largest_target, 1, 1);
 	port_vk_depth_reads = port_vk_blend_reads && reads->rasterizationOrderDepthAttachmentAccess &&
 		port_vk_early_asked() && port_vk_depth_format &&
-		port_vk_image_fits(port_vk_depth_format, PORT_VK_DEPTH_USES | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT, &largest, 1, 1);
+		port_vk_image_fits(port_vk_depth_format, PORT_VK_DEPTH_USES | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
+			&port_vk_largest_target, 1, 1);
 	reads->pNext = NULL;
 	reads->rasterizationOrderColorAttachmentAccess = 1;
 	reads->rasterizationOrderDepthAttachmentAccess = (VkBool32)port_vk_depth_reads;
@@ -194,20 +216,30 @@ static char const *port_vk_ordered_ask(VkPhysicalDeviceRasterizationOrderAttachm
 	return port_vk_blend_reads ? name : NULL;
 }
 
-/* the device, with what it has of the features and the extension wanted */
-static int port_vk_device_open(void)
+/* Request one queue from the selected family for startup or a recovery probe. */
+static void port_vk_request_queue(uint32_t family, VkDeviceQueueCreateInfo *queue, VkDeviceCreateInfo *info)
 {
 	static float const priority = 1.0f;
+	*queue = (VkDeviceQueueCreateInfo){
+		.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = family,
+		.queueCount = 1, .pQueuePriorities = &priority };
+	*info = (VkDeviceCreateInfo){
+		.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = queue };
+}
+
+/* Opens the logical device with the selected features and optional extension.
+   Gets its queue and records which memory types the backend can use.
+   Returns 1 on success. */
+static int port_vk_device_open(port_vk_physical_device_features const *has)
+{
 	VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT reads;
 	char const *const ordered = port_vk_ordered_ask(&reads);
-	port_vk_physical_device_features has, wanted;
+	port_vk_physical_device_features wanted;
 	VkDeviceQueueCreateInfo queue;
 	VkDeviceCreateInfo info;
 	VkResult opened;
 	uint32_t k;
-	memset(&has, 0, sizeof(has));
-	vkGetPhysicalDeviceFeatures(port_vk_physical, &has);
-	port_vk_query_precise = has.words[PORT_VK_FEATURE_OCCLUSION_QUERY_PRECISE] != 0;
+	port_vk_query_precise = has->words[PORT_VK_FEATURE_OCCLUSION_QUERY_PRECISE] != 0;
 	memset(&wanted, 0, sizeof(wanted));
 	wanted.words[PORT_VK_FEATURE_OCCLUSION_QUERY_PRECISE] = (VkBool32)port_vk_query_precise;
 	wanted.words[PORT_VK_FEATURE_SAMPLER_ANISOTROPY] = (VkBool32)port_vk_slants;
@@ -217,15 +249,7 @@ static int port_vk_device_open(void)
 	   Other builds rely on the range checks before submission to avoid its cost. */
 	wanted.words[PORT_VK_FEATURE_ROBUST_BUFFER_ACCESS] = 1;
 #endif
-	memset(&queue, 0, sizeof(queue));
-	queue.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-	queue.queueFamilyIndex = port_vk_queue_family;
-	queue.queueCount = 1;
-	queue.pQueuePriorities = &priority;
-	memset(&info, 0, sizeof(info));
-	info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-	info.queueCreateInfoCount = 1;
-	info.pQueueCreateInfos = &queue;
+	port_vk_request_queue(port_vk_queue_family, &queue, &info);
 	info.pEnabledFeatures = &wanted;
 	if (ordered)
 	{
@@ -237,7 +261,6 @@ static int port_vk_device_open(void)
 	if (opened != VK_SUCCESS)
 		return port_vulkan_fail(port_vk_refused("the Vulkan device could not be opened", opened));
 	vkGetDeviceQueue(port_vk_device, port_vk_queue_family, 0, &port_vk_queue);
-	vkGetPhysicalDeviceMemoryProperties(port_vk_physical, &port_vk_memory);
 	/* The images outlive their render passes. Exclude transient tile memory and protected memory. */
 	port_vk_kinds_usable = 0;
 	for (k = 0; k < port_vk_memory.memoryTypeCount && k < 32; k++)
@@ -247,8 +270,22 @@ static int port_vk_device_open(void)
 	return 1;
 }
 
-/* the command buffers, each pair with its fence, and one fence more for the
-   submission that is waited for at once */
+/* Choose shading and open the device using one set of features and memory types for this card. */
+static int port_vk_prepare_device(void)
+{
+	port_vk_physical_device_features has = { 0 };
+	vkGetPhysicalDeviceFeatures(port_vk_physical, &has);
+	vkGetPhysicalDeviceMemoryProperties(port_vk_physical, &port_vk_memory);
+	port_vk_light_choose(&has);
+	port_vk_depth_choose();
+	port_shader_divider(port_vk_divides);
+	return port_vk_device_open(&has);
+}
+
+/* Creates the command pool, command buffers and fences. Each frame command
+   buffer shares a fence with the buffer that runs ahead of it. A separate
+   fence serves submissions that the backend waits for immediately.
+   Returns 1 if all these resources are ready and 0 on failure. */
 static int port_vk_submits_make(void)
 {
 	VkCommandPoolCreateInfo pool;
@@ -279,69 +316,57 @@ static int port_vk_submits_make(void)
 	return vkCreateFence(port_vk_device, &fence, NULL, &port_vk_idle_fence) == VK_SUCCESS || port_vulkan_fail("no fence");
 }
 
-/* Creates a render pass with each color or depth attachment absent, loaded or cleared at the start (state.h).
-   Attachments the shader reads use the general layout during the subpass. External dependencies make the pass
-   wait for earlier writes and layout changes and make its writes visible to later accesses.
+/* Add the color attachment and allow ordered reads when the shader blends the target. */
+static void port_vk_add_colour(VkSubpassDescription *subpass, VkAttachmentDescription *part,
+	VkAttachmentReference *ref, uint32_t format, int colour)
+{
+	part->format = format;
+	part->loadOp = colour == PORT_VK_CLEARED ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+	part->stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	part->stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	part->initialLayout = part->finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	ref->layout = port_vk_blend_reads ? VK_IMAGE_LAYOUT_GENERAL : part->initialLayout;
+	subpass->colorAttachmentCount = 1;
+	subpass->pColorAttachments = ref;
+	if (port_vk_blend_reads)
+		subpass->flags |= VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT;
+}
+
+/* Add the depth and stencil attachment, loading or clearing both parts together. */
+static void port_vk_add_depth(VkSubpassDescription *subpass, VkAttachmentDescription *part,
+	VkAttachmentReference *ref, int depth, int read)
+{
+	part->format = port_vk_depth_format;
+	part->loadOp = part->stencilLoadOp =
+		depth == PORT_VK_CLEARED ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+	part->stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+	part->initialLayout = part->finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+	ref->layout = read ? VK_IMAGE_LAYOUT_GENERAL : part->initialLayout;
+	subpass->pDepthStencilAttachment = ref;
+	if (read)
+		subpass->flags |= VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_DEPTH_ACCESS_BIT_EXT;
+}
+
+/* The shader reads color first and optionally depth, in the same order and layouts as the attachments. */
+static void port_vk_set_pass_inputs(VkSubpassDescription *subpass, VkAttachmentReference const *attachment_refs)
+{
+	if (subpass->colorAttachmentCount && port_vk_blend_reads)
+	{
+		subpass->inputAttachmentCount = subpass->pDepthStencilAttachment && port_vk_depth_reads ? 2 : 1;
+		subpass->pInputAttachments = attachment_refs;
+	}
+}
+
+/* Wait for earlier writes and layout changes and make this pass's writes visible to later accesses.
    The incoming dependency covers the stages where port_vk_layout ends its barriers. Without it, the pass's
    own layout transition can race an earlier draw or barrier, leaving a tile missing or testing stale depth. */
-static int port_vk_pass_make(int colour, int depth)
+static void port_vk_set_pass_dependencies(VkSubpassDependency order[2])
 {
 	VkFlags const stages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
 		VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
 	VkFlags const writes = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
 	VkFlags const reads = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
-	VkAttachmentDescription parts[2];
-	VkAttachmentReference as[2], inputs[2];
-	VkSubpassDescription subpass;
-	VkSubpassDependency order[2];
-	VkRenderPassCreateInfo info;
-	uint32_t count = 0;
-	memset(parts, 0, sizeof(parts));
-	memset(&subpass, 0, sizeof(subpass));
-	subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-	if (colour)
-	{
-		parts[count].format = VK_FORMAT_B8G8R8A8_UNORM;
-		parts[count].loadOp = colour == PORT_VK_CLEARED ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
-		parts[count].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-		parts[count].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-		parts[count].initialLayout = parts[count].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-		as[count].layout = port_vk_blend_reads ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-		subpass.colorAttachmentCount = 1;
-		subpass.pColorAttachments = &as[count];
-		if (port_vk_blend_reads)
-			subpass.flags |= VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT;
-		count++;
-	}
-	if (depth)
-	{
-		int const read = colour && port_vk_depth_reads;
-		parts[count].format = port_vk_depth_format;
-		parts[count].loadOp = parts[count].stencilLoadOp =
-			depth == PORT_VK_CLEARED ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
-		parts[count].stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
-		parts[count].initialLayout = parts[count].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-		as[count].layout = read ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-		subpass.pDepthStencilAttachment = &as[count];
-		if (read)
-			subpass.flags |= VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_DEPTH_ACCESS_BIT_EXT;
-		count++;
-	}
-	memset(&info, 0, sizeof(info));
-	info.attachmentCount = count;
-	while (count--)
-	{
-		parts[count].samples = VK_SAMPLE_COUNT_1_BIT;
-		parts[count].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-		as[count].attachment = count;
-		inputs[count] = as[count];
-	}
-	if (colour && port_vk_blend_reads)
-	{
-		subpass.inputAttachmentCount = depth && port_vk_depth_reads ? 2 : 1;
-		subpass.pInputAttachments = inputs;
-	}
-	memset(order, 0, sizeof(order));
+	memset(order, 0, 2 * sizeof(*order));
 	order[0].srcSubpass = VK_SUBPASS_EXTERNAL;
 	order[0].srcStageMask = stages;
 	order[0].srcAccessMask = writes;
@@ -352,28 +377,62 @@ static int port_vk_pass_make(int colour, int depth)
 	order[1].srcAccessMask = writes;
 	order[1].dstStageMask = stages;
 	order[1].dstAccessMask = reads | writes;
+}
+
+/* Creates a render pass with each color or depth attachment absent, loaded or cleared at the start (state.h).
+   format is the color image's. Attachments the shader reads use the general layout during the subpass. */
+static int port_vk_pass_make(uint32_t format, int colour, int depth, VkRenderPass *pass)
+{
+	VkAttachmentDescription parts[2] = { 0 };
+	VkAttachmentReference attachment_refs[2];
+	VkSubpassDescription subpass = { 0 };
+	VkSubpassDependency order[2];
+	VkRenderPassCreateInfo info = { 0 };
+	uint32_t count = 0, i;
+	subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+	if (colour)
+	{
+		port_vk_add_colour(&subpass, &parts[count], &attachment_refs[count], format, colour);
+		count++;
+	}
+	if (depth)
+	{
+		port_vk_add_depth(&subpass, &parts[count], &attachment_refs[count], depth, colour && port_vk_depth_reads);
+		count++;
+	}
+	for (i = 0; i < count; i++)
+	{
+		parts[i].samples = VK_SAMPLE_COUNT_1_BIT;
+		parts[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+		attachment_refs[i].attachment = i;
+	}
+	port_vk_set_pass_inputs(&subpass, attachment_refs);
+	port_vk_set_pass_dependencies(order);
+	info.attachmentCount = count;
 	info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
 	info.pAttachments = parts;
 	info.subpassCount = 1;
 	info.pSubpasses = &subpass;
 	info.dependencyCount = 2;
 	info.pDependencies = order;
-	if (vkCreateRenderPass(port_vk_device, &info, NULL, &port_vk_passes[colour][depth]) == VK_SUCCESS)
+	if (vkCreateRenderPass(port_vk_device, &info, NULL, pass) == VK_SUCCESS)
 		return 1;
-	port_vk_passes[colour][depth] = VK_NULL_HANDLE;
+	*pass = VK_NULL_HANDLE;
 	return 0;
 }
 
-/* all of them: the colour's, and the depth buffer's where the card has a
-   format for it */
+/* Creates every render pass with at least one attachment, loading or clearing each
+   attachment at the start. Includes depth only if the card has a suitable format.
+   Returns 1 if all the required passes are ready. */
 static int port_vk_passes_make(void)
 {
 	int colour, depth;
 	for (colour = PORT_VK_ABSENT; colour < PORT_VK_STARTS; colour++)
 		for (depth = PORT_VK_ABSENT; depth < (port_vk_depth_format ? PORT_VK_STARTS : PORT_VK_KEPT); depth++)
-			if ((colour || depth) && !port_vk_pass_make(colour, depth))
+			if ((colour || depth) &&
+				!port_vk_pass_make(VK_FORMAT_B8G8R8A8_UNORM, colour, depth, &port_vk_passes[colour][depth]))
 				return 0;
-	return 1;
+	return !port_vk_depth_format || port_vk_pass_make(VK_FORMAT_R8_UNORM, PORT_VK_KEPT, PORT_VK_KEPT, &port_vk_stencil_pass);
 }
 
 /* The backend's start on one card: the loader, an instance, the card, the device on it
@@ -382,7 +441,6 @@ static int port_vk_passes_make(void)
    is one */
 static int port_vulkan_start_one(void)
 {
-	VkExtent3D const largest = { PORT_HOST_VIEWPORT_HALF, PORT_HOST_VIEWPORT_HALF, 1 };
 	VkResult made;
 	if (!port_vulkan_load())
 		return 0;
@@ -392,12 +450,9 @@ static int port_vulkan_start_one(void)
 		return port_vulkan_fail(port_vk_refused("no Vulkan instance", made));
 	if (!port_vulkan_pick())
 		return 0;
-	if (!port_vk_image_fits(VK_FORMAT_B8G8R8A8_UNORM, PORT_VK_COLOUR_USES, &largest, 1, 1))
+	if (!port_vk_image_fits(VK_FORMAT_B8G8R8A8_UNORM, PORT_VK_COLOUR_USES, &port_vk_largest_target, 1, 1))
 		return port_vulkan_fail("the card draws on no image of the game's pixels, blue first");
-	port_vk_light_choose();
-	port_vk_depth_choose();
-	port_shader_divider(port_vk_divides);
-	if (!port_vk_device_open() || !port_vk_submits_make())
+	if (!port_vk_prepare_device() || !port_vk_submits_make())
 		return 0;
 	port_vk_code_open();
 	if (!port_vk_passes_make())

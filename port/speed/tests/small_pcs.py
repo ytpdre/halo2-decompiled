@@ -9,15 +9,18 @@ import small_pc
 from measure import folders, frame_times, processes, processors, scenes
 from tests.common import check, close, compiled, have, scratch
 
+LINUX_PID_LIMIT = 2 ** 22       # Largest possible pid_max on 64-bit Linux.
+
 
 def choice_of_processors():
-    text = "cpu  9 9 9 9\ncpu0 100 0 100 700 100 0 0 0\ncpu1 0 0 0 1000 0 0 0 0\nintr 5\n"
+    text = "cpu  9 9 9 9\ncpu0 80 10 100 700 100 0 0 10 40 5\ncpu1 0 0 0 1000 0 0 0 0\nintr 5\n"
     hz, times = float(os.sysconf("SC_CLK_TCK")), processors.processor_times(text)
     check("small_pc.py: a processor's time at work and in all",
           times == {0: (200 / hz, 1000 / hz), 1: (0.0, 1000 / hz)}, times)
     before = {c: (0.0, 0.0) for c in range(8)}
     after = {c: (work, 2.0) for c, work in enumerate((0.0, 1.5, 0.1, 2.0, 0.3, 0.2, 0.4, 0.1))}
     nodes = [[0, 1, 2, 3], [4, 5, 6, 7]]
+    # Use one memory node when it has enough eligible processors. Five require both nodes.
     chosen = [processors.quietest(before, after, count, free, nodes) for count, free in (
         (2, range(8)), (3, range(8)), (2, [1, 3, 4, 6]), (5, range(8)))]
     check("small_pc.py: the quietest processors, all beside one memory",
@@ -55,19 +58,19 @@ def processors_of_their_own():
 def finding_the_game():
     """Find a game outside the launcher's process tree by its command line.
     Of two matching processes, select the one with more accumulated CPU time."""
-    folder, nobody = scratch("process"), 2 ** 22 + 1
+    folder, absent_launcher = scratch("process"), LINUX_PID_LIMIT + 1
     program = os.path.join(folder, "game.exe")
     shutil.copy(shutil.which("sleep"), program)
     going = [subprocess.Popen([program, "20"])]
     try:
         found = None
         for _ in range(100):
-            found = processes.game_process(nobody, program)
+            found = processes.game_process(absent_launcher, program)
             if found:
                 break
             time.sleep(0.05)
         check("small_pc.py: the game's process, started some other way", found == going[0].pid and
-              processes.game_process(nobody, program + "x") is None, "%s, not %s" % (found, going[0].pid))
+              processes.game_process(absent_launcher, program + "x") is None, "%s, not %s" % (found, going[0].pid))
 
         busy = compiled("busy", "int main(void) { for (;;) __builtin_ia32_pause(); }\n",
                         "-O1") if have("clang") else None
@@ -85,11 +88,23 @@ def finding_the_game():
             p.wait()
 
 
+def observation_row(**values):
+    """Write one observation in the column order of a live run."""
+    return "\t".join("%g" % values[name] for name in small_pc.Watch.COLUMNS)
+
+
+def write_looks(folder, rows):
+    """Write the observation rows with the same column names as a live run."""
+    header = "\t".join(small_pc.Watch.COLUMNS)
+    folders.write(os.path.join(folder, frame_times.LOOKS), "\n".join([header] + rows) + "\n")
+
+
 def frames_in_memory():
     """--plain: the frames counted in the program's memory, and the table that a run without times has."""
     folder = scratch("plain")
-    looks = ["%g\t%g\t%g\t0\t%g\t%g\t100\t200\t7" % (t, 30 * t, 0.6 * t, 1.5 * t, 0.3 * t) for t in range(1, 21)]
-    folders.write(os.path.join(folder, frame_times.LOOKS), "\n".join(["\t".join(small_pc.Watch.COLUMNS)] + looks) + "\n")
+    looks = [observation_row(seconds=t, frames=30 * t, ran=0.6 * t, waited=0, busy=1.5 * t, main=0.3 * t,
+                             memory=100, addresses=200, load=7) for t in range(1, 21)]
+    write_looks(folder, looks)
     text = frame_times.frame_table(folder, [scenes.parse_window("the end:15-20")], 10)
     try:
         frame_times.frame_table(folder, [scenes.parse_window("a scene:=700")])
@@ -150,6 +165,8 @@ def frames_by_their_times():
     """Checks how frame_times.py places frames in time and summarizes them by scene and time interval.
     The frame rate drops, other programs briefly use a processor, and the last timing row is incomplete."""
     folder = scratch("times")
+    busy_seconds = 2
+    steady_fps = 30
     frames = [(33333, 13333, 700)] * 300 + [(50000, 0, 100)] * 40
     folders.write(os.path.join(folder, frame_times.TIMES),
                   "frame\tus\tgame\traster\tpace\twaits\tdraws\ttriangles\n" + "".join(
@@ -157,16 +174,19 @@ def frames_by_their_times():
         for n, (us, pace, draws) in enumerate(frames, 1)) + "341\t50")
     looks = []
     for t in range(13):         # (the first look comes three seconds after the start)
-        done = min(t * 30 if t <= 10 else 300 + (t - 10) * 20, 340)
-        looks.append("%d\t%d\t%d\t0\t%g\t%d\t100\t400\t%d" %
-                     (t + 3, done, 2 * t, 2 * t + max(0, min(t - 5, 2)), t, 43 + t))
-    folders.write(os.path.join(folder, frame_times.LOOKS),
-                  "\n".join(["\t".join(small_pc.Watch.COLUMNS)] + looks) + "\n")
+        done = min(t * steady_fps if t <= 10 else 300 + (t - 10) * 20, len(frames))
+        other_work = max(0, min(t - 5, busy_seconds))
+        looks.append(observation_row(seconds=t + 3, frames=done, ran=2 * t, waited=0,
+                                     busy=2 * t + other_work, main=t, memory=100, addresses=400, load=43 + t))
+    write_looks(folder, looks)
     parts, rows = frame_times.read_times(os.path.join(folder, frame_times.TIMES))
+    frame_times.set_times(rows, [])
+    first_end = rows[0]["at"] if rows else None
     looks = frame_times.read_looks(os.path.join(folder, frame_times.LOOKS))
     frame_times.set_times(rows, looks)
     check("small_pc.py: the times' file: its parts, every whole line, each frame's second of the run",
-          parts == ["game", "raster", "pace"] and len(rows) == 340 and close(rows[299]["at"], 13, 0.05) and
+          parts == ["game", "raster", "pace"] and len(rows) == 340 and close(first_end, 0.033333) and
+          close(rows[299]["at"], 13, 0.05) and
           close(rows[-1]["at"], 15, 0.05), "%s %d %s" % (parts, len(rows), [r["at"] for r in (rows[0], rows[299], rows[-1])]))
 
     def of(text):
@@ -176,18 +196,20 @@ def frames_by_their_times():
     check("small_pc.py: a steady scene: 30 frames a second, none late, its work without the wait for the blank",
           (steady["frames"], steady["late"]) == (300, 0) and
           close(steady["fps"], 30, 0.01) and close(steady["work"], 20, 0.01) and
-          [part for _, part in steady["parts"]] == ["raster", "game"] and close(steady["got"]["ours"], 2, 0.01), steady)
+          [part for _, part in steady["parts"]] == ["raster", "game"] and
+          close(steady[frame_times.PROCESSOR_USAGE]["ours"], 2, 0.01), steady)
     check("small_pc.py: a slow one: 20 a second, all late, its longest part first",
           close(slow["fps"], 20, 0.01) and slow["late"] == 1.0 and slow["parts"][0] == (48.0, "raster"), slow)
+    expected_quiet = len(frames) - busy_seconds * steady_fps
     quiet = frame_times.quiet_frames(rows, looks, 0.2)
     check("small_pc.py: only the frames of seconds in which other programs left the processors alone",
-          len(quiet) in range(278, 283) and not [r for r in quiet if 8.05 < r["at"] < 9.95], len(quiet))
+          abs(len(quiet) - expected_quiet) <= 2 and not [r for r in quiet if 8.05 < r["at"] < 9.95], len(quiet))
     text = frame_times.frame_table(folder, [scenes.parse_window("slow:13.02-16")], by=5)
     check("small_pc.py: the table: a line for every five seconds and one for the window",
           len([row for row in text.splitlines() if row.startswith("| ")]) == 2 + 3 + 1 and "| slow | 13 to 15 |" in text, text)
 
 
-def windows_that_are_none():
+def invalid_windows_rejected():
     refused = []
     for text in ("slow", "slow:9-3", ":1-2", "a:=x"):
         try:

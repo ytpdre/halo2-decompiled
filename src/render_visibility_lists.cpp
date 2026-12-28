@@ -1,10 +1,17 @@
 // @flags /O2 /Gr
-// Builds geometry lists for the current view, lights and shadows. Also requests cluster resources,
-// prepares object models and draws decals. Start at visible_geometry_collect for the lists and
+// Builds geometry lists for the current view, lights and shadows. Also finds the camera's cluster (a region of the
+// level), requests the resources of clusters, decides which lights to draw, prepares object models and draws decals.
+// Start at render_view_build_visibility for what the camera sees, visible_geometry_collect for the lists and
 // object_render_batch_prepare near the end for the models.
+// A decal is an image drawn on a surface, such as a mark left by a shot.
+// Locals named ..._reference hold the address of a parameter or another local.
+// Taking a parameter's address keeps it on the stack as in the original's code.
 
+#include "bit_vector.h"
 #include "model_tag.h"
 #include "object_datum.h"
+#include "scenery_animation.h"
+#include <limits.h>
 #include "object_kinds.h"
 #include "object_tag_definitions.h"
 #include "bitmap_sequences.h"
@@ -38,6 +45,7 @@
 #include "physical_memory.h"
 #include <string.h>
 #include <xtl.h>
+#include "physical_memory_stages.h"
 
 #include "render_visibility_lists.h"
 #include "render_device.h"
@@ -47,6 +55,7 @@
 #include "resource_requests.h"
 #include "object_queries.h"
 #include "decal_records.h"
+#include "decal_quad_creation.h"
 #include "structure_cluster_portals.h"
 #include "camera_modes.h"
 #include "local_player_lookup.h"
@@ -63,6 +72,9 @@
 #include "fullscreen_passes.h"
 #include "object_lighting_cache.h"
 #include "decal_render_state.h"
+#include "animation_graph_lookups.h"
+
+#define k_decal_vertex_size_shift 4  // Each s_decal_quad_vertex occupies 16 bytes.
 
 long g_placement_visible_node_count;
 
@@ -81,13 +93,15 @@ extern D3DResource *g_decal_vertex_buffer;
 // @retail 0x439d0
 void *decal_vertex_cache_get_vertices(long index)
 {
+	// The cache starts with the page allocator. The repeated lookup matches the original code.
 	s_page_cache_allocator *manager = (s_page_cache_allocator *)g_decal_vertex_cache;
-	s_physical_block *block = &((s_physical_block *)((s_page_cache_allocator *)g_decal_vertex_cache)->blocks->data)[index & 0xffff];
+	s_physical_block *block = &((s_physical_block *)((s_page_cache_allocator *)g_decal_vertex_cache)->blocks->data)
+		[index & k_record_pool_index_mask];
 	D3DResource *resource = g_decal_vertex_buffer;
 	long offset = block->offset << manager->page_shift;
 	block->time = manager->time;
 	D3DDevice_FlushVertexCache();
-	return (void *)((resource->Data | 0x80000000) + offset);  // the processor's address of the device's memory
+	return (void *)((resource->Data | k_physical_address_flag) + offset);  // the processor's address of the device's memory
 }
 
 // Supplies the bounds the vertex shader uses to unpack compressed model vertices.
@@ -97,7 +111,7 @@ void visible_geometry_set_vertex_bounds(s_visible_geometry_entry const *source, 
 	long index = source->tag;
 	if (index != NONE)
 	{
-		s_render_model_tag_view *model = (s_render_model_tag_view *)g_tag_instances[index & 0xffff].bytes;
+		s_render_model_tag_view *model = (s_render_model_tag_view *)g_tag_instances[index & k_tag_index_mask].bytes;
 		if (model->vertex_bounds_count > 0)
 		{
 			s_model_section_record *sections = model->sections;
@@ -112,7 +126,8 @@ void visible_geometry_set_vertex_bounds(s_visible_geometry_entry const *source, 
 	vertex_compression_set_constants(NULL, 0);
 }
 
-__declspec(noinline)
+__declspec(noinline) byte object_shadows_are_enabled(void);
+
 // Returns true when object shadows are enabled. They are always enabled outside cutscenes.
 // During a cutscene the script setting decides.
 // @retail 0x335c0
@@ -123,18 +138,20 @@ byte object_shadows_are_enabled(void)
 	return true;
 }
 
-// Returns the cached first-person model count, or checks the object's model tag for a render model.
-// The latter requires a model tag.
+// Returns the cached first-person model count, or 1 if the object's model tag names a render model
+// and 0 otherwise. The second case requires a model tag.
 // @retail 0x3d3e0
 short object_get_render_model_count(long object_index, bool uses_first_person_models)
 {
 	if (uses_first_person_models)
 		return g_first_person_render_models.model_count;
 	long definition_index = OBJECT_DATUM_AT(object_index)->definition_index;
-	long model_index = ((s_object_definition *)g_tag_instances[definition_index & 0xffff].bytes)->model_tag_index;
-	return ((s_model_tag_view *)g_tag_instances[model_index & 0xffff].bytes)->render_model_index != NONE;
+	long model_index = ((s_object_definition *)g_tag_instances[definition_index & k_tag_index_mask].bytes)->model_tag_index;
+	return ((s_model_tag_view *)g_tag_instances[model_index & k_tag_index_mask].bytes)->render_model_index != NONE;
 }
 
+// Returns the number of the lowest set bit. The mask must be nonzero.
+// The original sets ecx to -1 first, but bsf leaves the result undefined for zero.
 PRIVATE __forceinline long first_set_bit(dword mask)
 {
 	long result;
@@ -161,7 +178,7 @@ bool word_bit_iterator_next(s_word_bit_iterator *iterator, long *bit_index)
 	if (iterator->index < iterator->count)
 	{
 		long bit = first_set_bit(iterator->remaining);
-		*bit_index = iterator->index * 32 + bit;
+		*bit_index = iterator->index * k_bit_vector_dword_bits + bit;
 		iterator->remaining &= ~(1 << bit);
 		return true;
 	}
@@ -175,11 +192,13 @@ void placement_visible_nodes_clear(void)
 	g_placement_visible_node_count = 0;
 }
 
-// Adds the object that carries a light to those that the light shines on, and with casts_shadow to those that
-// cast a shadow in it. It is the biped, or else the topmost object, that the light's own object is attached to.
+// Adds the light's carrier to the query as a lit object. With casts_shadow set, it also marks the carrier
+// as a shadow caster. The search starts at object_index and follows parents until it reaches a biped
+// or an object without a parent. NONE adds nothing.
 // @retail 0x31c20
 void visibility_object_lists_add_light_carrier(s_visibility_query *query, bool casts_shadow, long object_index)
 {
+	// The query uses its stack address to match the original code.
 	s_visibility_query *const *reference = &query;
 	long flags = casts_shadow ? k_visible_item_is_lit_flag | k_visible_item_casts_shadow_flag : k_visible_item_is_lit_flag;
 	if (object_index != NONE)
@@ -195,7 +214,7 @@ void visibility_object_lists_add_light_carrier(s_visibility_query *query, bool c
 				again = true;
 			}
 		} while (again);
-		(*reference)->lists[2]->add(object_index, flags, 0, NONE);
+		(*reference)->lists[_visibility_list_objects]->add(object_index, flags, 0, NONE);
 	}
 }
 
@@ -207,7 +226,7 @@ void visible_clusters_mark_seen(void)
 	for (long i = 0; i < list->cluster_count; ++i)
 	{
 		long index = list->clusters[i].index;
-		g_visible_cluster_mask.bits[index >> 5] |= 1 << (index & 31);
+		g_visible_cluster_mask.bits[index >> k_bit_vector_dword_shift] |= 1 << (index & k_bit_vector_dword_mask);
 	}
 }
 
@@ -220,7 +239,8 @@ void first_person_geometry_reset(void)
 {
 	long j = 0;
 	g_first_person_geometry_count = j;
-	// The last light record's values hold the view's geometry indices, two per long.
+	// The last light record's values start at g_first_person_light_cache.records.indices.
+	// Each long clears two of the view's geometry indices.
 	for (long i = 0; i < k_first_person_geometry_limit / 2; ++i)
 		FIRST_PERSON_LIGHT_RECORDS[k_first_person_light_limit - 1].values[i] = NONE;
 	for (; j < k_first_person_light_limit; ++j)
@@ -257,38 +277,41 @@ void cluster_predict_visible_resources(long cluster_index)
 	if (cluster_index != NONE)
 	{
 		s_structure_bsp_tag *structure = g_loaded_level_section;
-		dword const *visible = structure->cluster_visibility + ((structure->cluster_count + 31) >> 5) * (short)cluster_index;
+		dword const *visible = structure->cluster_visibility +
+			((structure->cluster_count + k_bit_vector_dword_mask) >> k_bit_vector_dword_shift) * (short)cluster_index;
 		predicted_resources_request(&structure->clusters[cluster_index].predicted_resources, _predicted_resources_all);
 		for (long i = 0; i < structure->cluster_count; ++i)
 		{
-			if (visible[i >> 5] & (1 << (i & 31)))
+			if (visible[i >> k_bit_vector_dword_shift] & (1 << (i & k_bit_vector_dword_mask)))
 				predicted_resources_request(&structure->clusters[i].predicted_resources, _predicted_resources_all);
 		}
 	}
 }
 
-// Request everything except bitmaps for cluster_index and for unseen neighbors of seen clusters that
-// cluster_index can potentially see. After a request, j continues in the neighbor's portal list,
-// but the test for which side of a portal to take still uses the seen cluster i, as the original does.
+// Requests resources other than bitmaps for the given cluster and for unseen clusters that may be visible
+// from it. Each search starts with the portals of a cluster seen this frame.
+// After a request, j continues in the neighbor's portal list. The test for which side of a portal to take
+// still uses the original seen cluster i, as the original does.
 // @retail 0x3f500
 void cluster_predict_adjacent_resources(long cluster_index)
 {
 	if (cluster_index != NONE)
 	{
 		s_structure_bsp_tag *structure = g_loaded_level_section;
-		dword const *visible = structure->cluster_visibility + ((structure->cluster_count + 31) >> 5) * (short)cluster_index;
+		dword const *visible = structure->cluster_visibility +
+			((structure->cluster_count + k_bit_vector_dword_mask) >> k_bit_vector_dword_shift) * (short)cluster_index;
 		predicted_resources_request(&structure->clusters[cluster_index].predicted_resources, _predicted_resources_without_bitmaps);
 		for (long i = 0; i < structure->cluster_count; ++i)
 		{
-			if (g_visible_cluster_mask.bits[i >> 5] & (1 << (i & 31)))
+			if (g_visible_cluster_mask.bits[i >> k_bit_vector_dword_shift] & (1 << (i & k_bit_vector_dword_mask)))
 			{
 				s_level_cluster *cluster = &structure->clusters[i];
 				for (long j = 0; j < cluster->portal_count; ++j)
 				{
 					s_structure_portal *portal = &structure->portals[cluster->portal_indices[j]];
 					short adjacent = portal->back_cluster_index == i ? portal->front_cluster_index : portal->back_cluster_index;
-					if ((visible[adjacent >> 5] & (1 << (adjacent & 31))) &&
-						!(g_visible_cluster_mask.bits[adjacent >> 5] & (1 << (adjacent & 31))))
+					if ((visible[adjacent >> k_bit_vector_dword_shift] & (1 << (adjacent & k_bit_vector_dword_mask))) &&
+						!(g_visible_cluster_mask.bits[adjacent >> k_bit_vector_dword_shift] & (1 << (adjacent & k_bit_vector_dword_mask))))
 					{
 						cluster = &structure->clusters[adjacent];
 						predicted_resources_request(&cluster->predicted_resources, _predicted_resources_without_bitmaps);
@@ -301,19 +324,21 @@ void cluster_predict_adjacent_resources(long cluster_index)
 
 #include "geometry_cache.h"
 
-// Selects baked lighting for a cluster, individual vertices or an object, or disables it.
+// Returns the e_lightmap_kind that tells where the baked light of a piece of geometry comes from. With a render
+// model tag, instance is the object's entry in the lightmap. With a tag of NONE it is an instance of level geometry,
+// and k_no_visible_instance stands for a cluster.
 // @retail 0x2d000
 long visible_geometry_get_lightmap_kind(long object_index, long tag, long instance)
 {
 	long result = _lightmap_kind_none;
-	s_structure_bsp_tag *map;
-	s_level_lightmap *definition;
+	s_structure_bsp_tag *structure;
+	s_level_lightmap *lightmap;
 	// The lightmap must match the current section of the level.
 	if (g_level_baked_lighting && g_level_baked_lighting->count > 0 &&
-		(map = g_loaded_level_section) != NULL &&
-		(definition = g_level_baked_lighting->lighting,
-		definition->bitmap_tag_index != NONE &&
-		definition->checksum == map->checksum))
+		(structure = g_loaded_level_section) != NULL &&
+		(lightmap = g_level_baked_lighting->lighting,
+		lightmap->bitmap_tag_index != NONE &&
+		lightmap->checksum == structure->checksum))
 	{
 		if (tag != NONE)
 		{
@@ -322,15 +347,15 @@ long visible_geometry_get_lightmap_kind(long object_index, long tag, long instan
 			else
 			{
 				// Baked vertex colors only fit the model they came from.
-				s_render_model_tag_view *data = (s_render_model_tag_view *)g_tag_instances[tag & 0xffff].bytes;
-				byte *tags = (byte *)definition->objects;
-				if (data->checksum == ((s_bsp_location_entry *)(tags + instance * (long)sizeof(s_bsp_location_entry)))->model_checksum)
+				s_render_model_tag_view *model = (s_render_model_tag_view *)g_tag_instances[tag & k_tag_index_mask].bytes;
+				s_bsp_location_entry *objects = lightmap->objects;
+				if (model->checksum == TABLE_ENTRY(s_bsp_location_entry, objects, instance)->model_checksum)
 				{
-					byte *mappings = (byte *)definition->object_runs;
-					long section = ((s_lightmap_vertex_run *)(mappings + instance * (long)sizeof(s_lightmap_vertex_run)))->resource_index;
-					s_lightmap_vertex_resource *sections = definition->resources;
-					s_lightmap_vertex_resource *section_record = &sections[section];
-					if (geometry_cache_block_acquire(&section_record->block, k_geometry_block_read_and_wait))
+					s_lightmap_vertex_run *runs = lightmap->object_runs;
+					long resource_index = TABLE_ENTRY(s_lightmap_vertex_run, runs, instance)->resource_index;
+					s_lightmap_vertex_resource *resources = lightmap->resources;
+					s_lightmap_vertex_resource *resource = &resources[resource_index];
+					if (geometry_cache_block_acquire(&resource->block, k_geometry_block_read_and_wait))
 						result = _lightmap_kind_vertex_colors;
 				}
 			}
@@ -338,11 +363,11 @@ long visible_geometry_get_lightmap_kind(long object_index, long tag, long instan
 		else if (instance != k_no_visible_instance)
 		{
 			// Each loaded instance chooses between vertex colors and a bitmap.
-			byte *mappings = (byte *)definition->instance_runs;
-			long section = ((s_lightmap_vertex_run *)(mappings + instance * (long)sizeof(s_lightmap_vertex_run)))->resource_index;
-			s_lightmap_vertex_resource *sections = definition->resources;
-			s_lightmap_vertex_resource *section_record = &sections[section];
-			if (geometry_cache_block_acquire(&section_record->block, k_geometry_block_read_and_wait))
+			s_lightmap_vertex_run *runs = lightmap->instance_runs;
+			long resource_index = TABLE_ENTRY(s_lightmap_vertex_run, runs, instance)->resource_index;
+			s_lightmap_vertex_resource *resources = lightmap->resources;
+			s_lightmap_vertex_resource *resource = &resources[resource_index];
+			if (geometry_cache_block_acquire(&resource->block, k_geometry_block_read_and_wait))
 			{
 				s_structure_geometry_instance *instances = g_loaded_level_section->instances;
 				result = TABLE_ENTRY(s_structure_geometry_instance, instances, instance)->uses_vertex_lightmap != 0;
@@ -361,11 +386,13 @@ long visible_geometry_get_lightmap_kind(long object_index, long tag, long instan
 	return result;
 }
 
-// Asks for the geometry of the chosen sections of a model and tells whether all of it is loaded.
+// Requests the chosen model sections and returns true if all are loaded.
+// The cache normally skips the requested wait because g_geometry_cache_wait_disabled is set.
+// It still waits for urgent reads on the last frame of the loading countdown.
 // @retail 0x3e320
 bool render_model_sections_are_loaded(long tag, byte const *section_indices)
 {
-	s_render_model_tag_view *definition = (s_render_model_tag_view *)g_tag_instances[tag & 0xffff].bytes;
+	s_render_model_tag_view *definition = (s_render_model_tag_view *)g_tag_instances[tag & k_tag_index_mask].bytes;
 	bool result = true;
 	for (long i = 0; i < definition->region_count; ++i)
 	{
@@ -381,33 +408,43 @@ bool render_model_sections_are_loaded(long tag, byte const *section_indices)
 }
 
 bool g_decal_color_pending;
-byte g_decal_current_color[4];
+byte g_decal_current_color[sizeof(dword)];
 long g_decal_current_bitmap_index, g_decal_current_bitmap_tag_index;
 long g_decal_current_layer;
 
 // Draws one layer of decals in a cluster. The view stamp limits each decal group to one draw per view.
+// If the requested bitmap is missing or has the wrong type, the fallback is bitmap 1
+// of the default flat bitmap tag. The mask comes from masked_list_iterate and is not used.
 // @retail 0x44040
 void __stdcall decals_draw_cluster(long cluster_index, short mask)
 {
-	// layer_cluster_heads, which the decal globals begin with
+	// This is layer_cluster_heads[layer][cluster_index], the table that the decal globals begin with. It is read as one
+	// long row to match the original's code.
 	long handle = ((long *)g_decal_globals)[(short)g_decal_current_layer * k_decal_cluster_limit + (short)cluster_index];
 	if (handle != NONE)
 	{
 		do
 		{
-			s_decal_datum *entry = (s_decal_datum *)(g_decals->data + (handle & 0xffff) * (long)sizeof(s_decal_datum));
-			s_decal_datum *group = (s_decal_datum *)(g_decals->data + (entry->first_index & 0xffff) * (long)sizeof(s_decal_datum));
+			s_decal_datum *entry = (s_decal_datum *)(g_decals->data +
+				(handle & k_record_pool_index_mask) * (long)sizeof(s_decal_datum));
+			s_decal_datum *group = (s_decal_datum *)(g_decals->data +
+				(entry->first_index & k_record_pool_index_mask) * (long)sizeof(s_decal_datum));
 			if (group->last_view_index != (short)g_render_world_view_count)
 			{
-				s_decal_texture_settings *definition = (s_decal_texture_settings *)(g_tag_instances[entry->tag_index & 0xffff].bytes + k_decal_texture_settings_offset);
+				// Reads s_decal_tag_settings::bitmap_index through a pointer into the middle of the tag
+				// to match the original's code.
+				s_decal_texture_settings *definition = (s_decal_texture_settings *)(
+					g_tag_instances[entry->tag_index & k_tag_index_mask].bytes + k_decal_texture_settings_offset);
 				group->last_view_index = (short)g_render_world_view_count;
 				if (g_decal_current_bitmap_tag_index != definition->bitmap_index || g_decal_current_bitmap_index != entry->signed_bitmap_index)
 				{
 					g_decal_current_bitmap_tag_index = definition->bitmap_index;
 					g_decal_current_bitmap_index = entry->signed_bitmap_index;
-					texture_stage_bind_typed_bitmap(0, _bitmap_type_flat, g_decal_current_bitmap_tag_index, 1, (short)g_decal_current_bitmap_index, 0.0f);
+					texture_stage_bind_typed_bitmap(0, _bitmap_type_flat, g_decal_current_bitmap_tag_index,
+						k_default_flat_bitmap_index, (short)g_decal_current_bitmap_index, 0.0f);
 					texture_stages_apply();
 				}
+				// The comparison and copy use the four color bytes as one packed value.
 				if (*(dword *)g_decal_current_color != entry->color || g_decal_color_pending)
 				{
 					*(dword *)g_decal_current_color = entry->color;
@@ -417,10 +454,11 @@ void __stdcall decals_draw_cluster(long cluster_index, short mask)
 					#pragma inline_depth()
 					D3DDevice_SetVertexDataColor(k_vertex_attribute_decal_second_color, 0);
 				}
-				long block_index = entry->vertex_block_index & 0xffff;
-				long vertex_count = entry->quad_count * 4;
+				long block_index = entry->vertex_block_index & k_record_pool_index_mask;
+				long vertex_count = entry->quad_count * (int)k_decal_quad_corner_count;
 				s_physical_block *block = (s_physical_block *)((s_page_cache_allocator *)g_decal_vertex_cache)->blocks->data + block_index;
-				dword first_vertex = ((dword)block->offset << ((s_page_cache_allocator *)g_decal_vertex_cache)->page_shift) >> 4;  // 16 bytes for each vertex
+				dword first_vertex = ((dword)block->offset << ((s_page_cache_allocator *)g_decal_vertex_cache)->page_shift)
+					>> k_decal_vertex_size_shift;
 				D3DDevice_DrawVertices(D3DPT_QUADLIST, first_vertex, vertex_count);
 			}
 			handle = entry->next_index;
@@ -429,9 +467,11 @@ void __stdcall decals_draw_cluster(long cluster_index, short mask)
 	}
 }
 
-// Gives the value of a switch of the shader inputs, from the light or the material that is drawn. Switches 0 and
-// 1 are the number of times that the colors of the light were halved. Switch 6 tells whether the pass is for
-// the second color of the light and the light has one.
+// Returns a switch value that selects part of the pixel shader program. switch_index must be 0 through 7.
+// Switches 0 and 1 count how many times the renderer halves the light colors. Switches 2 and 3 come
+// from the light tag. Switches 4 and 5 give the secondary color mode and the material switch.
+// Switch 6 tests whether the light has an enabled second color and stage_mask includes its stage.
+// Switch 7 tests whether the light tag permits a second color.
 // @retail 0x34060
 long shader_external_index_get(long switch_index, dword stage_mask)
 {
@@ -453,8 +493,8 @@ long shader_external_index_get(long switch_index, dword stage_mask)
 	}
 }
 
-// Returns true if it finds the leaf containing the point and writes its leaf and cluster indices.
-// On a miss it keeps the previous pair if both indices are valid. Otherwise it sets both to NONE.
+// Finds the leaf of the level's tree that contains the point, writes its leaf and cluster indices and returns true.
+// On a miss it returns false and keeps the previous pair if both indices are valid. Otherwise it sets both to NONE.
 // @retail 0x2b720
 bool camera_find_cluster(point3f *point, long *cluster, long *leaf)
 {
@@ -476,7 +516,8 @@ bool camera_find_cluster(point3f *point, long *cluster, long *leaf)
 	return result;
 }
 
-// Checks whether the root object belongs to the local player in first-person view.
+// Returns true if the camera is in first person and the local player controls the biped
+// at the root of the object's attachment chain.
 // @retail 0x3e9c0
 bool object_is_in_first_person_view(long object_index)
 {
@@ -485,8 +526,8 @@ bool object_is_in_first_person_view(long object_index)
 	{
 		if (g_render_view_storage.view_context.local_user != NONE && !camera_get_view_type(g_render_view_storage.view_context.local_user))
 		{
-			long parent = object_get_root(object_index);
-			s_object_header_datum *header = &((s_object_header_datum *)g_object_headers->data)[parent & 0xffff];
+			long root_index = object_get_root(object_index);
+			s_object_header_datum *header = &((s_object_header_datum *)g_object_headers->data)[root_index & k_object_pool_index_mask];
 			if (header->type == _object_kind_biped)
 			{
 				s_unit_record *object = (s_unit_record *)header->object;
@@ -500,16 +541,17 @@ bool object_is_in_first_person_view(long object_index)
 
 #include "light_datum.h"
 
-// Tells whether a light may be seen, as some shine only in first person and some only in third person. A light
-// without an attachment counts as one in third person.
+// Returns true if the light passes the first-person and third-person restrictions for this view.
+// An attached light counts as first-person if its owner passes object_is_in_first_person_view.
+// A light without an attachment counts as third-person. NONE returns false.
 // @retail 0x31520
 bool light_allowed_in_view_mode(long index)
 {
 	bool result = false;
 	if (index != NONE)
 	{
-		s_light_datum *entry = &((s_light_datum *)g_lights->data)[index & 0xffff];
-		s_light_settings *tag = (s_light_settings *)g_tag_instances[entry->tag_index & 0xffff].bytes;
+		s_light_datum *entry = &((s_light_datum *)g_lights->data)[index & k_record_pool_index_mask];
+		s_light_settings *tag = (s_light_settings *)g_tag_instances[entry->tag_index & k_tag_index_mask].bytes;
 		bool in_first_person = false;
 		if (entry->attachment_index != NONE)
 			in_first_person = object_is_in_first_person_view(entry->owner_index);
@@ -520,14 +562,15 @@ bool light_allowed_in_view_mode(long index)
 	return result;
 }
 
-// Fills in the sort levels of the transparent parts of an object drawn as one model: for each region that of the
-// object's variant. Without a variant, and for several models, all are 0.
+// Sets the drawing order of transparent parts by model region.
+// For one model, each region gets its sort level from the object's variant.
+// A region missing from the variant gets zero. Without a variant or with several models, all levels are zero.
 // @retail 0x4c0d0
 void object_get_variant_sort_levels(long object_index, s_object_render_batch *batch, long model_count)
 {
 	s_object_common_datum *object = OBJECT_DATUM_AT(object_index);
-	s_object_definition *definition = (s_object_definition *)g_tag_instances[object->definition_index & 0xffff].bytes;
-	s_model_tag_view *model = (s_model_tag_view *)g_tag_instances[definition->model_tag_index & 0xffff].bytes;
+	s_object_definition *definition = (s_object_definition *)g_tag_instances[object->definition_index & k_tag_index_mask].bytes;
+	s_model_tag_view *model = (s_model_tag_view *)g_tag_instances[definition->model_tag_index & k_tag_index_mask].bytes;
 	if ((signed char)object->variant_index != NONE && model_count == 1)
 	{
 		for (long i = 0; i < model->region_count; ++i)
@@ -552,6 +595,7 @@ long g_render_world_view_count, g_render_layer_identifier;
 long g_render_last_cluster_indices[k_render_view_limit], g_render_last_leaf_indices[k_render_view_limit];
 
 // Resets frame counters and each view's last cluster and leaf.
+// Filling every byte of the saved indices with 0xff sets each index to NONE.
 // Initializes draw lists and object render states.
 // @retail 0x2b4a0
 void render_globals_setup(void)
@@ -570,18 +614,18 @@ void render_globals_setup(void)
 
 extern real g_placement_unpack_xy_scale, g_placement_unpack_z_scale;
 
-// Decode a position within an 8-unit cell. X and Y each use 10 bits, Z uses the remaining 12.
+// Writes and returns the position within an 8-unit cell. X and Y each use 10 bits, Z uses the remaining 12.
 // @retail 0x3f220
 point3f *placement_unpack_position(dword packed_x, dword packed_y, dword packed_z, point3f *out)
 {
 	dword const *reference = &packed_z;
 	point3f value;
 	real x, y, z;
-	x = (real)packed_x * 8.0f;
+	x = (real)packed_x * k_placement_cell_width;
 	value.x = x * g_placement_unpack_xy_scale;
-	y = (real)packed_y * 8.0f;
+	y = (real)packed_y * k_placement_cell_width;
 	value.y = y * g_placement_unpack_xy_scale;
-	z = (real)*reference * 8.0f;
+	z = (real)*reference * k_placement_cell_width;
 	value.z = z * g_placement_unpack_z_scale;
 	*out = value;
 	return out;
@@ -596,26 +640,27 @@ void visible_geometry_reset(void)
 		s_transparent_depth_group empty = {};
 		g_visible_geometry.list.previous = 0;
 		g_visible_geometry.list.current = 0;
-		g_visible_geometry.list.count = 0;
-		g_visible_geometry.list.entries[0] = empty;
+		g_visible_geometry.list.replacement_material_count = 0;
+		g_visible_geometry.list.depth_groups[0] = empty;
 		// The forward copy propagates the cleared first entry through the array.
-		memcpy(g_visible_geometry.list.entries + 1, g_visible_geometry.list.entries,
-			sizeof(g_visible_geometry.list.entries) -
-			sizeof(g_visible_geometry.list.entries[0]));
-		g_visible_geometry.list.entry_count = 0;
+		memcpy(g_visible_geometry.list.depth_groups + 1, g_visible_geometry.list.depth_groups,
+			sizeof(g_visible_geometry.list.depth_groups) -
+			sizeof(g_visible_geometry.list.depth_groups[0]));
+		g_visible_geometry.list.depth_group_count = 0;
 	}
 	else
 		g_visible_geometry.list.current = g_visible_geometry.list.previous;
 }
 
-// Locates the section for a model, a cluster or an instance of level geometry.
+// Returns a pointer to the section's s_geometry_part_summary for a model, a cluster
+// or an instance of level geometry.
 // @retail 0x44940
 void *visible_geometry_get_section_info(short index, bool instance)
 {
 	s_visible_geometry_entry *entry = &g_visible_geometry.visible_geometry_entries[index];
 	if (entry->tag != NONE)
 	{
-		s_render_model_tag_view *definition = (s_render_model_tag_view *)g_tag_instances[entry->tag & 0xffff].bytes;
+		s_render_model_tag_view *definition = (s_render_model_tag_view *)g_tag_instances[entry->tag & k_tag_index_mask].bytes;
 		s_model_section_record *sections = definition->sections;
 		return &TABLE_ENTRY(s_model_section_record, sections, VISIBLE_ENTRY_SECTION(entry->flags))->info;
 	}
@@ -639,7 +684,7 @@ void *visible_geometry_get_section_data(short index, bool instance, bool load)
 	void *result = NULL;
 	if (entry->tag != NONE)
 	{
-		s_render_model_tag_view *definition = (s_render_model_tag_view *)g_tag_instances[entry->tag & 0xffff].bytes;
+		s_render_model_tag_view *definition = (s_render_model_tag_view *)g_tag_instances[entry->tag & k_tag_index_mask].bytes;
 		s_model_section_record *section = TABLE_ENTRY(s_model_section_record, definition->sections, VISIBLE_ENTRY_SECTION(entry->flags));
 		if (!load || geometry_cache_block_acquire(&section->block, k_geometry_block_read_and_wait))
 			result = section->geometry;
@@ -665,7 +710,9 @@ void *visible_geometry_get_section_data(short index, bool instance, bool load)
 	return result;
 }
 
-// Marks visible subparts. Only the first list can use pairs of indices to specify inclusive ranges.
+// Marks the visible subparts of an entry. With ranges set, each pair of indices in the first list gives the ends of
+// an inclusive run in tree order, the order of the visibility tree. The first subpart_count entries of tree_indices
+// give the subparts in that order. The next subpart_count entries turn each end of a run into a place in it.
 // @retail 0x458d0
 void visible_geometry_mark_subparts(short index, bool ranges,
 	s_geometry_visibility_list const *enclosed, s_geometry_visibility_list const *leaf_indices)
@@ -681,7 +728,7 @@ void visible_geometry_mark_subparts(short index, bool ranges,
 		if (!ranges)
 		{
 			dword bit = (word)enclosed->indices[i];
-			mask[bit >> 5] |= 1 << (bit & 31);
+			mask[bit >> k_bit_vector_dword_shift] |= 1 << (bit & k_bit_vector_dword_mask);
 		}
 		else
 		{
@@ -689,7 +736,7 @@ void visible_geometry_mark_subparts(short index, bool ranges,
 			for (long j = geometry->tree_indices[(short)enclosed->indices[i] + geometry->subpart_count]; j <= end; ++j)
 			{
 				dword bit = geometry->tree_indices[(short)j];
-				mask[bit >> 5] |= 1 << (bit & 31);
+				mask[bit >> k_bit_vector_dword_shift] |= 1 << (bit & k_bit_vector_dword_mask);
 			}
 			++i;
 		}
@@ -697,37 +744,41 @@ void visible_geometry_mark_subparts(short index, bool ranges,
 	for (long i = 0; i < leaf_indices->count; ++i)
 	{
 		dword bit = (word)leaf_indices->indices[i];
-		mask[bit >> 5] |= 1 << (bit & 31);
+		mask[bit >> k_bit_vector_dword_shift] |= 1 << (bit & k_bit_vector_dword_mask);
 	}
 }
 
+// Marks all subparts of a part.
 PRIVATE __forceinline void mark_visible_part(s_draw_geometry *geometry, long index, dword *mask)
 {
 	s_geometry_part_range *part = TABLE_ENTRY(s_geometry_part_range, geometry->parts, index);
 	for (long bit = part->first_subpart; bit < part->first_subpart + part->subpart_count; ++bit)
-		mask[bit >> 5] |= 1 << (bit & 31);
+		mask[bit >> k_bit_vector_dword_shift] |= 1 << (bit & k_bit_vector_dword_mask);
 }
 
-// Marks all subparts of each visible part. Only the first list can specify inclusive ranges.
+// Marks all subparts of each visible part of an entry. Normally both lists hold individual part indices.
+// With ranges set, each pair of indices in enclosed gives
+// the ends of an inclusive run in the order of the tree of parts. The two lists for that tree follow the two for
+// subparts in tree_indices: part_count parts in tree order, then the place in that order for each end of a run.
 // @retail 0x45a80
-void visible_geometry_mark_parts(short index, bool ranges, s_geometry_visibility_list const *enclosed_ranges,
+void visible_geometry_mark_parts(short index, bool ranges, s_geometry_visibility_list const *enclosed,
 	s_geometry_visibility_list const *leaf_indices)
 {
 	short const *index_reference = &index;
 	s_draw_geometry *geometry = visible_entry_geometry(*index_reference);
 	s_visible_geometry_entry *entry = &g_visible_geometry.visible_geometry_entries[*index_reference];
 	dword *mask = VISIBLE_ENTRY_SUBPARTS(entry);
-	if (enclosed_ranges->count > 0 || leaf_indices->count > 0)
+	if (enclosed->count > 0 || leaf_indices->count > 0)
 		entry->render_flags |= VISIBLE_ENTRY_FLAG(_visible_entry_is_marked_bit);
-	for (long i = 0; i < enclosed_ranges->count; ++i)
+	for (long i = 0; i < enclosed->count; ++i)
 	{
 		if (!ranges)
-			mark_visible_part(geometry, (word)enclosed_ranges->indices[i], mask);
+			mark_visible_part(geometry, (word)enclosed->indices[i], mask);
 		else
 		{
-			word end = geometry->tree_indices[(short)enclosed_ranges->indices[i + 1]
+			word end = geometry->tree_indices[(short)enclosed->indices[i + 1]
 				+ geometry->part_count + 2 * geometry->subpart_count];
-			for (long j = geometry->tree_indices[(short)enclosed_ranges->indices[i]
+			for (long j = geometry->tree_indices[(short)enclosed->indices[i]
 				+ geometry->part_count + 2 * geometry->subpart_count]; j <= end; ++j)
 			{
 				long part = geometry->tree_indices[(short)j + 2 * geometry->subpart_count];
@@ -754,15 +805,16 @@ void __stdcall visible_geometry_collect(bool includes_children)
 void visible_clusters_mark_seen(void);
 
 // Builds visibility for the current camera and records the clusters it sees.
-// In first person the query includes the viewer's unit.
+// In first person the query adds the viewer's unit if the search misses it and
+// the object list has room before its last slot.
 // Placed objects have a separate visibility test when enabled.
 // @retail 0x2b990
-void render_view_build_visibility(long local_player_index)
+void render_view_build_visibility(long local_user_index)
 {
 	s_placement_table_view const *tree = placement_table_get();
 	long object_index;
-	long player_index = player_get_index(local_player_index);
-	if (player_index != NONE && !camera_get_view_type(local_player_index))
+	long player_index = player_get_index(local_user_index);
+	if (player_index != NONE && !camera_get_view_type(local_user_index))
 		object_index = PLAYER_DATUM_AT(player_index)->unit_index;
 	else
 		object_index = NONE;
@@ -785,7 +837,7 @@ void object_get_render_model(bool uses_first_person_models, short cache_index, l
 	if (uses_first_person_models)
 	{
 		s_first_person_model *entry = &g_first_person_render_models.models[*cache_reference];
-		s_render_model_tag_view *definition = (s_render_model_tag_view *)g_tag_instances[entry->render_model_index & 0xffff].bytes;
+		s_render_model_tag_view *definition = (s_render_model_tag_view *)g_tag_instances[entry->render_model_index & k_tag_index_mask].bytes;
 		*tag = entry->render_model_index;
 		*transforms = entry->nodes;
 		dword n = definition->unsigned_node_count;
@@ -797,13 +849,14 @@ void object_get_render_model(bool uses_first_person_models, short cache_index, l
 	}
 	else
 	{
-		long offset = (object_index & 0xffff) * sizeof(s_object_header_datum);
+		long offset = (object_index & k_object_pool_index_mask) * sizeof(s_object_header_datum);
 		s_object_common_datum *object = ((s_object_header_datum *)(g_object_headers->data + offset))->object;
-		s_object_definition *definition = (s_object_definition *)g_tag_instances[object->definition_index & 0xffff].bytes;
-		s_model_tag_view *model = (s_model_tag_view *)g_tag_instances[definition->model_tag_index & 0xffff].bytes;
-		long model_tag = model->render_model_index;
-		s_render_model_tag_view *geometry = (s_render_model_tag_view *)g_tag_instances[model_tag & 0xffff].bytes;
-		*tag = model_tag;
+		s_object_definition *definition = (s_object_definition *)g_tag_instances[object->definition_index & k_tag_index_mask].bytes;
+		s_model_tag_view *model = (s_model_tag_view *)g_tag_instances[definition->model_tag_index & k_tag_index_mask].bytes;
+		long render_model_index = model->render_model_index;
+		s_render_model_tag_view *geometry = (s_render_model_tag_view *)g_tag_instances[render_model_index & k_tag_index_mask].bytes;
+		*tag = render_model_index;
+		// The repeated lookup and the overwritten count match the original code.
 		object = ((s_object_header_datum *)(g_object_headers->data + offset))->object;
 		**count_reference = (dword)(long)object->node_matrices_size / sizeof(transform4x3f);
 		*transforms = (transform4x3f *)((byte *)object + object->node_matrices_offset);
@@ -829,7 +882,7 @@ bool visible_geometry_part_is_visible(dword const *mask, short index, long part_
 		result = false;
 		if (entry->tag != NONE)
 		{
-			s_render_model_tag_view *definition = (s_render_model_tag_view *)g_tag_instances[entry->tag & 0xffff].bytes;
+			s_render_model_tag_view *definition = (s_render_model_tag_view *)g_tag_instances[entry->tag & k_tag_index_mask].bytes;
 			s_model_section_record *section = TABLE_ENTRY(s_model_section_record, definition->sections, VISIBLE_ENTRY_SECTION(entry->flags));
 			data = section->geometry;
 		}
@@ -852,20 +905,22 @@ bool visible_geometry_part_is_visible(dword const *mask, short index, long part_
 		long first = part->first_subpart;
 		long count = part->subpart_count;
 		for (long i = first; i < first + count && !result; ++i)
-			result = (mask[i >> 5] & (1 << (i & 31))) != 0;
+			result = (mask[i >> k_bit_vector_dword_shift] & (1 << (i & k_bit_vector_dword_mask))) != 0;
 	}
 	return result;
 }
 
-// Chooses sections at the given detail level and returns true if no region needs an unavailable fallback.
-// A permutation selects the geometry for a region. If the requested section is missing, the function
-// tries the previous permutation. It fails if that section is also missing. With no previous permutation,
-// it omits the region instead. Even on failure, available choices update current.
+// Chooses sections at the given detail level and returns true if every region can be drawn or omitted.
+// A permutation is one choice of geometry for a region. wanted holds the requested choices and
+// current holds the previous ones. If the requested section is missing, the function tries the
+// previous choice. It returns false if that section is missing too. With no previous choice,
+// it omits the region instead. It sets fallback to true when it uses a previous choice or omits
+// a region for lack of one. Even on failure, available choices update current.
 // @retail 0x4c2b0
 bool render_model_choose_loaded_sections(long tag, byte const *wanted, signed char *current, long level,
 	bool request, signed char *sections, bool *fallback)
 {
-	s_render_model_tag_view *definition = (s_render_model_tag_view *)g_tag_instances[tag & 0xffff].bytes;
+	s_render_model_tag_view *definition = (s_render_model_tag_view *)g_tag_instances[tag & k_tag_index_mask].bytes;
 	*fallback = false;
 	word available = 0;
 	bool result = true;
@@ -873,6 +928,7 @@ bool render_model_choose_loaded_sections(long tag, byte const *wanted, signed ch
 	for (long i = 0; i < definition->region_count; ++i)
 	{
 		s_render_model_region_sections *region = &definition->regions[i];
+		// A byte is never NONE. The count leaves out k_region_permutation_none.
 		long selection = wanted[i];
 		if (selection != NONE && selection < region->permutation_count)
 		{
@@ -898,7 +954,7 @@ bool render_model_choose_loaded_sections(long tag, byte const *wanted, signed ch
 			sections[i] = (signed char)region->permutations[(signed char)wanted[i]].section_indices[level];
 			current[i] = wanted[i];
 		}
-		else if (wanted[i] != 0xff)
+		else if (wanted[i] != k_region_permutation_none)
 		{
 			if (current[i] != NONE)
 			{
@@ -925,18 +981,21 @@ bool render_model_choose_loaded_sections(long tag, byte const *wanted, signed ch
 	return result;
 }
 
-// Prepares the shape of a light and tells whether to draw it: if it is bright enough, may be seen in this view
-// and lies in a cluster or follows the camera in first person. A light for small views is left out of all others.
+// Returns true if the light should be drawn and its shape is ready.
+// A light bright enough and allowed in this view must pass shape preparation.
+// It must also lie in a cluster unless its tag sets both the first-person and camera-following flags.
+// A light for small views is left out of all others.
 // @retail 0x31590
 bool light_should_draw(long index, s_light_shape *shape)
 {
-	volatile bool enabled = false;
+	// The volatile false and the redundant &= true below match the original's code.
+	volatile bool visible_when_view_mode_disallows_light = false;
 	bool result = false;
 	bool *result_reference = &result;
 	if (index != NONE && light_is_bright_enough(index))
 	{
-		s_light_datum *light = &((s_light_datum *)g_lights->data)[index & 0xffff];
-		s_light_settings *definition = (s_light_settings *)g_tag_instances[light->tag_index & 0xffff].bytes;
+		s_light_datum *light = &((s_light_datum *)g_lights->data)[index & k_record_pool_index_mask];
+		s_light_settings *definition = (s_light_settings *)g_tag_instances[light->tag_index & k_tag_index_mask].bytes;
 		bool visible;
 		if (light_allowed_in_view_mode(index))
 		{
@@ -946,7 +1005,7 @@ bool light_should_draw(long index, s_light_shape *shape)
 				visible = false;
 		}
 		else
-			visible = enabled;
+			visible = visible_when_view_mode_disallows_light;
 		*result_reference &= visible;
 		*result_reference &= true;
 		*result_reference &= light->location.cluster_index != NONE ||
@@ -966,9 +1025,9 @@ bool light_should_draw(long index, s_light_shape *shape)
    The selected sections must already be loaded.
    Returns the render memory handle or NONE. The calling convention matches the original's code. */
 // @retail 0x3e380 standard
-long s_model_region_sections::build_node_matrices(long model_index, byte lod, transform4x3f const *nodes, long *matrix_count, long extra_bytes)
+long s_model_region_sections::build_node_matrices(long render_model_index, byte lod, transform4x3f const *nodes, long *matrix_count, long extra_bytes)
 {
-	long count = render_model_count_matrices(model_index, lod, (byte const *)section_indices);
+	long count = render_model_count_matrices(render_model_index, lod, (byte const *)section_indices);
 	*matrix_count = count;
 	long bytes = 0;
 	if (count > 0)
@@ -979,23 +1038,26 @@ long s_model_region_sections::build_node_matrices(long model_index, byte lod, tr
 		s_render_model_matrix_set *out = NULL;
 		if (render_memory_handle_valid(result))
 			out = (s_render_model_matrix_set *)(g_render_memory_arena.workspace.data + (result & k_render_memory_handle_offset_mask));
-		render_model_build_matrix_set(NONE, model_index, nodes, (byte const *)section_indices, lod, false, out);
+		render_model_build_matrix_set(NONE, render_model_index, nodes, (byte const *)section_indices, lod, false, out);
 	}
 	return result;
 }
 
 byte g_visible_geometry_force_unbounded, g_visible_geometry_force_empty_bounds;
 
-__declspec(noinline) void object_render_state_set_detail_level(long object_index, signed char value);
+__declspec(noinline) void object_render_state_set_detail_level(long object_index, signed char detail_level);
 
-// Returns true if it can select sections for the object and leaves the selected detail level in level.
-// It tries the requested level first, then the last level shown while the requested sections load.
-// First-person models use the first permutation of every region. Returns false if neither level can be drawn.
+// Selects loaded sections for the model's regions and returns true if it finds a usable detail level.
+// On success, level holds that detail level.
+// At the requested level a region can keep its previous permutation while the requested one loads.
+// If that fails, the function tries the previous cached level without starting another read.
+// First-person models use the first permutation of every region.
+// Returns false if neither level can be drawn.
 // @retail 0x4c190
 bool object_choose_loaded_detail_level(long *region_count, long object_index, bool uses_first_person_models, long tag,
 	short *level, signed char previous_level, signed char *sections, bool *fallback)
 {
-	s_render_model_tag_view *definition = (s_render_model_tag_view *)g_tag_instances[tag & 0xffff].bytes;
+	s_render_model_tag_view *definition = (s_render_model_tag_view *)g_tag_instances[tag & k_tag_index_mask].bytes;
 	byte zero[k_model_region_limit];
 	byte const *wanted;
 	signed char *current;
@@ -1029,7 +1091,8 @@ bool object_choose_loaded_detail_level(long *region_count, long object_index, bo
 	return result;
 }
 
-/* Acquires the object's render state and returns NULL if none is available. */
+/* Returns a pointer to the shader inputs in the object's render state.
+   Returns NULL if it cannot acquire the state. */
 PRIVATE inline s_shader_input_context *object_shader_inputs_get(long object_index)
 {
 	s_shader_input_context *inputs = NULL;
@@ -1039,6 +1102,7 @@ PRIVATE inline s_shader_input_context *object_shader_inputs_get(long object_inde
 	return inputs;
 }
 
+/* Returns the stamp of the current frame and player view, which marks node matrices that can be used again. */
 PRIVATE inline u_view_stamp view_stamp_get()
 {
 	u_view_stamp stamp;
@@ -1047,8 +1111,8 @@ PRIVATE inline u_view_stamp view_stamp_get()
 	return stamp;
 }
 
-/* The controls of the local user whose view this is, if they request zoom, or null */
-PRIVATE inline s_player_control_view *active_view_entry_get()
+/* Returns the controls of the local user whose view this is, if they request zoom, or null. */
+PRIVATE inline s_player_control_view *zoom_requesting_player_controls_get()
 {
 	if (g_render_view_storage.view_context.local_user != NONE)
 	{
@@ -1059,15 +1123,6 @@ PRIVATE inline s_player_control_view *active_view_entry_get()
 	return NULL;
 }
 
-/* The batch reads only the low word of s_scenery_object_datum::lightmap_entry_index. */
-struct s_scenery_lightmap_view
-{
-	s_object_common_datum object;
-	byte unknown12c[0x134 - 0x12c];
-	short lightmap_entry_index;
-};
-CHECK_OFFSET(s_scenery_lightmap_view, lightmap_entry_index, 0x134);
-
 /* Packs the drawable models into consecutive slots with their sections, matrices and lighting.
    First-person models always get fresh matrices. Other models can reuse matrices from this frame and
    view at the requested detail level if no region needed a fallback. */
@@ -1076,20 +1131,21 @@ void object_render_batch_prepare(bool ignores_first_person, long query_mode, lon
 	s_object_render_batch *record, point3f const *center, bool is_in_sky)
 {
 	s_object_render_batch *batch = record;
-	transform4x3f projected[255];
+	transform4x3f sky_nodes[k_maximum_model_nodes];
 	long failed = 0;
-	signed char initial_level = -1;
+	signed char initial_level = NONE;
 	// How many models there are, their detail level and the overlays
 	long model_count = object_render_batch_setup((byte *)batch, object_index, distance, query_mode,
 		&batch->uses_first_person_models, ignores_first_person, &initial_level);
 	batch->detail_level = initial_level;
-	if (batch->uses_first_person_models && active_view_entry_get())
+	if (batch->uses_first_person_models && zoom_requesting_player_controls_get())
 		model_count = 0;
 	batch->model_count = 0;
 	short lightmap_index = NONE;
-	s_object_header_datum *header = &((s_object_header_datum *)g_object_headers->data)[object_index & 0xffff];
+	s_object_header_datum *header = &((s_object_header_datum *)g_object_headers->data)[object_index & k_object_pool_index_mask];
 	if (header->type == _object_kind_scenery)
-		lightmap_index = ((s_scenery_lightmap_view *)header->object)->lightmap_entry_index;
+		// The batch reads only the signed low half of the scenery's 32-bit lightmap index.
+		lightmap_index = *(short const *)&((s_scenery_object_datum *)header->object)->lightmap_entry_index;
 	batch->scenery_lightmap_index = lightmap_index;
 	for (long index = 0; index < model_count; ++index)
 	{
@@ -1105,22 +1161,23 @@ void object_render_batch_prepare(bool ignores_first_person, long query_mode, lon
 		object_render_state_get_permutations(batch->object_indices[slot]);
 		s_shader_input_context *inputs = object_shader_inputs_get(batch->object_indices[slot]);
 		batch->shader_inputs[slot] = inputs;
-		batch->is_first_person_foreground[slot] = (byte)(flags & 1);
+		batch->is_first_person_foreground[slot] = (byte)(flags & k_arms_and_weapon_render_flags);
 		bool reuse = previous != NONE && batch->shader_inputs[slot] && batch->shader_inputs[slot]->node_matrices_index != NONE &&
 			batch->shader_inputs[slot]->node_matrices_stamp.value == view_stamp_get().value;
 		if (reuse)
 			batch->detail_level = previous;
-		// Only the first model may fall back to a different detail level.
+		// The first model can use a different detail level. Later models must use the initial level,
+		// even if the cache or the choice of loaded sections gives them another level.
 		bool fallback;
 		signed char *sections = batch->sections[slot];
-		bool built = object_choose_loaded_detail_level(&batch->region_counts[slot], object_index,
+		bool has_usable_level = object_choose_loaded_detail_level(&batch->region_counts[slot], object_index,
 			batch->uses_first_person_models, batch->render_model_indices[slot],
 			&batch->detail_level, previous, sections, &fallback);
 		reuse &= !fallback;
 		bool level_changed = batch->detail_level != initial_level;
 		if (reuse && level_changed)
 			reuse = false;
-		if ((index > 0 && batch->detail_level != initial_level) || !built)
+		if ((index > 0 && batch->detail_level != initial_level) || !has_usable_level)
 		{
 			++failed;
 			continue;
@@ -1148,8 +1205,8 @@ void object_render_batch_prepare(bool ignores_first_person, long query_mode, lon
 				}
 				if (is_in_sky)
 				{
-					sky_object_transform_nodes(object_index, node_count, nodes, projected);
-					nodes = projected;
+					sky_object_transform_nodes(object_index, node_count, nodes, sky_nodes);
+					nodes = sky_nodes;
 				}
 				s_render_model_matrix_set *result = NULL;
 				if (render_memory_handle_valid(batch->matrix_sets[slot]))
@@ -1160,12 +1217,14 @@ void object_render_batch_prepare(bool ignores_first_person, long query_mode, lon
 			else
 				success = false;
 		}
-		// Its light transfer for each region, the packed tint colors and the lighting record
+		// When the model uses light transfer, sample the light for each region and store it
+		// in node coordinates. Then update the packed tint colors and the lighting record.
 		if (!reuse && success)
 		{
 			if (batch->flags & k_render_batch_light_transfer_flag)
 			{
-				s_render_model_tag_view *definition = (s_render_model_tag_view *)g_tag_instances[batch->render_model_indices[slot] & 0xffff].bytes;
+				s_render_model_tag_view *definition =
+					(s_render_model_tag_view *)g_tag_instances[batch->render_model_indices[slot] & k_tag_index_mask].bytes;
 				s_coefficient_layout const *layout = definition->coefficients;
 				s_render_model_matrix_set const *matrix_set = NULL;
 				if (render_memory_handle_valid(batch->matrix_sets[slot]))
@@ -1203,7 +1262,8 @@ void masked_list_iterate(s_masked_list const *list, long mask, masked_list_proc 
 void decals_draw_layer(long layer)
 {
 	decal_layer_set_render_state(layer);
-	masked_list_iterate(g_visibility_camera_query.legacy_lists.visible, 0xffff, decals_draw_cluster);  // with any mask
+	// All 16 bits set also select clusters with no flags.
+	masked_list_iterate(g_visibility_camera_query.legacy_lists.clusters, (int)USHRT_MAX, decals_draw_cluster);
 	g_render_state_cache[_render_state_solid_offset_enabled] = 0;
 	D3DDevice_SetRenderState(D3DRS_SOLIDOFFSETENABLE, 0);
 }

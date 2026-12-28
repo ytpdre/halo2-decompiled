@@ -4,9 +4,11 @@
    the frame rate, new once a second. (docs/picture.md, "While the game loads" and "The frame
    rate in the title"; docs/closing.md)
 
-   All of it runs on the thread that presents: after a frame's events, and after an answer
-   within a long frame. A status may be read on any thread, so what it tells is written under
-   the lock. */
+   The presenting thread updates the title after a frame's events and
+   after an answer within a long frame. Any thread can read the status.
+   The first status request can also read the frame rate setting under
+   window.c's lock. The title lock protects later changes to the values
+   that a status request reads. */
 
 #include <pthread.h>
 #include <stdio.h>
@@ -44,7 +46,7 @@ static struct
 	unsigned dark_frames;
 	double dark_at;
 	int closing;    /* the close's words are given */
-	char text[128]; /* the title as last set, apart from the close's words */
+	char text[128]; /* the last title the backend accepts, including any closing message */
 } port_window_title;
 
 void port_window_title_ask(void)
@@ -83,9 +85,11 @@ static unsigned long port_window_title_handed(int source)
 	return port_window_frames_handed() + (source == PORT_WINDOW_AT_FRAME);
 }
 
-/* With a close on its way (1) the title says once what the game still does before it ends,
-   and nothing else after that. An answer within a long frame gives it too: the picture says
-   nothing then */
+/* Return 1 while a close is pending so no other title replaces the
+   closing message. Try once to show what the game still has to do,
+   even if the backend rejects the title. An answer during a long
+   frame can make this attempt too, when the picture gives no news.
+   Return 0 when no close is pending. */
 static int port_window_title_closing(void)
 {
 	const char *words = port_window_closing_words();
@@ -99,13 +103,18 @@ static int port_window_title_closing(void)
 	return words != NULL;
 }
 
-/* The title says that the game loads after PORT_WINDOW_LOADS seconds with no frame, or with
-   black ones that come slowly. It says so until a picture comes soon after the frame before
-   it (PORT_WINDOW_FLOWS). Black frames at the game's own pace are the game's picture.
+/* Show or clear the loading message in the title. Show it after
+   PORT_WINDOW_LOADS seconds without a frame or with a run of black
+   frames below PORT_WINDOW_SLOW frames per second.
+   Black frames at the game's own pace are part of the game's picture.
+   They do not start the message or clear one already shown.
+   Clear it when a nonblack frame follows the previous frame within
+   PORT_WINDOW_FLOWS seconds.
 
-   While a level is played the title never says so, however slowly the PC draws. A level's
-   time runs from its first frames on, though, which a slow PC still makes ready, so the
-   level counts as played from PORT_WINDOW_YOUNG updates on */
+   Also clear the message while a level is in play, however slowly the
+   PC draws. A level's clock starts while a slow PC may still be preparing
+   its first frames. Count the level as in play from PORT_WINDOW_YOUNG
+   updates on. */
 static void port_window_title_loading(int source)
 {
 	const double now = port_window_clock(), since = now - port_window_title.frame_at;
@@ -144,8 +153,8 @@ static void port_window_title_loading(int source)
 
    The system is not asked when the title reads the same already. Its call is the slowest
    part of the events under Wine's own desktop, tens of milliseconds on a busy machine
-   (docs/scripts_and_counts.md, "Where the events' time goes"). A window whose title cannot be
-   set gets no more rates; the backend's note says why */
+   (docs/scripts_and_counts.md, "Where the events' time goes").
+   Stop updating the frame rate if the backend rejects the title. */
 static void port_window_title_give_rate(int source)
 {
 	const unsigned long handed = port_window_title_handed(source);

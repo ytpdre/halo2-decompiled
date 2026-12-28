@@ -1,9 +1,13 @@
 // @flags /O2 /arch:SSE /Gr
-// The game wraps moving bodies in swept shapes whose bounds follow the motion of the body.
+// Builds swept collision shapes to cover the space a body crosses in one tick.
+// havok_component_enable_body_sweep decides which bodies get swept shapes.
+// havok_shape_build_swept_tree builds them and sets their speed thresholds.
+// Collision queries later check whether the body moves fast enough to use the sweep.
 #include "physics_model_shapes.h"
 #include "base_definitions.h"
 #include "havok_shape_type_names.h"
 #include "havok_shape_extents.h"
+#include "havok_collection_agent.h"
 #include "havok_components.h"
 #include "physics_allocator.h"
 #include "havok_reference.h"
@@ -14,27 +18,14 @@
 #include "havok_swept_shape_creation.h"
 #include "impacts.h"
 #include "havok_collision_dispatch.h"
-#if GAME_BUILD
-#include "game_notes.h"
-#endif
-
-#define k_component_swept_shapes_flag 0x10
+#include "port_differences.h"
 
 enum
 {
-	k_maximum_swept_list_children = 32,
-	k_child_shape_buffer_quads = 16
+	k_maximum_swept_list_children = 32
 };
 
 class hkShape;
-
-// Sweeps query the child as an extent shape before wrapping it in another c_child_transform.
-struct s_havok_transformed_child
-{
-	byte field_0[0xc];
-	c_extent_shape *child;
-	hkTransform transform;
-};
 
 struct s_havok_sweep_builder
 {
@@ -53,20 +44,15 @@ c_extent_shape *s_havok_sweep_builder::havok_shape_build_swept_tree(c_extent_sha
 	real speed_threshold = (maximum_width * width_fraction * 0.5f + g_havok_contact_margin) *
 		g_game_time_globals->ticks_per_second;
 
-	if (shape_kind_is_list(shape->shape_kind()))
+	if (shape_kind_has_collection_keys(shape->shape_kind()))
 	{
 		c_extent_shape *children[k_maximum_swept_list_children];
 		long child_count = 0;
 		for (long child_key = shape->first_key(); child_key != NONE; child_key = shape->next_key(child_key))
 		{
-#if GAME_BUILD /* The console writes the 33rd shape past the end of children. */
-			if (child_count == NUMBEROF(children))
-			{
-				port_game_note("this level has a moving part made of more than 32 shapes: the rest of them are left out");
-				break;
-			}
-#endif
-			__m128 child_buffer[k_child_shape_buffer_quads];
+			PORT_BREAK_WITH_NOTE_IF(child_count == NUMBEROF(children),
+				"this level has a moving part made of more than 32 shapes: the rest of them are left out");
+			__m128 child_buffer[k_havok_collection_child_buffer_vectors];
 			c_extent_shape *child_shape = shape->child(child_key, child_buffer);
 			if (child_shape->shape_kind() == _havok_shape_type_bounding_volume)
 				children[child_count] = child_shape;
@@ -75,25 +61,26 @@ c_extent_shape *s_havok_sweep_builder::havok_shape_build_swept_tree(c_extent_sha
 				// Test the shape inside the transform. The shape test is not inlined here, to match the original's
 				// code.
 #pragma inline_depth(0)
-				bool is_wrapped_convex = havok_shape_is_convex((hkShape *)((s_havok_transformed_child *)child_shape)->child);
+				bool is_wrapped_convex = havok_shape_is_convex((hkShape *)((c_child_transform *)child_shape)->child);
 #pragma inline_depth()
 				if (is_wrapped_convex)
 				{
 					c_havok_reference_counted *swept_convex_child =
 						(c_havok_reference_counted *)havok_shape_create_swept_child(
-							(long)((s_havok_transformed_child *)child_shape)->child, owner_body, speed_threshold);
+							(long)((c_child_transform *)child_shape)->child, owner_body, speed_threshold);
 					void *convex_wrapper_block =
 						((c_havok_allocator *)g_havok_memory_allocator)->allocate_block(
 							sizeof(c_child_transform), k_child_transform_allocation_tag);
 					c_child_transform *convex_wrapper = convex_wrapper_block ?
 						new (convex_wrapper_block) c_child_transform(swept_convex_child) : NULL;
-					convex_wrapper->transform = ((s_havok_transformed_child *)child_shape)->transform;
+					convex_wrapper->transform = ((c_child_transform *)child_shape)->transform;
 					havok_reference_remove(swept_convex_child);
 					children[child_count] = (c_extent_shape *)convex_wrapper;
 				}
 				else
 				{
-					c_extent_shape *nested_shape = ((s_havok_transformed_child *)child_shape)->child;
+					// The recursive width query needs the child's extent methods.
+					c_extent_shape *nested_shape = (c_extent_shape *)((c_child_transform *)child_shape)->child;
 					// Recursion computes a new speed threshold from the nested shape's width.
 					c_havok_reference_counted *swept_nested_child =
 						(c_havok_reference_counted *)havok_shape_build_swept_tree(nested_shape, owner_body, width_fraction);
@@ -102,7 +89,7 @@ c_extent_shape *s_havok_sweep_builder::havok_shape_build_swept_tree(c_extent_sha
 							sizeof(c_child_transform), k_child_transform_allocation_tag);
 					c_child_transform *nested_wrapper = nested_wrapper_block ?
 						new (nested_wrapper_block) c_child_transform(swept_nested_child) : NULL;
-					nested_wrapper->transform = ((s_havok_transformed_child *)child_shape)->transform;
+					nested_wrapper->transform = ((c_child_transform *)child_shape)->transform;
 					havok_reference_remove(swept_nested_child);
 					children[child_count] = (c_extent_shape *)nested_wrapper;
 				}
@@ -135,12 +122,12 @@ c_extent_shape *s_havok_sweep_builder::havok_shape_build_swept_tree(c_extent_sha
 	{
 		// Outside a list, a transform wraps its child directly, without the list's convexity test.
 		c_havok_reference_counted *swept_child = (c_havok_reference_counted *)havok_shape_create_swept_child(
-			(long)((s_havok_transformed_child *)shape)->child, owner_body, speed_threshold);
+			(long)((c_child_transform *)shape)->child, owner_body, speed_threshold);
 		void *wrapper_block =
 			((c_havok_allocator *)g_havok_memory_allocator)->allocate_block(
 				sizeof(c_child_transform), k_child_transform_allocation_tag);
 		c_child_transform *wrapper = wrapper_block ? new (wrapper_block) c_child_transform(swept_child) : NULL;
-		wrapper->transform = ((s_havok_transformed_child *)shape)->transform;
+		wrapper->transform = ((c_child_transform *)shape)->transform;
 		havok_reference_remove(swept_child);
 		result = (c_extent_shape *)wrapper;
 	}
@@ -149,34 +136,28 @@ c_extent_shape *s_havok_sweep_builder::havok_shape_build_swept_tree(c_extent_sha
 	return result;
 }
 
-struct s_havok_sweep_body_view
-{
-	byte field_0[0xc];
-	c_extent_shape *collision_shape;
-	byte field_10[0x2c];
-	c_havok_body_motion_state *movement_state;
-};
-
 // Enables swept collision for the body and returns the same body. Does nothing if swept collision
-// is off or the body is keyframed or fixed. Otherwise marks the component as swept and wraps the
-// shape. A bounding volume keeps its original shape but still gets the component flag.
+// is off or the body is fixed or keyframed. A keyframed body follows prescribed motion.
+// Otherwise marks the component as swept and wraps the shape. A bounding volume keeps its original
+// shape but still gets the component flag.
 // The sweep builder that callers pass is the component itself.
 // @retail 0x1d7300
-s_havok_sweep_body_view *havok_component_enable_body_sweep(s_havok_sweep_body_view *body, s_havok_sweep_builder *component, real width_fraction)
+hkRigidBody *havok_component_enable_body_sweep(hkRigidBody *body, s_havok_sweep_builder *component, real width_fraction)
 {
 	// Taking the addresses matches the original's code.
 	(void)&component;
 	(void)&width_fraction;
 	s_havok_sweep_builder *const *component_reference = &component;
 	if (g_havok_swept_collision_enabled &&
-		body->movement_state->kind_code() != _havok_motion_kind_fixed &&
-		body->movement_state->kind_code() != _havok_motion_kind_keyframed)
+		body->m_motion->kind_code() != _havok_motion_kind_fixed &&
+		body->m_motion->kind_code() != _havok_motion_kind_keyframed)
 	{
-		c_extent_shape *original_shape = body->collision_shape;
+		// The sweep needs the width query on the otherwise untyped shape.
+		c_extent_shape *original_shape = (c_extent_shape *)body->m_collision_shape;
 		c_extent_shape *swept_shape = (*component_reference)->havok_shape_build_swept_tree(original_shape, body, width_fraction);
 		havok_reference_remove((c_havok_reference_counted *)original_shape);
-		body->collision_shape = swept_shape;
-		((s_havok_component *)*component_reference)->flags |= k_component_swept_shapes_flag;
+		body->m_collision_shape = swept_shape;
+		((s_havok_component *)*component_reference)->has_swept_shapes = true;
 	}
 	return body;
 }

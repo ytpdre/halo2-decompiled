@@ -4,14 +4,13 @@
 // havok_collection_query_closest_points filters children by key and selects a test by the
 // two shape types on each call. The collectors at the end restore the caller's order when
 // the collection comes second. Each query records start and end marks when the timing buffer has room.
+// havok_collection_agent_cleanup releases the child agents and destroys their owner.
+// Collection and multisphere agents share this function because their child arrays have the same layout.
 
 #include "havok_timer_marks.h"
 #include "havok_collection_agent.h"
 #include "havok_collection_queries.h"
-
-#if GAME_BUILD // the PC version passes pairs and hits on through these collectors
-#include "havok_flip_collectors.h"
-#endif
+#include "havok_flip_forwarding.h"
 
 enum
 {
@@ -207,8 +206,9 @@ void __cdecl havok_collection_query_closest_points(s_havok_collection_query_side
 	havok_timer_try_append("Et");
 }
 
-// Casts the first stored child once per stored entry. As in the original, the entry pointer
-// never advances. The optional start_collector receives closest points at the start of the path.
+// Tests whether the first stored child hits the other body as it moves along a straight path.
+// This test runs once per stored entry. As in the original, the entry pointer never advances.
+// The optional start_collector receives closest points at the start of the path.
 // @retail 0x2ebf50
 void c_havok_collection_agent::havok_collection_agent_linear_cast(s_havok_collection_query_side const *body, s_havok_collection_query_side const *other, s_havok_collection_cast_query const *query, void *collector, void *start_collector)
 {
@@ -280,7 +280,8 @@ void c_havok_collection_agent::havok_collection_agent_penetrations(s_havok_colle
 	havok_timer_try_append("Et");
 }
 
-// Tests accepted children of the collection against the other body until the collector asks to stop or the keys run out.
+// Reports pairs in which an accepted child overlaps the other body.
+// Stops when the collector asks to stop or the keys run out.
 // @retail 0x2ec200
 void __cdecl havok_collection_query_penetrations(s_havok_collection_query_side const *collection_body, s_havok_collection_query_side const *other_body, s_havok_collection_query_input const *input, s_havok_early_out_collector *collector)
 {
@@ -325,18 +326,7 @@ class c_havok_pair_swap_collector : public c_havok_stoppable_collector
 public:
 	c_havok_pair_swap_collector(s_havok_early_out_collector *target) : target(target) {}
 	virtual ~c_havok_pair_swap_collector() {}
-#if GAME_BUILD
-	/* Forwards the pair with the bodies back in the caller's order.
-	   In the original's table this slot is c_havok_flip_body_pair_collector::add.
-	   With the empty function below, the PC version would lose the pairs found. */
-	virtual void add_pair(long first, long second)
-	{
-		((c_havok_flip_body_pair_collector *)(void *)this)->c_havok_flip_body_pair_collector::add(
-			(s_havok_child_query_body const *)first, (s_havok_child_query_body const *)second);
-	}
-#else
-	virtual void add_pair(long first, long second) {}
-#endif
+	virtual void add_pair(long first, long second) { HAVOK_FORWARD_FLIPPED_PAIR(first, second) }
 
 	s_havok_early_out_collector *target;
 };
@@ -357,17 +347,7 @@ class c_havok_hit_flip_collector : public c_havok_nearest_hit_collector
 public:
 	c_havok_hit_flip_collector(void *target) : target(target) {}
 	virtual ~c_havok_hit_flip_collector() {}
-#if GAME_BUILD
-	/* Moves the point to the other body, reverses the normal and forwards the hit in the caller's order.
-	   In the original's table this slot is c_havok_flip_point_collector::add.
-	   With the empty function below, the PC version would lose the hits found. */
-	virtual void add_hit(void const *hit)
-	{
-		((c_havok_flip_point_collector *)(void *)this)->c_havok_flip_point_collector::add((s_havok_collision_point const *)hit);
-	}
-#else
-	virtual void add_hit(void const *hit) {}
-#endif
+	virtual void add_hit(void const *hit) { HAVOK_FORWARD_FLIPPED_CONTACT(hit) }
 
 	void *target;
 };

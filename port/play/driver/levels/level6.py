@@ -1,5 +1,8 @@
 """Routes and waits for the sixth campaign level. The unit descends a tower from height 75 to 26.5, then flies.
 
+Start with GOALS for the order of play, WORLD_WAYS for walking routes and Level6.goal6 for named waits.
+The flight is in flying.py.
+
 A numbered goal is the trigger volume's number plus THOUSAND. The routes in WORLD_WAYS use world coordinates.
 The driver's origin has the same height as in level four, so lowered subtracts START[2] from each height."""
 from driver.geometry import box_at, flat
@@ -39,6 +42,9 @@ LIFT_WEST = (121.2, 0.0, 64.5)
 # either side of it does that)
 PANEL, CONTROL = (147.6, 6.0, 40.8), (148.3, 6.15, 41.25)
 LIFT_CONTROL = (123.65, 0.0, 65.1)          # the lift's own, at the height of the unit's eye
+# RIDES gives each vehicle type's standing distance from the seat, seat offset (forward, left)
+# and approach angles in degrees relative to the vehicle's heading. RIDE_SIZE gives the radius
+# to allow when passing each type.
 # The last room's vehicles fly (type 0: the seat is taken from behind). Friends take the middle one, and the scripts
 # wait for the unit in one of the others, 3.0 to either side. From there round the east side of the lake to the landing
 # on its north side, clear of the volumes that kill, 83 to 86, and to the landing's sloped rim, out of the sight of
@@ -54,11 +60,27 @@ RIM = (13.8, 134.6, 52.1)
 # back into the last room, and to the landing once it is set)
 LOOK_ROUND = FLIGHT[:5] + FLIGHT[:4][::-1] + ((114.6, 0.0, 27.4),)
 # narrow floors with nothing beside them: the box they are in with its lowest height, and the part of it a fight's step
-# may end on (the long ramp, the lane at its foot, and beside the hole west of that)
-NARROW = (((118.6, 137.0, 4.6, 7.6, 66.0), (118.6, 137.0, 5.6, 6.4)),
+# may end on (the long ramp and the first of the corner at its foot, the rest of that corner, which has a hole beside it,
+# the lane from there, and beside the hole's other side)
+NARROW = (((118.6, 137.6, 4.6, 7.6, 66.0), (118.6, 137.6, 5.6, 6.4)),
+          ((136.6, 139.7, 2.6, 5.3, 64.5), (136.6, 139.7, 4.4, 5.1)),
           ((138.9, 141.6, 2.0, 3.9, 63.5), (139.95, 140.6, 2.0, 3.9)),
           ((136.7, 139.6, -0.8, 2.6, 63.5), (136.7, 139.6, 0.85, 1.7)))
 # Walking routes by goal. A fourth field of "jump" marks a landing to jump up to.
+NORTH_STAIR = [(107.1, 4.55, 70.0), (108.5, 4.55, 70.0), (112.2, 4.55, 71.5)]
+CURB_CROSSING = [(117.5, 6.1, 70.0), (118.3, 6.1, 70.0), (118.9, 6.1, 70.85, "jump"), (121.0, 6.0, 70.4),
+                 (124.0, 6.0, 69.6)]
+RAMP_LANE = [(138.3, 4.7, 66.0), (139.9, 4.5, 65.2), (140.3, 4.2, 65.0), (140.3, 2.9, 64.5), (140.2, 1.4, 64.0)]
+LIFT_APPROACH = [(132.1, 0.1, 64.5), (130.3, 1.1, 64.5), LIFT_SIDE]
+AROUND_RAIL = [(126.1, -2.1, 64.5), (124.5, -3.1, 64.5), (121.6, -3.1, 64.5), (121.0, -1.5, 64.5), LIFT_WEST]
+PANEL_PATH = [(130.3, 0.3, 40.2), (142.1, 0.3, 40.8), (145.1, 0.1, 40.8), (147.5, 5.0, 40.8), PANEL]
+# Level 7 climbs these stairs and crosses the lower floor in the opposite direction.
+UPPER_STAIR = [(157.9, 5.9, 34.0), (158.9, 7.3, 34.0), (155.5, 8.1, 33.7), (152.1, 8.1, 32.5), (151.1, 5.9, 32.5)]
+LOWER_STAIR = [UPPER_STAIR[-1], (151.1, 1.5, 31.0), (151.4, -0.1, 31.0), (151.1, -2.9, 30.78),
+               (151.1, -5.9, 29.5), (152.1, -7.5, 29.5), (154.1, -7.9, 29.0)]
+LOWER_HALL = [LOWER_STAIR[-1], (158.5, -7.5, 28.0), (159.1, -3.5, 27.03), (158.5, 0.1, 26.5),
+              (156.5, 0.7, 26.5), (156.3, 1.5, 26.5), (155.5, 2.7, 26.5), (153.5, 2.5, 26.5),
+              (152.9, 0.5, 26.5), (150.3, 0.7, 26.5)]
 WORLD_WAYS = {
     3003: [(121.9, -1.9, 75.0), (114.1, -5.9, 75.0), (116.1, -7.9, 75.0), (112.1, -8.9, 74.7), (100.3, -8.9, 70.77),
            (98.1, -8.9, 70.03), (94.1, -6.9, 70.0), (94.3, -0.3, 70.0)],
@@ -67,34 +89,26 @@ WORLD_WAYS = {
     "lock6": [(98.7, 0.1, 70.0), (99.3, -0.6, 70.0), (100.0, -1.4, 70.0), (101.4, -1.5, 70.0),
               (102.3, -0.7, 70.0), LOCK],
     # (straight onto the stair from its foot: it is 1.0 wide with a curb on its south side)
-    3009: [LOCK, (104.5, 0.1, 70.0), (106.5, 0.1, 70.0), (107.1, 2.9, 70.0), (107.1, 4.55, 70.0), (108.5, 4.55, 70.0),
-           (112.2, 4.55, 71.5)],
-    3010: [(112.7, -0.6, 70.0), (110.6, 3.2, 70.0), (107.1, 3.3, 70.0), (107.1, 4.55, 70.0), (108.5, 4.55, 70.0),
-           (112.2, 4.55, 71.5), (113.0, 4.7, 71.5), (114.1, 5.9, 71.4),
-           (117.5, 6.1, 70.0), (118.3, 6.1, 70.0), (118.9, 6.1, 70.85, "jump"), (121.0, 6.0, 70.4), (124.0, 6.0, 69.6)],
+    3009: [LOCK, (104.5, 0.1, 70.0), (106.5, 0.1, 70.0), (107.1, 2.9, 70.0), *NORTH_STAIR],
+    3010: [(112.7, -0.6, 70.0), (110.6, 3.2, 70.0), (107.1, 3.3, 70.0), *NORTH_STAIR,
+           (113.0, 4.7, 71.5), (114.1, 5.9, 71.4), *CURB_CROSSING],
     # (from before the curb: a fight's steps lead back over it)
-    3011: [(117.5, 6.1, 70.0), (118.3, 6.1, 70.0), (118.9, 6.1, 70.85, "jump"), (121.0, 6.0, 70.4), (124.0, 6.0, 69.6),
-           (128.1, 6.0, 68.68), (133.0, 6.0, 67.6)],
+    3011: [*CURB_CROSSING, (128.1, 6.0, 68.68), (133.0, 6.0, 67.6)],
     # (the lane at the ramp's foot is 1.0 wide, with nothing beside it)
-    3012: [(128.1, 6.0, 68.68), (138.2, 6.2, 66.7), (138.3, 4.7, 66.0), (139.9, 4.5, 65.2), (140.3, 4.2, 65.0),
-           (140.3, 2.9, 64.5), (140.2, 1.4, 64.0)],
+    3012: [(128.1, 6.0, 68.68), (138.2, 6.2, 66.7), *RAMP_LANE],
     # (round a hole in the middle of the way, x 137 to 139)
-    3013: [(138.3, 4.7, 66.0), (139.9, 4.5, 65.2), (140.3, 4.2, 65.0), (140.3, 2.9, 64.5), (140.2, 1.4, 64.0),
-           (138.5, 1.3, 64.0), (136.3, 1.15, 64.0), (132.9, 0.5, 64.5), (132.1, 0.1, 64.5)],
-    3014: [(136.3, 1.15, 64.0), (132.9, 0.5, 64.5), (132.1, 0.1, 64.5), (130.3, 1.1, 64.5), (126.3, 0.1, 64.5)],
-    "lift6": [(132.1, 0.1, 64.5), (130.3, 1.1, 64.5), LIFT_SIDE],
+    3013: [*RAMP_LANE, (138.5, 1.3, 64.0), (136.3, 1.15, 64.0), (132.9, 0.5, 64.5), LIFT_APPROACH[0]],
+    3014: [(136.3, 1.15, 64.0), (132.9, 0.5, 64.5), *LIFT_APPROACH],
+    "lift6": LIFT_APPROACH,
     # (a rail closes the lift's east side)
-    "west6": [(130.3, 1.1, 64.5), LIFT_SIDE, (126.1, -2.1, 64.5), (124.5, -3.1, 64.5), (121.6, -3.1, 64.5),
-              (121.0, -1.5, 64.5), LIFT_WEST],
+    "west6": [*LIFT_APPROACH[1:], *AROUND_RAIL],
     3016: [LIFT_WEST, LIFT],
     # (over the south rail to the lower room's floor, and, once its waves are beaten, west through the door 238 under
     # the lift)
     3025: [(122.95, 0.0, 42.7), (123.7, -1.7, 42.3), (123.5, -2.5, 42.3), (125.3, -3.3, 42.3), (128.3, -2.1, 42.3),
            (129.3, -2.9, 42.35), (129.9, -2.9, 40.0), (131.9, -3.7, 40.0)],
-    "panel6": [(131.9, -3.7, 40.0), (129.7, -1.9, 40.0), (130.3, 0.3, 40.2), (142.1, 0.3, 40.8), (145.1, 0.1, 40.8),
-               (147.5, 5.0, 40.8), PANEL],
-    3047: [PANEL, (147.5, 5.0, 40.8), (145.1, 0.1, 40.8), (142.1, 0.3, 40.8), (130.3, 0.3, 40.2), (126.9, 0.1, 40.0),
-           (125.5, 0.1, 40.0)],
+    "panel6": [(131.9, -3.7, 40.0), (129.7, -1.9, 40.0), *PANEL_PATH],
+    3047: [*reversed(PANEL_PATH), (126.9, 0.1, 40.0), (125.5, 0.1, 40.0)],
     3048: [(126.9, 0.1, 40.0), (125.5, 0.1, 40.0), (124.1, 0.1, 39.82), (123.1, 0.1, 39.32), (121.1, 0.1, 38.5)],
     3049: [(121.1, 0.1, 38.5), (118.5, -0.9, 38.5), (118.4, -3.2, 38.5), (119.1, -3.9, 38.5), (118.9, -4.9, 38.4),
            (119.1, -6.9, 37.4), (119.3, -9.1, 37.0), (119.5, -9.9, 37.0), (124.0, -9.9, 35.7)],
@@ -103,14 +117,10 @@ WORLD_WAYS = {
     # door, 241)
     3054: [(127.3, -5.9, 35.5), (128.9, -5.3, 35.5), (129.9, -3.9, 35.5), (133.7, -3.5, 35.5), (136.1, -3.3, 35.5),
            (137.5, -1.5, 35.5), (143.7, -0.1, 35.5), (147.1, 0.1, 35.5), (149.1, 0.1, 35.5)],
-    3058: [(147.1, 0.1, 35.5), (149.1, 0.1, 35.5), (151.1, 0.5, 35.5), (157.9, 0.1, 34.0), (157.9, 5.9, 34.0),
-           (158.9, 7.3, 34.0), (155.5, 8.1, 33.7)],
-    3059: [(158.9, 7.3, 34.0), (155.5, 8.1, 33.7), (152.1, 8.1, 32.5), (151.1, 5.9, 32.5), (151.1, 1.5, 31.0)],
-    3062: [(151.1, 5.9, 32.5), (151.1, 1.5, 31.0), (151.4, -0.1, 31.0), (151.1, -2.9, 30.78), (151.1, -5.9, 29.5),
-           (152.1, -7.5, 29.5), (154.1, -7.9, 29.0), (158.5, -7.5, 28.0)],
-    3064: [(154.1, -7.9, 29.0), (158.5, -7.5, 28.0), (159.1, -3.5, 27.03), (158.5, 0.1, 26.5), (156.5, 0.7, 26.5),
-           (156.3, 1.5, 26.5), (155.5, 2.7, 26.5), (153.5, 2.5, 26.5), (152.9, 0.5, 26.5), (150.3, 0.7, 26.5),
-           (149.9, 0.1, 26.5), (148.1, 0.1, 26.5)],
+    3058: [(147.1, 0.1, 35.5), (149.1, 0.1, 35.5), (151.1, 0.5, 35.5), (157.9, 0.1, 34.0), *UPPER_STAIR[:3]],
+    3059: [*UPPER_STAIR[1:], LOWER_STAIR[1]],
+    3062: [*LOWER_STAIR, LOWER_HALL[1]],
+    3064: [*LOWER_HALL, (149.9, 0.1, 26.5), (148.1, 0.1, 26.5)],
     3065: [(149.9, 0.1, 26.5), (148.1, 0.1, 26.5), (144.5, 0.1, 26.5), (143.8, -4.5, 26.5), (143.8, -6.3, 26.5)],
     3066: [(144.5, 0.1, 26.5), (143.8, -4.5, 26.5), (143.8, -6.3, 26.5), (141.3, -8.1, 26.5), (138.4, -10.9, 26.5),
            (137.1, -11.9, 26.5)],
@@ -125,9 +135,9 @@ WORLD_WAYS = {
     "board6": [(115.0, 6.2, 26.5), (115.1, 0.0, 26.5), HALL],
     "siege6": [LANDING, (11.5, 137.5, 53.9), RIM],
     3121: [RIM, (11.5, 137.5, 53.9), LANDING, (3.6, 139.6, 53.9), (0.0, 138.4, 53.9)],
-    "ride6": [(126.1, -2.1, 64.5), (124.5, -3.1, 64.5), (121.6, -3.1, 64.5), (121.0, -1.5, 64.5), LIFT_WEST, LIFT],
+    "ride6": [*AROUND_RAIL, LIFT],
 }
-WAYS = dict((goal, lowered(way)) for goal, way in WORLD_WAYS.items())
+WAYS = {goal: lowered(way) for goal, way in WORLD_WAYS.items()}
 # (from the south door, the same turned over)
 LEADS = {3074: [([(x, -y, z) for x, y, z in WAYS[3074][:-1]], len(WAYS[3074]) - 1)]}
 # from the lower room's plateau up to the ring round it, 2.3 over its floor, by the ramps beside the two
@@ -135,13 +145,13 @@ LEADS = {3074: [([(x, -y, z) for x, y, z in WAYS[3074][:-1]], len(WAYS[3074]) - 
 RING = [(144.5, 6.4, 42.0), (141.4, 6.2, 42.3), (140.1, 7.5, 42.3), (138.9, 8.3, 42.3), (133.5, 8.3, 42.3),
         (132.5, 7.5, 42.3), (131.5, 6.1, 42.3), (129.1, 7.0, 42.3), (124.5, 6.5, 42.3), (121.0, 6.3, 42.3),
         (120.7, 4.0, 42.3), (120.5, 0.2, 42.3)]
-HUNTS = [[(x, y * side, round(z - START[2], 2)) for x, y, z in [(130.3, 0.3, 40.2), (136.0, 0.3, 40.8),
-                                                                (142.1, 0.3, 40.8), (147.5, 5.0, 40.8),
-                                                                (147.6, 6.0, 40.8)] + RING] for side in (1, -1)]
+TO_RING = [(130.3, 0.3, 40.2), (136.0, 0.3, 40.8), (142.1, 0.3, 40.8), (147.5, 5.0, 40.8), PANEL]
+HUNTS = [lowered((x, y * side, z) for x, y, z in TO_RING + RING) for side in (1, -1)]
 # the level's weapons, as the third level's: beside the lift's top, in the room at its foot, and on the floors under it
-ARMS_TOP = tuple(((LIFT_SIDE[:2] + (62.93,), q + (62.93,)), (120.0, 131.0, -4.5, 4.6)) for q in ((127.37, 2.2),))
-ARMS_ROOM = ((((131.9, -3.7, 38.43), (143.16, -5.89, 38.43)), (126.0, 146.0, -9.0, -3.4)),
-               (((130.0, 0.1, 38.5), (132.0, 0.1, 39.23), (132.91, 0.93, 39.41)), (126.0, 150.0, -3.0, 3.0)))
+ARMS_TOP = (weapon_way(LIFT_SIDE, (127.37, 2.2, 64.5), box=(120.0, 131.0, -4.5, 4.6)),)
+ARMS_ROOM = (weapon_way((131.9, -3.7, 40.0), (143.16, -5.89, 40.0), box=(126.0, 146.0, -9.0, -3.4)),
+             weapon_way((130.0, 0.1, 40.07), (132.0, 0.1, 40.8), (132.91, 0.93, 40.98),
+                        box=(126.0, 150.0, -3.0, 3.0)))
 ARMS_HALL = (weapon_way((129.7, -1.1, 35.5), (130.5, 3.1, 35.5), (129.5, 5.3, 35.5), (128.54, 5.69, 35.5),
                         box=(127.0, 135.0, -5.0, 6.5)),
              weapon_way((143.7, -0.1, 35.5), (144.7, 2.9, 35.5), (145.35, 3.58, 35.5), box=(137.0, 147.6, -2.0, 4.0)))
@@ -225,8 +235,9 @@ class Level6:
             self.stand_in_tower("lift6", LIFT_SIDE, seconds, tick, pos, fw)
 
     def west_of_lift(self, seconds, tick, pos, fw):
-        """A goal of its own: a rail and a gap are round the lift's other sides, and its middle is the
-        nearest place from them."""
+        """Guide the unit to the west side of the lift before it boards.
+        This needs a separate goal because the lift's center is the nearest waypoint from the other sides,
+        where a rail and a gap block the approach."""
         if flat(pos, LIFT_WEST) <= 0.7:
             self.passed(seconds, tick, pos, "west of the lift")
         else:
@@ -252,8 +263,9 @@ class Level6:
             self.press_control(tick, pos, "the great machine's control", 120)
 
     def in_arena(self, seconds, tick, pos, fw):
-        """The lower room's waves, which come by themselves, some only after minutes, until script 313 opens
-        the door at the west end."""
+        """Hunt when healed until script 313 opens the door at the west end of the lower room.
+        Use the control if the great machine is still in place. Once it moves, the remaining waves
+        come on their own. Some take minutes to arrive."""
         if (self.device(238) or 0.0) >= 0.9:
             self.passed(seconds, tick, pos, "the door under the lift is open (device 238): the room is won")
         elif self.device(242) is not None and self.device(242) <= 0.02:

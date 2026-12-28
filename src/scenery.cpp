@@ -1,5 +1,5 @@
 // @flags /O2 /arch:SSE /Gr
-/* Scenery objects use scenario placements to choose pathfinding and baked lighting for the current BSP.
+/* Scenery objects use scenario placements to choose pathfinding and baked lighting for the current level section (BSP).
    Their callbacks also control animation and register scenery objects for collision surface lookups.
    Start at g_object_type_scenery for the list of callbacks. */
 
@@ -97,6 +97,7 @@ CHECK_SIZE(s_scenery_scenario_view, 0x60);
 /* The baked lighting of the loaded BSP. */
 s_lightmap_tag_view *g_level_baked_lighting;
 
+// Each object carries its node matrices and animation state at offsets from its own base.
 #define SCENERY_GET(index) ((s_scenery_object_datum *)OBJECT_DATUM_AT(index))
 #define TAG_DATA(type, index) ((type *)g_tag_instances[(index) & k_tag_index_mask].bytes)
 
@@ -116,7 +117,8 @@ void scenery_find_lightmap_entry(long scenery_index)
 		if (render_model_index != NONE)
 		{
 			// The placement identifier begins with the unique ID and includes the origin BSP, type and source.
-			result = lightmap_find_object_entry((s_scenery_location *)&scenery->identifier,
+			// The lightmap compares the last two as unsigned bytes.
+			result = lightmap_find_object_entry((s_scenery_location *)&scenery->placement_identifier,
 				TAG_DATA(s_render_model_tag_view, render_model_index)->checksum);
 		}
 	}
@@ -267,7 +269,7 @@ long scenery_get_animation_frames_left(long object_index)
 	return result;
 }
 
-bool __stdcall scenery_create(long scenery_index, void *placement, bool *failed);
+bool __stdcall scenery_create(long scenery_index, void *placement, bool *out_of_memory);
 bool __stdcall scenery_advance_animation(long scenery_index);
 void __stdcall scenery_on_removal(long scenery_index);
 
@@ -281,17 +283,17 @@ struct s_scenery_type_definition
 	short scenario_datums_offset;
 	short scenario_palette_offset;
 	short scenario_datum_size;
-	void *unknown10[4];
+	void *callbacks_before_structure_loaded[4];  /* initialize through map_end */
 	void (__stdcall *on_structure_loaded)(long);
-	void *unknown24[2];
+	void *callbacks_after_structure_loaded[2];  /* on_structure_unloading and adjust_placement */
 	bool (__stdcall *create)(long, void *, bool *);
 	void (__stdcall *place)(long, s_scenery_placement *);
-	void *unknown34[2];
+	void *callbacks_before_removal[2];  /* release_groups and finish_creation */
 	void (__stdcall *remove_object)(long);
 	bool (__stdcall *update)(long);
-	void *unknown44[11];
+	void *callbacks_before_root_matrix[11];  /* late_update through adjust_node_orientations */
 	void (__stdcall *adjust_root_matrix)(long, transform4x3f *);
-	void *unknown74[4];
+	void *callbacks_after_root_matrix[4];  /* adjust_node_matrices through callback_80 */
 	void *type_hierarchy[k_object_type_hierarchy_size];
 	s_object_type_definition *next;
 };
@@ -343,7 +345,7 @@ void scenery_play_default_animation(long scenery_index)
 
 // Initializes the scenery's baked lighting, physics and animation and always returns true.
 // Registers the scenery for surface lookups if the placement has a mapping.
-// Creation clears the flags even after starting the idle loop.
+// Creation clears the flags even after starting the idle loop. It leaves out_of_memory untouched.
 // @retail 0x10a1b0
 bool __stdcall scenery_create(long scenery_index, void *placement, bool *out_of_memory)
 {
@@ -364,8 +366,9 @@ bool __stdcall scenery_create(long scenery_index, void *placement, bool *out_of_
 }
 
 // Removes the scenery from the surface lookup table, waking neighboring bodies first when
-// the BSP shape collection is present. Each call, even a repeated one, also makes every Havok tree agent
-// search for overlapping children again instead of reusing what its last search found.
+// the BSP shape collection is present. A Havok tree agent finds the child shapes in a collision tree
+// that overlap another shape's search box. Every call, even a repeated one, disables reuse of the
+// last search results for all tree agents. They search again on their next collision check.
 // @retail 0x10a250
 void __stdcall scenery_unregister(long scenery_index)
 {
@@ -390,8 +393,8 @@ void __stdcall scenery_unregister(long scenery_index)
 	}
 }
 
-// Advances the scenery's animation and returns true if it requests another update after physics.
-// Clips with more than one frame need that update.
+// Advances the scenery's animation and returns true to keep the object awake for a clip with more than one frame.
+// Such a clip also needs another update after physics, which this function requests.
 // @retail 0x10a2f0
 bool __stdcall scenery_advance_animation(long scenery_index)
 {
@@ -446,8 +449,10 @@ CHECK_SIZE(s_scenery_collision_permutation, 0x14);
 CHECK_SIZE(s_scenery_collision_region, 0xc);
 CHECK_OFFSET(s_scenery_collision_model_view, regions, 0x20);
 
-// Tells whether a piece of scenery adds surfaces to the level's collision shape. It has to be in a cluster and
-// supplies them through its physics model or through the collision BSPs of its collision model.
+// Returns true if the scenery qualifies to supply surfaces to the level's collision shape.
+// The scenery must be in a cluster. A physics model passes this test, but the caller
+// still checks which of its bodies qualify. Without a physics model, this function
+// checks the collision trees (BSPs) of the collision model.
 // @retail 0x10a520
 bool scenery_has_collision_surfaces(long object_index)
 {
@@ -469,8 +474,10 @@ bool scenery_has_collision_surfaces(long object_index)
 				s_scenery_collision_model_view *collision_model =
 					TAG_DATA(s_scenery_collision_model_view, model->collision_model_index);
 
-				// At least one mapped region must have permutations. Every permutation in each such
-				// region must map to a collision permutation with exactly one BSP tree.
+				// A region is a model part. A permutation is one version of that part.
+				// At least one region mapped to the collision model must have permutations.
+				// Every permutation in each such region must map to a collision permutation
+				// with exactly one BSP tree.
 				for (long i = 0; i < model->region_count; i++)
 				{
 					s_model_region_mapping *region = &model->region_mappings[i];

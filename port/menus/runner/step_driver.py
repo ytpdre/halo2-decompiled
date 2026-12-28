@@ -1,13 +1,17 @@
-"""--ready: makes each step of a script once the game shows the screen and the row it is for."""
+"""With --ready, run each script step when its screen and row are ready or its wait expires.
+Start with StepDriver.poll. It uses the screen, row and tick recorded by see and the picture
+recorded by shown to decide whether to wait or run the next step."""
 from films import BUTTON, Films
 from measures.layout import WALK_MOST
 from runner.ready import READY_END, READY_END_MOST
+from runner.screens import GAMES_LIST, MAIN_MENU, POSTGAME_RESULTS, SESSION_LOBBY, SIGN_IN, TITLE_SCREEN
 
 # A press waits until its screen is on top and its row in focus for so many seconds, and until the game has gone on so
 # many times since that screen came and since the last step (each change of tick count the runner sees counts once):
 # a dialog takes no press while it opens. Where nothing ticks, so many seconds stand
 # for that: a screen where nothing runs, and the campaign's pause screen, which stops the ticks.
 READY_SCREEN, READY_ROW = 0.7, 0.15
+READY_END_SCREEN = READY_END / 4    # minimum seconds on the expected final screen
 READY_OPEN, READY_TURNS = 20, 10
 READY_BLIND, READY_PAUSED, CAMPAIGN_PAUSE = 30.0, 3.0, 0x12
 # The first step in a level waits for so many of its frames, since its first pictures are black, and for so many seconds
@@ -22,27 +26,28 @@ READY_LEVEL = 300.0                 # the longest wait for a level mark, in seco
 # a system link game opens behind the joining
 # screen (0xe7: 1 to 23 s of it), and a pause screen or a dialog that the step before closed takes the press for itself
 # for a moment.
-READY_MENUS, READY_GOES = (0x6, 0x9, 0xd, 0xe, 0x10, 0x1e), 30
-# With --pictures a press also waits for a picture of its own screen, begun so many seconds after the screen and the
-# press before came (screens and lists slide and fade in). Several pictures can be on their way to the file at a time,
-# so it is known by its frame's number: with N frames presented by then, the one being drawn is N + 1.
+READY_MENUS = (MAIN_MENU, TITLE_SCREEN, GAMES_LIST, SESSION_LOBBY, POSTGAME_RESULTS, SIGN_IN)
+READY_GOES = 30
+# With --pictures a press also waits for a picture that starts at least READY_STILL seconds after both the screen
+# appears and the previous step runs. Screens and lists slide and fade in. Several pictures can be on their way to
+# the file at once, so use the frame number. With N frames presented when the wait ends, N + 1 is already being
+# drawn. The first frame that starts after the wait is N + 2.
 READY_STILL = 1.2
-# The main menu opens on the choice made last, which the game keeps in its preferences. The scripts are written for a
-# first start, so on kept preferences the runner brings the focus to the row that the first step there names, with moves
-# of its own.
-MAIN_MENU = 0x6
 # The games list puts its focus back on its first entry, a new game, when a game goes off it, as one does whose answers
 # come two seconds apart (port/online/docs/system_link_game.md). The runner moves it down again, as a person
 # would, so many times at the most.
-GAMES_LIST, FINDS_MOST = 0xd, 20
+FINDS_MOST = 20
 
 
 class StepDriver:
-    """Makes one copy's steps (ready_steps) at their TIMES on the group's CLOCK: poll() looks once and makes at most one
-    step, by ADD, which gets the line for the end of the followed script (LINES long before the first). MOST: how long a
-    press waits for its screen and row before it is made without them. ENDS: the screen the path ends on (path_faults).
-    KEPT: the run begins on an earlier run's preferences, so the main menu may open on another row than the script's
-    first step there names (MAIN_MENU)."""
+    """Run one copy's steps from ready_steps at their TIMES on the group's shared CLOCK.
+    Each call to poll checks the game once and runs at most one script step. ADD appends a line to the script
+    the game follows. That script starts with LINES lines. The driver maps each new line to its original script
+    line, or to None for a tap the driver adds on its own.
+
+    MOST is how long a press waits for its screen and row before the driver sends it without them.
+    ENDS is the final screen that path_faults checks. With KEPT, the run uses an earlier run's preferences.
+    The main menu may then open on a different row from the one the script expects."""
 
     def __init__(self, who, steps, times, clock, lines, add, most, ends=None, pictures=False, kept=False):
         self.who, self.steps, self.times, self.clock = who, steps, times, clock
@@ -66,7 +71,9 @@ class StepDriver:
         self.stopped = False    # (the step {program stops} was made)
 
     def see(self, now, top, row, tick):
-        """The game's screen on top, its row with the focus and its tick."""
+        """Record when the top screen and focused row change and count observed tick changes.
+        The first tick and each drop in the tick count start a level. Remember the last menu observation
+        and whether the campaign pause screen stops the ticks. Resume normal waits when the ticks advance."""
         if top != self.top:
             self.top, self.top_at, self.turns_top = top, now, self.turns
         if row != self.row:
@@ -82,18 +89,21 @@ class StepDriver:
             self.turns_menus = self.turns
 
     def playing(self):
-        """Whether the last level that began is a game's: no screen of the menus was on top in it, but for the moment
-        the last one takes to go. (A copy back from a game is in the menus' own level.)"""
+        """Return True if the runner can treat the current level as a game for an in-game Start press.
+        Assume it can until the runner sees both a tick and a menu. Allow the last menu up to READY_GOES
+        observed tick changes after the level begins. A copy that returns from a game runs the menus' own level."""
         return self.tick is None or self.turns_menus is None or \
             self.turns_menus - self.turns_level <= READY_GOES
 
     def ran(self, now, since, turns, most):
-        """Whether the game has gone on MOST times since SINCE, when it had TURNS of them (yes in a program with no tick
-        count to read). A campaign's pause stops the ticks: there its seconds count."""
+        """Return True after MOST observed tick changes beyond TURNS or when the wait since SINCE expires.
+        The wait lasts READY_BLIND seconds. A campaign pause stops the ticks, so the shorter READY_PAUSED
+        wait applies until they resume. Return True immediately if the runner has no tick count."""
         return self.tick is None or self.turns - turns >= most or now - since >= (
             READY_PAUSED if self.stands else READY_BLIND)
 
     def ready(self, step, now):
+        """Return True when the game is ready for STEP, before poll applies the wait limit."""
         if step["level"]:
             return self.levels != self.levels_then
         if self.made_at is not None and not self.ran(now, self.made_at, self.turns_then, READY_TURNS):
@@ -110,15 +120,22 @@ class StepDriver:
             if step["row"] is not None and (self.row is None or now - self.row_at < READY_ROW or any(
                     w is not None and w != g for w, g in zip(step["row"], self.row))):
                 return False
-        if not all(at is not None and now - at >= READY_SHOWN for at in [self.frames_at] + (
-                [] if self.dark_at is None else [self.dark_at])):
+        frames_ready = self.frames_at is not None and now - self.frames_at >= READY_SHOWN
+        past_black = self.dark_at is None or now - self.dark_at >= READY_SHOWN
+        if not frames_ready or not past_black:
             return False
         return not step.get("probe") or step.get("stops") or self.prober is None or \
             self.prober.done(step["probe"], step["pad"])
 
+    def tap_for_focus(self, button, now):
+        """Send a tap with no script line and restart the wait for the game to read it."""
+        self.put({"text": "+0 tap " + button, "line": None})
+        self.made_at, self.turns_then = now, self.turns
+
     def move(self, step, now, second):
-        """Whether the main menu opened on another row than STEP, the script's first there, names, and a move towards
-        that row was made: a tap of the first pad's, no step of the script's (its line is None)."""
+        """Return True if the runner tapped the first pad to move towards STEP's main menu row.
+        Scripts assume a first start, but kept preferences can reopen the menu on the last choice.
+        The tap belongs to the runner, so its script line is None."""
         want = step["row"] or (None, None)
         if not self.kept or step["screen"] != MAIN_MENU or None in want or not self.row or None in self.row:
             return False
@@ -128,8 +145,7 @@ class StepDriver:
             return False
         button = "dpad-up" if (row - want[0]) % rows <= (want[0] - row) % rows else "dpad-down"
         self.moves.append([round(second, 2), button, row, want[0], rows, step["line"]])
-        self.put({"text": "+0 tap " + button, "line": None})
-        self.made_at, self.turns_then = now, self.turns
+        self.tap_for_focus(button, now)
         return True
 
     def find_again(self, step, now, second):
@@ -143,14 +159,14 @@ class StepDriver:
                 not self.ready(dict(step, row=None, probe=None), now):
             return False
         self.finds.append([round(second, 2), step["line"]])
-        self.put({"text": "+0 tap dpad-down", "line": None})
-        self.made_at, self.turns_then = now, self.turns
+        self.tap_for_focus("dpad-down", now)
         return True
 
     def pass_film(self, now, second):
-        """While a film plays the script's clock stands still, and a button skips it when allowed unless measured.
-        A step's own wait goes on after it from where it stood: the game plays a film whenever nobody presses for a
-        while, and a step whose screen never comes would else never be given up."""
+        """Return True while a film plays so poll leaves the current step pending.
+        Pause the script clock and skip the film when allowed unless a measurement watches it.
+        Resume the step's wait where it left off. The game plays a film after a spell without a press.
+        Restarting the wait each time could keep a step waiting forever for a screen that never appears."""
         played = self.films.plays()
         if not self.films.look(self.film, second):
             if played:
@@ -176,8 +192,11 @@ class StepDriver:
         self.lines[self.count] = step["line"]
 
     def shown(self, now, picture, presented=None):
-        """The newest picture: (its frame's number, whether it is black), or None for a run without one. PRESENTED: how
-        many frames the program has presented, where pictures are kept."""
+        """Update the waits for the level's first pictures and for a picture of the settled screen.
+        PICTURE is (frame number, whether the picture is black), or None for a run without one.
+        Without a picture, skip the initial frame wait. A black picture restarts the wait for a clear picture.
+        When pictures are kept, PRESENTED counts the frames the program has presented. Use it to set
+        the first frame the runner may keep for the next press."""
         number, black = picture or (None, False)
         if self.levels != self.levels_shown:
             self.levels_shown, self.frame_from, self.frames_at = self.levels, number or 0, None
@@ -247,7 +266,7 @@ class StepDriver:
         if len(self.clock.done) < self.clock.copies:
             return None
         since = now - self.clock.last
-        there = self.ends == "any" or (self.top == self.ends and now - self.top_at >= READY_END / 4)
+        there = self.ends == "any" or (self.top == self.ends and now - self.top_at >= READY_END_SCREEN)
         if since >= READY_END_MOST or since >= READY_END and there:
             return "%.0f s after the last step" % since
         return None

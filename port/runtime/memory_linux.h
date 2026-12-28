@@ -1,12 +1,23 @@
-/* port/runtime/memory_linux.h: the host's pages on Linux, for memory.c
-   alone, which says what each function here has to do. A mapping goes to any
-   page and can replace a part of another in one step. */
+/* port/runtime/memory_linux.h implements the Linux page operations
+   that memory.c describes. A mapping can start at any page and replace
+   part of another mapping in one step. linux/mapping_test.c also includes
+   this header to test how older kernels handle fixed addresses. */
 #ifndef PORT_MEMORY_LINUX_H
 #define PORT_MEMORY_LINUX_H
 
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE 0x100000
 #endif
+
+/* Return 1 if we discarded a mapping at the wrong address. Older kernels
+   treat the address for MAP_FIXED_NOREPLACE as a hint. */
+static int port_unmap_misplaced(void *result, void *wanted, size_t length)
+{
+	if (result == MAP_FAILED || result == wanted)
+		return 0;
+	munmap(result, length);
+	return 1;
+}
 
 /* the host protection for the game's PAGE_ word (write-combining dropped) */
 static int port_protection(DWORD protection)
@@ -19,12 +30,16 @@ static int port_protection(DWORD protection)
 	}
 }
 
-/* pages the caller has no address for, below 0x80000000: right under the
-   last such pages, at a multiple of 64 KB as on the console, or 1 MB
-   further down each time something is there (64 KB in an app). Try once
-   more from the top when the bottom is reached, so freed places come
-   back into use. With no room below, an app fails, standalone ARM64 tries
-   a higher range and other builds let the host choose */
+/* port_pages_in searches down from LAST for free pages between BOTTOM
+   and TOP. It returns their address and updates LAST on success, or
+   returns NULL on failure. Each address is a multiple of 64 KB as on
+   the console. An occupied address moves the search down 1 MB, or
+   64 KB in an app. At the bottom it tries once more from the top so
+   freed addresses come back into use.
+
+   When the caller supplies no address, port_pages_new first searches
+   below 0x80000000. If that fails, an app gives up, standalone ARM64
+   searches a higher range and other builds let the host choose. */
 #ifdef PORT_APP
 #define PORT_VIRTUAL_START 0x10000u
 #define PORT_VIRTUAL_STEP 0x10000u
@@ -38,11 +53,7 @@ static void *port_pages_in(size_t length, int protection, uintptr_t bottom, uint
 {
 	uintptr_t from = __atomic_load_n(last, __ATOMIC_RELAXED);
 	int turn;
-#ifdef PORT_APP
 	if (length <= top - bottom)
-#else
-	if (length < top - bottom)
-#endif
 	{
 		for (turn = 0; turn < 2; turn++, from = top)
 		{
@@ -56,9 +67,9 @@ static void *port_pages_in(size_t length, int protection, uintptr_t bottom, uint
 					__atomic_store_n(last, at, __ATOMIC_RELAXED);
 					return result;
 				}
-				if (result != MAP_FAILED)
-					munmap(result, length); /* a kernel without MAP_FIXED_NOREPLACE put it elsewhere */
-				else if (errno != EEXIST)
+				if (port_unmap_misplaced(result, (void *)at, length))
+					continue;
+				if (errno != EEXIST)
 					return NULL;
 			}
 		}
@@ -96,17 +107,20 @@ static void *port_pages_new(void *address, size_t length, int protection)
 	result = mmap(address, length, protection, MAP_PRIVATE | MAP_ANONYMOUS | (address ? MAP_FIXED_NOREPLACE : 0), -1, 0);
 	if (result == MAP_FAILED)
 		return NULL;
-#if defined(__aarch64__)
-	if ((uintptr_t)result > UINT32_MAX || length - 1 > UINT32_MAX - (uintptr_t)result || (address && result != address))
-#else
-	if (address && result != address)
-#endif
+	if (address && port_unmap_misplaced(result, address, length))
 	{
-		/* The last byte is out of range on ARM64, or a kernel without MAP_FIXED_NOREPLACE put it elsewhere */
+		errno = ENOMEM;
+		return NULL;
+	}
+#ifdef __aarch64__
+	/* Even the last byte must fit in a game pointer. */
+	if ((uintptr_t)result > UINT32_MAX || length - 1 > UINT32_MAX - (uintptr_t)result)
+	{
 		munmap(result, length);
 		errno = ENOMEM;
 		return NULL;
 	}
+#endif
 	return result;
 }
 
@@ -125,16 +139,49 @@ static int port_pages_reserve(void *address, size_t length)
 	void *result = port_reserve(address, length, MAP_FIXED_NOREPLACE);
 	if (result == address)
 		return 1;
-	if (result != MAP_FAILED)
-		munmap(result, length); /* a kernel without MAP_FIXED_NOREPLACE put it elsewhere */
+	port_unmap_misplaced(result, address, length);
 	return 0;
 }
 
-/* the block replaces the reservation in place (MAP_FIXED), so no other
-   mapping can come between */
+/* Creates a file of this size that lies in memory alone, and returns its descriptor, or -1 with errno set.
+   Mappings of the file keep the memory, so close the descriptor when they are made. */
+static int port_create_memory_file(const char *name, size_t size)
+{
+	int fd = memfd_create(name, MFD_CLOEXEC);
+	if (fd >= 0 && ftruncate(fd, (off_t)size) != 0)
+	{
+		int error = errno;
+		close(fd);
+		errno = error;
+		return -1;
+	}
+	return fd;
+}
+
+/* port_map_reserved_pages maps new pages over a part of a reservation in one
+   step (MAP_FIXED), so no other mapping can come between. It returns what mmap does. */
+#ifdef PORT_APP
+/* On a phone the addresses can be on loan from the Java heap, whose runtime tells the system from time to time to
+   drop the pages of its free parts (MADV_DONTNEED). That would empty private pages. A file in memory keeps them. */
+static void *port_map_reserved_pages(void *address, size_t length, int protection)
+{
+	int fd = port_create_memory_file("halo2-port-memory", length);
+	if (fd < 0)
+		return MAP_FAILED;
+	void *result = mmap(address, length, protection, MAP_SHARED | MAP_FIXED, fd, 0);
+	close(fd);
+	return result;
+}
+#else
+static void *port_map_reserved_pages(void *address, size_t length, int protection)
+{
+	return mmap(address, length, protection, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+}
+#endif
+
 static void *port_pages_in_reservation(void *address, size_t length, int protection)
 {
-	void *result = mmap(address, length, protection, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+	void *result = port_map_reserved_pages(address, length, protection);
 	return result == MAP_FAILED ? NULL : result;
 }
 
@@ -194,14 +241,7 @@ static int port_twin_view(int fd, uintptr_t address, size_t size, int held)
 	void *result = mmap(wanted, size, PROT_READ | PROT_WRITE, MAP_SHARED | (held ? MAP_FIXED : MAP_FIXED_NOREPLACE), fd, 0);
 	if (result == MAP_FAILED)
 		return errno == EEXIST ? PORT_HOST_TWIN_TAKEN : -1;
-	if (result != wanted)
-	{
-		/* a kernel without MAP_FIXED_NOREPLACE took it as a hint: the
-		   address is in use */
-		munmap(result, size);
-		return PORT_HOST_TWIN_TAKEN;
-	}
-	return 0;
+	return port_unmap_misplaced(result, wanted, size) ? PORT_HOST_TWIN_TAKEN : 0;
 }
 
 /* a view taken away; in a held place the reservation replaces it in one
@@ -215,22 +255,17 @@ static int port_twin_unmap_view(uintptr_t address, size_t size, int held)
    PORT_HOST_TWIN_TAKEN or -1 */
 static int port_twin_map_views(uintptr_t first, uintptr_t second, size_t size, int first_held, int second_held)
 {
-	int fd = memfd_create("halo2-port-twin", MFD_CLOEXEC), result;
+	int fd = port_create_memory_file("halo2-port-twin", size), result;
 	if (fd < 0)
 		return -1;
-	if (ftruncate(fd, (off_t)size) != 0)
-		result = -1;
-	else
+	result = port_twin_view(fd, first, size, first_held);
+	if (result == 0 && second)
 	{
-		result = port_twin_view(fd, first, size, first_held);
-		if (result == 0 && second)
-		{
-			result = port_twin_view(fd, second, size, second_held);
-			if (result != 0)
-				port_twin_unmap_view(first, size, first_held);
-		}
+		result = port_twin_view(fd, second, size, second_held);
+		if (result != 0)
+			port_twin_unmap_view(first, size, first_held);
 	}
-	close(fd); /* the views keep the memory */
+	close(fd);
 	return result;
 }
 

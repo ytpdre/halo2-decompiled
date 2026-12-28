@@ -6,8 +6,8 @@
     python3 port/longrun/keys.py --list
 
 port/window/docs/controls.md says what each key does in the game's own layout. Here the made-up player of trouble.py has
-no gamepad: the window's scripted keyboard and mouse are all it plays with, through the menus too. (On Linux the case
-keys-own has a gamepad as well.) In a game it presses one key after another (rules/presses.py) and reads the player's
+no gamepad except in keys-own. It uses the window's scripted keyboard and mouse even in the menus.
+In a game it presses one key after another (rules/presses.py) and reads the player's
 own records in the game's memory before, during and after. Each press has a rule for what must have come of it
 (rules/keys.py). The cases are in docs/keys.md, "Every key, in a real game".
 """
@@ -28,6 +28,7 @@ from person.walking import FLOORS                                               
 from rules import presses, progress                                                                         # noqa: E402
 from starts import command                                                                                  # noqa: E402
 
+KEY_CASE_TIMEOUT_SECONDS = 2700
 LEVEL = 3                       # the row of the campaign's list with a level that begins with two weapons
 RIDE_MAP, SWITCH_MAP = 2, 4     # rows on in the lobby's list of maps, to one with vehicles near the start and to one with a switch
 NAMES = reading.NAMES + (progress.STORE,) + body.NAMES + (BODIES,) + FLOORS             # the game's records that the player reads
@@ -68,6 +69,11 @@ class KeyCases(AtTheKeyboard):
         yield from self.pad_pulled()
         yield from self.close_the_window()
 
+    def from_title_to_lobby(self):
+        """Start at the title with a fresh profile check and enter the lobby alone."""
+        yield from self.begin(Kept())
+        yield from self.to_lobby()
+
     def shared_with(self, step=0):
         """From the lobby into a split screen game of one player, on the map STEP rows on in the lobby's list."""
         if step:
@@ -76,8 +82,7 @@ class KeyCases(AtTheKeyboard):
         yield from self.wait(2)
 
     def shared_keys(self):
-        yield from self.begin(Kept())
-        yield from self.to_lobby()
+        yield from self.from_title_to_lobby()
         yield from self.lobby_keys()
         yield from self.shared_with()
         yield from self.one_by_one(presses.LIST)
@@ -96,10 +101,9 @@ class KeyCases(AtTheKeyboard):
             self.judged(inputs, rule and rule(None, None, Shown(self.game)))
 
     def switch_keys(self):
-        yield from self.begin(Kept())
-        yield from self.to_lobby()
+        yield from self.from_title_to_lobby()
         yield from self.shared_with(SWITCH_MAP)
-        for _, handle, place in self.about(body.SWITCH, floor=50):
+        for _, handle, place in self.about(body.SWITCH, max_height_difference=50):
             if (yield from self.by_the_floors(place)):
                 self.game.watched = struct.unpack("<i", struct.pack("<I", handle))[0]
                 yield from self.face(place, level=False, near=4)
@@ -111,8 +115,7 @@ class KeyCases(AtTheKeyboard):
         yield from self.close_the_window()
 
     def ride_keys(self):
-        yield from self.begin(Kept())
-        yield from self.to_lobby()
+        yield from self.from_title_to_lobby()
         yield from self.shared_with(RIDE_MAP)
         yield from self.ride()
         yield from self.close_the_window()
@@ -122,7 +125,7 @@ class Shown:
     """The screen in front alone."""
 
     def __init__(self, game):
-        self.screen, self.row = game.top()[1], game.rows.get(game.top()[0])
+        _, self.screen, self.row = reading.front_selection(game)
 
 
 CASES = {"keys-campaign": KeyCases.campaign_keys, "keys-shared": KeyCases.shared_keys, "keys-ride": KeyCases.ride_keys,
@@ -148,7 +151,7 @@ class Keys(command.Case):
         return with_keys(super().kind())
 
     def play(self):
-        run = self.start(KeyCases, CASES[self.name], 2700)
+        run = self.start(KeyCases, CASES[self.name], KEY_CASE_TIMEOUT_SECONDS)
         self.judge_end(run, "level" if self.name in ("keys-campaign", "keys-own") else "")
         tried = run.player.tried if run.player else []
         run.told.append("%d presses of %d keys and buttons, %d of them wrong" % (

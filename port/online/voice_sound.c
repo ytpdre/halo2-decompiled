@@ -1,17 +1,23 @@
-/* port: the sound headset (voice_sound.h): a microphone and an earpiece for
-   the voice engine, each either the host's own sound or a sound file.
-   Host code, written against C's library and POSIX's threads, which a
-   Windows build gets from the runtime's host layer (port/runtime/windows).
+/* port: This file gives the voice engine a microphone and an earpiece
+   (voice_sound.h). Each uses either the host's own sound or a sound file.
+   This host code uses the C library and POSIX threads. On Windows the
+   runtime's host layer supplies them (port/runtime/windows).
+
+   Start with port_voice_sound_settings to see how the headset starts.
+   Follow port_voice_sound_capture for outgoing frames and
+   port_voice_sound_play for incoming frames. The sound processing is
+   in microphone_block and earpiece_block.
 
    - The microphone gives blocks of 20 ms at 8,000 samples a second. A block is
      sent only while somebody speaks: while it is well above the quiet of the
      room, which is followed all the time, and a little after, so that words keep
      their ends. The two blocks before a word go with it, so that it keeps its
      start too. voice_codec.c packs a block into the nine bytes of a frame.
-   - The earpiece plays every talker at once, each with a decoder and a queue of
-     its own. The game sends voice about 12 times a second, so a talker's frames
-     come several at a time: a talk begins to play when enough has come to last
-     until the next ones, or the first block has waited that long. That is
+   - The earpiece mixes the talkers enabled for this headset by voice_headset.c.
+     Each has a decoder and a queue of its own. The game sends voice about
+     12 times a second, so a talker's frames come several at a time. A talk
+     begins to play when enough has come to last until the next ones, or the
+     first block has waited that long. That is
      port_voice_lead_least to _most blocks, more after each time it ran dry in
      the middle of a word, less after talks that did not. When too much waits,
      blocks are left out, preferably in a pause.
@@ -72,6 +78,11 @@ static const int port_voice_after_word = 15;          /* quiet blocks until spee
 static const float port_voice_above_quiet = 9.0f;     /* speech is so much louder than the room, */
 static const float port_voice_loud_least = 33.0f;     /* and never less than this */
 static const float port_voice_quiet_at_first = 30.0f; /* the room, until it is known: port_voice_quiet_room's */
+static const float port_voice_quiet_limit = 60.0f;    /* stop raising the room estimate here */
+static const float port_voice_quiet_step = 0.04f;     /* 2 decibels a second */
+
+static const float port_voice_quiet_drop = 0.3f;      /* fraction of the gap to a quieter block */
+static const int port_voice_quiet_sample = 31;        /* alternating +31 and -31 gives about 30 decibels */
 
 static struct
 {
@@ -94,7 +105,7 @@ void port_voice_quiet_room(short *samples, int count)
 {
 	int i;
 	for (i = 0; i < count; i++)
-		samples[i] = i & 1 ? 31 : -31;
+		samples[i] = i & 1 ? port_voice_quiet_sample : -port_voice_quiet_sample;
 }
 
 static void microphone_drop(void)
@@ -117,9 +128,9 @@ static void microphone_block(const short *samples)
 	if (level == 0.0f)
 		;                                            /* a headset's mute switch, and no room: it teaches nothing */
 	else if (level < port_voice_microphone.quiet)
-		port_voice_microphone.quiet += 0.3f * (level - port_voice_microphone.quiet);
-	else if (port_voice_microphone.quiet < 60.0f)
-		port_voice_microphone.quiet += 0.04f;        /* 2 decibels a second */
+		port_voice_microphone.quiet += port_voice_quiet_drop * (level - port_voice_microphone.quiet);
+	else if (port_voice_microphone.quiet < port_voice_quiet_limit)
+		port_voice_microphone.quiet += port_voice_quiet_step;
 	if (level > port_voice_microphone.quiet + port_voice_above_quiet && level > port_voice_loud_least)
 		port_voice_microphone.speaking = port_voice_after_word;
 	else if (port_voice_microphone.speaking)
@@ -139,17 +150,25 @@ static void microphone_block(const short *samples)
 #define EAR_ROOM 40                                   /* a talker's queue */
 static const int port_voice_lead_least = 6;           /* what waits before a talk begins to play */
 static const int port_voice_lead_most = 20;
+static const int port_voice_lead_step = 2;            /* added after a break in a word */
 static const int port_voice_talk_over = 25;           /* so much silence and a talk is over */
+static const int port_voice_extra_blocks = 8;         /* allowed above the lead during a pause */
+static const int port_voice_loud_limit = EAR_ROOM * 3 / 4; /* above this, skip even loud blocks */
+
+/* A loud block must exceed both the fixed threshold and a fraction of the recent peak. */
+static const int port_voice_peak_decay_divisor = 50;
+static const int port_voice_minimum_mean = 60;        /* mean absolute sample value */
+static const int port_voice_peak_fraction_divisor = 4;
 
 struct port_voice_ear
 {
 	int used;                    /* the decoder has been started */
 	int playing;
 	int lead;                    /* blocks to wait for before a talk begins to play */
-	int loud;                    /* the last block played was about as loud as the talk gets */
+	int loud;                    /* the last block's mean absolute sample value exceeds both the minimum and a quarter of the recent peak */
 	int peak;                    /* how loud the talk got lately (a block's mean size) */
 	int waited;                  /* blocks since the first one that waits came */
-	int broke;                   /* blocks of silence, from 1, since it ran dry in the middle of a word; 0: it did not */
+	int silence_after_break;     /* counts from the fade-out block when the queue runs dry mid-word, zero otherwise */
 	int first, count;
 	short block[EAR_ROOM][BLOCK];
 	struct port_voice_decoder decoder;
@@ -164,39 +183,47 @@ static void ear_level(struct port_voice_ear *ear, const short *block)
 	for (i = 0; i < BLOCK; i++)
 		level += block[i] < 0 ? -block[i] : block[i];
 	level /= BLOCK;
-	ear->peak -= ear->peak / 50;
+	ear->peak -= ear->peak / port_voice_peak_decay_divisor;
 	if (level > ear->peak)
 		ear->peak = level;
-	ear->loud = level > 60 && level * 4 > ear->peak;
+	ear->loud = level > port_voice_minimum_mean && level * port_voice_peak_fraction_divisor > ear->peak;
+}
+
+/* Remove the oldest block from a nonempty earpiece queue. */
+static inline __attribute__((always_inline)) void ear_drop(struct port_voice_ear *ear)
+{
+	ear->first = (ear->first + 1) % EAR_ROOM;
+	ear->count--;
 }
 
 /* one more frame for a talker's queue; NULL: a lost one */
 static void ear_block(struct port_voice_ear *ear, const unsigned char *frame)
 {
 	if (ear->count == EAR_ROOM)
-	{
-		ear->first = (ear->first + 1) % EAR_ROOM;
-		ear->count--;
-	}
+		ear_drop(ear);
 	port_voice_decode(&ear->decoder, frame, ear->block[(ear->first + ear->count) % EAR_ROOM]);
 	ear->count++;
 }
 
-/* the next block of everything that plays */
+/* Mixes one block of sound from all the talkers into the earpiece.
+   Each talker waits for enough sound to start. When the queue runs dry,
+   the last block fades out and its loudness determines how much sound
+   to wait for next time. A long queue loses extra blocks, preferably
+   during a pause. */
 static void earpiece_block(short *samples)
 {
-	int sum[BLOCK], i, k;
+	int sum[BLOCK], i, ear_index;
 	memset(sum, 0, sizeof(sum));
-	for (k = 0; k < EARS; k++)
+	for (ear_index = 0; ear_index < EARS; ear_index++)
 	{
-		struct port_voice_ear *ear = &port_voice_sound_ears[k];
+		struct port_voice_ear *ear = &port_voice_sound_ears[ear_index];
 		const short *block;
 		if (!ear->used)
 			continue;
 		if (!ear->playing)
 		{
-			if (ear->broke && ++ear->broke > port_voice_talk_over)
-				ear->broke = 0;
+			if (ear->silence_after_break && ++ear->silence_after_break > port_voice_talk_over)
+				ear->silence_after_break = 0;
 			if (!ear->count || (ear->count < ear->lead && ear->waited++ < ear->lead))
 				continue;
 			ear->playing = 1;
@@ -208,9 +235,13 @@ static void earpiece_block(short *samples)
 			port_voice_decode(&ear->decoder, NULL, ear->block[ear->first]);
 			ear->playing = 0;
 			ear->waited = 0;
-			ear->broke = ear->loud;
+			ear->silence_after_break = ear->loud;
 			if (ear->loud)
-				ear->lead = ear->lead + 2 > port_voice_lead_most ? port_voice_lead_most : ear->lead + 2;
+			{
+				ear->lead += port_voice_lead_step;
+				if (ear->lead > port_voice_lead_most)
+					ear->lead = port_voice_lead_most;
+			}
 			else if (ear->lead > port_voice_lead_least)
 				ear->lead--;
 			block = ear->block[ear->first];
@@ -223,11 +254,8 @@ static void earpiece_block(short *samples)
 			sum[i] += block[i];
 		ear_level(ear, block);
 		do
-		{
-			ear->first = (ear->first + 1) % EAR_ROOM;
-			ear->count--;
-		}
-		while (ear->count > ear->lead + 8 && (!ear->loud || ear->count > EAR_ROOM * 3 / 4));
+			ear_drop(ear);
+		while (ear->count > ear->lead + port_voice_extra_blocks && (!ear->loud || ear->count > port_voice_loud_limit));
 	}
 	for (i = 0; i < BLOCK; i++)
 		samples[i] = (short)(sum[i] > 32767 ? 32767 : sum[i] < -32768 ? -32768 : sum[i]);
@@ -235,7 +263,34 @@ static void earpiece_block(short *samples)
 
 /* ---- sound files ---- */
 
-static unsigned char *port_voice_file;                /* the microphone's file */
+/* RIFF chunks start with a four-byte name and the length of the payload.
+   The microphone scans for fmt and data. The earpiece writes them consecutively. */
+enum
+{
+	WAVE_NAME_BYTES = 4,
+	WAVE_LENGTH_OFFSET = 4,
+	WAVE_CHUNK_HEADER = 8,
+	WAVE_RIFF_HEADER = WAVE_CHUNK_HEADER + WAVE_NAME_BYTES,
+	WAVE_FORMAT_BYTES = 16,
+	WAVE_DATA_OFFSET = WAVE_RIFF_HEADER + WAVE_CHUNK_HEADER + WAVE_FORMAT_BYTES,
+	WAVE_HEADER_BYTES = WAVE_DATA_OFFSET + WAVE_CHUNK_HEADER,
+
+	/* Offsets from the start of the fmt chunk, including its header. */
+	WAVE_ENCODING = 8,
+	WAVE_CHANNELS = 10,
+	WAVE_RATE = 12,
+	WAVE_BYTE_RATE = 16,
+	WAVE_ALIGNMENT = 20,
+	WAVE_BITS = 22,
+
+	WAVE_PCM = 1,
+	WAVE_MONO = 1,
+	WAVE_SAMPLE_BITS = 16,
+	WAVE_SAMPLE_BYTES = WAVE_SAMPLE_BITS / 8
+};
+
+static const long port_voice_file_limit = 64 * 1024 * 1024; /* microphone file, in bytes */
+static unsigned char *port_voice_file;
 static const unsigned char *port_voice_file_samples;
 static unsigned int port_voice_file_count;            /* samples in it */
 static unsigned int port_voice_file_at;
@@ -251,16 +306,19 @@ static void file_microphone_close(void)
 	port_voice_file_talking = 0;
 }
 
+/* Returns 1 for a WAVE file with matching PCM format and at least one complete sample.
+   A final data chunk may be shorter than its declared length. */
 static int file_microphone_open(const char *name)
 {
 	FILE *file = fopen(name, "rb");
 	long size;
-	size_t at = 12, length;
-	int right = 0;
+	size_t at = WAVE_RIFF_HEADER, length;
+	int format_matches = 0;
 	if (!file)
 		return 0;
-	if (fseek(file, 0, SEEK_END) || (size = ftell(file)) < 44 || size > 0x4000000 || fseek(file, 0, SEEK_SET) ||
-		!(port_voice_file = (unsigned char *)malloc((size_t)size)) || fread(port_voice_file, 1, (size_t)size, file) != (size_t)size)
+	if (fseek(file, 0, SEEK_END) || (size = ftell(file)) < WAVE_HEADER_BYTES || size > port_voice_file_limit ||
+		fseek(file, 0, SEEK_SET) || !(port_voice_file = (unsigned char *)malloc((size_t)size)) ||
+		fread(port_voice_file, 1, (size_t)size, file) != (size_t)size)
 	{
 		fclose(file);
 		file_microphone_close();
@@ -268,33 +326,38 @@ static int file_microphone_open(const char *name)
 	}
 	fclose(file);
 	length = (size_t)size;
-	if (memcmp(port_voice_file, "RIFF", 4) || memcmp(port_voice_file + 8, "WAVE", 4))
+	if (memcmp(port_voice_file, "RIFF", WAVE_NAME_BYTES) ||
+		memcmp(port_voice_file + WAVE_CHUNK_HEADER, "WAVE", WAVE_NAME_BYTES))
 		at = length;
-	while (at + 8 <= length)
+	while (at + WAVE_CHUNK_HEADER <= length)
 	{
 		const unsigned char *chunk = port_voice_file + at;
-		size_t bytes = port_read_le32(chunk + 4);
-		at += 8;
+		size_t bytes = port_read_le32(chunk + WAVE_LENGTH_OFFSET);
+		at += WAVE_CHUNK_HEADER;
 		if (bytes > length - at)
 			bytes = length - at;
-		if (!memcmp(chunk, "fmt ", 4) && bytes >= 16)
-			right = port_read_le16(chunk + 8) == 1 && port_read_le16(chunk + 10) == 1 &&
-				port_read_le32(chunk + 12) == PORT_VOICE_CODEC_RATE && port_read_le16(chunk + 22) == 16;
-		else if (!memcmp(chunk, "data", 4))
+		if (!memcmp(chunk, "fmt ", WAVE_NAME_BYTES) && bytes >= WAVE_FORMAT_BYTES)
+			format_matches = port_read_le16(chunk + WAVE_ENCODING) == WAVE_PCM &&
+				port_read_le16(chunk + WAVE_CHANNELS) == WAVE_MONO &&
+				port_read_le32(chunk + WAVE_RATE) == PORT_VOICE_CODEC_RATE &&
+				port_read_le16(chunk + WAVE_BITS) == WAVE_SAMPLE_BITS;
+		else if (!memcmp(chunk, "data", WAVE_NAME_BYTES))
 		{
-			port_voice_file_samples = chunk + 8;
-			port_voice_file_count = (unsigned int)(bytes / 2);
+			port_voice_file_samples = chunk + WAVE_CHUNK_HEADER;
+			port_voice_file_count = (unsigned int)(bytes / WAVE_SAMPLE_BYTES);
 			break;
 		}
 		at += bytes + (bytes & 1);
 	}
-	if (right && port_voice_file_count)
+	if (format_matches && port_voice_file_count)
 		return 1;
 	file_microphone_close();
 	return 0;
 }
 
-/* the blocks of the file that are due */
+/* Feeds the microphone the file blocks due by now. Each press of the
+   talk button starts the file over. Releasing it discards unsent blocks.
+   After the file ends, the microphone supplies silence until release. */
 static void file_microphone_run(int talking, unsigned int now)
 {
 	if (talking && !port_voice_file_talking)
@@ -315,10 +378,13 @@ static void file_microphone_run(int talking, unsigned int now)
 		int i;
 		for (i = 0; i < BLOCK; i++)
 		{
-			samples[i] = port_voice_file_at < port_voice_file_count ?
-				(short)port_read_le16(port_voice_file_samples + 2 * port_voice_file_at) : 0;
 			if (port_voice_file_at < port_voice_file_count)
+			{
+				samples[i] = (short)port_read_le16(port_voice_file_samples + WAVE_SAMPLE_BYTES * port_voice_file_at);
 				port_voice_file_at++;
+			}
+			else
+				samples[i] = 0;
 		}
 		microphone_block(samples);
 		port_voice_file_time += BLOCK_MILLISECONDS;
@@ -330,18 +396,26 @@ static unsigned int port_voice_out_blocks;
 static unsigned int port_voice_out_time;
 static enum port_voice_sound_kind port_voice_out_kind;
 
+/* Returns 1 after updating the WAVE lengths and returning to the end for the next block. */
 static int file_earpiece_header(void)
 {
-	static const unsigned char plain[44] = {
-		'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E', 'f', 'm', 't', ' ', 16, 0, 0, 0, 1, 0, 1, 0,
-		0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 16, 0, 'd', 'a', 't', 'a', 0, 0, 0, 0 };
-	unsigned char header[44];
-	unsigned int bytes = port_voice_out_blocks * BLOCK * 2;
-	memcpy(header, plain, sizeof(header));
-	port_write_le32(header + 4, 36 + bytes);
-	port_write_le32(header + 24, PORT_VOICE_CODEC_RATE);
-	port_write_le32(header + 28, PORT_VOICE_CODEC_RATE * 2);
-	port_write_le32(header + 40, bytes);
+	unsigned char header[WAVE_HEADER_BYTES];
+	unsigned char *fmt = header + WAVE_RIFF_HEADER;
+	unsigned char *data = header + WAVE_DATA_OFFSET;
+	unsigned int bytes = port_voice_out_blocks * BLOCK * WAVE_SAMPLE_BYTES;
+	memcpy(header, "RIFF", WAVE_NAME_BYTES);
+	port_write_le32(header + WAVE_LENGTH_OFFSET, WAVE_HEADER_BYTES - WAVE_CHUNK_HEADER + bytes);
+	memcpy(header + WAVE_CHUNK_HEADER, "WAVE", WAVE_NAME_BYTES);
+	memcpy(fmt, "fmt ", WAVE_NAME_BYTES);
+	port_write_le32(fmt + WAVE_LENGTH_OFFSET, WAVE_FORMAT_BYTES);
+	port_write_le16(fmt + WAVE_ENCODING, WAVE_PCM);
+	port_write_le16(fmt + WAVE_CHANNELS, WAVE_MONO);
+	port_write_le32(fmt + WAVE_RATE, PORT_VOICE_CODEC_RATE);
+	port_write_le32(fmt + WAVE_BYTE_RATE, PORT_VOICE_CODEC_RATE * WAVE_SAMPLE_BYTES);
+	port_write_le16(fmt + WAVE_ALIGNMENT, WAVE_SAMPLE_BYTES);
+	port_write_le16(fmt + WAVE_BITS, WAVE_SAMPLE_BITS);
+	memcpy(data, "data", WAVE_NAME_BYTES);
+	port_write_le32(data + WAVE_LENGTH_OFFSET, bytes);
 	return !fseek(port_voice_out, 0, SEEK_SET) &&
 		fwrite(header, 1, sizeof(header), port_voice_out) == sizeof(header) &&
 		!fseek(port_voice_out, 0, SEEK_END) && !fflush(port_voice_out);
@@ -377,11 +451,11 @@ static void file_earpiece_run(unsigned int now)
 	while ((int)(now - port_voice_out_time) >= 0)
 	{
 		short samples[BLOCK];
-		unsigned char bytes[2 * BLOCK];
+		unsigned char bytes[WAVE_SAMPLE_BYTES * BLOCK];
 		int i;
 		earpiece_block(samples);
 		for (i = 0; i < BLOCK; i++)
-			port_write_le16(bytes + 2 * i, (unsigned short)samples[i]);
+			port_write_le16(bytes + WAVE_SAMPLE_BYTES * i, (unsigned short)samples[i]);
 		if (fwrite(bytes, 1, sizeof(bytes), port_voice_out) != sizeof(bytes))
 			goto failed;
 		port_voice_out_blocks++;
@@ -477,7 +551,8 @@ static int device_start(struct port_voice_device_loop *loop, int record, const c
 	return 0;
 }
 
-/* called with the lock not held: the thread may need it to finish */
+/* Stops the device thread, waits for it to finish and closes the device.
+   Call without holding the lock because the thread may need it to finish. */
 static void device_stop(struct port_voice_device_loop *loop)
 {
 	if (loop->running)
@@ -526,7 +601,8 @@ static void port_voice_sound_end(void)
 	if (!pthread_mutex_trylock(&port_voice_sound_lock))
 	{
 		file_earpiece_close();
-		port_voice_out_kind = port_voice_out_kind == port_voice_sound_file ? port_voice_sound_none : port_voice_out_kind;
+		if (port_voice_out_kind == port_voice_sound_file)
+			port_voice_out_kind = port_voice_sound_none;
 		pthread_mutex_unlock(&port_voice_sound_lock);
 	}
 }
@@ -625,13 +701,13 @@ int port_voice_sound_capture(int talking, const float *mask, unsigned char *fram
 	return given;
 }
 
-void port_voice_sound_play(unsigned int k, const unsigned char *frame)
+void port_voice_sound_play(unsigned int ear_index, const unsigned char *frame)
 {
 	struct port_voice_ear *ear;
-	if (k >= EARS)
+	if (ear_index >= EARS)
 		return;
 	pthread_mutex_lock(&port_voice_sound_lock);
-	ear = &port_voice_sound_ears[k];
+	ear = &port_voice_sound_ears[ear_index];
 	if (port_voice_out_kind != port_voice_sound_none && (frame || ear->used))
 	{
 		if (!ear->used)
@@ -649,16 +725,21 @@ void port_voice_sound_play(unsigned int k, const unsigned char *frame)
 	pthread_mutex_unlock(&port_voice_sound_lock);
 }
 
-int port_voice_sound_left(unsigned int k)
+int port_voice_sound_left(unsigned int ear_index)
 {
+	const struct port_voice_ear *ear;
 	int left = -1;
-	if (k >= EARS)
+	if (ear_index >= EARS)
 		return -1;
 	pthread_mutex_lock(&port_voice_sound_lock);
-	if (port_voice_out_kind != port_voice_sound_none && port_voice_sound_ears[k].playing)
-		left = port_voice_sound_ears[k].count * BLOCK_MILLISECONDS;
-	else if (port_voice_out_kind != port_voice_sound_none && port_voice_sound_ears[k].broke)
-		left = 0;                /* dry in a word: it needs the next piece at once */
+	ear = &port_voice_sound_ears[ear_index];
+	if (port_voice_out_kind != port_voice_sound_none)
+	{
+		if (ear->playing)
+			left = ear->count * BLOCK_MILLISECONDS;
+		else if (ear->silence_after_break)
+			left = 0;            /* dry in a word: it needs the next piece at once */
+	}
 	pthread_mutex_unlock(&port_voice_sound_lock);
 	return left;
 }

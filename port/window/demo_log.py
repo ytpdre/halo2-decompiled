@@ -1,8 +1,12 @@
-"""port/window/demo_log.py: read a run's logs and reports for demo.py.
-Summarise the window and sound messages, group the sampled frames into
-stretches of black, repeated or changing pictures, and explain how the run ended.
+"""Read a run's logs and reports for demo.py.
+Start with print_frames to inspect saved logs. For a new run,
+demo_run.report_run calls run_logs and run_reports to find the files.
+
+The summaries cover window and sound messages, stretches of black,
+repeated or changing pictures, and the reason the run ended.
 HALO2_PORT_WINDOW_COUNTS sets the sampling interval in frames."""
 
+from collections import namedtuple
 import pathlib
 import re
 import signal
@@ -46,9 +50,21 @@ STRETCH_SHARE_STEP = 10.0
 FRAMES_FILE = "frames.tsv"
 
 
+def read_stream(path, began):
+    """Read the full stream as Latin-1 and convert line endings to newlines.
+    Return None for an older or unreadable file."""
+    try:
+        if path.stat().st_mtime < began:
+            return None
+        return path.read_text(encoding="latin-1")
+    except OSError:
+        return None
+
+
 def log_text(log, began=0.0):
     """Return (log text, files used to restore truncated streams).
-    Read each byte as one character. Ignore stream files older than began.
+    Read the log and streams as Latin-1 and convert line endings to newlines.
+    Ignore stream files older than began.
 
     For the link's log, the full file's advertised tail must occur exactly
     once in the log. For Windows, the full file must end with the text
@@ -57,11 +73,8 @@ def log_text(log, began=0.0):
     read = []
     for keep, name in WHOLE_STREAM_RE.findall(text):
         whole_file = log.with_name(name)
-        try:
-            if whole_file.stat().st_mtime < began:
-                continue
-            whole = whole_file.read_text(encoding="latin-1")
-        except OSError:
+        whole = read_stream(whole_file, began)
+        if whole is None:
             continue
         tail = whole[-int(keep):]
         if len(whole) > int(keep) and tail and text.count(tail) == 1:
@@ -81,16 +94,19 @@ def log_text(log, began=0.0):
             end = len(text) - 1 if text.endswith("\n") else len(text)
         kept = text[start:end]
         whole_file = folder / name
-        try:
-            if whole_file.stat().st_mtime < began:
-                continue
-            whole = whole_file.read_text(encoding="latin-1")
-        except OSError:
+        whole = read_stream(whole_file, began)
+        if whole is None:
             continue
         if kept and len(whole) > len(kept) and whole.endswith(kept):
             text = text[:start] + whole + text[end:]
             read.append(whole_file)
     return text, read
+
+
+def print_restored_streams(files):
+    """Name the files used to restore the log's truncated streams in the order read."""
+    for path in files:
+        print("  (its stream read whole from %s: the log keeps only its last part)" % path)
 
 
 def run_lines(text):
@@ -100,7 +116,12 @@ def run_lines(text):
     lines = text.splitlines()
     window = [line for line in lines if line.startswith("port window: ") and not FRAME_RE.match(line)]
     sound = [line for line in lines if line.startswith("sound: ")]
-    return window[:4] + (["..."] if len(window) > 8 else []) + window[4:][-4:], sound
+    if len(window) > 8:
+        window = window[:4] + ["..."] + window[-4:]
+    return window, sound
+
+
+FrameRow = namedtuple("FrameRow", "number seconds rate width height lit checksum")
 
 
 def frame_rows(text):
@@ -117,9 +138,44 @@ def frame_rows(text):
         frame = FRAME_RE.match(line)
         if frame:
             number = int(frame.group(1))
-            rows.append((number, float(frame.group(2)), rates.get(number), int(frame.group(3)), int(frame.group(4)),
-                         int(frame.group(5)), frame.group(7)))
+            rows.append(FrameRow(number, float(frame.group(2)), rates.get(number), int(frame.group(3)),
+                                 int(frame.group(4)), int(frame.group(5)), frame.group(7)))
     return rows
+
+
+def row_kind(row, before):
+    """what a row of the frames' table shows: black (no pixel lit), the
+    same picture as the row before (its checksum), or a changing picture"""
+    if row.lit == 0:
+        return STRETCH_BLACK
+    if before is not None and before.checksum == row.checksum:
+        return STRETCH_SAME
+    return STRETCH_CHANGING
+
+
+def classified_frames(rows):
+    """Yield each frame and its kind relative to the preceding frame in log order."""
+    before = None
+    for row in rows:
+        if not isinstance(row, FrameRow):
+            row = FrameRow(*row)
+        yield row, row_kind(row, before)
+        before = row
+
+
+def shorten_table(lines, first, last, unit):
+    """Show both ends of a long table with the number of omitted rows or stretches between them."""
+    omitted = len(lines) - first - last
+    if omitted <= 0:
+        return lines
+    return lines[:first] + ["  ... (%d %s left out)" % (omitted, unit)] + lines[first + omitted:]
+
+
+def format_frame_fields(row, missing_rate):
+    """Format elapsed seconds and frame rate for both tables, keeping pixel counts as numbers."""
+    number, seconds, rate, width, height, lit, checksum = row
+    rate_text = missing_rate if rate is None else "%.2f" % rate
+    return number, "%.2f" % seconds, rate_text, width, height, lit, checksum
 
 
 def frame_table(rows, whole=False):
@@ -132,60 +188,55 @@ def frame_table(rows, whole=False):
     if not rows:
         return []
     lines = ["%7s  %9s  %9s  %-17s  %s" % ("frame", "seconds", "a second", "not black", "checksum")]
-    before = None
     made = []
-    for number, seconds, rate, width, height, lit, checksum in rows:
-        note = "  black" if lit == 0 else "  the same picture as the row before" if checksum == before else ""
-        made.append("%7d  %9.2f  %9s  %-17s  %s%s" % (
-            number, seconds, "%.2f" % rate if rate is not None else "-", "%d of %d" % (lit, width * height),
-            checksum, note))
-        before = checksum
-    if not whole and len(made) > FRAME_ROWS_FIRST + FRAME_ROWS_LAST:
-        made = made[:FRAME_ROWS_FIRST] + ["  ... (%d rows left out)" % (
-            len(made) - FRAME_ROWS_FIRST - FRAME_ROWS_LAST)] + \
-            made[-FRAME_ROWS_LAST:]
+    notes = {STRETCH_BLACK: "  black", STRETCH_SAME: "  the same picture as the row before", STRETCH_CHANGING: ""}
+    for row, kind in classified_frames(rows):
+        number, seconds, rate, width, height, lit, checksum = format_frame_fields(row, "-")
+        made.append("%7d  %9s  %9s  %-17s  %s%s" % (
+            number, seconds, rate, "%d of %d" % (lit, width * height),
+            checksum, notes[kind]))
+    if not whole:
+        made = shorten_table(made, FRAME_ROWS_FIRST, FRAME_ROWS_LAST, "rows")
     return lines + made
-
-
-def row_kind(row, before):
-    """what a row of the frames' table shows: black (no pixel lit), the
-    same picture as the row before (its checksum), or a changing picture"""
-    if row[5] == 0:
-        return STRETCH_BLACK
-    if before is not None and before[6] == row[6]:
-        return STRETCH_SAME
-    return STRETCH_CHANGING
 
 
 def row_share(row):
     """a row's share of pixels not black, in percent"""
-    return 100.0 * row[5] / (row[3] * row[4]) if row[3] * row[4] else 0.0
+    pixels = row.width * row.height
+    return 100.0 * row.lit / pixels if pixels else 0.0
+
+
+def group_frames(rows):
+    """Group consecutive rows of the same kind. Split changing pictures
+    when the non-black share changes by more than STRETCH_SHARE_STEP
+    percentage points between samples."""
+    group = []
+    previous_kind = None
+    for row, kind in classified_frames(rows):
+        if group and (kind != previous_kind or
+                      kind == STRETCH_CHANGING and abs(row_share(row) - row_share(group[-1])) > STRETCH_SHARE_STEP):
+            yield previous_kind, group
+            group = []
+        group.append(row)
+        previous_kind = kind
+    if group:
+        yield previous_kind, group
 
 
 def frame_stretches(rows):
-    """Group consecutive rows of the same kind. Split changing pictures
-    when the non-black share changes by more than STRETCH_SHARE_STEP
-    percentage points between samples.
-
-    Return (kind, first row, last row, row count, frames per second,
+    """Return (kind, first row, last row, row count, frames per second,
     minimum non-black percentage, maximum non-black percentage) per group.
     Measure the rate from the preceding row to the last row, starting at
     frame 0 and time 0 for the first group. Use None for a nonpositive span."""
-    runs = []
-    for i, row in enumerate(rows):
-        kind = row_kind(row, rows[i - 1] if i else None)
-        if runs and runs[-1][0] == kind and not (
-                kind == STRETCH_CHANGING and abs(row_share(row) - row_share(rows[i - 1])) > STRETCH_SHARE_STEP):
-            runs[-1][2] = i
-        else:
-            runs.append([kind, i, i])
     stretches = []
-    for kind, first, last in runs:
-        frame, seconds = (rows[first - 1][0], rows[first - 1][1]) if first else (0, 0.0)
-        span = rows[last][1] - seconds
-        rate = (rows[last][0] - frame) / span if span > 0 else None
-        shares = [row_share(row) for row in rows[first:last + 1]]
-        stretches.append((kind, rows[first], rows[last], last - first + 1, rate, min(shares), max(shares)))
+    start_frame, start_seconds = 0, 0.0
+    for kind, group in group_frames(rows):
+        first, last = group[0], group[-1]
+        span = last.seconds - start_seconds
+        rate = (last.number - start_frame) / span if span > 0 else None
+        shares = [row_share(row) for row in group]
+        stretches.append((kind, first, last, len(group), rate, min(shares), max(shares)))
+        start_frame, start_seconds = last.number, last.seconds
     return stretches
 
 
@@ -206,16 +257,13 @@ def stretch_table(rows):
     lines = ["%-19s  %-21s  %5s  %8s  %-16s  %s" % ("frames", "seconds", "rows", "a second", "not black", "what")]
     made = []
     for kind, first, last, count, rate, least, most in stretches:
-        frames = "%d" % first[0] if count == 1 else "%d to %d" % (first[0], last[0])
-        seconds = "%.2f" % first[1] if count == 1 else "%.2f to %.2f" % (first[1], last[1])
-        share = "%s %%" % share_text(least) if share_text(least) == share_text(most) else \
-            "%s to %s %%" % (share_text(least), share_text(most))
+        frames = "%d" % first.number if count == 1 else "%d to %d" % (first.number, last.number)
+        seconds = "%.2f" % first.seconds if count == 1 else "%.2f to %.2f" % (first.seconds, last.seconds)
+        low, high = share_text(least), share_text(most)
+        share = "%s %%" % low if low == high else "%s to %s %%" % (low, high)
         made.append("%-19s  %-21s  %5d  %8s  %-16s  %s" % (frames, seconds, count,
                                                           "%.2f" % rate if rate is not None else "-", share, kind))
-    if len(made) > STRETCH_ROWS_FIRST + STRETCH_ROWS_LAST:
-        made = made[:STRETCH_ROWS_FIRST] + ["  ... (%d stretches left out)" % (
-            len(made) - STRETCH_ROWS_FIRST - STRETCH_ROWS_LAST)] + made[-STRETCH_ROWS_LAST:]
-    return lines + made
+    return lines + shorten_table(made, STRETCH_ROWS_FIRST, STRETCH_ROWS_LAST, "stretches")
 
 
 def frames_file_text(rows):
@@ -223,18 +271,22 @@ def frames_file_text(rows):
     and a final column for row_kind. Leaves the rate blank for a frame
     without a matching counts line."""
     lines = ["frame\tseconds\ta second\twidth\theight\tnot black\tchecksum\twhat"]
-    for i, row in enumerate(rows):
-        number, seconds, rate, width, height, lit, checksum = row
-        lines.append("%d\t%.2f\t%s\t%d\t%d\t%d\t%s\t%s" % (
-            number, seconds, "%.2f" % rate if rate is not None else "", width, height, lit, checksum,
-            row_kind(row, rows[i - 1] if i else None)))
+    for row, kind in classified_frames(rows):
+        fields = format_frame_fields(row, "")
+        lines.append("%d\t%s\t%s\t%d\t%d\t%d\t%s\t%s" % (*fields, kind))
     return "\n".join(lines) + "\n"
 
 
-def level_lines(text):
+def physics_startup_lines(text):
     """the lines in a run's log about the physics library's start-up
     values (the loader says when they were not found)"""
     return [line for line in text.splitlines() if "start-up values" in line.lower()]
+
+
+def current_run_files(out, began, name):
+    """List files of this name written since the run began, the link's first and Windows' second."""
+    paths = [out / name, out / "windows" / name]
+    return [path for path in paths if path.is_file() and path.stat().st_mtime >= began]
 
 
 def run_logs(out, began):
@@ -242,16 +294,14 @@ def run_logs(out, began):
     (run.log) and, with the link's --windows-run, the Windows program's
     (windows/run.log); a log older than the run's start is an earlier
     run's and left out"""
-    logs = [out / "run.log", out / "windows" / "run.log"]
-    return [log for log in logs if log.is_file() and log.stat().st_mtime >= began]
+    return current_run_files(out, began, "run.log")
 
 
 def run_reports(out, began):
     """the link's reports of this run in its output folder: the run's own
     (run.txt) and, with the link's --windows-run, the Windows program's
     (windows/run.txt), each only when written since the run began"""
-    reports = [out / "run.txt", out / "windows" / "run.txt"]
-    return [report for report in reports if report.is_file() and report.stat().st_mtime >= began]
+    return current_run_files(out, began, "run.txt")
 
 
 def run_end(text):
@@ -312,8 +362,7 @@ def print_frames(logs):
             continue
         rows = frame_rows(text)
         print("the frames of %s:" % name)
-        for whole in read:
-            print("  (its stream read whole from %s: the log keeps only its last part)" % whole)
+        print_restored_streams(read)
         if not rows:
             print("  none: no line of counts with its frame's line (the window's HALO2_PORT_WINDOW_COUNTS)")
             status = max(status, 1)

@@ -1,6 +1,8 @@
 // @flags /O2 /arch:SSE /Gr
 /* In Juggernaut, a player takes the role by killing a juggernaut and scores by killing players without it.
-   The host fills a vacant role at random and sends the player mask to distributed clients.
+   The host tries to choose a juggernaut at random when nobody holds the role.
+   After a juggernaut's suicide it draws immediately and excludes the victim.
+   The host sends the player mask to distributed clients.
    Start at c_juggernaut_engine::on_player_kill for scoring and c_juggernaut_engine::update for replacements. */
 
 #include "simulation_types.h"
@@ -79,7 +81,7 @@ public:
 	{
 		return _simulation_entity_juggernaut_globals;
 	}
-	virtual void initialize_mode_state(long, s_engine_settings *update);
+	virtual void initialize_mode_state(long, s_engine_settings *mode_update);
 	virtual void build_mode_update(dword *flags, long, long update);
 	virtual bool apply_mode_update(dword flags, long, long update);
 };
@@ -180,9 +182,10 @@ void juggernaut_choose_random(long excluded_player_index)
 			excluded_player_index != player_index)
 		{
 			s_player_datum *player = iterator.player;
-			bool waiting = player_respawn_is_queued(player_index) || player_is_out_of_lives(player_index);
+			bool queued_or_out_of_lives = player_respawn_is_queued(player_index) ||
+				player_is_out_of_lives(player_index);
 
-			if ((!waiting && player->unit_index != NONE) ||
+			if ((!queued_or_out_of_lives && player->unit_index != NONE) ||
 				(!(player->flags_word & k_player_connected_flag) && !(player->flags_word & k_player_has_left_flag)))
 				candidates[count++] = player_index;
 		}
@@ -192,7 +195,7 @@ void juggernaut_choose_random(long excluded_player_index)
 		juggernaut_set(candidates[(long)_random(&g_random_seeds->deterministic_seed, __FILE__, __LINE__) % count], true);
 }
 
-// Clears the juggernaut player and team masks for the new map.
+// Clears the juggernaut player and team masks for the new map and returns true.
 // Each game mode uses the same storage for its own round state.
 // @retail 0x1921d0
 bool c_juggernaut_engine::initialize_for_map()
@@ -291,8 +294,9 @@ void c_juggernaut_engine::update_player(long player_index)
 	}
 }
 
-// Each tick, the host clears the bits of players who left and of ready players queued to
-// respawn or out of lives. If the mask is empty, the host tries to fill the role again.
+// Keeps the list of juggernauts current and tries to fill the role if nobody holds it.
+// Each tick the host removes players who left and ready players who are queued to respawn
+// or out of lives. If the mask is empty, the host tries to choose a replacement at random.
 // @retail 0x192530
 void c_juggernaut_engine::update()
 {
@@ -478,14 +482,17 @@ long c_juggernaut_engine::get_player_status_message(long player_datum_index, byt
 	return result;
 }
 
-// Fills in the state that the first simulation update is compared with: the shared defaults and an empty player mask.
+// Sets the shared defaults and clears the player mask for comparison with the first simulation update.
+// The caller must supply space for a full s_juggernaut_globals_update.
+// The parameter points to the shared settings at the start of that record.
 // @retail 0x192870
-void c_juggernaut_engine::initialize_mode_state(long, s_engine_settings *shared_update)
+void c_juggernaut_engine::initialize_mode_state(long, s_engine_settings *mode_update)
 {
-	s_juggernaut_globals_update *update = (s_juggernaut_globals_update *)shared_update;
+	// The virtual method takes the shared settings at the start of the full Juggernaut update.
+	s_juggernaut_globals_update *update = (s_juggernaut_globals_update *)mode_update;
 
 	memset(update, 0, sizeof(s_juggernaut_globals_update));
-	((c_game_engine_interface *)this)->initialize_shared_settings((s_engine_settings *)shared_update);
+	((c_game_engine_interface *)this)->initialize_shared_settings((s_engine_settings *)mode_update);
 }
 
 // Writes the requested fields to a simulation update if they have changed. In flags, bits 0 through 4 select

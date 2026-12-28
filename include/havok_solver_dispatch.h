@@ -1,5 +1,6 @@
-/* The physics solver takes the bodies of one island, the rows that describe their joints and contacts, and a stream of
-   operations that tell how to use the rows. It changes the velocities of the bodies so that they fit the rows.
+/* The physics solver adjusts the velocities of one island, a group of bodies simulated together.
+   Each row describes a joint or contact along one direction. A stream of operations tells the solver
+   how to use the rows.
    Start with havok_solver_execute_constraints below for the solver's inputs and results.
    In havok_island_integration.cpp, havok_island_integrate calls havok_island_solve_constraints
    when the island has constraints. */
@@ -28,14 +29,18 @@ struct s_havok_solver_step
 
 #define k_havok_solver_body_size 0x80
 
-/* One body while the solver works on it. It is the record that the body's motion wrote (s_havok_motion_output): when
-   all rows are built, the sums of the velocities take the place of the centre and of the first axis. */
+/* The solver keeps each body's velocities in the record its motion writes (s_havok_motion_output).
+   All motions use k_havok_solver_body_kind. The kind field distinguishes a body from the end of the list.
+   Once all rows are built, the velocity sums take the place of the center and the first axis. */
 struct s_havok_solver_velocity_accumulator
 {
 	signed char kind;
-	unsigned char unknown01[15];
+	unsigned char metadata[11];
+	/* A set flag lets the row builders use a constraint axis without rotating it. */
+	unsigned char axes_already_local;
+	unsigned char padding_before_velocities[3];
 	__m128 linear; /* The velocity of the centre, in the world's coordinates. */
-	__m128 angular; /* The turning, in the coordinates that the rows are in. */
+	__m128 angular; /* Angular velocity in body coordinates for diagonal inertia or world coordinates for a sphere. */
 	__m128 inverse_inertia; /* The fourth component is the inverse mass. */
 	__m128 accumulated_linear; /* The sums over the iterations so far. The motion divides them by their number. */
 	__m128 accumulated_angular;
@@ -82,6 +87,7 @@ struct s_havok_angular_row_cursor : s_havok_angular_jacobian_row
 long __cdecl havok_solver_execute_constraints(s_havok_solver_step *step, unsigned char *operations,
 	s_havok_solver_velocity_accumulator *bodies, float *impulses);
 
+CHECK_OFFSET(s_havok_solver_velocity_accumulator, axes_already_local, 0xc);
 CHECK_OFFSET(s_havok_solver_velocity_accumulator, accumulated_linear, 0x40);
 CHECK_SIZE(s_havok_solver_velocity_accumulator, k_havok_solver_body_size);
 CHECK_OFFSET(s_havok_solver_step, substep_time, 0x10);

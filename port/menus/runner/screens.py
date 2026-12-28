@@ -11,6 +11,8 @@ WINDOWS = [("0", 0x40c), ("1.4", 0x3d4), ("1.0", 0x2f4), ("2", 0x618), ("3.4", 0
            ("4", 0x450), ("5.4", 0x19c), ("5.3", 0x15c), ("5.2", 0x11c), ("5.1", 0xdc), ("5.0", 0x9c),
            ("other", 0x34)]
 SCREEN_ID = 0x70                                        # c_ui_screen::screen_id
+# The group clock and step driver use these screen IDs to follow a game from sign-in through the results.
+MAIN_MENU, TITLE_SCREEN, GAMES_LIST, SESSION_LOBBY, POSTGAME_RESULTS, SIGN_IN = 0x6, 0x9, 0xd, 0xe, 0x10, 0x1e
 # A dialog's own number (c_dialog_screen::dialog_id), the windows it can open in (a controller's reconnect dialog opens
 # in channel 0: controller_reconnect_dialog_update) and the screens that are dialogs
 DIALOG_ID = 0x610
@@ -27,10 +29,12 @@ GUARD_SCREENS = {0xda: "campaign options", 0xd1: "campaign loading", 0xb: "level
 # Scrolling changes which record each visible item shows. Find the item's datum_index among the pool's
 # used records to get its row in the full list. For buttons, count siblings of the same type.
 WINDOW_FOCUS = 0x2c                                     # past the window's screen
+NO_SCREEN_IN_FRONT = (None, None, None, None)                   # window, screen ID, row, row count (read_focus)
 WIDGET_TYPE, WIDGET_PARENT, WIDGET_CHILD, WIDGET_NEXT = 0x4, 0x10, 0x14, 0x18
 WIDGET_ITEM, WIDGET_BUTTON = 2, 3                       # the types of a list's item and of a button
 WIDGET_DEPTH, WIDGETS_MAX = 16, 256                     # how deep and how long a chain of widgets is followed
 LIST_DATA, ITEM_DATUM = 0x70, 0x70                      # c_ui_item_list::data, c_ui_list_entry::datum_index
+NO_DATUM = 0xffffffff                                  # unsigned -1, no record assigned to this item
 # a record pool: its room, a record's size, one past the highest occupied index, its records, and a bit for each in use
 POOL_MAXIMUM, POOL_SIZE, POOL_HIGH_WATER, POOL_DATA, POOL_BITMAP = 0x20, 0x24, 0x38, 0x44, 0x48
 # (the longest list a menu makes, the variants', has room for 0x1066 rows)
@@ -58,15 +62,22 @@ def top_screen(screens):
     return None
 
 
-def state_at(watch, second):
-    """The newest watch row at or before SECOND (None before the first)."""
+def state_at(rows, second):
+    """Return the last row at or before SECOND, or None before the first. Rows start with the time in run order."""
     found = None
-    for row in watch:
+    for row in rows:
         if row[0] <= second:
             found = row
         else:
             break
     return found
+
+
+def focus_on_screen(reading, screen):
+    """Return [row, row count] only if the timestamped focus reading belongs to this screen."""
+    if not reading or screen is None or reading[2] != screen:
+        return None
+    return list(reading[3:5])
 
 
 def row_words(row, rows):
@@ -111,7 +122,8 @@ def read_screens(mem, base):
 
 
 def read_page(mem, base):
-    """The page a results screen on top shows, 1 to 6, or None."""
+    """Return the page number, 1 to 6, if the first screen found from the top is a results screen.
+    Skip empty windows and unreadable window pointers. Return None if no such page can be read."""
     for _, off in WINDOWS:
         screen = read_word(mem, base + off)
         if screen:
@@ -135,7 +147,7 @@ def read_pool_row(mem, pool, datum):
         used |= word << (32 * i)
     used &= (1 << high) - 1
     rows = bin(used).count("1")
-    if datum == 0xffffffff:
+    if datum == NO_DATUM:
         return 0, rows
 
     # The low half selects the record. Check the high half to catch a slot reused for another datum.

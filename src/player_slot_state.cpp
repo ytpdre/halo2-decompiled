@@ -1,6 +1,7 @@
 // @flags /O1 /Oi /arch:SSE /Gr
 /* Each controller has a local player slot in g_player_slots. Its profile and online account determine
    what the network session and friends see. The profile also records campaign progress and gamepad settings.
+   This file also handles profile sign-in and sign-out, voice permissions, online tasks and profile saves.
    Start at player_slot_get_session_record for what the session sees, player_slot_update_friends_status for what
    friends see, controllers_update_menu_input for menu events and controller_reconnect_dialog_update for missing
    controllers. */
@@ -52,6 +53,9 @@
 #include "player_profile_storage.h"
 #include "value_limits.h"
 
+// This file also uses the storage that follows the four slots.
+#undef g_player_slots
+
 enum
 {
 	/* A stick counts as pushed for the menus from about 90 percent of the way on. */
@@ -68,7 +72,7 @@ enum
 	k_highest_session_team = 16
 };
 
-// The controller settings in the middle of a profile, from profile.type_flags on. s_player_profile_settings in
+// The controller settings in the middle of a profile, from profile.controller_flags on. s_player_profile_settings in
 // screen_widgets.h shows them within the whole profile. The rumble code reads vibration_disabled separately.
 struct s_controller_settings
 {
@@ -77,17 +81,23 @@ struct s_controller_settings
 	dword invert_flight_controls : 1;
 	byte button_layout;
 	byte thumbstick_layout;
-	byte sensitivity;
+	byte look_sensitivity;
 	byte unknown007;
 };
 CHECK_OFFSET(s_controller_settings, button_layout, sizeof(dword));
-CHECK_LAYOUT(offsetof(s_player_profile, type_flags) + offsetof(s_controller_settings, sensitivity) ==
+CHECK_OFFSET(s_player_profile_settings, controller_flags, offsetof(s_player_profile, controller_flags));
+CHECK_OFFSET(s_player_profile_settings, look_sensitivity, offsetof(s_player_profile, look_sensitivity));
+CHECK_LAYOUT(offsetof(s_player_profile, controller_flags) + offsetof(s_controller_settings, button_layout) ==
+	offsetof(s_player_profile_settings, button_layout));
+CHECK_LAYOUT(offsetof(s_player_profile, controller_flags) + offsetof(s_controller_settings, thumbstick_layout) ==
+	offsetof(s_player_profile_settings, thumbstick_layout));
+CHECK_LAYOUT(offsetof(s_player_profile, controller_flags) + offsetof(s_controller_settings, look_sensitivity) ==
 	offsetof(s_player_profile, look_sensitivity));
 
-// Gives the slot of a controller from 0 to 3.
+// Gives the slot of a controller from 0 to 3, including its profile and online account.
 inline s_player_slot_view *controller_get(long index)
 {
-	return (s_player_slot_view *)&g_player_slots[index];
+	return (s_player_slot_view *)&g_player_slots.slots[index];
 }
 
 // Goes on to the next controller, or gives NONE after the last one.
@@ -125,7 +135,8 @@ __forceinline long controller_dialog_id(long index)
 	return dialog_id;
 }
 
-// The parts of XUID::dwUserFlags that the slots use. Guest zero is the account holder.
+// The Xbox Live user identifier (XUID) includes guest and voice flags in dwUserFlags.
+// Guest zero is the account holder.
 // logon_user_voice_allowed checks bit 16 for a voice restriction.
 struct s_online_user_flags
 {
@@ -134,6 +145,7 @@ struct s_online_user_flags
 	dword voice_not_allowed : 1;
 };
 
+// Returns the user ID or NULL for a missing user.
 inline XUID const *online_user_get_xuid(XONLINE_USER const *user)
 {
 	XUID const *xuid = NULL;
@@ -145,6 +157,7 @@ inline XUID const *online_user_get_xuid(XONLINE_USER const *user)
 	return xuid;
 }
 
+// Returns the online name or an empty string for a missing user.
 inline char const *online_user_get_gamertag(XONLINE_USER const *user)
 {
 	char const *gamertag = "";
@@ -169,7 +182,7 @@ struct s_controller_input_globals
 {
 	s_menu_direction last_direction[k_player_slot_count];
 	dword last_time[k_player_slot_count];  /* Milliseconds at the last direction event, or 0 after a return to neutral. */
-	bool active[k_player_slot_count];  /* The stick or pad has not returned to neutral yet. */
+	bool active[k_player_slot_count];  /* The last direction sent to controller_send_direction_event was nonzero. */
 };
 
 s_controller_input_globals g_controller_menu_directions;
@@ -626,7 +639,8 @@ void player_slot_raise_level_reached(long index, long difficulty, long map_id)
 	}
 }
 
-// Notes in the slot's profile that it holds a saved campaign game.
+// Sets the saved campaign flag if the profile has a file index.
+// The caller can set it before the campaign save finishes.
 // @retail 0x19048c
 void player_slot_mark_campaign_saved(long index)
 {
@@ -641,7 +655,8 @@ void player_slot_mark_campaign_saved(long index)
 	}
 }
 
-// Tests the profile's saved campaign flag, which can be set before the save finishes.
+// Returns true if the profile has a file index and its saved campaign flag is set.
+// The flag can be set before the save finishes.
 // @retail 0x1904cb
 bool player_slot_has_saved_campaign(long index)
 {
@@ -719,8 +734,9 @@ long player_slots_get_furthest_level(void)
 	return furthest_map_id;
 }
 
-// Opens the screen where the player chooses a profile, or a dialog when online play is required and the
-// network is not running. With online set, choosing a profile starts online sign-in if the network is running.
+// Opens the screen where the player chooses a profile. If the window manager requires online play
+// and the network is down, it shows a warning instead. The online argument selects the sign-in mode.
+// In online mode, choosing a profile starts online sign-in if the network is running.
 // @retail 0x1905bf
 void player_slot_open_profile_screen(long controller, bool online)
 {
@@ -736,8 +752,10 @@ void player_slot_open_profile_screen(long controller, bool online)
 	}
 }
 
-/* Loads the saved profile and opens the account picker if already logged on or if the network
-   is running and no slot is signed in. Otherwise the slot signs in locally. */
+/* Starts sign-in with the chosen profile. The first load supplies the name for global preferences.
+   set_profile_index loads the profile again for sign-in. The account picker opens if the console
+   is already logged on or if the network is running and no slot is signed in. Otherwise the slot
+   tries to sign in locally. Local sign-in requires the second load to succeed and a file index. */
 // @retail 0x19060a
 void player_slot_sign_in_profile(long controller, long profile_index)
 {
@@ -771,7 +789,8 @@ void player_slot_sign_in_profile(long controller, long profile_index)
 	}
 }
 
-/* Whether the account that a controller logged on with may talk. */
+/* Returns true if the controller's logged-on user has a nonzero user ID, is not a guest
+   and has no voice restriction. */
 __forceinline bool logon_user_voice_allowed(long index)
 {
 	XONLINE_USER users[XONLINE_MAX_LOGON_USERS];
@@ -849,6 +868,7 @@ void player_slot_refresh_clan(long index)
 
 // Returns true on the first frame of a press or after the button has been held for 250 milliseconds.
 // Only the directional pad uses this test. controller_send_direction_event times subsequent repeats.
+// The separate declaration enables inlining in the menu input loop.
 inline bool controller_button_is_repeating(byte frames_down, word msec_down);
 
 // Tells whether a button was pressed in this frame or has been held long enough to act again.
@@ -864,11 +884,13 @@ bool controller_button_is_repeating(byte frames_down, word msec_down)
 	return result;
 }
 
+// Returns the distance from center on one axis. The full negative range fits in a long after negation.
 PRIVATE __forceinline long controller_direction_magnitude(short axis)
 {
 	return axis >= 0 ? axis : -axis;
 }
 
+// Returns 1 for right or up, -1 for left or down and 0 at center.
 PRIVATE __forceinline long controller_direction_sign(short axis)
 {
 	if (axis == 0)
@@ -986,7 +1008,8 @@ void controller_send_button_event(long controller, byte button)
 #define DIGITAL_BUTTON(button) ((long)(button) - (long)k_gamepad_analog_button_count)
 
 // Sends button presses and directions from connected controllers to the menus.
-// The first new button press ends the scan. Earlier controllers may already have sent directions.
+// The first new button press outside the directional pad ends the scan.
+// Earlier controllers may already have sent directions. Directions do not end the scan.
 // The stick takes priority over the directional pad.
 // @retail 0x1907d6
 void controllers_update_menu_input(dword time)
@@ -1085,7 +1108,7 @@ void controllers_update_menu_input(dword time)
 		// The pad takes over when neither stick axis reaches the threshold.
 		if (direction.x == 0 && direction.y == 0)
 		{
-			bool pad_pressed = true;
+			bool pad_direction_due = true;
 
 			if (controller_button_is_repeating(state->button_frames_down[DIGITAL_BUTTON(_gamepad_button_pad_right)],
 				state->button_msec_down[DIGITAL_BUTTON(_gamepad_button_pad_right)]))
@@ -1117,11 +1140,11 @@ void controllers_update_menu_input(dword time)
 			}
 			else
 			{
-				pad_pressed = false;
+				pad_direction_due = false;
 			}
 
 			// A pad press acts like a fully deflected stick.
-			if (pad_pressed)
+			if (pad_direction_due)
 			{
 				direction.x *= (long)k_full_stick_deflection;
 				direction.y *= (long)k_full_stick_deflection;
@@ -1185,6 +1208,7 @@ void player_slot_clear_online_user(long index)
 }
 
 // Signs the slot out. Clears the online user and local session user before releasing the profile and clearing the name.
+// Sign-out also resets unknown14 to NONE. The game never reads this field.
 // @retail 0x190d4b
 void player_slot_sign_out(long index)
 {
@@ -1238,6 +1262,7 @@ void player_slots_start_saving_profiles(long request_group)
 		if ((controller->flags & _player_slot_flag_signed_in) &&
 			(controller->flags & _player_slot_flag_profile_unsaved))
 		{
+			// The save request takes the menu view of the same profile bytes.
 			player_game_store_profile(index, controller->profile_index,
 				(s_player_profile_settings *)&controller->profile, request_group);
 		}
@@ -1260,8 +1285,7 @@ const real g_player_slot_horizontal_sensitivity_table[k_look_sensitivity_setting
 void player_slot_apply_gamepad_settings(long index)
 {
 	// The pointer goes straight to the controller settings to match the original's code.
-	s_controller_settings *settings = (s_controller_settings *)((byte *)controller_get(index) +
-		(long)offsetof(s_player_slot_view, profile.type_flags));
+	s_controller_settings *settings = (s_controller_settings *)&controller_get(index)->profile.controller_flags;
 	s_gamepad_preferences preferences;
 
 	short vertical_index;
@@ -1269,9 +1293,9 @@ void player_slot_apply_gamepad_settings(long index)
 
 	input_preferences_set_defaults(&preferences);
 	// Both tables start at sensitivity one. Each index is calculated separately to match the original's code.
-	vertical_index = PIN(settings->sensitivity, (long)k_lowest_look_sensitivity, (long)k_highest_look_sensitivity) -
+	vertical_index = PIN(settings->look_sensitivity, (long)k_lowest_look_sensitivity, (long)k_highest_look_sensitivity) -
 		(long)k_lowest_look_sensitivity;
-	horizontal_index = PIN(settings->sensitivity, (long)k_lowest_look_sensitivity, (long)k_highest_look_sensitivity) -
+	horizontal_index = PIN(settings->look_sensitivity, (long)k_lowest_look_sensitivity, (long)k_highest_look_sensitivity) -
 		(long)k_lowest_look_sensitivity;
 	preferences.look_sensitivity_vertical = g_player_slot_vertical_sensitivity_table[vertical_index];
 	preferences.look_sensitivity_horizontal = g_player_slot_horizontal_sensitivity_table[horizontal_index];
@@ -1294,6 +1318,7 @@ void player_slot_apply_gamepad_settings(long index)
 	}
 	preferences.is_look_inverted = settings->invert_look;
 	preferences.is_flight_look_inverted = settings->invert_flight_controls;
+	// The input system stores the four controllers' preferences in one byte array.
 	((s_player_gamepad_storage *)g_input_gamepad_globals)->preferences[index] = preferences;
 }
 
@@ -1353,9 +1378,9 @@ void controller_flag_for_reconnect(long index)
 			required = false;
 	}
 	if (required)
-		((s_player_slots_storage *)g_player_slots)->reconnect[index] = true;
+		g_player_slots.reconnect[index] = true;
 	else
-		((s_player_slots_storage *)g_player_slots)->reconnect[index] = false;
+		g_player_slots.reconnect[index] = false;
 }
 
 /* Returns true to close the dialog on confirmation if every controller that a signed-in slot or
@@ -1384,8 +1409,10 @@ done:
 	return result;
 }
 
-/* Points the open reconnect dialog at the last missing controller that a signed-in slot or a window needs.
-   Campaign play pauses again even if no controller is missing. Returns false, which leaves the dialog open. */
+/* Updates the reconnect dialog and always returns false so the update never requests a close.
+   The dialog shows the last missing controller that a signed-in slot or a window needs.
+   The update also runs while the dialog closes. It pauses campaign play again even if no
+   controller is missing. */
 // @retail 0x19119c
 bool __stdcall controller_reconnect_dialog_on_update(c_ui_screen *screen, long dialog_id)
 {
@@ -1427,9 +1454,10 @@ bool controller_reconnect_dialog_is_shown(void)
 	return false;
 }
 
-/* Opens the dialog that asks a player to plug a required controller back in. Only the first one flagged by
-   controller_flag_for_reconnect can open it. Requesting the dialog pauses the campaign and its sound unless
-   game time is already paused. */
+/* Opens the dialog that asks a player to plug a required controller back in.
+   Of the controllers flagged by controller_flag_for_reconnect, only the one with the lowest index
+   can open it. Requesting the dialog pauses the campaign and its sound unless game time is already
+   paused. */
 // @retail 0x18f9be
 void controller_reconnect_dialog_update(void)
 {
@@ -1437,7 +1465,7 @@ void controller_reconnect_dialog_update(void)
 
 	for (index = 0; index < k_player_slot_count; index++)
 	{
-		if (((s_player_slots_storage *)g_player_slots)->reconnect[index])
+		if (g_player_slots.reconnect[index])
 		{
 			if (!controller_reconnect_dialog_is_shown() && controller_reconnect_dialog_allowed())
 			{
@@ -1475,7 +1503,8 @@ char const *player_slots_campaign_level_path(void)
 	return "";
 }
 
-// Requests status updates for friends of logged-on players who are not guests.
+// Sends the player's changed status to friends if the console is logged on and the player is not a guest.
+// player_slots_update calls this for slots with an online user.
 // Sets the playing and joinable flags only with a session. The playing flag requires a multiplayer mode.
 // @retail 0x190f9b
 void player_slot_update_friends_status(long index)
@@ -1483,6 +1512,7 @@ void player_slot_update_friends_status(long index)
 	if (!player_slot_is_guest(index) && online_is_logged_on())
 	{
 		s_player_slot_view *controller = controller_get(index);
+		// The online service takes the session ID bytes as an XNKID.
 		XNKID const *session_id = (XNKID const *)network_session_interface_get_listing_id();
 		// The low bit advertises online status. Voice availability is independent.
 		dword flags = !controller->profile.appear_offline;

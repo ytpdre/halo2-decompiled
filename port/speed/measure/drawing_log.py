@@ -51,15 +51,15 @@ WAITED = "ms waited for "
 def read_notes(folder):
     """Return queue snapshots in log order, each mapping subjects to their counters.
     A repeated subject starts a new snapshot."""
-    times = []
+    snapshots = []
     for line in log_lines(os.path.join(folder, LOG)):
         found = NOTE_LINE.search(line)
         if found:
             subject, counts = found.groups()
-            if not times or subject in times[-1]:
-                times.append({})
-            times[-1][subject] = {name: int(number) for name, number in NOTE_COUNT.findall(counts)}
-    return times
+            if not snapshots or subject in snapshots[-1]:
+                snapshots.append({})
+            snapshots[-1][subject] = {name: int(number) for name, number in NOTE_COUNT.findall(counts)}
+    return snapshots
 
 
 def note_shares(notes):
@@ -75,16 +75,16 @@ def note_shares(notes):
     return lines
 
 
-def note_lines(times, span=None):
+def note_lines(snapshots, span=None):
     """Format the last snapshot's counters. With SPAN, subtract the first snapshot in the interval
     from the last and return no lines if fewer than two qualify. Times are seconds since the queue began."""
-    if not times:
+    if not snapshots:
         return []
-    said, notes = "at the run's last notes", times[-1]
+    said, notes = "at the run's last notes", snapshots[-1]
     if span:
-        def second(time):
-            return time.get(WAITS, {}).get(CLOCK, -1) / 1000.0
-        inside = [time for time in times if span[0] <= second(time) <= span[1]]
+        def second(snapshot):
+            return snapshot.get(WAITS, {}).get(CLOCK, -1) / 1000.0
+        inside = [snapshot for snapshot in snapshots if span[0] <= second(snapshot) <= span[1]]
         if len(inside) < 2:
             return []
         first, last = inside[0], inside[-1]
@@ -134,8 +134,9 @@ def read_census(folder):
 
 
 def census_groups(rows):
-    """Group shapes by combiner stage count and whether any triangle uses 1/w weighting.
-    Return each group key with its summed counters, in descending order of CPU time."""
+    """Group shapes by the number of stages in the pixel program and the use of perspective correction.
+    A shape goes in the "through 1/w" group if any of its triangles use the reciprocal of w
+    to correct for perspective. Return each group key with its summed counters, highest CPU time first."""
     groups = {}
     for r in rows:
         stages = re.search(r"\bstages (\d+)", r["shape"])

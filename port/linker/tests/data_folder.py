@@ -19,6 +19,8 @@ from .case import ROOT, fresh, passed, rel, source, verdict
 
 
 DATA_HOST = source("data_host_test.c")
+# what data_folder.c reads a map's header and the player's copy with, a folder or an image
+READERS = ["port/link/map_file.c", "port/runtime/disc_files.c", "port/runtime/disc_image.c"]
 
 
 class TimedOutput(object):
@@ -80,9 +82,9 @@ def demo_refusals(demo, path, ddir, env):
     (ddir / "disc" / "a.map").write_text("")
     (ddir / "file").write_text("")
     (ddir / "shut").chmod(0)
-    must = "must name the folder that holds the game's maps folder"
+    must = "must name your disc image, or the folder that holds the game's maps folder"
     cases = [(None, must), ("", must), (ddir / "data", None), (ddir / "capitals", None),
-             (ddir / "nowhere", "there is no folder"), (ddir / "file", "To unpack a disc image"),
+             (ddir / "nowhere", "there is no folder"), (ddir / "file", "is not an image of a console's disc"),
              (ddir / "bare", "there is no maps folder in"), (ddir / "data" / "maps", "is the maps folder itself"),
              (ddir / "disc", "is the maps folder itself"),
              ('"%s"' % (ddir / "data"), "has a quotation mark or a space")]
@@ -372,12 +374,12 @@ def source_enum(text, name):
 
 
 def data_names_agree(source):
-    """What data_folder.c says of the game that the game's source says too: the build, the largest file of each type of map,
+    """What data_folder.c and map_file.c beside it say of the game that the game's source says too: the build, the largest file of each type of map,
     the header's places, the fonts' version, and when the game gives a map up. [what differs]."""
     def text(name):
         return (ROOT / name).read_text(errors="replace")
     wrong = []
-    ours = source.read_text()
+    ours = source.read_text() + source.with_name("map_file.c").read_text()
     builds = re.search(r"g_version_compatibility_table\[(\d+)\] =\s*\{(.*?)\n\};", text("src/version_compatibility.cpp"), re.S)
     build = re.search(r'g_game_state_build_version\[\] = "([^"]+)"', text("src/version_compatibility.cpp"))
     said = re.search(r'game_build\[\] = "([^"]+)"', ours)
@@ -422,9 +424,11 @@ def data_names_agree(source):
             slots != [(0, 2), (1, 0), (2, 1)] or named != ["mainmenu", "shared", "single_player_shared"] or \
             [kinds.get(place) for _, place in slots] != [sizes.get(kind) for kind in (2, 3, 4)]:
         wrong.append("the shared files a map goes with")
-    tried = re.search(r"COPIES_TRIED (\d+)", text("port/link/start.cpp"))
-    if not tried or "copy->failure_count >= k_maximum_map_copy_failures)" not in text("src/cache_copy_requests.cpp") or \
-            "k_maximum_map_copy_failures = %s " % tried.group(1) not in text("include/cache_copy_requests.h"):
+    limit = "copy->failure_count >= k_maximum_map_copy_failures)"
+    start = text("port/link/start.cpp")
+    if '#include "cache_copy_requests.h"' not in start or limit not in start or \
+            limit not in text("src/cache_copy_requests.cpp") or \
+            not re.search(r"k_maximum_map_copy_failures\s*=\s*\d+", text("include/cache_copy_requests.h")):
         wrong.append("when the game gives a map up")
     return ["not as in the game's source: " + x for x in wrong]
 
@@ -476,8 +480,9 @@ def data_player(link, base, cases, env, ddir):
     tree = ddir / "player"
     for folder in ("port/link", "port/runtime"):
         (tree / folder).mkdir(parents=True)
-    shutil.copy(ROOT / "port" / "link" / "data_folder.c", tree / "port" / "link")
-    shutil.copy(ROOT / "port" / "runtime" / "host_paths.h", tree / "port" / "runtime")
+    for file in ["port/link/data_folder.c", "port/link/map_file.h", "port/runtime/host_paths.h", "port/runtime/host_settings.h",
+                 "port/runtime/disc_files.h", "port/runtime/disc_image.h", *READERS]:
+        shutil.copy(ROOT / file, tree / file)
     header = ROOT / "port" / "runtime" / "host_player.h"
     if header.exists():
         shutil.copy(header, tree / "port" / "runtime")
@@ -489,7 +494,7 @@ def data_player(link, base, cases, env, ddir):
     for name, files in (("with", ["player.c"]), ("without", [])):
         image = tree / (name + ".elf")
         q = subprocess.run([f for f in base if f != "-c"] + ["-I.", "-Wl,--wrap=__clock_gettime64", "-o", image.name,
-                           "port/link/data_folder.c", "host.c"] + files, cwd=str(tree), capture_output=True, text=True)
+                           "port/link/data_folder.c", *READERS, "host.c"] + files, cwd=str(tree), capture_output=True, text=True)
         if q.returncode != 0:
             return ["%s the calls for the player: %s" % (name, q.stderr[-400:])]
         for case, setting, wanted in cases:
@@ -524,7 +529,7 @@ class DataProgram:
         self.command = link.folder_c_command("port/link") or (
             (["gcc", "-m32"] if compiler == "gcc" else ["clang", "--target=i686-linux-gnu"]) + link.PORT_C_FLAGS)
         q = link.run([f for f in self.command if f != "-c"] + ["-I.", "-Wl,--wrap=__clock_gettime64", "-o", rel(self.image),
-                                                              "port/link/data_folder.c", rel(folder / "data-host.c")])
+                                                              "port/link/data_folder.c", *READERS, rel(folder / "data-host.c")])
         if q.returncode:
             raise SystemExit("data: the program does not build: %s" % q.stderr[-500:])
         self.settings = dict(test_settings.fresh(), PORT_TEST_ROOT=str(folder / "root"))
@@ -644,7 +649,8 @@ def windows_data_program(link, probe, tools, dlls, folder):
     def run(command):
         return link.run([str(word) for word in command])
     objects = []
-    for command, file in [(probe.WINDOWS_PORT_CC, "port/link/data_folder.c"), (probe.WINDOWS_PORT_CC, rel(host))] + \
+    for command, file in [(probe.WINDOWS_PORT_CC, "port/link/data_folder.c"), *((probe.WINDOWS_PORT_CC, file) for file in READERS),
+                          (probe.WINDOWS_PORT_CC, rel(host))] + \
             [(runtime.WINDOWS_CC, "port/runtime/" + name) for name in runtime.WINDOWS_HOST_LAYER]:
         objects.append(folder / (Path(file).stem + ".obj"))
         p = run(list(command) + ["-w", "-I.", "-c", file, "-o", objects[-1]])

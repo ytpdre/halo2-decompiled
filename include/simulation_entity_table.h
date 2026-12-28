@@ -1,7 +1,10 @@
-/* In a distributed game the host sends each machine the entities it needs, then changes to their state.
-   An entity stands for an object, or for shared state such as the rules of a multiplayer game. The simulation
-   keeps the creation data and current state of each entity in one database (c_simulation_entity_database).
-   Each machine has a channel, which decides what changes to send next to the players there. */
+/* Defines the records and methods that keep simulation entities in step across a distributed game.
+   An entity stands for an object or for shared state such as the rules of a multiplayer game.
+   Start with s_simulation_entity for one entity's creation data and current state.
+   Then see c_simulation_entity_database for the table shared by all channels and
+   c_simulation_entity_definition for the operations that depend on the entity type.
+   The host sends each machine the entities it needs, then changes to their state.
+   Each machine has a channel that decides which changes to send next to the players there. */
 
 #ifndef SIMULATION_ENTITY_TABLE_H
 #define SIMULATION_ENTITY_TABLE_H
@@ -43,8 +46,9 @@ public:
 	virtual void unused_get_entity_type_slot() {}
 	virtual void unused_get_name_slot() {}
 
-	/* Sizes in memory are in bytes. The field count is the number of update flags, and the mask
-	   selects which fields may accompany creation. */
+	/* Return the sizes of the state and creation data in memory, the number of update fields
+	   and the mask of fields that may accompany creation. Sizes are in bytes.
+	   Each update field has one flag. */
 	virtual long get_state_size() { return 0; }
 	virtual long get_creation_data_size() { return 0; }
 	virtual long get_update_field_count() { return 0; }
@@ -57,7 +61,10 @@ public:
 	virtual bool can_create_for_view(s_simulation_entity *entry,
 		s_replication_observer_set const *observers) { return false; }
 
-	/* The channel budgets for creation data and the smallest update separately. */
+	/* Estimate the bits needed for creation data and for the smallest pending update.
+	   If the type allows an initial update, the database adds its estimated size and
+	   a presence bit to the creation estimate. describe_creation writes a description
+	   of the creation priority into the supplied text buffer. */
 	virtual void estimate_creation_bits(s_simulation_entity *entry,
 		s_replication_observer_set const *observers, long *bits) {}
 	virtual void describe_creation(s_simulation_entity *entry, long observers, long buffer_size, long buffer) {}
@@ -67,9 +74,11 @@ public:
 		long observers, s_bitstream *stream) {}
 	virtual bool read_creation_data(long creation_size, void *creation_data, s_bitstream *stream) { return false; }
 
-	/* Write or read an entity's state fields and return true on success.
-	   Both directions report the fields actually transferred. The writer leaves reserved_bits
-	   for the rest of the packet. */
+	/* Write an update and return true if it fits with reserved_bits left for the rest of the packet.
+	   The writer can omit requested fields even on success. Read an update and return true if
+	   the entity type accepts it. Object readers check that the data is valid and the read fits
+	   in the packet. The surface group reader always returns true. Both directions report
+	   the fields actually transferred. */
 	virtual bool write_update(bool is_creation, dword mask, dword *written_mask, long state_size, void *state,
 		long observers, s_bitstream *stream, long reserved_bits) { return false; }
 	virtual bool read_update(bool is_creation, dword *read_mask, long state_size, void *state,
@@ -77,12 +86,16 @@ public:
 	virtual void unused_compare_states_slot() {}
 	virtual void unused_always_succeeds_slot() {}
 
-	/* The host captures creation data once. Both machines use it to build the same starting state. */
+	/* Capture the entity's creation data from the game once on the host.
+	   initialize_state returns true if it builds the starting state from that data.
+	   Both machines use it to build the same starting state. */
 	virtual void capture_creation_data(s_simulation_entity *entry, long creation_size, void *creation_data) {}
 	virtual bool initialize_state(long creation_size, long creation_address,
 		long state_size, void *state) { return false; }
 
-	/* Refresh the requested fields from the game. On success changed_flags selects the fields to send. */
+	/* Return true if the comparison with the game succeeds.
+	   On entry changed_flags selects the fields to refresh. On success it selects the fields
+	   to send, which can include fields the definition asks to repeat. */
 	virtual bool collect_state_changes(void *entry, long *changed_flags,
 		long state_size, void *state) { return false; }
 
@@ -95,8 +108,8 @@ public:
 		void *state) { return false; }
 	virtual bool remove_from_game(s_simulation_entity *entry) { return false; }
 
-	/* Can the new host keep this entity? */
-	virtual bool is_valid(void *entry) { return false; }
+	/* Return true if the new host can keep this entity. The check can change the game state. */
+	virtual bool accept_on_host_change(void *entry) { return false; }
 };
 
 /* One database slot owns both blocks even when the entity has yet to appear in the game. */
@@ -155,7 +168,8 @@ struct c_simulation_entity_database
 
 	/* Write the entity's creation and return true if every requested field allowed at creation is written
 	   successfully. The type and creation data come first. A partial initial update fails.
-	   Both writers leave reserved_bits for the rest of the packet and report the mask they wrote. */
+	   Both writers report the mask they wrote and pass reserved_bits to the state writer.
+	   The caller checks that the rest of the packet still has that much room. */
 	virtual bool write_creation(dword identifier, dword flags, long observers, s_bitstream *stream,
 		long reserved_bits, dword *written_mask);
 
@@ -187,8 +201,9 @@ struct c_simulation_entity_database
 	virtual long read_update(dword identifier, long *updated_flags_out, long block_capacity, long *block_count,
 		s_update_block *blocks, s_bitstream *stream);
 
-	/* Copy the full state from the first block but apply only the received fields to the game. The PC version
-	   first checks that the block still fits the entity. */
+	/* Copy the full state from the first block and ask the definition to update the game.
+	   Give it the full state and a mask of the received fields. The PC version first checks
+	   that the block still fits the entity. */
 	virtual void apply_update(dword identifier, long update_flags, long block_count, s_update_block const *blocks);
 
 	/* Estimate priority and minimum bits using the last send time in milliseconds. Both outputs are zero
@@ -213,7 +228,9 @@ struct c_simulation_entity_database
 	virtual bool is_entity_valid(dword identifier);
 	virtual void advance_identifiers();
 
-	/* Fields a new sender needs beyond the state implied by creation, or zero if the comparison fails. */
+	/* Return the mask of fields a new sender needs to send with or after creation.
+	   The definition compares the game with the state implied by creation and can request
+	   unchanged fields too. Return zero if the comparison fails. */
 	virtual dword get_initial_update_mask(dword identifier);
 
 	/* Take ownership of both blocks. Sizes are in bytes. The caller supplies the object index later. */

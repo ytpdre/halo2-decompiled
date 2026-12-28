@@ -10,7 +10,8 @@
 #include "sphere_set_shape.h"
 #include "layout_checks.h"
 
-/* The constructor copies count spheres from points without checking the capacity. */
+/* Description used to construct a c_havok_allocated_sphere_set. Its constructor copies count spheres
+   from points without checking the capacity. */
 struct s_havok_sphere_set_info : s_havok_shape_description_header
 {
 	__m128 const *points;
@@ -22,7 +23,7 @@ class c_havok_allocated_sphere_set : public c_shape_query_base
 {
 public:
 	typedef c_shape_query_base c_havok_shape_base;
-	REFERENCED_NEW_WITH_RELEASE(_havok_memory_tag_shape, void, havok_shape_block_free)
+	HAVOK_REFERENCED_NEW(_havok_memory_tag_shape)
 
 	long count;
 	__m128 points[k_havok_multisphere_capacity];
@@ -42,9 +43,10 @@ public:
 	   the body and the surface normal in world space. */
 	virtual void collect_hit(void const *ray, s_shape_query_body const *body, void *collector) const;
 
-	/* The descriptor gives the sphere count and byte stride. Storage starts at the first sphere
-	   regardless of index. */
+	/* Return a vertex layout with the sphere count and byte stride. */
 	virtual s_havok_shape_vertex_layout get_descriptor() const;
+
+	/* Return the address of the first sphere regardless of index. */
 	virtual long *get_vertex_storage(long index);
 };
 
@@ -53,7 +55,7 @@ class c_havok_allocated_box : public c_allocated_convex_shape
 {
 public:
 	typedef c_allocated_convex_shape c_havok_rounded_shape_base;
-	REFERENCED_NEW_WITH_RELEASE(_havok_memory_tag_shape, void, havok_shape_block_free)
+	HAVOK_REFERENCED_NEW(_havok_memory_tag_shape)
 
 	__m128 half_extents; /* copied from info.first, with the minimum extent in w */
 	c_havok_allocated_box(s_havok_rounded_primitive_settings const &info);

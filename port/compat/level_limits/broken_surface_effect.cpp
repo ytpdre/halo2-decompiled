@@ -1,5 +1,6 @@
-// The pieces that fly when a surface breaks. The game follows the edges to the surfaces that break with it and has room
-// for 1,024 of them. A surface has at most 8 corners.
+// Test how many surfaces and corners the game uses when it makes the pieces that fly as a surface breaks.
+// The game follows edges to neighboring surfaces and has room for 1,024 surfaces in all.
+// Both the effect and the collision query take at most 8 corners from a surface, even if it has more.
 // @with src/collision_bsp_queries.cpp
 
 #include "../../../src/breakable_surface_effects.cpp"
@@ -7,7 +8,7 @@
 #include "../../../include/collision_bsp_queries.h"
 #include "../network_limits/limits.h"
 
-enum { GLASS = 0, SURFACES = 1026, CORNERS = 12, ROOM = k_prism_vertex_limit };
+enum { GLASS = 0, SURFACES = k_maximum_shattered_surfaces + 2, CORNERS = 12, ROOM = k_prism_vertex_limit };
 
 s_structure_bsp_tag *g_loaded_level_section;
 s_collision_surface_list *g_structure_collision_bsp;
@@ -70,7 +71,7 @@ static void port_test(void)
 	globals.materials = (byte *)&glass;
 	globals.material_count = 1;
 	g_globals_tag = &globals;
-	*(void **)&level.collision_materials = memory_before_a_wall(256);
+	level.collision_materials = (s_collision_material_entry *)memory_before_a_wall(sizeof(s_collision_material_entry));
 	level_bsp.surfaces = surfaces;
 	level_bsp.edges = edges;
 	level_bsp.vertices = vertices;

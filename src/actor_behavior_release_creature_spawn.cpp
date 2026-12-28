@@ -1,5 +1,6 @@
 // @flags /O2 /Gr /arch:SSE
-// After the delay in actor_behavior_release_creature.cpp, try to release a creature and mark the unit or swarm to die.
+// Counts down the delay set in actor_behavior_release_creature.cpp, tries to release a creature
+// and marks the host unit or swarm to die even if the release fails.
 
 #include "string_handles.h"
 #include "base_definitions.h"
@@ -62,11 +63,13 @@ struct s_release_creature_slot
 CHECK_SIZE(s_release_creature_slot, sizeof(s_slot));
 CHECK_OFFSET(s_release_creature_slot, release_ticks, offsetof(s_slot, local_variables));
 
-/* Bit 6 of the object's damage flags suppresses the death reaction. */
+/* Bit 6 requests the same silent death as s_swarm_object::is_silent_kill_pending.
+   The original code keeps a pointer to the flag word inside the host object.
+   The bit field itself has no address, so this view starts at the word. */
 struct s_creature_release_flags
 {
 	word : 6;
-	word should_die_without_reaction : 1;
+	word is_silent_kill_pending : 1;
 };
 
 // Counts down to release and returns k_actor_result_continue while time remains.
@@ -75,7 +78,7 @@ struct s_creature_release_flags
 // swarm the game tries to create an actor in the same squad.
 // Requests the original unit's or swarm's death and returns NONE even if spawning fails.
 // @retail 0x256bd0
-short __stdcall actor_behavior_release_creature_evaluate(long actor_index, s_slot *slot, bool candidate_slot)
+short __stdcall actor_behavior_release_creature_evaluate(long actor_index, s_slot *slot, bool candidate_slot_byte)
 {
 	s_actor_view *actor = actor_get(actor_index);
 	short result = g_actor_assault_and_release_continue;
@@ -99,10 +102,11 @@ short __stdcall actor_behavior_release_creature_evaluate(long actor_index, s_slo
 				direction = *g_real_math_forward3d;
 		}
 
+		// The swarm and squad spawn routines read the same placement through their own views.
 		// Face the new creature along the launch direction.
 		s_actor_spawn_placement placement;
 		placement.position = position;
-		placement.output_index = NONE;
+		placement.binding_index = NONE;
 		vector2f const *forward = (vector2f const *)g_real_math_unit_i2d;
 		// Yaw uses only the horizontal components of the launch direction.
 		placement.yaw = vector2f_signed_angle_between(forward, (vector2f const *)&direction);
@@ -189,7 +193,7 @@ short __stdcall actor_behavior_release_creature_evaluate(long actor_index, s_slo
 		{
 			long unit_index = actor->unit_index;
 			s_creature_release_flags *flags = (s_creature_release_flags *)&OBJECT_DATUM_AT(unit_index)->vitality_flags_word;
-			flags->should_die_without_reaction = true;
+			flags->is_silent_kill_pending = true;
 			object_wake_with_parents(actor->unit_index);
 		}
 		return g_actor_assault_and_release_done;

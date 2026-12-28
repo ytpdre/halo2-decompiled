@@ -69,20 +69,24 @@ struct port_joypad
    itself (SDL_GAMECONTROLLER_IGNORE_DEVICES, which a launcher that shows the
    pad a second time sets) */
 int port_joypad_mapped(unsigned long model);
-/* whether a pad of a model that the port could read by its own reports
-   (gamepad_reports.c) is not to be read so: a line in HALO2_PORT_GAMEPAD_MAP
-   or its file says how it is read, or another program keeps it for itself */
-int port_joypad_chosen(unsigned long model);
+/* Return 1 if gamepad_reports.c must skip this model. The player supplied
+   a map through HALO2_PORT_GAMEPAD_MAP or its file, or another program
+   keeps the pad for itself. */
+int port_joypad_skip_reports(unsigned long model);
 /* whether the map of a model is a guess: the port does not know the model, and
    takes the usual order of pads with its buttons and sticks */
 int port_joypad_guessed(unsigned long model);
-/* the joystick calls' pad ID, when there is one of the COUNT MODELS with a
-   map: 1, *PAD filled and its state in *STATE. LIBRARY: where the calls are
-   looked for first, for a test's stand-in; NULL: only in the system.
-   The first lookup supplies the calls from then on. */
+/* Opens the joystick numbered ID and reads its first state.
+   Returns 1 if its model is among the COUNT entries in MODELS, it has
+   a map and the read succeeds. On success, fills *PAD and *STATE.
+   Returns 0 otherwise.
+   The first lookup checks LIBRARY first so a test can supply the calls.
+   With NULL it checks only the system library. All later calls use the
+   result of that first lookup. */
 int port_joypad_open(void *library, unsigned id, const unsigned long *models, int count, struct port_joypad *pad,
 	struct port_winpad_state *state);
-/* its state in the gamepad library's form: 0, or -1 when it is gone */
+/* Reads the pad into *state in the gamepad library's format.
+   Returns 0 on success. If the read fails, clears *state and returns -1. */
 int port_joypad_read(const struct port_joypad *pad, struct port_winpad_state *state);
 /* the list of pads is another one than before: the system is told to look
    anew, since the joystick calls keep the pads they found first */

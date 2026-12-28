@@ -1,8 +1,10 @@
 // @flags /O2 /arch:SSE /Gr
-// The Oddball rules for spawning and returning balls, scoring possession and giving carriers bonuses.
+// Handles spawning and returning Oddballs, scoring possession and giving carriers bonuses.
+// Also counts kills by and of carriers and lets balls influence where players spawn.
 // oddball_update_ball is one tick of a ball's life. c_ball_possession_engine::update in game_engine_defaults.cpp
 // calls it for each ball with a home marker, or oddball_spawn_ball if the ball is missing. That file also starts a
 // ball's scoring timer on pickup and stops it on drop. Each ball has its own objective slot.
+// Its weapon tag, the definition stored in the map, identifies the item as a ball.
 
 #include "object_placement_data.h"
 #include "object_datum.h"
@@ -30,6 +32,7 @@
 #include "item_abandonment_tests.h"
 #include "game_results_recording.h"
 #include "weapon_definition.h"
+#include "weapons.h"
 #include "game_loop.h"
 #include "game_variant_validation.h"
 #include "game_engine_interface.h"
@@ -43,7 +46,7 @@ enum
 	_spawn_ball_second = 6,
 	_oddball_event_spawned = 1,
 	_oddball_event_returned = 4,
-	_oddball_event_five_points = 5,
+	_oddball_event_five_possession_intervals = 5,
 	_statistic_ball_time = 0x17
 };
 
@@ -54,7 +57,8 @@ c_ball_possession_engine g_ball_possession_engine_object;
 // The game engine table uses this pointer at startup.
 c_game_engine *g_ball_possession_mode_engine = &g_ball_possession_engine_object;
 
-// The home marker lookup stays out of line for both spawning and returning the ball to match the original's code.
+// Returns true if the ball has a home marker and copies its position if requested.
+// The lookup stays out of line for both spawning and returning the ball to match the original's code.
 __declspec(noinline) bool oddball_get_home_position(point3f *position, long ball_index);
 
 // Tells whether a ball has a home marker, and copies the marker's position if position is given.
@@ -94,8 +98,8 @@ void c_ball_possession_engine::on_player_kill(long killer, long victim, bool kil
 	}
 }
 
-// Checks whether a ball carrier gets the requested bonus from the game options.
-// Other players use the general rules.
+// Returns true if the player gets the requested bonus.
+// Ball carriers use the Oddball options. Other players use the general rules.
 // @retail 0x2bcc90
 bool c_ball_possession_engine::player_has_bonus(long player_index, long bonus_type)
 {
@@ -191,17 +195,6 @@ void c_ball_possession_engine::add_spawn_influences(long player_index, long list
 
 void oddball_award_carrier_point(long player_index);
 
-// The object fields that decide whether a ball returns home. The test reads just the low byte of the item flags.
-struct s_oddball_return_view
-{
-	long definition_index;
-	dword flags;
-	byte unknown08[0x14 - 8];
-	long parent_index;
-	byte unknown18[0x12c - 0x18];
-	byte item_flags;
-};
-
 /* Runs one tick of a ball. Returns a loose one after 40 seconds away from home or a fall below the kill plane, a
    height that the map sets.
    The carrier can score once a second. Every fifth interval triggers an announcement. */
@@ -213,7 +206,7 @@ void __stdcall oddball_update_ball(long ball_index)
 	if (entry && entry->object_index != NONE)
 	{
 		// Count how long a loose ball has been away from its home marker.
-		s_oddball_return_view *object = (s_oddball_return_view *)OBJECT_DATUM_AT(entry->object_index);
+		s_object_common_datum *object = OBJECT_DATUM_AT(entry->object_index);
 		dword maximum_away_ticks = g_game_time_globals->ticks_per_second * k_ball_return_seconds;
 		point3f position;
 
@@ -234,15 +227,17 @@ void __stdcall oddball_update_ball(long ball_index)
 		}
 
 		// Return a loose ball when the timeout expires or it falls below the kill plane.
-		// It must have no parent and still belong to a cluster of the map.
+		// It must have no parent and still belong to a cluster, a region of the level.
 		/* The object is read a second time to match the original's code. */
-		s_oddball_return_view *current = (s_oddball_return_view *)OBJECT_DATUM_AT(entry->object_index);
+		s_object_common_datum *current = OBJECT_DATUM_AT(entry->object_index);
 		s_weapon_definition *definition = (s_weapon_definition *)g_tag_instances[current->definition_index & k_tag_index_mask].bytes;
 
-		if (definition->objective_type == _weapon_objective_ball && !(object->item_flags & k_item_carried_flag) &&
+		// The weapon view exposes the low byte of the ball's item flags.
+		if (definition->objective_type == _weapon_objective_ball &&
+			!(((s_weapon_firing_view *)object)->item_flags & k_item_carried_flag) &&
 			((dword)g_oddball_game_state->ticks_away[ball_index] >= maximum_away_ticks ||
 				item_is_below_kill_plane(entry->object_index)) &&
-			object->parent_index == NONE && (bool)((object->flags >> (long)_object_in_clusters_bit) & 1))
+			object->parent_index == NONE && (bool)((object->object_flags >> (long)_object_in_clusters_bit) & 1))
 		{
 			s_event event;
 
@@ -273,13 +268,13 @@ void __stdcall oddball_update_ball(long ball_index)
 					game_results_add_player_counter(entry->carrier_player_index, game_engine_is_team_game(),
 						_statistic_ball_time, 1);
 
-					// Reset the streak only when an update finds no carrier.
+					// Announce every fifth completed interval, even if the carrier earns no point.
 					if (g_oddball_game_state->possession_intervals[ball_index] % k_ball_tally_announce_interval == 0)
 					{
 						s_event event;
 
 						game_engine_event_initialize_inline(&event, _game_event_group_oddball,
-							_oddball_event_five_points);
+							_oddball_event_five_possession_intervals);
 						game_engine_event_set_cause_player(entry->carrier_player_index, &event);
 						game_engine_event_send(&event);
 					}
@@ -288,13 +283,16 @@ void __stdcall oddball_update_ball(long ball_index)
 		}
 		else
 		{
+			// Reset the streak only when an update finds no carrier.
 			g_oddball_game_state->possession_intervals[ball_index] = 0;
 		}
 	}
 }
 
-// Gives one point to the player who holds a ball while a round is running. If the score changed, the players
-// may hear how many points are left to win.
+// Awards the ball carrier one point during an active round.
+// The requested round state must also be active unless this machine is a distributed client,
+// which receives the results of the game rules from the host.
+// If the score changes, the players may hear how many points are left to win.
 // @retail 0x2bce70
 void oddball_award_carrier_point(long player_index)
 {

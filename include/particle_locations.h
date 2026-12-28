@@ -14,9 +14,13 @@ enum { k_particle_location_link_count = 3 }; /* the two ends of the emitter list
 struct s_particle_emitter_datum;
 struct s_effect_particle_system_definition;
 
-/* A place where a particle system emits. Its sphere (bounds_center, bounds_radius) encloses the location and the
-   stored positions of its particles. Positions relative to the emitter enter the bounds without conversion to
-   world space. */
+/* A place where a particle system emits. The simulation starts a box at the location and expands it
+   to include each emitter's surviving particles before applying that emitter's motion rules.
+   It then builds the sphere (bounds_center, bounds_radius) around the box with room for particle size.
+   Positions relative to the emitter enter the bounds without conversion to world space.
+   A collision can move a particle after its position enters the bounds.
+   A location index holds the pool slot in its low 16 bits and the salt in its high 16 bits.
+   The salt lets a lookup detect an old index after the pool reuses the slot. */
 struct s_particle_location_datum
 {
 	short salt;
@@ -36,8 +40,10 @@ struct s_particle_location_datum
 	real distance_fade;  /* 1 fully visible, 0 too near or too far */
 	point3f bounds_center;
 	real bounds_radius;
-	/* Last frame counted as visible, even if distance faded the location out or it belonged to
-	   the other pass. Missing a whole frame can cost the location its particles. */
+	/* Last frame counted as visible. A location counts even if distance fades it out.
+	   The first person drawing pass also counts world locations as seen, and the world
+	   pass counts first person locations as seen. Missing a whole frame can cost the
+	   location its particles. */
 	union
 	{
 		dword last_visible_frame;

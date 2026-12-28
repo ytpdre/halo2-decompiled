@@ -1,20 +1,25 @@
 """port/winplay/tests/test_structures.py: a level made of several structures: what a script
 waits for by their number, and which change of them the unit goes for."""
 
-from winplay import memory, player_report
-from winplay.player import scripts_read, structures, waits
-from winplay.script_threads import LevelThread
+from winplay import memory
+from winplay.player import scripts_read, structures
+from winplay.player.common import VOLUME_NONE
+from winplay.player.scripts_read import LEVEL_BOOLEAN
+from winplay.player.structures import LEVEL_EQUAL
 from winplay.tests.support import check
-from winplay.tests.level_worlds import StructureWorld, level_world_run, still_answer
+from winplay.tests.worlds import (
+    CURRENT_STRUCTURE, DEFAULT_BOXES, IF, TICKS_PER_SECOND, VOLUME_HAS_ALL,
+    level_report_text, script_call, script_volume_test, structure_comparison)
+from winplay.tests.level_worlds import StructureWorld, level_world_run, still_answer, waiting_thread
 
 
 # volumes where the level goes from one structure to another (0 is where it begins), and the table's rows for them.
 # The first, from 0 to 5, leads away and is the nearest
-STRUCTURE_BOXES = {9: ((3.0, 2.0, 0.8), 0.0, (1.0, 1.0, 2.0), 0xffff),
-                   20: ((9.0, 6.0, 0.8), 0.0, (1.5, 1.5, 2.0), 0xffff),
-                   21: ((7.0, 8.0, 0.8), 0.0, (1.5, 1.5, 2.0), 0xffff),
-                   22: ((14.0, 9.0, 0.8), 20.0, (1.5, 1.5, 2.0), 0xffff),
-                   23: ((1.0, 5.5, 0.8), 0.0, (1.5, 1.5, 2.0), 0xffff)}
+STRUCTURE_BOXES = {9: DEFAULT_BOXES[9],
+                   20: ((9.0, 6.0, 0.8), 0.0, (1.5, 1.5, 2.0), VOLUME_NONE),
+                   21: ((7.0, 8.0, 0.8), 0.0, (1.5, 1.5, 2.0), VOLUME_NONE),
+                   22: ((14.0, 9.0, 0.8), 20.0, (1.5, 1.5, 2.0), VOLUME_NONE),
+                   23: ((1.0, 5.5, 0.8), 0.0, (1.5, 1.5, 2.0), VOLUME_NONE)}
 STRUCTURE_TABLE = ((23, 0, 5), (20, 0, 1), (21, 1, 0), (22, 1, 2))
 
 
@@ -24,14 +29,26 @@ def structure_world_run(limit=700.0, boxes=STRUCTURE_BOXES, table=STRUCTURE_TABL
     return w, a.level
 
 
+def volume_wait_thread(thread_id, script, volume):
+    """Build a thread waiting for the volume test inside a sleep-until call."""
+    test = script_volume_test(volume, VOLUME_HAS_ALL)
+    return waiting_thread(thread_id, script, test)
+
+
+def structure_wait_thread(thread_id, script, index):
+    """Build a thread waiting for a particular structure to load."""
+    return waiting_thread(thread_id, script, structure_comparison(index))
+
+
 @check
 def structure_waits():
     """The structure index a script waits for, from its thread's call, and the values read for the level's table of structure
     changes."""
     wanted = scripts_read.structure_wanted
-    assert wanted(("call", 13, None, [("call", 510, None, []), ("value", 5, 2)])) == 2
-    assert wanted(("call", 2, None, [("call", 13, None, [("value", 5, 3), ("call", 510, None, [])])])) == 3
-    assert wanted(("call", 34, None, [("value", 5, 9), ("call", 500, None, [])])) is None
+    assert wanted(structure_comparison(2)) == 2
+    reversed_test = script_call(LEVEL_EQUAL, ("value", LEVEL_BOOLEAN, 3), script_call(CURRENT_STRUCTURE))
+    assert wanted(script_call(IF, reversed_test)) == 3
+    assert wanted(script_volume_test(9, VOLUME_HAS_ALL)) is None
     specs, row = structures.structure_specs(), structures.STRUCTURE_ROWS
     assert specs == ["g_scenario_loaded_structure:u16", "g_scenario->0x130:i32", "g_game_allegiance_globals->0xc6:u16"], specs
     assert row % (structures.STRUCTURE_ROW * 3 + 4) == "g_scenario->0x134->0x2e:u16"
@@ -54,7 +71,7 @@ def level_structure():
     ch, tb = s["structure changes"], s["structure tables"]
     assert [c["became"] for c in ch] == [1, 2] and all(c["done at"] is not None for c in ch) and ch[0]["wanted"] == 2, ch
     assert tb and tb[0]["now"] == 0 and tb[0]["rows"] == 4 and tb[0]["table"][1] == [20, 0, 1] and tb[0]["waiting"] == [40], tb
-    text = "\n".join(player_report.level_text(dict(s, rows=lv.rows)))
+    text = level_report_text(s, lv.rows)
     for words in ("The level's structure index read 0 at", "its table of structure changes: 4 rows",
                   "A structure change gone for from", "row 3, from 1 to 2 in volume 22; done at",
                   "Script 40's structure change in volume 20"):
@@ -86,7 +103,7 @@ def level_structure_choices():
 def level_structure_back():
     """After a structure change script 40's thread stays in the list, finished, and another script waits for the index to be 0
     again: no stand for the finished thread, and the row back (volume 21, 2 to 0) is not gone for."""
-    boxes = {9: STRUCTURE_BOXES[9], 20: STRUCTURE_BOXES[20], 21: ((5.0, 3.0, 0.8), 0.0, (1.5, 1.5, 2.0), 0xffff)}
+    boxes = {9: STRUCTURE_BOXES[9], 20: STRUCTURE_BOXES[20], 21: ((5.0, 3.0, 0.8), 0.0, (1.5, 1.5, 2.0), VOLUME_NONE)}
     w, lv = structure_world_run(limit=500.0, boxes=boxes, table=((20, 0, 2), (21, 2, 0)), finished=True, loop=True)
     said = [r["what"] for r in lv.rows]
     assert [c[0] for c in w.changed] == [0] and w.now == 2, (w.changed, w.now, said[-8:])
@@ -108,7 +125,7 @@ class WaveWorld(StructureWorld):
         self.wave, self.wave_since, self.wave_at, self.before = wave, None, None, before
 
     def game_time(self):
-        return int(self.t * 30) + (90000 if self.t < self.before else 0)
+        return int(self.t * TICKS_PER_SECOND) + (90000 if self.t < self.before else 0)
 
     def read(self):
         StructureWorld.read(self)
@@ -119,26 +136,27 @@ class WaveWorld(StructureWorld):
 
     def threads(self):
         if self.t < self.before:
-            return [(0x004c0009, 76, 34, ("call", 34, None, [("value", 5, self.wave), ("call", 500, None, [])]), 0,
-                     [34, 21, 0])]
+            return [volume_wait_thread(0x004c0009, 76, self.wave)]
         got = StructureWorld.threads(self)
         if self.before:
             got.append((0x004c0001, 76, None, None, -2, []))
         if self.now == self.wanted:
-            got.append((0x002e0006, 46, 13, ("call", 13, None, [("call", 510, None, []), ("value", 5, 0)]), 0, [13, 21, 0])
-                       if self.wave_at else
-                       (0x002e0006, 46, 34, ("call", 34, None, [("value", 5, self.wave), ("call", 500, None, [])]), 0,
-                        [34, 21, 0]))
+            if self.wave_at:
+                got.append(structure_wait_thread(0x002e0006, 46, 0))
+            else:
+                got.append(volume_wait_thread(0x002e0006, 46, self.wave))
         return got
 
 
 @check
 def level_row_back():
-    """The row of the structure table that leads back to a structure the answer left is left alone while the scripts first seen
-    since then wait at a volume, and gone for once they wait on the index themselves. A script of the level before, read at a
-    volume's wait as that level ended, does not keep it shut."""
-    boxes = {9: ((3.0, 2.0, 0.8), 0.0, (1.0, 1.0, 2.0), 0xffff), 20: ((6.0, 3.0, 0.8), 0.0, (1.5, 1.5, 2.0), 0xffff),
-             21: ((3.0, 7.0, 0.8), 0.0, (1.5, 1.5, 2.0), 0xffff), 28: ((9.0, 5.0, 0.8), 0.0, (1.0, 1.0, 2.0), 0xffff)}
+    """Check when the player can follow a table row back to a structure it left.
+    A script first seen after the change can keep the return route closed. Here script 46 first waits for
+    volume 28. The route opens when that script waits for structure 0 instead.
+    A volume wait from script 76 at the end of the previous level cannot keep the route closed."""
+    boxes = {9: DEFAULT_BOXES[9], 20: ((6.0, 3.0, 0.8), 0.0, (1.5, 1.5, 2.0), VOLUME_NONE),
+             21: ((3.0, 7.0, 0.8), 0.0, (1.5, 1.5, 2.0), VOLUME_NONE),
+             28: ((9.0, 5.0, 0.8), 0.0, (1.0, 1.0, 2.0), VOLUME_NONE)}
     go = lambda **kw: level_world_run(limit=600.0, boxes=boxes, waits=(9,), kind=WaveWorld, wave=28,
                                       table=((20, 0, 2), (21, 2, 0)), finished=True, **kw)
     w, a = go()
@@ -152,13 +170,15 @@ def level_row_back():
 
 @check
 def level_row_back_from_save():
-    """A run from a kept save has seen no change of its own: the row is one back until the script of the waves is done, unless
-    the unit is by the places of the way file's way to its volume. A wait that the index answers already asks for no row."""
+    """Check when a player who resumes a save can follow a route back to another structure.
+    The player has seen no structure change since resuming. It waits for the waves script to ask for
+    a structure unless it is already near the recorded route to the return volume.
+    If the current structure already satisfies the wait, the player requests no change."""
     def asked(index, row, wants=0):
         """The volumes gone for with the structure index at INDEX, a table of one ROW and a script that WANTS an index."""
         lv.structure_now, lv.structure_rows = lambda: index, lambda: [dict(zip(("row", "volume", "from", "to"), row))]
-        waits_on = ("call", 13, None, [("call", 510, None, []), ("value", 5, wants)])
-        return [x[1] for x in lv.structure_waits([LevelThread(0x00830000, 387, 13, waits_on, 0, [13, 21, 0])], 900.0)]
+        thread = structure_wait_thread(0x00830000, 387, wants)
+        return [x[1] for x in lv.structure_waits([thread], 900.0)]
     lv = still_answer()
     lv.resumed, lv.frame = True, ((0.0, 0.0, 0.0), 0.0)
     lv.ways = {"level": None, "file": "stand-in", "ways": {21: [[3.0, 5.0, 0.0], [3.0, 7.0, 0.0]]}}

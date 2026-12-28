@@ -16,9 +16,13 @@
 
 /* ---- the queue and its thread (graphics_second.c) ---- */
 
-/* the setting: unset or 0, off; 1, on; late (a test), on, and no call runs before the game's thread
-   waits for room or for the calls to run. With check, each piece of the game's memory is summed up
-   when first needed by a queued draw and once more when all have run (graphics_calls_check.c) */
+/* HALO2_PORT_SECOND_THREAD selects when the second thread runs queued calls.
+   Unset or 0 turns it off. 1 turns it on. In late mode, a test, no call runs
+   until the game's thread waits for room or for queued calls to finish.
+   In check mode, graphics_calls_check.c takes a checksum of each recorded
+   memory range when a queued draw first needs it and again when all calls finish.
+   The table holds a limited number of ranges. The check skips reports for
+   ranges that overlap a recorded render target because the device can write there. */
 enum port_second_mode
 {
 	PORT_SECOND_OFF,
@@ -30,12 +34,14 @@ int port_second_mode(void);
 /* the thread, started if need be; 0 where the setting is off, the game has only one processor to run on,
    or the host gives no thread */
 int port_second_ready(void);
-/* room for BYTES a call needs, which RUN gets on the second thread when its turn comes; NULL where they
-   are more than the queue takes. Waits while the queue is full. Filled before the next call is asked for */
+/* Reserves BYTES in the queue and returns a pointer to them. Returns NULL if the call
+   is too large. Waits for room if the queue is full. The game's thread must fill
+   the bytes before it requests another call, lets calls run or waits for them.
+   The second thread passes the bytes to RUN when the call's turn comes. */
 void *port_second_call(void (*run)(void const *call), size_t bytes);
-/* the calls queued so far may run, except under late */
+/* Lets the second thread run the calls queued so far. Does nothing in late mode. */
 void port_second_go(void);
-/* and have all run */
+/* Lets all calls queued so far run and waits for them to finish, even in late mode. */
 void port_second_wait(void);
 /* the thread ends, its queue empty */
 void port_second_end(void);
@@ -44,7 +50,9 @@ int port_second_here(void);
 
 /* ---- the game's calls (graphics_calls.c) ---- */
 
-/* the calls of this picture may be queued: its first clear is done, and the card draws */
+/* A nonzero value lets the game queue calls for this picture.
+   The first clear is done, Vulkan is on, push recording is off
+   and the second thread is ready. */
 extern int port_calls_open;
 /* (graphics_test_calls.h) port_calls_away: the device is the second thread's now; port_calls_finish:
    every queued call run, and the device the game's thread's again. Only that thread can wait */

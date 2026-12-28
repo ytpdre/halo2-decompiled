@@ -25,7 +25,9 @@ public:
 };
 
 /* The type selects a block in the physics model and the index selects an entry.
-   The same pair can identify a shape such as a sphere or box, or a joint. */
+   The same pair can identify a shape such as a sphere or box, or a joint.
+   In an impact the key identifies a joint. Ordinary contacts and vehicle
+   friction points set both parts to NONE. */
 struct s_physics_model_shape_key
 {
 	short type;
@@ -40,7 +42,9 @@ struct s_impact_tag_block
 };
 
 /* A contact supplied by physics or a vehicle to find or create an impact.
-   Friction points with the same materials can share a sound. */
+   A friction point is a vehicle's ground contact, such as a wheel.
+   Each point can have its own effect. Points with the same pair of materials
+   can share a sound that follows the vehicle. */
 struct s_impact_data
 {
 	bool from_contact_creation; /* Set only when Havok first adds the contact. */
@@ -69,8 +73,9 @@ enum e_impact_type
 	_impact_sliding = 3
 };
 
-// Playback can lag behind the contact. The three e_impact_type fields record the current
-// motion, the mode still playing and the change waiting for its timer.
+// Playback can lag behind the contact. The type field records the current motion.
+// playback_mode records the mode in use. pending_type records the last requested
+// change between modes and keeps its value after the change takes effect.
 struct s_impact
 {
 	short salt;
@@ -93,12 +98,12 @@ struct s_impact
 	char friction_point_index; /* NONE for ordinary contacts and joints. */
 	bool is_shared_sound;
 	byte is_braking_or_locked;
-	char impulse_ticks;
+	char impulse_ticks; // Stays at one after the first hit until the run ends or playback resets it.
 	bool has_pending_impulse;
 	byte unknown12[2];
 	real peak_impulse_strength;
 	real pending_impulse_strength;
-	char impulse_age_ticks;
+	char impulse_age_ticks; // Playback resets this to zero. It counts up to 126 playback updates to space out hits.
 	char playback_mode;
 	char active_type_ticks;
 	char pending_type;
@@ -108,6 +113,8 @@ struct s_impact
 	long component_b;
 	c_surface_material_index material_a;
 	c_surface_material_index material_b;
+	// For sounds and effects, a holds the primary response and b holds the
+	// response from the material that was hit. Either component can supply that material.
 	long looping_sound_a;
 	long looping_sound_b;
 	long effect_a;
@@ -168,7 +175,8 @@ long __fastcall impacts_last_sorted(void);
    use the same calculation. */
 real __fastcall impact_distance_squared_to_nearest_player(point3f const *point, long type);
 
-/* True if both components can take part in an impact. A biped can only while it uses its physics model. */
+/* Returns true if every biped in the contact uses its physics model.
+   Other object types pass this test. The level has no component and also passes. */
 bool __fastcall impact_components_valid(long component_a, long component_b);
 
 /* Copies a vehicle contact, clears its impulse and records slip above the sliding threshold.
@@ -181,13 +189,17 @@ void __fastcall impact_set_contact(
    vehicle's forward direction. */
 void __fastcall impact_set_contact_from_component(s_impact *impact);
 
-/* True if the contact can join the impact. Requires valid contact components, the same sound sharing
-   setting and the same materials in either order. Unshared contacts also need the same component pair in
-   either order, friction point and shape type. The shape index is ignored. With check_position, the distance must be under half a world unit,
-   or under four with a normal dot product above about 0.525. */
+/* Returns true if the contact matches the impact and its components are valid.
+   A match on the other component can prevent a new impact without attaching the contact.
+   Both must have the same sound sharing setting and the same materials in either order.
+   Unshared contacts also need the same component pair in either order, the same friction
+   point and the same shape type. The shape index is ignored.
+   With check_position, the distance must be under half a world unit, or under four
+   with a normal dot product above about 0.525. */
 bool __fastcall impact_matches_data(s_impact *impact, s_impact_data const *contact, bool check_position);
 
-/* Drops one reference. On the last one, gives a one-tick peak a chance to play before the count reaches zero. */
+/* Drops one reference. Before the count reaches zero, a run of hits gets
+   a chance to play its strongest impulse even if it lasts only one tick. */
 void __fastcall impact_release(long impact_index, s_impact *impact);
 
 /* Stops sounds and effects, unlinks the impact from its contacts and component, and frees its record. */

@@ -77,8 +77,10 @@ def options():
 
 
 def build(args, work, step):
-    """{True: the Windows program, False: the Linux one}, as far as the run needs
-    them; None when one is not built. Removes the old work folder even with --reuse."""
+    """Builds the test programs this run needs and returns their paths.
+    The dictionary uses True for Windows and False for Linux. It contains
+    only the requested programs. Returns None if any requested build fails.
+    The build replaces the old work folder even with --reuse."""
     programs = {}
     if args.mixed and os.path.exists(work):
         shutil.rmtree(work)
@@ -110,13 +112,14 @@ class Copy:
         env.update(PORT_ONLINE_ADDRESS="127.0.0.1", PORT_ONLINE_PORT_BASE=str(self.base))
         if self.other:
             env["PORT_ONLINE_LINK_BASES"] = str(self.other)
-        command = [programs[self.on_windows]] + self.words
+        program = programs[self.on_windows]
         if self.on_windows:
-            # Insert Wine before the program and convert the exchange folder
-            # after the role argument to a Windows path.
-            command[:3] = [wine[0], command[0], command[1], whole_game.windows_path(command[2])]
+            role, exchange, *extra = self.words
+            command = [wine[0], program, role, whole_game.windows_path(exchange), *extra]
             env.update(HALO2_PORT_ROOT=whole_game.windows_path(env["HALO2_PORT_ROOT"]), WINEDEBUG="-all",
                        HALO2_PORT_WINDOWS_SECONDS=str(RUN_SECONDS))
+        else:
+            command = [program, *self.words]
         self.process = whole_game.start_copy(command, self.folder, env, wine[1] if self.on_windows else None)
 
     def end(self, deadline, tell_kind):
@@ -172,7 +175,9 @@ def run(args, work, step):
 
 
 def took_the_frame(work):
-    """Whether the joining client says that it took the caller's JOIN_FRAME, where there is one."""
+    """Return True if JOIN_FRAME is empty or unset, or if the joining client
+    reports its exact value. The client prints only a nondefault interval,
+    in milliseconds, after limiting it to the range 1 through 10000."""
     asked = os.environ.get(JOIN_FRAME)
     if asked and "joining with a frame every %s ms" % asked not in whole_game.output_of(os.path.join(work, "join-client")):
         print("the joining client did not take %s=%s" % (JOIN_FRAME, asked))

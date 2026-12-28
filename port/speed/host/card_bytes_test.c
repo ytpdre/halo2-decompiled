@@ -2,9 +2,10 @@
    graphics card's image takes, a host C test of port/speed/test.py's. It takes
    graphics_texels.c in whole.
 
-   Each level has random bytes, a random kind and size: in the swizzled order,
-   in rows with room between them, or in compressed blocks, whose last ones may
-   lie half outside. Its bytes over their divisors must be the numbers
+   Each level has random bytes, a random kind and size. Its texels are in
+   swizzled order (interleaved column and row bits), in rows with padding
+   or in compressed blocks that may extend past the edges.
+   Its bytes over their divisors must be the numbers
    port_sampler_decode gives, to the bit; no byte past the level may be
    written; and the same texels four together (port_texels_fours) must be each
    texel, the one after it, the one below and the one below and after. A kind
@@ -18,6 +19,7 @@
    <refused> refused, <wrong> wrong". */
 
 #include "../../graphics/graphics_texels.c"
+#include "test_target.h"
 #include <time.h>
 
 static unsigned test_seed = 1;
@@ -59,25 +61,15 @@ static void test_sampler(struct port_sampler *s, unsigned which, int swizzled, D
 	s->swizzled = swizzled;
 	s->linear = !swizzled && s->bytes;
 	s->bits = test_memory;
-	s->pitch = s->bytes ? width * s->bytes : (width + 3) / 4 * (s->kind == PORT_TEXEL_DXT1 ? 8 : 16);
+	s->mip_levels = s->linear ? 1 : 2;
+	test_levels_in_memory(s, s->bytes ? s->bytes : s->kind == PORT_TEXEL_DXT1 ? 8 : 16);
 	if (s->linear)
-		s->pitch += test_random() % 3 * 4;
-	s->size = s->pitch * (s->bytes ? height : (height + 3) / 4);
-	s->mips[0].width = width;
-	s->mips[0].height = height;
-	s->mips[0].pitch = s->pitch;
-	s->mips[0].size = s->size;
-	s->mip_levels = 1;
-	if (!s->linear)
 	{
-		s->mips[1].offset = s->size;
-		s->mips[1].width = width > 1 ? width / 2 : 1;
-		s->mips[1].height = height > 1 ? height / 2 : 1;
-		s->mips[1].depth = 1;
-		s->mips[1].pitch = s->bytes ? s->mips[1].width * s->bytes :
-			(s->mips[1].width + 3) / 4 * (s->kind == PORT_TEXEL_DXT1 ? 8 : 16);
-		s->mips[1].size = s->mips[1].pitch * (s->bytes ? s->mips[1].height : (s->mips[1].height + 3) / 4);
-		s->mip_levels = 2;
+		/* Add up to two words of padding to each row of the only level. */
+		s->pitch += test_random() % 3 * 4;
+		s->mips[0].pitch = s->pitch;
+		s->slice = s->size = s->pitch * height;
+		s->mips[0].slice = s->mips[0].size = s->size;
 	}
 	s->palette = test_random() % 8 ? test_palette : NULL;
 }
@@ -92,22 +84,23 @@ static double test_now(void)
 /* how long each kind takes a texel, decoded and straight to bytes */
 static void test_time(void)
 {
+	enum { side = 256, texels = side * side, decode_runs = 8, byte_runs = 64 };
 	struct port_sampler s;
 	unsigned i;
 	int k;
 	for (i = 0; i < TEST_KINDS; i++)
 	{
 		double begun, decoded, given;
-		test_sampler(&s, i, test_kinds[i].bytes != 0, 256, 256);
+		test_sampler(&s, i, test_kinds[i].bytes != 0, side, side);
 		begun = test_now();
-		for (k = 0; k < 8; k++)
+		for (k = 0; k < decode_runs; k++)
 			port_sampler_decode(&s, 0, 0, test_values);
 		decoded = test_now();
-		for (k = 0; k < 64; k++)
+		for (k = 0; k < byte_runs; k++)
 			port_sampler_bytes(&s, 0, 0, test_kinds[i].over, test_out);
 		given = test_now();
-		printf("kind %d: decoded %.2f ns a texel, straight to bytes %.2f\n", test_kinds[i].kind, (decoded - begun) / 8 / 65536,
-			(given - decoded) / 64 / 65536);
+		printf("kind %d: decoded %.2f ns a texel, straight to bytes %.2f\n", test_kinds[i].kind,
+			(decoded - begun) / decode_runs / texels, (given - decoded) / byte_runs / texels);
 	}
 }
 
@@ -126,7 +119,9 @@ static int test_guard_broken(BYTE const *past)
 	return 0;
 }
 
-/* a level's bytes over their divisors against its texels decoded */
+/* Checks that dividing each output byte by its channel's divisor gives
+   the exact float from port_sampler_decode. Returns true if conversion
+   fails, a float differs in any bit, or the bytes past the output change. */
 static int test_bytes_wrong(struct port_sampler const *s, unsigned which, DWORD level, DWORD face, size_t texels)
 {
 	int wrong;
@@ -142,8 +137,9 @@ static int test_bytes_wrong(struct port_sampler const *s, unsigned which, DWORD 
 	return wrong | test_guard_broken(test_out + 4 * texels);
 }
 
-/* the texels four together, each with its neighbours to the right and below,
-   round the level's edges */
+/* Returns true if a group of four texels is wrong or the bytes past the output change.
+   Each group contains the texel, its right neighbor, the one below it and the
+   one diagonally below and to the right. Both coordinates wrap at the edges. */
 static int test_fours_wrong(DWORD width, DWORD height)
 {
 	size_t const texels = (size_t)width * height;
@@ -183,11 +179,11 @@ int main(int argc, char **argv)
 	{
 		struct port_sampler s;
 		unsigned which = test_random() % TEST_KINDS;
-		int const swizzled = test_kinds[which].bytes && test_random() % 3, whole = swizzled || !test_kinds[which].bytes;
-		DWORD width = whole ? 1u << test_random() % 9 : 1 + test_random() % 200;
-		DWORD height = whole ? 1u << test_random() % 9 : 1 + test_random() % 60, level, face;
+		int const swizzled = test_kinds[which].bytes && test_random() % 3;
+		int const power_of_two_dimensions = swizzled || !test_kinds[which].bytes;
+		DWORD width = power_of_two_dimensions ? 1u << test_random() % 9 : 1 + test_random() % 200;
+		DWORD height = power_of_two_dimensions ? 1u << test_random() % 9 : 1 + test_random() % 60, level, face;
 		float other[4];
-		int any;
 		test_sampler(&s, which, swizzled, width, height);
 		level = test_random() % s.mip_levels;
 		/* six faces, 4 KB apart, now and then */
@@ -197,20 +193,21 @@ int main(int argc, char **argv)
 			width = s.mips[1].width, height = s.mips[1].height;
 		memcpy(other, test_kinds[which].over, sizeof(other));
 		other[test_random() % 4] -= 1.0f;
-		any = port_sampler_bytes(&s, level, face, other, test_out);
-		refused += !any;
-		any |= test_bytes_wrong(&s, which, level, face, (size_t)width * height);
-		any |= test_fours_wrong(width, height);
+		int level_wrong = port_sampler_bytes(&s, level, face, other, test_out);
+		refused += !level_wrong;
+		level_wrong |= test_bytes_wrong(&s, which, level, face, (size_t)width * height);
+		level_wrong |= test_fours_wrong(width, height);
 		texels += (size_t)width * height;
 		kinds |= 1u << which;
-		wrong += any != 0;
+		wrong += level_wrong != 0;
 		/* what has no such bytes: a volume, a depth, a pair of bytes */
 		s.volume = 1;
-		wrong += port_sampler_bytes(&s, 0, 0, test_kinds[which].over, test_out) != 0;
+		int accepted = port_sampler_bytes(&s, 0, 0, test_kinds[which].over, test_out) != 0;
 		s.volume = 0;
 		s.kind = test_random() % 2 ? PORT_TEXEL_DEPTH24 : PORT_TEXEL_PAIR + (int)(test_random() % 16);
-		wrong += port_sampler_bytes(&s, 0, 0, test_kinds[0].over, test_out) != 0;
-		refused += 2;
+		accepted += port_sampler_bytes(&s, 0, 0, test_kinds[0].over, test_out) != 0;
+		wrong += accepted;
+		refused += 2 - accepted;
 	}
 	printf("card_bytes: %lu levels, %llu texels, %u kinds, %lu refused, %lu wrong\n", levels, texels,
 		(unsigned)__builtin_popcount(kinds), refused, wrong);

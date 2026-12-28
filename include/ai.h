@@ -1,4 +1,6 @@
 /* The AI keeps track of players, actors, squads and flocks on the map.
+   Character tags supply behavior settings for new actors. Effects can ask the AI to spawn
+   swarms. A swarm is a group of creatures controlled by one actor.
    Nearby teammates form a clump and share records of known objects called props.
    The AI handles damage reports and checks for friendly fire and threats that prevent
    a checkpoint or a cooperative respawn.
@@ -9,6 +11,13 @@
 
 #include "base_definitions.h"
 #include "layout_checks.h"
+
+/* Indices in s_actor_view::animation_mode_flags. Skipping the idle turn takes priority. */
+enum e_actor_animation_mode_request
+{
+	_actor_mode_request_retreat = 0,
+	_actor_mode_request_skip_idle_turn = 1
+};
 
 enum e_ai_importance_kind
 {
@@ -39,6 +48,7 @@ struct s_ai_importance_list
 CHECK_SIZE(s_ai_importance_list, 0xc04);
 CHECK_OFFSET(s_ai_importance_list, entries, 4);
 
+struct s_ai_assault_state;
 struct s_ai_player;
 union vector3f;
 union point3f;
@@ -48,14 +58,14 @@ struct s_record_pool;
 
 extern s_record_pool *g_joint_command_scripts;
 extern s_record_pool *g_ai_flock_pool;
-extern void *g_ai_assault_state; /* The map's s_ai_assault_state. */
+extern s_ai_assault_state *g_ai_assault_state; /* Actors on the map share one assault. */
 extern short g_ai_event_audible_source_cluster; /* Source of the cached hearing mask, or NONE. */
 
 /* AI searches can borrow this buffer in two halves. */
 extern byte *g_visibility_query_buffer;
 extern bool g_visibility_query_buffer_borrowed;
 
-/* Clear player and unit assignments and cancel seat reservations. */
+/* Free all AI player slots and cancel seat reservations. */
 void __fastcall ai_players_reset(void);
 
 /* Gives a player a free record in the AI. It does so only in the campaign. */
@@ -79,12 +89,13 @@ void __fastcall ai_on_unit_damage_impulse(long unit_index, real shake, vector3f 
    On success, notify asks the actor to give up its vehicle seat to the player. */
 bool __fastcall ai_unit_is_friendly_player(long unit_index, long actor_index, bool notify);
 
-/* Credits damage to the gunner if credit_gunner is set and a gunner is present. Otherwise it credits the driver or,
-   without a driver, the unit itself. Returns NONE if the object is missing or is not a unit. */
+/* Returns the index of the unit credited with the damage, or NONE if the object is missing or is not a unit.
+   The gunner gets credit if credit_gunner is set and a gunner is present.
+   Otherwise the driver gets credit, or the unit itself if it has no driver. */
 long __fastcall ai_resolve_damage_source(long object_index, bool credit_gunner);
 
-/* Clear the mask for count clusters, then mark clusters with awake actors.
-   While AI is off the mask stays empty. Always returns true. */
+/* Builds a mask of clusters with awake actors and always returns true.
+   Clears the mask for count clusters before marking them. The mask stays empty while the AI is off. */
 bool __fastcall ai_build_actor_cluster_mask(dword *mask, short count);
 
 /* Return the minimum smoothed threat needed to speak a line. Dialogue levels 1 through 8
@@ -100,7 +111,7 @@ long __fastcall ai_resolve_vehicle_parent(long object_index);
 /* Allocates everything the AI keeps in the game state. */
 void ai_allocate_game_state(void);
 
-/* Release swarm creatures, invalidate the map pools and switch off the AI. */
+/* Unlink creatures from their swarms, invalidate the map pools and switch off the AI. */
 void ai_dispose_from_old_map(void);
 
 /* Ask riders from outside bsp_index to dismount immediately from the player's mount. */
@@ -133,20 +144,21 @@ void __fastcall ai_spawn_swarm_from_effect(
    for a swarm. On failure, leaves the output unchanged. */
 bool __fastcall ai_has_checkpoint_threat(long *unit_index);
 
-/* Tells whether an enemy threatens a player, so that the other player cannot respawn there in a
-   cooperative game. */
+/* Returns true if an enemy threatens any player enough to block a cooperative respawn. */
 bool __fastcall ai_is_respawn_blocked(void);
 
 /* Updates the firing actor's count of shots falling short during a stationary burst.
    This only happens while AI is active. hit_object_index is the object the projectile struck, or NONE. */
 void __stdcall ai_on_projectile_impact(long projectile_index, long hit_object_index);
 
-/* Starts the AI for a map with everything empty and the scenario's squads loaded. In multiplayer it stays off. */
+/* Starts the AI for a new map. Clears the map records, rebuilds the campaign player records
+   and loads the scenario's squads. In multiplayer the AI stays off. */
 void ai_reset_map_state(void);
 
-/* Collect other bipeds on foot in the clump and perceived friends on foot up to maximum_count.
-   Allow extra space for friendly players outside the actor's vehicle. They can exceed that limit.
-   Return the number of capsules written. */
+/* Collect capsules for other bipeds on foot in the clump and for nonhostile bipeds the actor
+   perceives on foot with body vitality left. Collect up to maximum_count from these two groups.
+   Unless the player team is hostile, allow extra space for player bipeds outside the actor's
+   vehicle. They can exceed that limit. Return the number of capsules written. */
 short __stdcall ai_collect_friendly_fire_capsules(
 	long actor_index, short maximum_count, s_ai_capsule_view *capsules);
 
@@ -156,14 +168,15 @@ long __stdcall actor_create(long definition_index);
 
 /* Tells whether a shot from origin along the full length of direction clears the friendly bipeds
    collected by ai_collect_friendly_fire_capsules. Skips excluded_object.
-   If supplied, blocking_index gets the prop reference of the first blocker in collection order or NONE.
+   If supplied, blocking_index gets the index of the actor's link to the first blocker's shared
+   prop, or NONE. Collection order decides which blocker comes first.
    A clump member can block the shot even when blocking_index receives NONE. */
 bool __fastcall ai_firing_line_is_clear(
 	long actor_index, long excluded_object, point3f const *origin, vector3f const *direction,
 	long *blocking_index);
 
-/* Updates team, hostility and alliance for each prop known to an active actor. Only props with a tracking
-   view get a new target score. */
+/* Updates the team, hostility and alliance of each shared prop known to an awake actor.
+   If the actor has its own tracking record for the prop, update its target score there. */
 void __fastcall ai_refresh_prop_teams(void);
 
 #endif

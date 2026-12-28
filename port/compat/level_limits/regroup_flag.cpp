@@ -1,12 +1,13 @@
-// The flag of a level where the players of a cooperative game gather when the next part of the level is loaded. In a
-// level that somebody made the flag can stand inside a wall.
+// Tests where cooperative players regroup when the next part of a level loads.
+// A level can put a flag inside a wall. The game then tries the first player's position
+// for players on foot or drops the destination for vehicles.
 // @with src/record_pool.cpp
 
 #include "../../../src/player_creation.cpp"
 #include "../../../src/data_iterator.cpp"
-#include "../network_limits/limits.h"
+#include "record_pools.h"
 
-enum { PLAYERS = 2, WALKERS = 0, VEHICLES = 1, NOBODY_MOVES = -1000 };
+enum { PLAYERS = 2, WALKERS = 0, VEHICLES = 1, NO_DESTINATION = -1000 };
 
 s_record_pool *g_player_records;
 s_local_player_assignments *g_local_player_assignments;
@@ -25,13 +26,14 @@ bool __stdcall collision_point_is_inside_solid(long, s_vehicle_ray const *point,
 	return ((point3f const *)point)->z < 0.0f;
 }
 
+static real const collision_radius = 0.25f;
 static real center_height;
 void __stdcall biped_get_collision_capsule(long, point3f *center, real *height, real *radius)
 {
 	center->x = center->y = 0.0f;
 	center->z = center_height;
 	*height = 0.5f;
-	*radius = 0.25f;
+	*radius = collision_radius;
 }
 
 void ai_dismount_other_bsp_riders(long, short) {}
@@ -43,28 +45,31 @@ void __stdcall player_relocate_on_bsp_switch(long player_index, long, point3f co
 {
 	moved = player_index;
 	walks_to = position->z;
-	drives_to = alternate ? alternate->z : (real)NOBODY_MOVES;
+	drives_to = alternate ? alternate->z : (real)NO_DESTINATION;
 }
 
-/* Moves the second player to the first, with the flags at these heights. */
-static void gathers(real walkers, real vehicles, real other_player)
+/* Records where the game asks the second player to regroup on foot and in a vehicle.
+   If the flag for players on foot is inside solid ground, the game tries the first player's position.
+   If that position is also inside solid ground, the game asks for no move. */
+static void gathers(real walkers, real vehicles, real first_player_height)
 {
 	flags[WALKERS].position.z = walkers;
 	flags[VEHICLES].position.z = vehicles;
-	center_height = other_player;
+	center_height = first_player_height;
 	globals.bsp_switch_trigger_index = 0;
 	globals.bsp_switch_player_index = first_player;
-	walks_to = drives_to = (real)NOBODY_MOVES;
+	walks_to = drives_to = (real)NO_DESTINATION;
 	players_relocate_after_bsp_load();
 }
 
 static void port_test(void)
 {
+	real const foot_flag_height = 1.0f, vehicle_flag_height = 2.0f;
+	real const foot_destination = foot_flag_height + collision_radius;
+	real const vehicle_destination = vehicle_flag_height + k_vehicle_regroup_lift;
+
 	limit_seconds(3);
-	g_player_records = (s_record_pool *)memory_before_a_wall(
-		sizeof(s_record_pool) + sizeof(dword) + PLAYERS * sizeof(s_player_datum));
-	record_pool_initialize_in_place(g_player_records, "players", PLAYERS, sizeof(s_player_datum), 0, NULL);
-	record_pool_activate(g_player_records);
+	g_player_records = new_pool("players", PLAYERS, sizeof(s_player_datum));
 	first_player = record_pool_allocate(g_player_records);
 	long second_player = record_pool_allocate(g_player_records);
 	globals.player_count = PLAYERS;
@@ -76,16 +81,16 @@ static void port_test(void)
 	scenario.cutscene_flags = flags;
 	g_scenario = &scenario;
 
-	gathers(1.0f, 2.0f, 5.0f);
-	limit_check(walks_to == 1.25f && drives_to == 3.0f, "a player goes to the flags");
+	gathers(foot_flag_height, vehicle_flag_height, 5.0f);
+	limit_check(walks_to == foot_destination && drives_to == vehicle_destination, "a player goes to the flags");
 	limit_check(moved == second_player && globals.bsp_switch_trigger_index == NONE,
 		"it is the other one, and the move is over");
-	gathers(-1.0f, 2.0f, 5.0f);
-	limit_check(walks_to == 5.0f && drives_to == 3.0f,
+	gathers(-foot_flag_height, vehicle_flag_height, 5.0f);
+	limit_check(walks_to == 5.0f && drives_to == vehicle_destination,
 		"with the first flag in the ground one on foot goes to the first player");
-	gathers(1.0f, -2.0f, 5.0f);
-	limit_check(walks_to == 1.25f && drives_to == NOBODY_MOVES, "with the second one in the ground no vehicle moves");
-	gathers(-1.0f, -2.0f, -5.0f);
-	limit_check(walks_to == NOBODY_MOVES && globals.bsp_switch_trigger_index == NONE,
+	gathers(foot_flag_height, -vehicle_flag_height, 5.0f);
+	limit_check(walks_to == foot_destination && drives_to == NO_DESTINATION, "with the second one in the ground no vehicle moves");
+	gathers(-foot_flag_height, -vehicle_flag_height, -5.0f);
+	limit_check(walks_to == NO_DESTINATION && globals.bsp_switch_trigger_index == NONE,
 		"with no free place nobody moves");
 }

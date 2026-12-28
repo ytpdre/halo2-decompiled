@@ -5,10 +5,11 @@ On stretches marked "edges", check proposed steps against the unit's track and t
 
 import math
 
-from winplay.geometry import angles, bearing, flat, frame_to_world, off, off_leg
+from winplay.geometry import angles, bearing, flat, off, off_leg
 from winplay.player.common import (
     FOOTING, LEVEL_VITALS_EVERY, MOVER_EVERY, MOVER_FAR, MOVER_FAST, MOVER_HIGH, MOVER_WARY, WAY_HIGH)
 from winplay.player.pushes import reads_for
+from winplay.player.riding import OBJECT_VEHICLE
 
 BLIND_JUMP_UP = 0.15            # beside an edge a held push jumps only at a place this much higher than the unit
 # Clearance, seconds to closest approach and maximum age of a vehicle reading in seconds.
@@ -16,6 +17,8 @@ MOVER_WIDE, MOVER_SOON, MOVER_OLD = 1.8, 2.0, 1.0
 # During a dash, dodge only closer, more imminent passes. Turn halfway toward the dodge direction
 # unless it differs from the way ahead by more than DASH_AGAINST degrees.
 DASH_WIDE, DASH_SOON, DASH_AGAINST = 1.1, 1.3, 150.0
+DODGE_MARGIN = 0.2              # extra distance beyond the required clearance
+DODGE_HEAD_ON = 0.3             # below this clearance, dodge to the side the route takes
 DODGE_STEP, DODGE_READS, DODGES_KEPT = 1.2, 10, 60
 
 
@@ -30,7 +33,7 @@ class Movers:
         """The way and the speed of each vehicle, whoever is in it: an ally's runs a unit over too."""
         got = {}
         for o in self.others:
-            if o["kind"] != 1:
+            if o["kind"] != OBJECT_VEHICLE:
                 continue
             m = self.movers.get(o["index"])
             if m is not None and second - m["second"] < 0.5 * MOVER_EVERY:
@@ -97,8 +100,7 @@ class Movers:
         if not edges or self.frame is None:
             return True
         p = [u[0] + far * math.cos(math.radians(degrees)), u[1] + far * math.sin(math.radians(degrees)), u[2]]
-        lines = [[q["at"] for q in self.track]] + [
-            [frame_to_world(self.frame, q) for q in self.ways["ways"].get(v, ())] for v in edges]
+        lines = [[q["at"] for q in self.track]] + [self.way_places(v) for v in edges]
         return any(abs(u[2] - a[2]) <= WAY_HIGH and off_leg(p, a, b) <= FOOTING
                    for line in lines for a, b in zip(line, line[1:]))
 
@@ -115,7 +117,7 @@ class Movers:
             return False
         when, aside, m = coming
         left = aside > 0.0
-        if abs(aside) < 0.3 and place is not None:
+        if abs(aside) < DODGE_HEAD_ON and place is not None:
             # (right before it: to the side the way goes on)
             left = m["v"][0] * (place[1] - u[1]) - m["v"][1] * (place[0] - u[0]) > 0.0
         side = math.degrees(math.atan2(m["v"][1] - own[1], m["v"][0] - own[0])) + (90.0 if left else -90.0)
@@ -126,7 +128,8 @@ class Movers:
         side = next((s for s in (side, side + 180.0) if self.footing(u, s, DODGE_STEP)), None)
         if side is None:
             return False
-        far = max(DODGE_STEP, wide + 0.2 - (abs(aside) if left == (aside > 0.0) else -abs(aside)))
+        clearance = aside if left else -aside
+        far = max(DODGE_STEP, wide + DODGE_MARGIN - clearance)
         reads = reads_for(far, self.pace(), DODGE_READS, 3)
         note = {"run second": round(second, 1), "place": v["place"], "speed": round(m["speed"], 1),
                 "away": round(flat(u, m["at"]), 1), "seconds": round(when, 1), "aside": round(aside, 2),

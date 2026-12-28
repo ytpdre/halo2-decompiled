@@ -5,8 +5,9 @@
    with a random pattern of 32 words. A pixel whose bit is set must have the
    first draw's bytes, colour, depth and stencil; a hole must have what was there
    before. The word is the pixel's row on the target modulo 32, the bit 31 less
-   its column modulo 32. Where the draw gives its count of pixels, it must be the
-   first draw's without the holes'.
+   its column modulo 32. For an immediate draw of one triangle, the pixel
+   counts through the pattern and its inverse must add up to the count
+   without the pattern.
 
    The draws are a few triangles in many states (test_plain_draws.h), one in
    eight of them with no pixel stage, as those go through the pattern too.
@@ -19,7 +20,10 @@
    Argument 1: how many draws.
 
    Prints "stipple: <draws> draws at once, <pixels> pixels, <holes> holes;
-   <draws> queued, <pixels> pixels, <holes> holes; <wrong> wrong". */
+   <draws> queued, <pixels> pixels, <holes> holes; <wrong> wrong".
+   The printed pixel and hole totals count words that change without the
+   pattern. A pixel contributes twice if both its color and depth words
+   change. */
 
 #define TEST_WIDTH 208
 #define TEST_HEIGHT 112
@@ -43,7 +47,7 @@ static void test_pattern(DWORD rows[32])
 	unsigned k, kind = test_next(6), few = test_next(17);
 	static unsigned char const cells[16] = { 0, 10, 8, 2, 5, 15, 7, 13, 4, 14, 3, 9, 1, 11, 12, 6 };
 	for (k = 0; k < 32; k++)
-		rows[k] = kind == 0 ? 0 : kind == 1 ? ~0u : (test_next(65536) << 16) | test_next(65536);
+		rows[k] = kind == 0 ? 0 : kind == 1 ? ~0u : test_word();
 	if (kind == 0)
 		rows[test_next(32)] = 1u << test_next(32);
 	else if (kind == 1)
@@ -80,7 +84,7 @@ static void test_compare(struct test_memory const *m, int queued)
 
 int main(int argc, char **argv)
 {
-	unsigned draws = test_count_of(argc, argv, 2000), once = draws / 4, k, d, part;
+	unsigned draws = test_count_of(argc, argv, 2000), once = draws / 4, k, d;
 	static DWORD patterns[2 * TEST_WAITING][32];
 	for (d = 0; d < draws; d++)
 	{
@@ -93,16 +97,9 @@ int main(int argc, char **argv)
 		test_pattern(pattern);
 		memcpy(m->pattern, pattern, sizeof(m->pattern));
 		for (k = 0; k < TEST_WORDS; k++)
-		{
-			m->before[0][k] = test_state >> 9 & 0xffffffffu;
-			test_next(2);
-			m->before[1][k] = ((DWORD)(k * 2654435761u) & 0xffffff00u) | (k & 0xff);
-		}
-		for (part = 0; part < 2; part++)
-		{
-			memcpy(m->whole[part], m->before[part], sizeof(m->whole[part]));
-			memcpy(m->holed[part], m->before[part], sizeof(m->holed[part]));
-		}
+			test_initial_pixel(m->before, k);
+		memcpy(m->whole, m->before, sizeof(m->before));
+		memcpy(m->holed, m->before, sizeof(m->before));
 		/* off: a pattern that is there must do nothing */
 		D3D__RenderState[D3DRS_STIPPLEENABLE] = 0;
 		port_graphics.stipple = pattern;
@@ -120,8 +117,7 @@ int main(int argc, char **argv)
 				unsigned long rest;
 				for (k = 0; k < 32; k++)
 					turned[k] = ~pattern[k];
-				for (part = 0; part < 2; part++)
-					memcpy(test_memories[1].whole[part], m->before[part], sizeof(m->whole[part]));
+				memcpy(test_memories[1].whole, m->before, sizeof(m->before));
 				port_graphics.stipple = turned;
 				rest = test_make(test_memories[1].whole);
 				if (m->kept + rest != m->pixels && test_wrong++ < 5)

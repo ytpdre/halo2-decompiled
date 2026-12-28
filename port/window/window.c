@@ -62,8 +62,9 @@ int port_window_setting_is_on(const char *name, const char *otherwise)
 
 static pthread_mutex_t port_window_note_lock = PTHREAD_MUTEX_INITIALIZER;
 
-/* Each different text once. The last ones are kept and not the first: a map can bring any
-   number of its own, and a text said for each frame must still be known after them */
+/* Prints a note unless its text matches one of the last PORT_WINDOW_NOTES notes
+   printed. A map can produce any number of notes. Keeping the most recent ones
+   lets the window suppress a warning that comes up every frame after that. */
 void port_window_note(const char *text)
 {
 	static char *said[PORT_WINDOW_NOTES];
@@ -203,14 +204,15 @@ void port_window_on_switch(void)
 
 /* ---- the events ---- */
 
-/* The system's events taken, at SOURCE (PORT_WINDOW_AT_..., window.h): the backend's
-   pump, the script's steps, and then the gamepad's state from all of it.
+/* Handles system events and script steps at SOURCE (PORT_WINDOW_AT_..., window.h),
+   then updates the player's controls.
 
-   A frame's events are left to the game's next read when a read took them since the last
-   frame and the system's queue holds nothing now: the pump would take nothing, and the
-   read's own taking comes within the next frame (docs/scripts_and_counts.md, "Where the
-   events' time goes"). The mouse's speed is measured all the same, so every read's answer
-   is the same */
+   If a gamepad read handles events since the last frame, the next frame can skip
+   the backend's pump when the backend says it would take no messages. The queue
+   may be empty, or the window's own thread may handle the messages. The next
+   read can check again within the next frame (docs/scripts_and_counts.md,
+   "Where the events' time goes"). The frame still measures mouse speed so the
+   game gets the same result at each read. */
 static void port_window_events(int source)
 {
 	int pump = 1;
@@ -289,14 +291,15 @@ void port_window_on_loop(int begins)
 
 /* ---- the close ---- */
 
-/* The window closed: the run ends as Ctrl+C ends it, by the runtime's port_host_interrupt
-   (host_faults.h). On Linux that is the interrupt signal, whose default action ends the
-   program at once, as neither the port nor the window library sets a handler for it. On
-   Windows the program exits on a thread of its own while the game's threads go on.
+/* Closes the window and asks the runtime to end the run as Ctrl+C does through
+   port_host_interrupt (host_faults.h). On Linux the interrupt signal normally ends
+   the program at once. Neither the port nor the window library installs a handler.
+   On Windows a separate thread exits the program while the game's threads continue.
 
-   So the program may live for a while yet, and the window is done with first: the mouse let
-   go, the window hidden, and its gamepad left plugged in with nothing held, for the game's
-   reads until the end. No event is taken and no frame shown after the close */
+   The program may therefore keep running for a while. First release the mouse,
+   ask the backend to hide the window and leave its gamepad plugged in with nothing
+   held for the game's remaining reads. An event batch already in progress can
+   continue. Later calls to present a frame or answer events return immediately. */
 void port_window_end(void)
 {
 	int hidden, closed;
@@ -347,7 +350,8 @@ void port_window_on_refresh_wait(int waits, int hertz)
 
 /* ---- opening ---- */
 
-/* the window's size in frames, or the largest that fits the display */
+/* Reads the initial scale setting. A value of auto leaves the choice of scale
+   to port_window_first_size, when the backend knows the available space. */
 static void port_window_ask_scale(void)
 {
 	const char *value = port_window_setting("HALO2_PORT_WINDOW_SCALE");
@@ -367,9 +371,10 @@ static void port_window_ask_scale(void)
 /* the settings, read once */
 static void port_window_ask(void)
 {
-	const char *wanted = port_window_setting("HALO2_PORT_WINDOW"), *fullscreen;
+	const char *wanted, *fullscreen;
 	if (port_window.asked)
 		return;
+	wanted = port_window_setting("HALO2_PORT_WINDOW");
 	port_window.asked = 1;
 #ifdef __ANDROID__ /* on unless it is told off (README.md) */
 	port_window.wanted = !wanted || strcmp(wanted, "0") != 0;
@@ -396,15 +401,14 @@ int PORT_WINDOW_CALL port_window_wanted(void)
 	return wanted;
 }
 
-/* the scale made smaller until the window's natural size for this frame is within
-   PORT_WINDOW_LARGEST pixels each way */
-static void port_window_limit_scale(unsigned width, unsigned height)
+/* Reduce the scale until the window fits both limits or reaches scale 1. */
+static void port_window_limit_scale(unsigned width, unsigned height, unsigned max_width, unsigned max_height)
 {
 	unsigned window_width, window_height;
 	for (;;)
 	{
 		port_window_natural_size(width, height, port_window.scale, &window_width, &window_height);
-		if (port_window.scale <= 1 || (window_width <= PORT_WINDOW_LARGEST && window_height <= PORT_WINDOW_LARGEST))
+		if (port_window.scale <= 1 || (window_width <= max_width && window_height <= max_height))
 			return;
 		port_window.scale--;
 	}
@@ -416,21 +420,18 @@ static void port_window_limit_scale(unsigned width, unsigned height)
 void port_window_first_size(unsigned free_width, unsigned free_height, unsigned *width, unsigned *height)
 {
 	unsigned frame_width = port_window.opening_width, frame_height = port_window.opening_height;
+	unsigned max_width = PORT_WINDOW_LARGEST, max_height = PORT_WINDOW_LARGEST;
 	port_window.free_width = free_width;
 	port_window.free_height = free_height;
 	if (port_window.scale_auto)
 	{
 		port_window.scale = free_width && free_height ? PORT_WINDOW_SCALE_MOST : 1;
-		port_window_limit_scale(frame_width, frame_height);
-		for (;;)
-		{
-			port_window_natural_size(frame_width, frame_height, port_window.scale, width, height);
-			if (port_window.scale <= 1 || (*width <= free_width && *height <= free_height))
-				break;
-			port_window.scale--;
-		}
+		if (free_width < max_width)
+			max_width = free_width;
+		if (free_height < max_height)
+			max_height = free_height;
 	}
-	port_window_limit_scale(frame_width, frame_height);
+	port_window_limit_scale(frame_width, frame_height, max_width, max_height);
 	port_window_natural_size(frame_width, frame_height, port_window.scale, width, height);
 }
 
@@ -515,10 +516,12 @@ static void port_window_opening_line(char *text, size_t size)
 #endif
 }
 
-/* the window opened for frames of this size, and all that belongs to it: whether there is one */
+/* Opens the backend for the first frame, sets up the picture and player controls,
+   and reports the result. Returns 1 if the backend opens, even if its window is
+   off screen. Returns 0 if the backend fails to open. */
 static int port_window_open(unsigned width, unsigned height)
 {
-	char why[200], text[480];
+	char why[400], text[480];
 	const char *unseen = NULL;
 	unsigned window_width, window_height;
 	port_window.opening_width = width;
@@ -558,7 +561,10 @@ static int port_window_open(unsigned width, unsigned height)
 
 /* ---- the frame ---- */
 
-/* the first frame opens the window: whether there is one */
+/* Starts the window on the first frame and records whether it opens.
+   Returns 0 if opening fails or the window closes during startup.
+   On success, sets the initial focus and full-screen state, starts the
+   timing and title updates, and returns 1. */
 static int port_window_begin(unsigned width, unsigned height)
 {
 	const double began = port_window_clock();
@@ -592,7 +598,7 @@ static void port_window_follow(unsigned width, unsigned height)
 	port_window.backend->size(&now_width, &now_height);
 	if (!port_window.fullscreen && now_width == old_width && now_height == old_height)
 	{
-		port_window_limit_scale(width, height);
+		port_window_limit_scale(width, height, PORT_WINDOW_LARGEST, PORT_WINDOW_LARGEST);
 		port_window_natural_size(width, height, port_window.scale, &new_width, &new_height);
 		if (new_width != old_width || new_height != old_height)
 			port_window.backend->resize(new_width, new_height);
@@ -678,7 +684,12 @@ int PORT_WINDOW_CALL port_window_present(const void *pixels, unsigned width, uns
 	if (!pixels || !width || !height || width > PORT_WINDOW_LARGEST || height > PORT_WINDOW_LARGEST || pitch < width * 4)
 		return 0;
 	state = port_window_state();
-	if (state == PORT_WINDOW_OFF ? !port_window_begin(width, height) : state != PORT_WINDOW_OPEN)
+	if (state == PORT_WINDOW_OFF)
+	{
+		if (!port_window_begin(width, height))
+			return 0;
+	}
+	else if (state != PORT_WINDOW_OPEN)
 		return 0;
 	if (width != port_window.frame_width || height != port_window.frame_height)
 		port_window_follow(width, height);

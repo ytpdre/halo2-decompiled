@@ -1,6 +1,6 @@
 // @flags /O2 /arch:SSE /Gr
 /* Changes the fog of the clusters (regions of the level) near a viewer by the scenario's ramps, so that a level
-   can turn one fog into another over time. */
+   can turn one fog into another over time. Each ramp supplies a changing weight for a linked fog. */
 
 #include "base_definitions.h"
 #include "globals.h"
@@ -11,9 +11,7 @@
 #include "fog_records.h"
 #include "structure_geometry.h"
 #include "value_limits.h"
-#if GAME_BUILD
-#include "game_notes.h"
-#endif
+#include "port_differences.h"
 
 /* Returns the scenario's fog entry at index, or NULL if the index is out of range. */
 static inline s_fog_entry *entry_at_index(s_loaded_scenario *scenario, long index)
@@ -63,9 +61,9 @@ long fog_clusters_apply_ramps(long count, s_fog_cluster_distance *clusters, s_fo
 	};
 	if (g_scenario)
 	{
-		for (long cluster_index = 0; cluster_index < count; cluster_index++)
+		for (long nearby_cluster_index = 0; nearby_cluster_index < count; nearby_cluster_index++)
 		{
-			s_level_cluster *structure_cluster = &g_loaded_level_section->clusters[clusters[cluster_index].cluster_index];
+			s_level_cluster *structure_cluster = &g_loaded_level_section->clusters[clusters[nearby_cluster_index].cluster_index];
 			s_fog_entry *base_entry = NULL;
 			if (structure_cluster->fog_entry_index != NONE)
 				base_entry = entry_at_index(g_scenario, structure_cluster->fog_entry_index);
@@ -82,13 +80,8 @@ long fog_clusters_apply_ramps(long count, s_fog_cluster_distance *clusters, s_fo
 				memset(amounts, 0, sizeof(amounts));
 				for (link_index = 0; link_index < base_entry->ramp_link_count; link_index++)
 				{
-#if GAME_BUILD /* The console's code writes a third amount past the end of amounts. */
-					if (link_index >= k_fog_ramp_link_limit)
-					{
-						port_game_note("a fog of this level changes into more than 2 others: the rest is left out");
-						break;
-					}
-#endif
+					PORT_BREAK_WITH_NOTE_IF(link_index >= k_fog_ramp_link_limit,
+						"a fog of this level changes into more than 2 others: the rest is left out");
 					s_fog_entry_ramp_link *link = &base_entry->ramp_links[link_index];
 					if (PIN(link->fog_entry_index, 0, g_scenario->fog_entry_count - 1) == link->fog_entry_index &&
 						PIN(link->interpolator_index, 0, g_scenario->interpolator_count - 1) == link->interpolator_index)
@@ -102,23 +95,15 @@ long fog_clusters_apply_ramps(long count, s_fog_cluster_distance *clusters, s_fo
 				}
 				if (total_amount > 0.0f)
 				{
-#if GAME_BUILD /* The console's code writes a 25th fog past the end of output. */
-					if (blended_count >= k_ramped_fog_entry_limit)
-					{
-						port_game_note("more than 24 places around the viewer have a fog that changes: the rest keep theirs");
-						break;
-					}
-#endif
+					PORT_BREAK_WITH_NOTE_IF(blended_count >= k_ramped_fog_entry_limit,
+						"more than 24 places around the viewer have a fog that changes: the rest keep theirs");
 					// Normalize the linked fogs by their combined weight.
 					s_fog_entry average;
 					memset(&average, 0, sizeof(average));
 					real inverse_total = 1.0f / total_amount;
 					for (link_index = 0; link_index < base_entry->ramp_link_count; link_index++)
 					{
-#if GAME_BUILD
-						if (link_index >= k_fog_ramp_link_limit)
-							break;
-#endif
+						PORT_BREAK_IF(link_index >= k_fog_ramp_link_limit);
 						real weight = amounts[link_index];
 						if (weight > 0.0f)
 						{
@@ -137,7 +122,7 @@ long fog_clusters_apply_ramps(long count, s_fog_cluster_distance *clusters, s_fo
 						}
 					}
 					// Record the copy's index on the cluster and blend between the base entry and the linked average.
-					clusters[cluster_index].ramped_entry_index = blended_count;
+					clusters[nearby_cluster_index].ramped_entry_index = blended_count;
 					output[blended_count] = *base_entry;
 					for (long output_range_index = 0; output_range_index < k_fog_value_range_count; output_range_index++)
 					{

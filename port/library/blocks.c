@@ -73,7 +73,9 @@ struct reader {
 	struct tree literals, distances, width_codes;
 };
 
-typedef char check_table_space[sizeof(struct reader) <= 8 * 1440 ? 1 : -1];
+/* zlib_block_decoder_create in zlib_inflate_streams.cpp allocates this table. */
+enum { inflate_table_entry_size = 8, inflate_table_capacity = 1440 };
+typedef char check_table_space[sizeof(struct reader) <= inflate_table_entry_size * inflate_table_capacity ? 1 : -1];
 
 /* Fills the bit buffer with just enough bytes for the current field.
    What follows the last block is the game's to read. */
@@ -159,19 +161,30 @@ static void fixed_trees(struct reader *reader)
 	make_tree(&reader->distances, reader->widths, 32, 0);
 }
 
+/* Account for bytes just written to the output and window, at most up to the window's end. */
+static inline void advance_output(struct s_block_state *block, struct s_inflate_stream *stream,
+	struct reader *reader, unsigned count)
+{
+	unsigned window = block->window_end - block->window;
+	stream->output += count;
+	stream->output_size -= count;
+	stream->total_output += count;
+	block->write += count;
+	if (block->write == block->window_end)
+		block->write = block->window;
+	block->read = block->write;
+	reader->history += count;
+	if (reader->history > window)
+		reader->history = window;
+}
+
 /* One byte, to the output and to the window. */
 static void emit(struct s_block_state *block, struct s_inflate_stream *stream,
 	struct reader *reader, byte value)
 {
-	*stream->output++ = value;
-	--stream->output_size;
-	++stream->total_output;
-	*block->write++ = value;
-	if (block->write == block->window_end)
-		block->write = block->window;
-	block->read = block->write;
-	if (reader->history < (unsigned)(block->window_end - block->window))
-		++reader->history;
+	*stream->output = value;
+	*block->write = value;
+	advance_output(block, stream, reader, 1);
 }
 
 /* Discard any padding bits after the last block. Between blocks, keep
@@ -207,7 +220,6 @@ static int read_stored(struct reader *reader, struct s_block_state *block, struc
 		if (!stream->input_left || !stream->output_size)
 			return 0;
 		/* as far as the input, the output and the window's end allow */
-		unsigned window = block->window_end - block->window;
 		unsigned count = block->window_end - block->write;
 		if (count > reader->length)
 			count = reader->length;
@@ -226,14 +238,7 @@ static int read_stored(struct reader *reader, struct s_block_state *block, struc
 		stream->input += count;
 		stream->input_left -= count;
 		stream->total_input += count;
-		stream->output += count;
-		stream->output_size -= count;
-		stream->total_output += count;
-		block->write += count;
-		if (block->write == block->window_end)
-			block->write = block->window;
-		block->read = block->write;
-		reader->history += count < window - reader->history ? count : window - reader->history;
+		advance_output(block, stream, reader, count);
 		reader->length -= count;
 	}
 	end_block(reader, block);
@@ -241,11 +246,15 @@ static int read_stored(struct reader *reader, struct s_block_state *block, struc
 }
 
 /* Builds the literal and distance trees from a dynamic block's header.
-   A third tree decodes their code widths. Its symbols give a width directly,
-   repeat the previous width or supply a run of zeros. */
+   A third tree decodes their code widths. Symbols 0 through 15 give a
+   width directly. Symbol 16 repeats the previous width 3 to 6 times.
+   Symbol 17 supplies 3 to 10 zeros and symbol 18 supplies 11 to 138 zeros. */
 static int read_trees(struct reader *reader, struct s_block_state *block, struct s_inflate_stream *stream)
 {
-	static const byte order[] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
+	enum { repeat_width = 16, short_zero_run = 17, long_zero_run = 18 };
+	static const byte order[] = {
+		repeat_width, short_zero_run, long_zero_run, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
+	};
 	if (reader->step == dynamic_counts) {
 		if (!fill_bits(block, stream, 14))
 			return 0;
@@ -254,7 +263,7 @@ static int read_trees(struct reader *reader, struct s_block_state *block, struct
 		reader->width_count = 4 + take_bits(block, 4);
 		if (reader->literal_count > last_length + 1)
 			return invalid_block;
-		memset(reader->widths, 0, 19);
+		memset(reader->widths, 0, sizeof(order));
 		reader->index = 0;
 		reader->step = code_lengths;
 	}
@@ -264,7 +273,7 @@ static int read_trees(struct reader *reader, struct s_block_state *block, struct
 				return 0;
 			reader->widths[order[reader->index++]] = take_bits(block, 3);
 		}
-		if (!make_tree(&reader->width_codes, reader->widths, 19, 0))
+		if (!make_tree(&reader->width_codes, reader->widths, sizeof(order), 0))
 			return invalid_block;
 		reader->index = 0;
 		reader->step = alphabet;
@@ -274,15 +283,15 @@ static int read_trees(struct reader *reader, struct s_block_state *block, struct
 			int symbol = read_symbol(block, stream, &reader->width_codes);
 			if (symbol == need_input)
 				return 0;
-			if (symbol < 0 || (symbol == 16 && !reader->index))
+			if (symbol < 0 || (symbol == repeat_width && !reader->index))
 				return invalid_block;
-			if (symbol < 16) {
+			if (symbol < repeat_width) {
 				reader->widths[reader->index++] = symbol;
 				continue;
 			}
-			reader->value = symbol == 16 ? reader->widths[reader->index - 1] : 0;
-			reader->length = symbol == 18 ? 11 : 3;
-			reader->extra = symbol == 18 ? 7 : symbol == 17 ? 3 : 2;
+			reader->value = symbol == repeat_width ? reader->widths[reader->index - 1] : 0;
+			reader->length = symbol == long_zero_run ? 11 : 3;
+			reader->extra = symbol == long_zero_run ? 7 : symbol == short_zero_run ? 3 : 2;
 			reader->step = repeat_length;
 		}
 		if (!fill_bits(block, stream, reader->extra))
@@ -381,6 +390,7 @@ static int read_codes(struct reader *reader, struct s_block_state *block, struct
    out, or invalid_block. */
 static int read_blocks(struct reader *reader, struct s_block_state *block, struct s_inflate_stream *stream)
 {
+	enum { block_type_stored = 0, block_type_fixed = 1, block_type_dynamic = 2 };
 	for (;;) {
 		int result;
 		switch (reader->step) {
@@ -389,15 +399,15 @@ static int read_blocks(struct reader *reader, struct s_block_state *block, struc
 				return 0;
 			block->last = take_bits(block, 1);
 			switch (take_bits(block, 2)) {
-			case 0:
+			case block_type_stored:
 				take_bits(block, block->bit_count % 8); /* the length begins with a new byte */
 				reader->step = stored_length;
 				break;
-			case 1:
+			case block_type_fixed:
 				fixed_trees(reader);
 				reader->step = next_symbol;
 				break;
-			case 2:
+			case block_type_dynamic:
 				reader->step = dynamic_counts;
 				break;
 			default:

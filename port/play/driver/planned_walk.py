@@ -1,10 +1,15 @@
-"""The walk of the later levels: along ways that the planner makes while the game runs."""
+"""Plan and follow routes through the later levels while the game runs.
+
+Start at later_go. It asks for a route, checks for the answer and follows the route one sample at a time.
+later_blocked handles a route the unit cannot follow. later_ground and later_footing check for falls
+before the unit jumps, steps aside or moves in a fight."""
 import collections
 import math
 import os
 
 from driver import watches
 from driver.geometry import DEEP, SPEED, TO_THE_RIM, bearing, box, centre, flat, half_turn, heading, inside
+from driver.enemies import SWARM
 from driver.look import move_stick
 from planner.client import Planner
 
@@ -15,6 +20,7 @@ OFF_THE_WAY, UNDER_IT = 2.5, 1.6            # so far beside its line, or under i
 JUMP_AFTER, JUMP_AGAIN_AFTER, ASIDE_AFTER, GIVEN_UP_AFTER = 35, 75, 110, 200
 NO_PLAN_AFTER = 240.0       # seconds after which a question to the planner is asked again
 CARRIED_OFF = 1.0           # and so far from where it was asked, for the answer leads back there
+RIM = 3                     # so many cells of the floor's map a rim is wide at the most, before the fall behind it
 # times a goal sends the unit back to its checkpoint, and ticks a way that was shut counts toward that
 SENT_BACK, SENT_BACK_FOR = 2, 1500
 WayPlace = collections.namedtuple("WayPlace", "x y z how")     # how to come there: "walk", "jump", "drop" or "carried"
@@ -57,15 +63,15 @@ class PlannedWalk:
         if w["end"] == "no floor":
             self.no_floor(seconds, tick, reads, pos, w)
         elif w.get("until") is None or not w["until"] - 80 < tick < w["until"]:         # (a jump goes on to its end)
-            self.later_follow(seconds, tick, reads, pos, fw, key, w)
+            self.later_follow(seconds, tick, pos, fw, key, w)
 
     def ask_way(self, seconds, tick, reads, pos, key, to, structure):
         """Asks the planner for a route from the unit to its goal. Passing near people normally costs more.
         On some retries it ignores people, rules out jumps and allows deeper drops. A comrade can block a control,
         and the floors may give no warning of an obstacle overhead."""
         s, third = self.s, self.s.get("later_blocks", {}).get(key, 0) % 3 == 2
-        people = [] if third else [list(a.place) for a in s.get("actors") or () if 0.8 < math.dist(a.place, pos) < 15.0 and
-                                   key != ("foe", a.record)]
+        people = [] if third else [list(a.place) for a in s.get("actors") or () if a.squad != SWARM and
+                                   0.8 < math.dist(a.place, pos) < 15.0 and key != ("foe", a.record)]
         volume = box(reads, to["volume"]) if "volume" in to else None
         aim = centre(volume) if volume else to.get("point")
         question = dict(to, at=pos, structure=structure,
@@ -80,8 +86,11 @@ class PlannedWalk:
         self.later_stop()
 
     def way_planned(self, seconds, tick, pos, w):
-        """The planner's answer taken into the way: False while there is none, or again no floor for the same goal and
-        structure, or one for a place that a car has carried the unit away from meanwhile."""
+        """Read the planner's answer into w and return True when the caller can handle it this sample.
+        Return False while waiting. Discard the request if it times out or the answer arrives after
+        the unit moves too far from the starting point, as a car can carry it away.
+        If the planner again finds no floor for the same goal and structure, keep the answer but
+        return False. The caller handles it on the next sample."""
         s, key, structure = self.s, w["key"], w["st"]
         got = s["planner"].got(w["ask"])
         if got is not None and flat(pos, w["asked_from"]) > CARRIED_OFF:
@@ -108,9 +117,12 @@ class PlannedWalk:
         return True
 
     def no_floor(self, seconds, tick, reads, pos, w):
-        """The unit is off the level's floors: in the air, or held there by a scene, and the plan is asked
-        for again. Where it lies 900 ticks beside a ship or a wreck, from where no way leads out, it goes
-        back to the checkpoint; not where it only looks for a way to an enemy, while it waits on a car."""
+        """Retry the route when the planner finds no floor under the unit.
+        The unit may be in the air or a scene may hold it there. If it stays within half a unit
+        of the same spot for more than 900 ticks, try the last checkpoint. This can happen beside
+        a ship or a wreck with no way out.
+        Restart the timer after a gap of more than 200 ticks, during a scene or while seeking an
+        enemy, as the unit may be waiting on a car."""
         s, at = self.s, self.s.get("floorless")
         if not at or at[1] > tick or math.dist(at[0], pos) > 0.5 or tick - at[2] > 200 or self.scene_plays(reads) or \
                 is_foe(w["key"]):
@@ -147,7 +159,7 @@ class PlannedWalk:
 
     # ---- along it
 
-    def later_follow(self, seconds, tick, reads, pos, fw, key, w):
+    def later_follow(self, seconds, tick, pos, fw, key, w):
         """One sample of the walk along the way."""
         s, way = self.s, w["way"]
         self.pass_places(pos, w)
@@ -197,10 +209,13 @@ class PlannedWalk:
     def left_the_way(self, tick, pos, key, w, a, b):
         """Whether the unit has left the line from place a to place b: a fight's steps, a fall, somebody's push; or
         stands on another floor over or under b, carried there or fallen, which it would go round for good."""
-        long = max(flat(a, b), 1e-6)
-        t = w["along"] = max(0.0,
-                             min(1.0, ((pos[0] - a[0]) * (b[0] - a[0]) + (pos[1] - a[1]) * (b[1] - a[1])) / long ** 2))
-        w["off"] = math.hypot(a[0] + t * (b[0] - a[0]) - pos[0], a[1] + t * (b[1] - a[1]) - pos[1])
+        # Unlike a road, a planned step can be almost vertical. Give its horizontal length a minimum
+        # and stop at the endpoint even if the unit has gone past it.
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        length = max(flat(a, b), 1e-6)
+        along = ((pos[0] - a[0]) * dx + (pos[1] - a[1]) * dy) / length ** 2
+        t = w["along"] = max(0.0, min(1.0, along))
+        w["off"] = flat((a[0] + t * dx, a[1] + t * dy), pos)
         if w["off"] > OFF_THE_WAY or pos[2] < min(a[2], b[2]) - UNDER_IT:
             return True
         if flat(pos, b) < 0.8 and abs(pos[2] - b[2]) > 1.2 and b.how in ("walk", "jump"):
@@ -305,6 +320,7 @@ class PlannedWalk:
         if w["end"] == "near" and not foe and w["aim"] and times > 1 and not w.get("hop") and tick - w["shut"] >= 20:
             w["hop"] = True
             self.hop_off(tick, pos, fw, w["aim"], times)
+        # Check for a return to the checkpoint when the route first proves blocked.
         if not foe and tick == w["shut"] and self.no_way_out(tick, pos, key, w) and \
                 self.sent_back(seconds, tick, pos, key, "ten times without a way on"):
             s["later_blocks"][key] = 0
@@ -333,9 +349,11 @@ class PlannedWalk:
             self.step_to(pos, fw, to, 14, tick, jump="crouched")
 
     def no_way_out(self, tick, pos, key, w):
-        """Counts this blocked route and returns True if the unit is stuck enough to try the last checkpoint.
-        It counts both failures near this spot and recent failures for this goal. When the planner sees a way,
-        enough recent failures anywhere on this goal also count."""
+        """Count this blocked route and return True if the driver should try the last checkpoint.
+        Count failures near the same spot across goals. Separately count failures for this goal
+        anywhere in the last SENT_BACK_FOR ticks.
+        If the route ends "near", require ten nearby failures and five recent ones for this goal.
+        Otherwise require six nearby and five recent failures, or eight recent failures for this goal alone."""
         s, near, (pit, shut) = self.s, w["end"] == "near", self.s.get("later_pit") or (pos, 0)
         pit, shut = s["later_pit"] = (pit, shut + 1) if math.dist(pit, pos) <= 3.0 else (pos, 1)
         s["later_shut_ways"] = [(k, t) for k, t in s.get("later_shut_ways", ()) if 0 <= tick - t < SENT_BACK_FOR] + [(key, tick)]
@@ -382,9 +400,12 @@ class PlannedWalk:
             s["ground_asked"] = s["planner"].ask(ground=[round(v, 2) for v in pos], structure=structure & 0xffff)
 
     def later_footing(self, pos, way, reach):
-        """Whether a step along way ends well: no fall within 0.4 of its line up to 0.5 past its end, or a wall before
-        it. While the planner has not told the floor there yet, only one toward where the unit has stood; and on a car,
-        whose ends no floor tells, only one straight back to its middle line."""
+        """Return True if the unit can try a step in direction way without walking into a fall.
+        Check for falls within 0.4 of the line up to 0.5 past its end. A wall across the line stops the
+        check because it blocks the step, but a floor's rim is drawn like one: with a fall within RIM cells
+        behind it, it is no wall. Without a current floor map, allow only a step toward a place
+        where the unit has stood. On a car, allow only a step straight back toward its centerline.
+        The floor map does not show where the car ends."""
         if self.middle_line():
             back = self.back_to_middle(pos)
             return flat(pos, back) >= reach / 2 and math.cos(way - heading(pos, back)) > 0.95
@@ -400,13 +421,13 @@ class PlannedWalk:
             y = pos[1] + along * math.sin(way) + aside * math.cos(way) - g["corner"][1]
             i, j = int(y // size), int(x // size)
             return rows[i][j] if 0 <= i < len(rows) and 0 <= j < len(rows[i]) else "o"
-        k = 1
-        while k * 0.2 <= reach + 0.5:
-            if ground(k * 0.2, 0.0) == "#":
-                return True
-            if "o" in (ground(k * 0.2, 0.0), ground(k * 0.2, 0.4), ground(k * 0.2, -0.4)):
+        cells = 1
+        while cells * size <= reach + 0.5:
+            if ground(cells * size, 0.0) == "#":
+                return not any(ground((cells + n) * size, 0.0) == "o" for n in range(1, RIM + 1))
+            if "o" in (ground(cells * size, aside) for aside in (0.0, 2 * size, -2 * size)):
                 return False
-            k += 1
+            cells += 1
         return True
 
     def later_safe(self, pos, to, reach):

@@ -1,8 +1,8 @@
 /* Defines the damage rules and the calls that apply hits, blasts and falls to objects.
    Start with damage_apply_to_object for a hit or damage_apply_in_radius for a blast.
-   s_damage_definition holds the tag settings. damage_event.h describes the incoming hit.
-   damage_report.h describes the result for each object. The calls below also handle shields,
-   body vitality, riders and breakable parts. */
+   s_damage_definition holds the settings for one kind of damage (its tag).
+   damage_event.h describes the incoming hit. damage_report.h describes the result for each
+   object. The calls below also handle shields, body vitality, riders and breakable parts. */
 
 #ifndef DAMAGE_H
 #define DAMAGE_H
@@ -23,7 +23,7 @@ enum
 	k_combat_restriction_no_firing = 1 << _unit_forbids_fire_bit
 };
 
-/* Event flags travel with the hit. An unscored kill also skips notification of the parent. */
+/* Event flags travel with the hit. An unscored outright kill also skips notification of the parent. */
 enum
 {
 	k_damage_blast = 0x1,
@@ -38,7 +38,7 @@ enum
 	k_damage_unscored = 1 << _damage_unscored_bit,
 	k_damage_collision = 0x100,
 	k_damage_passed_to_rider = 0x200,
-	k_damage_kill_option_11 = 0x800,
+	k_damage_team_change_kill = 0x800, /* Set on a team change. Its effect is unknown. */
 	k_damage_to_projectile_host = 0x1000,
 	k_damage_outside_blast = 0x2000
 };
@@ -53,15 +53,18 @@ enum
 #define k_damage_collision_modifier_bits 0xc0
 
 /* Kinds of damage in a damage report (k_damage_reporting_mask). Projectiles, weapons and melee strikes take theirs
-   from their tags. These are the ones that lead to an announcement, a medal or a statistic of their own. */
+   from their tags. These are the ones that lead to an announcement, a medal or a statistic of their own.
+   The game counts codes 0x17, 0x18 and 0x1a as melee for medals. It records their statistics
+   separately in categories 25, 26 and 27, respectively. */
 enum e_damage_reporting_kind
 {
 	_damage_fatal_fall = 1,  /* a fall to the death or a kill volume */
 	_damage_collision = 2,
-	_damage_melee_3 = 3,
+	_damage_melee_ordinary = 3,
 	_damage_sniper_medal_first = 0xd,
 	_damage_sniper_medal_second = 0xe,
-	_damage_melee_14 = 0x14,
+	_damage_melee_battery_drain = 0x14,  /* A kill can drain the attacking weapon's battery. */
+	_damage_nonsticky_grenade = 0x15,
 	_damage_sticky = 0x16,
 	_damage_melee_17 = 0x17,
 	_damage_melee_18 = 0x18,
@@ -97,8 +100,11 @@ enum
 	_damage_category_ignore_difficulty = 1
 };
 
-/* The state of one damage region of an object (8 bytes, from the region damage block). damage_level goes from
-   0 to 255 on the way to the next stage. pending holds a delayed stage and the ticks until it comes. */
+/* Stores the state of one damage region of an object (8 bytes, from the region damage block).
+   A damage region takes damage in stages. A stage can change the visible version (permutation)
+   of a model region. The two regions have separate indices.
+   damage_level goes from 0 to 255 on the way to the next stage.
+   pending holds a delayed stage and the ticks until it comes. */
 struct s_object_region_state
 {
 	word destroyed_permutations; /* one bit per stage already destroyed, skipped or blocked */
@@ -146,7 +152,7 @@ struct s_damage_owner;
 struct s_damage_report;
 union vector3f;
 
-/* A model damage entry identifies a physics constraint by type and index within that type. */
+/* A model damage entry identifies a physics constraint (a joint) by type and index within that type. */
 struct s_damage_constraint
 {
 	byte unknown00[4];
@@ -216,8 +222,11 @@ CHECK_SIZE(s_damage_effect_definition, 0x48);
 struct s_damage_screen_response;
 
 /* Blast distances use world units and angles use radians. A positive player_radius sets the range
-   of screen feedback and can extend the search. Each target gets its own event copy, so the single
-   creature rule only stops subsequent hits that share that copy. */
+   of controller rumble, camera kick and camera shake and can extend the search. In a damage report,
+   the screen flash uses the damage scale. After the range and cover tests, a distributed client
+   passes 1 for both the screen flash and player feedback scales. The host resolves the damage.
+   Each target in the blast search gets its own event copy, so the single creature rule only stops
+   subsequent hits that share that copy. */
 struct s_damage_definition
 {
 	real minimum_radius; /* start of blast falloff */
@@ -294,9 +303,10 @@ real __fastcall damage_get_armor_multiplier(long group_a, long group_b, long arm
 
 /* Sets both maxima from the model, or zero without damage info. Each non-null argument overrides
    its maximum. A positive maximum starts full, otherwise empty. */
-void __fastcall object_set_vitality_limits(long object_index, real *body_vitality, real *shield_vitality);
+void __fastcall object_set_vitality_limits(
+	long object_index, real *maximum_body_vitality, real *maximum_shield_vitality);
 
-/* Initializes an unowned hit in the loaded BSP with no material.
+/* Initializes an unowned hit in the loaded section of the level (BSP) with no material.
    Sets scale, feedback_scale and damage_multiplier to one. distance_scale starts at zero. */
 void __fastcall damage_event_initialize(s_damage_event *event, long definition_index);
 
@@ -314,9 +324,12 @@ void __stdcall object_get_damage_owner(long object_index, s_damage_owner *owner)
    Plays the effect if the object has a shield and damage settings. */
 void __fastcall object_mark_shield_depleted(long object_index);
 
-/* Marks body and shield depleted once. Except on distributed clients, destroys flagged regions with the given
-   owner and stage selection and kills seated bipeds in a dying vehicle. With notify_parent, the last
-   rider's death can also trigger a vehicle's deferred death. */
+/* Marks body and shield depleted once. A distributed client receives the outcome from the host.
+   Other machines destroy flagged regions with the given owner and request an outright kill
+   for each seated biped in a dying vehicle. Protection against death can prevent the kill.
+   Pass true for stage_selected if an earlier stage of this hit has set the selection flag.
+   A stage can require that flag or be skipped when it is set. With notify_parent, the last rider's
+   death can also trigger a vehicle's deferred death. */
 void __stdcall object_mark_body_depleted(
 	long object_index, s_damage_owner const *owner, bool notify_parent, bool stage_selected);
 
@@ -336,17 +349,21 @@ short *__fastcall object_lookup_model_material(long object_index, long model_mat
 
 /* Requests an outright kill with the default kill tag. Protection against death can prevent the kill.
    Does nothing if the body is already depleted or the tag is missing. The owner can be null.
-   The game sets bit 11 on some unscored kills but does not test it here. */
+   The game sets bit 11 for an unscored kill when a player changes teams.
+   This function does not test the bit. Its effect is unknown. */
 void __fastcall damage_apply_default_kill(
-	long object_index, s_damage_owner const *owner, bool suppress_reaction, bool unscored, bool kill_option_11);
+	long object_index, s_damage_owner const *owner, bool suppress_reaction, bool unscored, bool team_change_kill);
 
-/* Records recent damage, applies impulses, scores deaths, triggers unit reactions and sends the report. */
+/* Records recent damage, applies impulses, scores deaths and triggers unit reactions.
+   Passes the report to the network code, which decides whether to send it. */
 void __fastcall damage_apply_aftermath(s_damage_report const *report, long object_index);
 
 /* Applies a hit to an object and delivers a damage report for each object it visits.
    Direct hits start at the outermost carrier and pass the remaining damage down to the target.
    Blasts, explicit kills and hits passed to riders skip carriers.
    Node, region and material refer to the target and can be NONE. The impact normal is optional.
+   The hit material selects the damage region. Without a hit material, the model supplies
+   the default region. The supplied region index does not select the damage region.
    The hit updates the event and can consume its shot identifier. */
 void __stdcall damage_apply_to_object(
 	s_damage_event *event, long object_index, short node_index, short hit_region_index,
@@ -363,11 +380,12 @@ void __fastcall damage_apply_to_named_region(long object_index, long region_name
    death animation suppresses a new reaction. */
 void __fastcall damage_force_object_death(long object_index);
 
-/* Tests the broken bit of the first matching constraint by type and index within that type.
-   Both queries return false without a match. */
+/* Returns true if the first constraint matching the type and index within that type is broken.
+   Returns false without a match. */
 bool __fastcall damage_constraint_is_broken(long object_index, long constraint_type, long constraint_index);
 
-/* Tests the loosened bit. The joined parts no longer act as a single rigid body. */
+/* Returns true if the first constraint matching the type and index within that type is loosened.
+   The joined parts no longer act as a single rigid body. Returns false without a match. */
 bool __fastcall damage_constraint_is_loosened(long object_index, long constraint_type, long constraint_index);
 
 /* Clears the object's damage flags and the destroyed stages of restorable regions. Restores their model
@@ -389,8 +407,10 @@ void __fastcall damage_apply_remote_permutation(
    Processes delayed stages, kill requests, recharge and damage decay. */
 bool __fastcall object_advance_timers(long object_index);
 
-/* Records which constraints break or loosen and rebuilds physics if the object has a model and a physics component.
-   Each mask uses one bit per damage constraint. Breaking a constraint can detach regions from the root. */
+/* Records which constraints break or loosen when the object has damage info.
+   Each mask uses one bit per damage constraint. The object keeps these changes even without a physics component.
+   Rebuilds physics if the object has a model and a physics component.
+   Breaking a constraint can detach regions from the root. */
 void __stdcall damage_apply_constraint_changes(long object_index, short break_mask, short loosen_mask);
 
 /* Returns the address of the model's damage information, or zero for NONE or a missing model or block. */

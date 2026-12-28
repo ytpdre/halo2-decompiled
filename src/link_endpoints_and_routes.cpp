@@ -3,6 +3,8 @@
    four endpoints, each a socket with its own port. The message gateway uses a separate one for out-of-band packets,
    which belong to no connection.
    The link tracks payload bytes and estimates wire traffic in both directions.
+   The network observer uses network_samples_reset and network_samples_add to keep a history of packet
+   loss and congestion.
    Start at network_link_receive, at the end. */
 
 #include "base_definitions.h"
@@ -54,8 +56,8 @@ enum e_link_endpoint
 struct s_link_packet
 {
 	long endpoint_index;            /* an e_link_endpoint */
-	bool unknown04;                 /* Connection packets clear this flag. Nothing reads it. */
-	byte unknown05[3];
+	bool unused_flag;               /* Connection packets clear this flag. Nothing reads it. */
+	byte unused_bytes[3];
 	s_network_address_and_port address;
 	long payload_size;
 	byte payload[k_packet_payload_buffer_bytes];
@@ -364,7 +366,7 @@ bool network_link_add_route(c_packet_link *link, long connection_index, long loc
 }
 
 // Discards all routes and closes the connections the loop visits.
-// Closing a connection moves the last route into its slot.
+// Closing a connection moves the last route into its slot unless the removed route is already last.
 // The loop skips that replacement, so some connections can stay open.
 // @retail 0x92f10
 void network_link_close_connections(c_packet_link *link)
@@ -554,8 +556,9 @@ static inline bool network_link_packet_set_payload(s_link_packet *packet, s_bits
 	return true;
 }
 
-// Sends a message that belongs to no connection. The optional size_out receives the estimated wire size even if the
-// send fails. A stream too large for the packet's payload buffer gives zero.
+// Sends a packet that belongs to no connection. The gateway can put several messages in the stream.
+// The optional size_out receives the estimated wire size even if the send fails.
+// A stream too large for the packet's payload buffer gives zero.
 // @retail 0x93100
 void network_link_send_out_of_band(c_packet_link *link, s_bitstream const *stream,
 	s_network_address_and_port const *address, long *size_out)
@@ -605,7 +608,7 @@ void network_link_send_connection_packet(c_packet_link *link, long connection_in
 		}
 		else
 			packet.endpoint_index = _link_endpoint_connection;
-		packet.unknown04 = false;
+		packet.unused_flag = false;
 		if (stream)
 		{
 			packet.payload_size = stream->size_in_bytes;
@@ -683,8 +686,8 @@ void network_link_receive_packet(c_packet_link *link, s_link_packet const *packe
 	}
 }
 
-// Receives the packets that wait at the endpoints. After each packet the search starts again at endpoint zero. A
-// full pass without a packet from a valid address ends the receive loop.
+// Receives waiting packets from the endpoints. A nonempty packet from a valid address restarts the search
+// at endpoint zero, even if the packet fails the format check. A full pass without such a packet ends the loop.
 // @retail 0x92f80
 void network_link_receive(c_packet_link *link)
 {

@@ -26,7 +26,8 @@ enum
 
 class c_game_engine_entity_definition;
 
-/* The bitstream reads signed round values and encodes a clock of NONE as zero.
+/* The packet carries unsigned round values. The reader stores them in signed fields.
+   It subtracts one from the clock, so zero in the packet means NONE.
    The enclosing mode update supplies the two bytes after this record.
    The host assigns map bases to teams. Only teams in play can be selectable, only selectable teams
    can have participated and only participating teams can still have players. */
@@ -46,8 +47,8 @@ struct s_game_engine_globals_update
 
 CHECK_SIZE(s_game_engine_globals_update, 0x22);
 
-/* The engine copies the same fields as s_game_engine_globals_update with unsigned round
-   values and clears the two trailing bytes as part of the update. */
+/* The engine stores the same fields as s_game_engine_globals_update with unsigned round
+   values. Initialization clears the two trailing bytes. Later updates leave them alone. */
 struct s_engine_settings
 {
 	word teams_in_play;
@@ -74,8 +75,8 @@ enum
 	k_juggernaut_players_flag = 1 << _juggernaut_players_bit
 };
 
-/* The shared game state, followed by one bit for each player who is a juggernaut. Clients rebuild the
-   team mask locally. */
+/* The shared game state is followed by one bit per player slot. A set bit marks a juggernaut.
+   Clients rebuild the team mask locally. */
 struct s_juggernaut_globals_update
 {
 	s_game_engine_globals_update globals;
@@ -84,8 +85,11 @@ struct s_juggernaut_globals_update
 };
 CHECK_SIZE(s_juggernaut_globals_update, 0x26);
 
-/* Writes the requested match settings and returns true if the five presence bits fit with reserve_bits left free.
-   Adds the flags of the groups that fit to written. The function can succeed without sending any group. */
+/* Writes the requested match settings that fit and returns true if the five presence bits fit with reserve_bits
+   left free. Each bit tells the reader whether the corresponding group follows. The write buffer must start
+   cleared because the writer skips the bit for an omitted group.
+   Each group must leave one extra bit free beyond reserve_bits and the remaining presence bits.
+   Adds the flags of the groups written to *written. The function can succeed without sending any group. */
 bool game_engine_globals_write_update(
 	c_game_engine_entity_definition const *definition, long reserve_bits, dword requested, dword *written,
 	s_game_engine_globals_update const *update, s_bitstream *stream);

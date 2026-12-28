@@ -2,7 +2,8 @@
 // Makes an actor leap onto the object blocking its view of the target.
 // Start at actor_behavior_blocker_leap_priority for the jump test.
 // actor_behavior_blocker_leap_control requests the jump and actor_behavior_blocker_leap_evaluate
-// decides when landing recovery is over.
+// decides when landing recovery is over. Its slot holds the leap state. The evaluator ignores
+// the low byte of the proposed replacement slot's address.
 #include "object_kinds.h"
 #include "string_handles.h"
 #include "base_definitions.h"
@@ -46,9 +47,10 @@ bool actor_find_leap_point(point3f *point, long actor_index, long object_index);
 void __stdcall actor_behavior_blocker_leap_control(long actor_index, s_slot *slot);
 
 // Gives the leap high priority if the actor is a biped with a target and a nearby sight blocker and
-// passes the jump test. Unrestricted jumpers pass automatically. The test starts at the actor's height,
-// one bounding radius in the negative x direction from the landing point. It does not use the actor's
-// actual horizontal position as the starting point.
+// passes the jump test. Actors in jump height classes 7 and above pass without testing the jump arc.
+// For other actors, the test starts at the actor's height, one bounding radius in the negative x
+// direction from the landing point. It does not use the actor's actual horizontal position as the
+// starting point.
 // @retail 0x1be4b0
 short __stdcall actor_behavior_blocker_leap_priority(long actor_index)
 {
@@ -92,7 +94,7 @@ done:
 // which must stay nearly still until the jump request succeeds and hide the target until the actor is seen
 // airborne. After recovery the actor requests a flinch facing the target if possible and the behavior ends.
 // @retail 0x1be6e0
-short __stdcall actor_behavior_blocker_leap_evaluate(long actor_index, s_slot *slot, bool candidate_slot)
+short __stdcall actor_behavior_blocker_leap_evaluate(long actor_index, s_slot *slot, bool candidate_slot_byte)
 {
 	s_blocker_leap_slot *state = (s_blocker_leap_slot *)slot_state_get(slot);
 	short result = g_actor_behavior_result_none;
@@ -107,6 +109,7 @@ short __stdcall actor_behavior_blocker_leap_evaluate(long actor_index, s_slot *s
 		{
 			result = g_actor_behavior_result_continue;
 			s_slot_object_view *unit = object_get(actor->unit_index);
+			// Only the biped record names the landing recovery state.
 			if (unit->type == _object_kind_biped && state->was_airborne && !biped_is_airborne(actor->unit_index) &&
 				((s_biped_record *)unit)->landing_kind == NONE)
 			{
@@ -123,9 +126,11 @@ short __stdcall actor_behavior_blocker_leap_evaluate(long actor_index, s_slot *s
 	return result;
 }
 
-// Chooses a landing point on the object from the nearest upward-facing leap marker. A long enough span
-// leaves room for the character's radius at both ends. Without a suitable marker the landing point is
-// the top of the bounding sphere. Always returns true.
+// Writes a landing point on the object and always returns true.
+// Chooses the upward-facing leap marker whose origin is nearest to the actor.
+// The marker defines a line segment. The actor lands at the nearest point on that segment,
+// leaving room for the character's radius at both ends if the segment is long enough.
+// Without a suitable marker, the landing point is the top of the bounding sphere.
 // @retail 0x1be410
 bool actor_find_leap_point(point3f *point, long actor_index, long object_index)
 {
@@ -137,7 +142,7 @@ bool actor_find_leap_point(point3f *point, long actor_index, long object_index)
 
 	if (character)
 		margin = character->radius;
-	if (!path_choose_leap_marker(actor_index, object_index, margin, marker, point))
+	if (!path_choose_leap_marker(actor_index, object_index, margin, (s_object_marker *)marker, point))
 	{
 		*point = object->bounds_center;
 		point->z += object->bounds_radius;
@@ -145,8 +150,9 @@ bool actor_find_leap_point(point3f *point, long actor_index, long object_index)
 	return true;
 }
 
-// Saves the blocker and its ground location, then clears the movement goal. A missing ground sector
-// prevents the leap from starting.
+// Returns true if the leap starts. The actor needs a target, an object blocking its view
+// and a ground sector for that object. On success, saves the blocker and its ground
+// location and clears the movement goal.
 // @retail 0x1be630
 bool __stdcall actor_behavior_blocker_leap_start(long actor_index, s_slot *slot)
 {

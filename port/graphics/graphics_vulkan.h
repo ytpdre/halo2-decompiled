@@ -5,16 +5,21 @@
 
 #include "graphics_target.h"
 
-/* what the processor puts into a depth buffer for a word: a clear's
-   value, and a floating-point buffer's copy from the memory */
+/* Returns the depth fraction for a clear or a copy from memory.
+   Pass the depth in the low 24 bits. For a packed depth and stencil
+   word, shift it right by eight first. A floating-point buffer uses
+   depth divided by 2^24. A fixed-point buffer uses depth divided by
+   the largest 24-bit depth, rounded to a float. */
 float port_vulkan_depth_fraction(DWORD depth, int float_depth);
-/* The other kind of depth, for draws tested on w in the lighter way: one over
-   the word (1 for the word 0, and 0 for the largest, which stands for all that
-   lies farther: the sky does). A triangle's 1/w goes evenly across the screen,
-   so the card works it out itself and tests it before the shader; a float
-   holds it as finely as the word far off, and more finely near. The nearer is
-   then the larger, and the compare functions are turned round. Either kind is
-   PORT_DEPTH_STEP over the other */
+/* Returns the reciprocal depth for draws that test w in the lighter way.
+   Zero maps to 1. The largest word maps to 0 and stands for everything
+   farther away, including the sky. Between these endpoints, dividing
+   PORT_DEPTH_STEP by the floating-point depth fraction gives the reciprocal
+   depth, and vice versa.
+   A triangle's 1/w varies evenly across the screen, so the card can compute
+   and test it before the shader runs. A float gives as much precision as
+   the word far away and more up close. Nearer depths are larger, so the
+   comparison functions reverse direction. */
 float port_vulkan_depth_over(DWORD depth);
 /* a floating-point depth buffer's fraction back to its word: the nearest
    (0 for less than nothing and for NaN, the largest from 1 on) */
@@ -38,23 +43,28 @@ char const *port_vulkan_depth_format_name(void);
    as newer from here on (with the check the memory is never behind, and
    what the game writes is found by comparing) */
 void port_vulkan_memory_access(DWORD physical, int why);
-/* the same for BYTES from the address on (a texture with all its faces
-   and levels, a container, a target): every active image over any of them, not
-   the one over the first byte alone. written: the memory counts as newer
-   than each from here on; not written (a texture read): an image stays as
-   new as the memory, so the next draw into it needs no copy back */
+/* Copies newer pixels and carried bytes back to memory for the range
+   of bytes starting at physical. This covers every active image that
+   overlaps the range, including later faces and levels of a texture.
+   The range can also cover a container or a target.
+   Set written if the caller may write. Memory then counts as newer
+   than each affected image. A texture read leaves each memory_newer
+   flag unchanged. An image already in step needs no upload on its
+   next draw. */
 void port_vulkan_memory_range(DWORD physical, DWORD bytes, int why, int written);
-/* brings the target's image up to date with the memory when the memory is
-   newer, and gives the host device the recorded commands. With the check it
-   waits for them and compares the image with the memory, byte for byte. 0
-   when there is no image or a step failed */
+/* Updates the target's image from newer pixels in memory and submits
+   the recorded commands. Returns 0 if the image is missing or the
+   update, submission or required wait fails. Otherwise returns 1.
+   With the check on, it waits and tries to compare the image with
+   memory byte for byte. The comparison does not affect the result. */
 int port_vulkan_settle(struct port_target const *target);
 /* brings the target's image up to date with the memory (what the game or
    the software path wrote there since) and waits for the host device, with
    no comparison; 0 when there is no image or a step failed */
 int port_vulkan_sync(struct port_target const *target);
-/* the image's pixels as the backend holds them (width * 4 bytes a row);
-   0 when there is no image */
+/* Copies the image as the backend holds it into pixels, width * 4 bytes
+   per row. Call port_vulkan_sync first to include changes from memory.
+   Returns 1 on success or 0 if the image is missing or the copy fails. */
 int port_vulkan_read(struct port_target const *target, unsigned char *pixels);
 /* with the check, every active image of a swizzled
    target is brought up to date with the memory and compared with it
@@ -82,27 +92,39 @@ void port_vulkan_memory_compare_counts(unsigned long long counts[6]);
 /* the shapes' and the pipelines' lookups at a draw, the entries
    skipped for a different hash, and those with a matching hash */
 void port_vulkan_lookup_counts(unsigned long long counts[3]);
-/* the kept textures whose kept copy's memory (from the first byte of level 0 to
-   past the last level of the last face) or palette lies over the memory from
-   bits for bytes: each compared again at its next draw
-   (port_memory_changes_of); how many */
+/* Marks cached textures for another comparison at their next draw
+   (port_memory_changes_of). Returns the number newly marked.
+   A texture qualifies if its palette or any part of its saved range
+   overlaps the bytes starting at bits. The saved range runs from the
+   first byte of level 0 through the last level of the last face. */
 unsigned port_vulkan_memory_marked(void const *bits, size_t bytes);
-/* for the host test (host/wide_test.c): a draw of this state's triangles into
-   corners, PORT_PIXEL_TRIANGLE_FLOATS each, the first of them the buffer's
-   float number first_float, from triangles written out or (NULL) from their
-   places among vertices; wide 0: each one number at a time. counts: the
-   triangles past level 0, written wide, one number at a time, then the mask
-   of the stages on and of those whose planes a triangle weighed through 1/w
-   takes */
+/* Writes triangle records into corners for host/wide_test.c. Each record
+   takes PORT_PIXEL_TRIANGLE_FLOATS floats. The first starts at float
+   number first_float in the buffer. If triangles is NULL, places gives
+   the three vertex numbers for each triangle. With wide set to 0, the
+   function writes one number at a time.
+   counts[0] counts triangles past texture level 0.
+   counts[1] counts triangles written with vector operations.
+   counts[2] counts triangles written one number at a time.
+   counts[3] is the mask of active texture stages.
+   counts[4] marks the stages whose planes a triangle uses when its
+   coordinates are weighted by 1/w. */
 void port_vulkan_record_test(struct port_pixel_state const *pixel, int wide, struct port_triangle const *triangles,
 	struct port_vertex_out const *vertices, unsigned const (*places)[3], unsigned count, float *corners, size_t first_float,
 	unsigned long counts[5]);
-/* The lighter corners from vertices already on the step (host/wide_test.c).
-   1 the same bits as the full rule, -1 different, 0 the full rule needed. */
+/* Compares the fast and full calculations of a triangle's corners for
+   lighter shading (host/wide_test.c). The vertices must already have
+   x and y on the rasterizer's grid. Returns 1 for identical bits,
+   -1 for a difference or 0 if the triangle needs the full calculation. */
 int port_vulkan_light_test(struct port_pixel_state const *pixel, struct port_vertex_out const *vertices,
 	unsigned const place[3]);
-/* One face of a byte image or an image of fours, also for host/decode_test.c.
-   fours asks for an image of fours. On failure try floats or, for lighter shading, rounded bytes. */
+/* Decodes one face of a texture level into out. Returns 1 on success.
+   Supply the format's channel divisors. With fours set to 0, allow
+   four bytes per texel. Otherwise allow 16 bytes per texel for the
+   texel itself and its neighbors to the right, below and diagonally
+   below right. Neighbors wrap at the edges.
+   On failure try floats or, for lighter shading, rounded bytes.
+   host/decode_test.c also uses this call. */
 int port_vulkan_texture_level(struct port_sampler const *s, DWORD level, DWORD face, float const divisors[4],
 	int fours, BYTE *out);
 /* a clear of some channels about to be done in the memory
@@ -115,12 +137,13 @@ void port_vulkan_back_kinds_text(char *text, size_t room);
 int port_vulkan_clear_some(struct port_target const *target, DWORD x, DWORD y, DWORD width, DWORD height, DWORD mask,
 	D3DCOLOR color);
 unsigned long port_vulkan_clear_some_done(void);
-/* the present's part of the backend: the memory's newer pixels to the back
-   buffer's image, with copy_frame set a copy of the image into a buffer of host
-   memory for the window recorded with the frame's commands (*copied 1 when it
-   was), and the commands given to the host device without a wait (with the
-   check: waited for, and the image compared with the memory, as
-   port_vulkan_settle); 1 when there is an image */
+/* Updates the back buffer's image from newer pixels in memory and
+   submits the frame's commands without waiting. With the check on,
+   it waits and compares the image with memory as port_vulkan_settle does.
+   Returns 1 if the image exists and both the update and command
+   submission succeed. With copy_frame set, it also tries to record a
+   copy to host memory for the window with the frame's commands.
+   It sets *copied to 1 if it records the copy and to 0 otherwise. */
 int port_vulkan_present(struct port_target const *target, int copy_frame, unsigned long frame, int *copied);
 /* the commands recorded so far go to the host device without a
    wait, at the present of a frame left out. 1 when commands were given */
@@ -136,17 +159,17 @@ int port_vulkan_give(void);
 int port_vulkan_window_frame(unsigned long now, unsigned long after, unsigned char const **pixels, DWORD *width,
 	DWORD *height, DWORD *format, unsigned long *frame);
 void port_vulkan_window_shown(void);
-/* makes the draw's pixel stage into a host shader module once per
-   shape (vulkan/shaders.h). 1 when the host device took the module */
-int port_vulkan_pixel_shader(struct port_pixel_state const *state);
-/* a draw through the pixel stage by the drawing backend (graphics_vulkan.c):
-   its shader, its textures as host images, the blend, depth and stencil
-   tests as the pipeline's state, its constants in a uniform buffer; on the
-   target's image and the depth buffer's. 0 when the backend did not draw
-   it (the caller draws it in memory, after port_vulkan_memory_range on
-   the target and the depth buffer), 1 when it did, 2 when it did and the
-   check wants the same draw in memory too (then port_vulkan_software_drew
-   after it) */
+/* Draws triangles through the Vulkan pixel stage (graphics_vulkan.c).
+   The shader reads textures from host images and constants from a
+   uniform buffer. The pipeline controls blending and the depth and
+   stencil tests on the target and depth images.
+   Returns 0 if Vulkan leaves the draw to software. Before drawing in
+   memory, call port_vulkan_memory_range for each texture read, including
+   all its faces and levels, with written set to 0. Call it with written
+   set to 1 for the target and any depth or stencil buffer in use.
+   Returns 1 if Vulkan draws the triangles. Returns 2 if Vulkan draws
+   them and the check also requires the same draw in memory. Call
+   port_vulkan_software_drew after that software draw. */
 int port_vulkan_pixel_draw(struct port_target const *target, struct port_triangle const *triangles, unsigned count,
 	DWORD x0, DWORD y0, DWORD x1, DWORD y1, DWORD mask, struct port_pixel_state const *pixel);
 /* the same draw from its vertices and its triangles' places in
@@ -159,10 +182,11 @@ unsigned long port_vulkan_stipple_draws(void);
 /* the driver's code: the bytes this run began with, those written last, how
    often */
 void port_vulkan_code_counts(unsigned long counts[3]);
-/* a level's shapes worked out from the materials the game has
-   loaded for it and made before its first frame (vulkan/level_shapes.h). The
-   device calls it at a clear; it looks at three pointers
-   unless a level has just come */
+/* Starts preparing shapes from a new level's materials before its first
+   frame (vulkan/level_shapes.h). The device calls this at each clear.
+   Three pointers tell whether a new level has arrived. The game waits
+   only up to the configured time. Remaining shapes can finish while
+   the game runs or at their first draw. */
 void port_vulkan_level(void);
 /* the check: the software path drew the same draw in memory, within the
    rectangle (and on the depth buffer's memory): the kept copies follow,

@@ -1,6 +1,7 @@
-/* port/graphics/graphics_program_internal.h: what the vertex stage's three files share: the loaded programs and their
-   decoded instructions (graphics_program.c), the plan in rows that a block of vertices runs by
-   (graphics_program_rows.c), and that plan as the host's own instructions (graphics_program_code.c). */
+/* port/graphics/graphics_program_internal.h defines what the three files of the vertex stage share.
+   Start with port_program_step, one instruction decoded by graphics_program.c.
+   Follow it to port_row_step and port_row_shape, which describe how graphics_program_rows.c
+   runs a block of vertices. graphics_program_code.c compiles that plan to machine code. */
 #ifndef PORT_GRAPHICS_PROGRAM_INTERNAL_H
 #define PORT_GRAPHICS_PROGRAM_INTERNAL_H
 
@@ -47,7 +48,7 @@ enum port_scalar_operation
 	PORT_SCALAR_OVER,                /* one over C's x, in every part; */
 	PORT_SCALAR_OVER_HELD,           /* the same held within the console's range (port_rcc) */
 	PORT_SCALAR_OVER_ROOT,           /* one over the square root of C's x without its sign, in every part */
-	PORT_SCALAR_POWER,               /* 2 to the power of C's x: of its whole part, its fraction, of all of it, 1 */
+	PORT_SCALAR_POWER,               /* for X = C's x, the parts are 2^floor(X), X - floor(X), 2^X and 1 */
 	PORT_SCALAR_LOGARITHM,           /* C's x without its sign to the base 2: the exponent, the mantissa, the logarithm, 1 */
 	PORT_SCALAR_LIGHT                /* 1, the diffuse and the specular light by C's x, y and w, 1 */
 };
@@ -104,8 +105,10 @@ extern struct port_program_blocks port_program_blocks;
 /* the scalar operation on one vertex: the four parts of its result from C's */
 void port_program_scalar(DWORD scalar_op, float const c[4], float scalar[4]);
 
-/* the whole number a vertex program's address adds to a constant's: one that a long cannot hold (an infinity,
-   NaN), or any that leads out of the constants from every one of them, is one below them all */
+/* Returns the offset to add to a constant's index, rounded down to a whole number.
+   The instruction supplies an eight-bit index. An offset of -256 puts even index 255
+   below the first constant. Use that offset for NaN, infinity and any address
+   outside the open interval (-256, 256), before converting to long. */
 static inline long port_address_step(float address)
 {
 	return address > -256.0f && address < 256.0f ? (long)port_floorf(address) : -256;
@@ -176,24 +179,35 @@ extern struct port_row_shape port_row_shape;
 void port_program_plan_rows(void);
 /* the next block looks the selected program up again */
 void port_program_rows_forget(void);
-/* groups of four vertices through the selected program: from inputs, or with fill, which fills the inputs' rows itself
-   (what is its own); returns whether the program writes the fog */
+/* Runs the selected program on groups of four vertices and writes their results to outs.
+   Returns 1 if the program writes fog, 0 otherwise.
+   If fill is NULL, the vertices come from inputs. Otherwise fill receives what unchanged,
+   the number of vertices, a mask of the input registers the program reads and the rows to fill. */
 int port_program_run_rows(float const (*const inputs[])[4], port_program_fill *fill, void const *what,
 	struct port_vertex_out *const outs[], int groups);
 
-/* Whether a step takes only the exponents of its exponential or logarithm (PARTS: x 8 to w 1):
-   2 to the power of floor(X), or floor(log2 |X|), in x, what is left over in y, 1 in w; not the real power in z */
+/* Returns 1 for a power or logarithm whose writes do not need z, the full power or logarithm.
+   The parts mask runs from 8 for x to 1 for w. For a power, x is 2 raised to floor(X)
+   and y is X - floor(X). For a logarithm, x is floor(log2 |X|) and y is the mantissa.
+   Both operations give 1 in w. */
 static inline int port_row_exponent_only(int scalar_op, unsigned parts)
 {
 	return (scalar_op == PORT_SCALAR_POWER || scalar_op == PORT_SCALAR_LOGARITHM) && !(parts & 2u);
 }
 
-/* That step for a group of X: the numbers are X's own exponent and its other bits, so four are made at once with no call
-   of the C library. The game's invisible figures have three such steps at every corner, mostly a logarithm of 0 (minus
-   infinity) and two to that power (0). The library's way, port_program_scalar, makes all four parts: what is left over of
-   minus infinity is NaN, and though nothing takes it, the block was run a second time for it (port_row_code_run).
-   0 is returned where a lane has to go the library's way: it is too large or small, NaN, or so near below a power
-   of two that the library's logarithm rounds up to it. Everywhere else both ways are the same, bit for bit */
+/* Computes the requested parts of a power or logarithm for four lanes when port_row_exponent_only
+   returns 1. Returns 1 if those parts match port_program_scalar bit for bit. The caller must
+   ignore z. Returns 0 if any lane needs the C library. The caller then uses it for all four lanes.
+
+   The shortcut uses the bits of a floating-point number to build a power of two or extract
+   an exponent and mantissa. It falls back for values outside its range, NaNs and values
+   just below a power of two whose logarithm may round up to the next integer.
+
+   The game's invisible figures use three such steps per vertex. They often take the logarithm
+   of zero, which gives minus infinity, then raise two to that power, which gives zero.
+   port_program_scalar computes all four parts. Subtracting minus infinity from itself for y
+   gives NaN and can make port_row_code_run repeat the block even when no write takes y.
+   The shortcut avoids that subtraction when y is unused. */
 static inline int port_row_exponent(int scalar_op, unsigned parts, __m128 x, __m128 result[4])
 {
 	__m128 const one = _mm_set1_ps(1.0f), sign = _mm_set1_ps(-0.0f), below_all = _mm_set1_ps(-INFINITY);
@@ -232,7 +246,8 @@ static inline int port_row_exponent(int scalar_op, unsigned parts, __m128 x, __m
 
 /* ---- the plan as machine code (graphics_program_code.c) ---- */
 
-/* HALO2_PORT_VERTEX_CODE: 1 (unset too), the code runs; 0, the loops over the plan; 2 ("check"), both */
+/* Returns the execution mode. HALO2_PORT_VERTEX_CODE selects 0 for "0" (loops),
+   2 for "check" (both), and 1 for any other value or no setting (machine code if available). */
 int port_row_code_mode(void);
 /* finds the selected program's code or writes it, with port_row_shape; 0 where the loops must run the program */
 int port_row_code_find(void);

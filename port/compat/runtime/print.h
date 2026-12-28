@@ -1,6 +1,9 @@
 /* Format narrow and 16-bit text with Microsoft's argument and buffer
-   rules. Count all characters even after the buffer fills. An exact
-   fit has no terminator and only an overflow returns -1.
+   rules. Start at port_format. It counts all characters even after
+   the buffer fills. An exact fit has no terminator and only an
+   overflow returns -1.
+   On AArch64, port_values_fscanf also unpacks the game's destination
+   addresses for the host's fscanf.
    Part of msvc_runtime.c. */
 
 struct port_output {
@@ -42,7 +45,16 @@ static int port_has_flag(const struct port_spec *spec, char c)
 	return strchr(spec->flags, c) != NULL;
 }
 
-/* Zero padding follows the sign, even for infinity and NaN. */
+/* Append a flag once, leaving the next byte of the zeroed array as the terminator. */
+static void port_add_flag(struct port_spec *spec, int *count, char flag)
+{
+	if (*count < (int)sizeof(spec->flags) - 1 && !port_has_flag(spec, flag))
+		spec->flags[(*count)++] = flag;
+}
+
+/* Write the formatted floating-point number with padding to the
+   requested width. Zero padding follows the sign, even for infinity
+   and NaN. */
 static void port_put_float(struct port_output *out, const struct port_spec *spec, const char *text)
 {
 	int length = (int)strlen(text);
@@ -59,7 +71,8 @@ static void port_put_float(struct port_output *out, const struct port_spec *spec
 		port_pad(out, ' ', pad);
 }
 
-/* Build digits backwards. Precision sets the minimum digit count
+/* Write an integer with its sign or prefix and field padding.
+   Build the digits backward. Precision sets the minimum digit count
    and overrides zero padding. The sign or hex prefix precedes zeros. */
 static void port_put_integer(struct port_output *out, const struct port_spec *spec,
                              unsigned int conversion, unsigned long long magnitude, int negative)
@@ -109,6 +122,12 @@ static void port_put_integer(struct port_output *out, const struct port_spec *sp
 		port_pad(out, ' ', spaces);
 }
 
+/* Read one unsigned byte or 16-bit character from a string or format. */
+static unsigned int port_text_unit(const void *text, int wide, size_t i)
+{
+	return wide ? ((const port_wchar *)text)[i] : ((const unsigned char *)text)[i];
+}
+
 static void port_put_string(struct port_output *out, const struct port_spec *spec,
                             const void *text, int wide_text)
 {
@@ -121,14 +140,13 @@ static void port_put_string(struct port_output *out, const struct port_spec *spe
 		wide_text = 0;
 	}
 	while ((spec->precision < 0 || length < (size_t)spec->precision) &&
-	       (wide_text ? ((const port_wchar *)text)[length] : ((const char *)text)[length]))
+	       port_text_unit(text, wide_text, length))
 		length++;
 	pad = spec->width > (int)length ? spec->width - (int)length : 0;
 	if (!spec->minus)
 		port_pad(out, spec->zero ? '0' : ' ', pad);
 	for (i = 0; i < length; i++) {
-		unsigned int c = wide_text ? ((const port_wchar *)text)[i]
-		                           : (unsigned char)((const char *)text)[i];
+		unsigned int c = port_text_unit(text, wide_text, i);
 		/* The C locale has only 256 single-byte characters. */
 		if (!out->wide && c > 0xff)
 			c = '?';
@@ -148,16 +166,11 @@ static int port_most_width(int value)
 	return value > PORT_MOST_WIDTH ? PORT_MOST_WIDTH : value;
 }
 
-static unsigned int port_format_unit(const void *format, int wide, size_t i)
-{
-	return wide ? ((const port_wchar *)format)[i] : (unsigned char)((const char *)format)[i];
-}
-
 static int port_format_number(const void *format, int wide, size_t *i)
 {
 	int value = 0;
 	unsigned int c;
-	while ((c = port_format_unit(format, wide, *i)) >= '0' && c <= '9') {
+	while ((c = port_text_unit(format, wide, *i)) >= '0' && c <= '9') {
 		value = port_most_width(value * 10 + (int)(c - '0'));
 		(*i)++;
 	}
@@ -187,19 +200,19 @@ typedef va_list port_values;
    next character, or i if there is no modifier. */
 static size_t port_read_size(const void *format, int wide, size_t i, struct port_spec *spec)
 {
-	unsigned int c = port_format_unit(format, wide, i);
+	unsigned int c = port_text_unit(format, wide, i);
 	if (c == 'h' || c == 'w' || c == 'L') {
 		spec->size = c == 'w' ? 'l' : (int)c;
 		return i + 1;
 	}
 	if (c == 'l') {
-		int twice = port_format_unit(format, wide, i + 1) == 'l';
+		int twice = port_text_unit(format, wide, i + 1) == 'l';
 		spec->size = twice ? port_size_64 : 'l';
 		return i + 1 + (size_t)twice;
 	}
 	if (c == 'I') {
-		unsigned int d1 = port_format_unit(format, wide, i + 1);
-		unsigned int d2 = d1 ? port_format_unit(format, wide, i + 2) : 0;
+		unsigned int d1 = port_text_unit(format, wide, i + 1);
+		unsigned int d2 = d1 ? port_text_unit(format, wide, i + 2) : 0;
 		if (d1 == '6' && d2 == '4') {
 			spec->size = port_size_64;
 			return i + 3;
@@ -220,20 +233,18 @@ static inline size_t port_read_spec(const void *format, int wide, size_t i, port
 	memset(spec, 0, sizeof(*spec));
 	spec->precision = -1;
 	for (;;) {
-		c = port_format_unit(format, wide, i);
+		c = port_text_unit(format, wide, i);
 		if (c != '-' && c != '+' && c != ' ' && c != '#' && c != '0')
 			break;
-		if (flag_count < (int)sizeof(spec->flags) - 1 && !strchr(spec->flags, (int)c))
-			spec->flags[flag_count++] = (char)c;
+		port_add_flag(spec, &flag_count, (char)c);
 		i++;
 	}
-	if (port_format_unit(format, wide, i) == '*') {
+	if (port_text_unit(format, wide, i) == '*') {
 		spec->width = PORT_VALUE(*arguments, int);
 		/* A negative width implies the '-' flag. Cap it before negating. */
 		if (spec->width < 0) {
 			spec->width = spec->width < -PORT_MOST_WIDTH ? PORT_MOST_WIDTH : -spec->width;
-			if (flag_count < (int)sizeof(spec->flags) - 1 && !strchr(spec->flags, '-'))
-				spec->flags[flag_count++] = '-';
+			port_add_flag(spec, &flag_count, '-');
 		}
 		spec->width = port_most_width(spec->width);
 		i++;
@@ -241,9 +252,9 @@ static inline size_t port_read_spec(const void *format, int wide, size_t i, port
 		spec->width = port_format_number(format, wide, &i);
 	}
 
-	if (port_format_unit(format, wide, i) == '.') {
+	if (port_text_unit(format, wide, i) == '.') {
 		i++;
-		if (port_format_unit(format, wide, i) == '*') {
+		if (port_text_unit(format, wide, i) == '*') {
 			spec->precision = port_most_width(PORT_VALUE(*arguments, int));
 			i++;
 		} else {
@@ -253,7 +264,7 @@ static inline size_t port_read_spec(const void *format, int wide, size_t i, port
 	spec->minus = port_has_flag(spec, '-');
 	spec->zero = port_has_flag(spec, '0');
 	i = port_read_size(format, wide, i, spec);
-	spec->conversion = port_format_unit(format, wide, i);
+	spec->conversion = port_text_unit(format, wide, i);
 	return i;
 }
 
@@ -288,7 +299,8 @@ static void port_convert_character(struct port_output *out, struct port_spec *sp
 	}
 }
 
-/* d, i, o, u, x and X: 64 bits for I64 and ll, 16 for h, 32 for any other size */
+/* Read and write an integer argument for d, i, o, u, x or X.
+   Use 64 bits for I64 and ll, 16 for h and 32 for any other size. */
 static void port_convert_integer(struct port_output *out, struct port_spec *spec, port_values *arguments)
 {
 	const int is_signed = spec->conversion == 'd' || spec->conversion == 'i';
@@ -358,7 +370,7 @@ static int port_format(void *buffer, int wide, size_t count, const void *format,
 	size_t i = 0;
 	for (;;) {
 		struct port_spec spec;
-		unsigned int c = port_format_unit(format, wide, i++);
+		unsigned int c = port_text_unit(format, wide, i++);
 		if (!c)
 			break;
 		if (c != '%') {
@@ -398,13 +410,15 @@ int port_values_sprintf(char *buffer, const char *format, port_values values)
 	return port_format(buffer, 0, (size_t)0x7fffffff, format, values);
 }
 
+#define PORT_PRINTF_MAX_BYTES (64 * 1024 * 1024)
+
 int port_values_printf(const char *format, port_values values)
 {
 	size_t room = 1024;
 	char *text = malloc(room);
 	int length = -1;
 	/* port_format says -1 as long as the text does not fit */
-	while (text && (length = port_format(text, 0, room, format, values)) < 0 && room < 0x4000000) {
+	while (text && (length = port_format(text, 0, room, format, values)) < 0 && room < PORT_PRINTF_MAX_BYTES) {
 		free(text);
 		room *= 4;
 		text = malloc(room);

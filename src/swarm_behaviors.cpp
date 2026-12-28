@@ -2,10 +2,16 @@
 /* The behaviors of a swarm's actor. It orders its creatures to attack, hold distance or scatter after losses.
    One creature can claim a fallen ally and approach the body ahead of the swarm's orders.
    Start at actor_behavior_swarm_choose and the table g_actor_behavior_swarm_children_table.
-   Each behavior has a handler with callbacks. The priority says how much the actor wants to begin it, evaluate
-   whether it goes on, and update_movement gives the order that swarm_creature_steering.cpp carries out.
-   A running behavior keeps its state in a slot of the actor.
-   The target is a prop, the AI's record of an object that it knows about. */
+   Attack, hold distance and scatter each have a handler with three main callbacks.
+   The priority says how much the actor wants to begin the behavior. The evaluate callback decides whether
+   it continues. The update_movement callback gives the order that swarm_creature_steering.cpp carries out.
+   A running behavior keeps its state in a slot of the actor. The three evaluators ignore the low byte
+   of the candidate slot address passed by the chooser.
+   The body claim trigger can assign a creature to a body without changing the actor's running behavior.
+   A prop is the record that a group of actors shares for a known object or swarm.
+   Each actor has its own reference to the prop. Two actors can have different references
+   to the same target. A creature keeps its actor's reference to a body, while the prop
+   records whether any creature has claimed it. */
 
 #include "string_handles.h"
 #include "base_definitions.h"
@@ -60,13 +66,13 @@ short g_actor_behavior_swarm_done = NONE;
 short g_actor_behavior_swarm_continue = k_actor_result_continue;
 
 short __stdcall actor_behavior_swarm_scatter_priority(long actor_index);
-short __stdcall actor_behavior_swarm_scatter_evaluate(long actor_index, s_slot *slot, bool active);
+short __stdcall actor_behavior_swarm_scatter_evaluate(long actor_index, s_slot *slot, bool candidate_slot_byte);
 void __stdcall actor_behavior_swarm_scatter_stop(long actor_index, s_slot *slot);
 void __stdcall actor_behavior_swarm_scatter_update_movement(long actor_index, s_slot *slot);
-short __stdcall actor_behavior_swarm_attack_evaluate(long actor_index, s_slot *slot, bool active);
+short __stdcall actor_behavior_swarm_attack_evaluate(long actor_index, s_slot *slot, bool candidate_slot_byte);
 void __stdcall actor_behavior_swarm_attack_update_movement(long actor_index, s_slot *slot);
 short __stdcall actor_behavior_swarm_hold_distance_priority(long actor_index);
-short __stdcall actor_behavior_swarm_hold_distance_evaluate(long actor_index, s_slot *slot, bool active);
+short __stdcall actor_behavior_swarm_hold_distance_evaluate(long actor_index, s_slot *slot, bool candidate_slot_byte);
 void __stdcall actor_behavior_swarm_hold_distance_update_movement(long actor_index, s_slot *slot);
 short __stdcall actor_behavior_swarm_claim_body_trigger(long actor_index, s_slot *slot);
 short __stdcall actor_behavior_swarm_choose(long actor_index, short level, t_slot_choice_argument candidate_slot);
@@ -179,7 +185,7 @@ void __stdcall actor_behavior_swarm_scatter_stop(long actor_index, s_slot *slot)
 // range from the target. Scattering then lasts for the configured duration. Losing the target, swarm or settings
 // ends it at once.
 // @retail 0x256300
-short __stdcall actor_behavior_swarm_scatter_evaluate(long actor_index, s_slot *slot, bool active)
+short __stdcall actor_behavior_swarm_scatter_evaluate(long actor_index, s_slot *slot, bool candidate_slot_byte)
 {
 	// With inlining disabled, spell out the actor and swarm lookups to avoid extra calls.
 	s_actor_view *actor = ((s_actor_view *)(g_actors->data + (actor_index & k_record_pool_index_mask) * sizeof(s_actor_view)));
@@ -204,7 +210,7 @@ short __stdcall actor_behavior_swarm_scatter_evaluate(long actor_index, s_slot *
 			}
 			else
 			{
-				s_actor_object_observation *prop = prop_state_get_by_index(actor->prop_ref_index);
+				s_actor_object_observation *target_observation = prop_state_get_by_index(actor->prop_ref_index);
 				real range = character->scatter_distance * k_swarm_scatter_completion_fraction;
 				s_ai_object_iterator iterator;
 				s_handler_object_view *object;
@@ -219,9 +225,9 @@ short __stdcall actor_behavior_swarm_scatter_evaluate(long actor_index, s_slot *
 					s_object_ai_data *creature;
 					if (!object->controller_type && (creature = (s_object_ai_data *)((byte *)object + object->ai_offset)) != NULL)
 					{
-						double delta_x = (double)prop->position.x - creature->position.x;
-						double delta_y = (double)prop->position.y - creature->position.y;
-						double delta_z = (double)prop->position.z - creature->position.z;
+						double delta_x = (double)target_observation->position.x - creature->position.x;
+						double delta_y = (double)target_observation->position.y - creature->position.y;
+						double delta_z = (double)target_observation->position.z - creature->position.z;
 						double distance_squared = delta_z * delta_z;
 						distance_squared += delta_x * delta_x;
 						distance_squared += delta_y * delta_y;
@@ -264,7 +270,7 @@ void __stdcall actor_behavior_swarm_scatter_update_movement(long actor_index, s_
 
 // Lets the attack go on while the actor has a target.
 // @retail 0x2564a0
-short __stdcall actor_behavior_swarm_attack_evaluate(long actor_index, s_slot *slot, bool active)
+short __stdcall actor_behavior_swarm_attack_evaluate(long actor_index, s_slot *slot, bool candidate_slot_byte)
 {
 	short result = g_actor_behavior_swarm_done;
 
@@ -294,6 +300,7 @@ struct s_swarm_ally_iterator
 	long index;
 };
 
+// Returns the next clump member or NULL at the end of the chain.
 static inline s_actor_view *swarm_ally_iterator_next(s_swarm_ally_iterator *iterator)
 {
 	s_actor_view *member = 0;
@@ -302,7 +309,7 @@ static inline s_actor_view *swarm_ally_iterator_next(s_swarm_ally_iterator *iter
 	{
 		member = actor_get(iterator->next_index);
 		iterator->index = iterator->next_index;
-		iterator->next_index = member->next_index;
+		iterator->next_index = member->next_clump_actor_index;
 	}
 	return member;
 }
@@ -357,7 +364,7 @@ short __stdcall actor_behavior_swarm_hold_distance_priority(long actor_index)
 // Lets the swarm go on holding its distance while a non-swarm ally fights the same target nearby.
 // The ally can move farther from the target than it had to be to start the order.
 // @retail 0x256650
-short __stdcall actor_behavior_swarm_hold_distance_evaluate(long actor_index, s_slot *slot, bool active)
+short __stdcall actor_behavior_swarm_hold_distance_evaluate(long actor_index, s_slot *slot, bool candidate_slot_byte)
 {
 	short result = g_actor_behavior_swarm_continue;
 
@@ -368,7 +375,8 @@ short __stdcall actor_behavior_swarm_hold_distance_evaluate(long actor_index, s_
 	return result;
 }
 
-// Makes the swarm's creatures keep between the minimum and maximum distances in the character tag.
+// Orders the creatures to stay within a range of distances from the target.
+// The character tag, the character definition stored in the map, sets the minimum and maximum distances.
 // @retail 0x256680
 void __stdcall actor_behavior_swarm_hold_distance_update_movement(long actor_index, s_slot *slot)
 {
@@ -418,6 +426,7 @@ bool object_find_upward_marker(s_object_marker *markers, long object_index, bool
 	return result;
 }
 
+// Tells whether the object has lost all of its body vitality.
 PRIVATE __forceinline bool object_body_is_depleted(s_object_common_datum *object)
 {
 	return TEST_FIELD_BIT(object->body_depleted);
@@ -430,11 +439,11 @@ PRIVATE __forceinline bool object_body_is_depleted(s_object_common_datum *object
 bool prop_ref_is_usable_body(long prop_ref_index)
 {
 	bool result = false;
-	s_prop_datum *prop = prop_ref_get(prop_ref_index);
+	s_prop_datum *prop_ref = prop_ref_get(prop_ref_index);
 
-	if (prop->state >= _prop_perceived && prop->state <= _prop_just_lost && prop->type == _prop_ally_body)
+	if (prop_ref->state >= _prop_perceived && prop_ref->state <= _prop_just_lost && prop_ref->type == _prop_ally_body)
 	{
-		s_object_common_datum *object = (s_object_common_datum *)object_get(prop->object_index);
+		s_object_common_datum *object = (s_object_common_datum *)object_get(prop_ref->object_index);
 
 		if (object_body_is_depleted(object) && object->object_type == _object_kind_biped &&
 			(!(object->ai_combat_flags & k_combat_restriction_restrict_melee) ||
@@ -448,14 +457,15 @@ bool prop_ref_is_usable_body(long prop_ref_index)
 
 // Sends a creature to take over the body of a dead ally. Chooses the unclaimed usable body whose upward marker
 // is closest to the actor and assigns it to the free creature nearest the body's origin. Does so only with AI
-// active and at most 13 awake actors. Always returns done, since the creature approaches the marker on its own.
+// active and at most 13 awake actors. Always returns NONE, even on success. The trigger proposes no new
+// behavior for the actor because the assigned creature approaches the marker on its own.
 // @retail 0x256810
 short __stdcall actor_behavior_swarm_claim_body_trigger(long actor_index, s_slot *slot)
 {
 	if (g_ai_shared_state->active && g_ai_shared_state->awake_actor_count <= k_swarm_claim_body_actor_limit)
 	{
 		long best_prop_ref_index = NONE;
-		short first_marker_up;
+		short best_uses_first_marker;
 		s_actor_view *actor = actor_get(actor_index);
 		real best_distance_squared = k_swarm_maximum_distance_squared;
 		s_iterator prop_iterator;
@@ -480,7 +490,7 @@ short __stdcall actor_behavior_swarm_claim_body_trigger(long actor_index, s_slot
 				if (best_distance_squared > distance_squared)
 				{
 					best_prop_ref_index = index;
-					first_marker_up = uses_first_marker;
+					best_uses_first_marker = uses_first_marker;
 					best_distance_squared = distance_squared;
 				}
 			}
@@ -503,6 +513,7 @@ short __stdcall actor_behavior_swarm_claim_body_trigger(long actor_index, s_slot
 			{
 				s_object_ai_data *creature;
 
+				// The iterator's view gives the AI block offset. The slot view also names the parent.
 				if (!object->controller_type && (creature = (s_object_ai_data *)((byte *)object + object->ai_offset)) != NULL &&
 					((s_slot_object_view *)object)->parent_index == NONE && creature->goal_prop_ref == NONE)
 				{
@@ -528,7 +539,7 @@ short __stdcall actor_behavior_swarm_claim_body_trigger(long actor_index, s_slot
 
 				creature->goal_prop_ref = best_prop_ref_index;
 				// The animation uses side zero for the first marker, one for the second.
-				creature->body_marker_side = first_marker_up == 0;
+				creature->body_marker_side = best_uses_first_marker == 0;
 				prop->is_body_claimed = true;
 			}
 		}

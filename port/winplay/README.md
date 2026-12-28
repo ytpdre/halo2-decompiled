@@ -89,9 +89,9 @@ in `build/play/map-letters.tsv`. The same letter can mean different things in tw
 
 ## What the player reaches
 
-On easy `run.py` has finished the first six levels and most of the seventh. With the extra rules here,
-`port/play`'s driver has finished the rest, the twelfth in three parts. [Level by level](docs/reached.md)
-gives the results for both players, what help was given and where they get stuck.
+On easy `port/play`'s driver, with the extra rules here, has finished every level of the campaign, the twelfth in three
+parts. `run.py` has finished the first six and most of the seventh. [Level by level](docs/reached.md) gives the results
+for both players, what help was given and where they get stuck.
 
 ## What is surprising here
 
@@ -104,11 +104,11 @@ gives the results for both players, what help was given and where they get stuck
 
 ## Tests
 
-    python3 port/winplay/test.py                  # all, one after the other
+    python3 port/winplay/test.py                  # all, four at once; -j 8 for eight
     python3 port/winplay/test.py -k level_door    # one, or a few, by a part of the name
 
-Look for `PASS`, `SKIP` or `FAIL` beside each check. With `-k`, make sure the checks you wanted appear.
-The last line can say `every check passed` even when no name matched.
+Each check has a line with `PASS`, `SKIP` or `FAIL`, and the last line counts them. The command fails when one did, or
+when `-k` found no check of that name.
 
 The checks need no game data, no Windows image, no Wine and no network. Every `HALO2_PORT_` setting of yours is
 cleared first. They keep real time, since the harness does. `tests/` has a file for each part of the harness,

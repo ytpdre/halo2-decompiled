@@ -2,7 +2,11 @@
 // Building a rigid body with the motion that its description asks for, and changing the kind of motion
 // later. A motion is the object that holds a body's pose, velocities, mass and damping.
 // The c_havok_rigid_body constructor builds a new body and havok_body_set_motion_type changes an existing one.
-// Both make motions with havok_body_create_motion. Havok is a third-party physics library.
+// Both use havok_body_create_motion for dynamic bodies. A fixed body gets its motion directly.
+// A dynamic body responds to forces. A keyframed body follows prescribed velocities.
+// The casts give different views of the same body or motion. Each view declares the fields or
+// methods needed for one operation, such as waking the body or retrieving its saved motion.
+// Havok is a third-party physics library.
 #include "havok_components.h"
 #include <math.h>
 #include "havok_body_mass.h"
@@ -23,16 +27,19 @@ enum
 	k_havok_detached_constraint_stack_capacity = 0x10
 };
 
-// If the diagonal inertia terms differ by less than this share of their sum, a body counts as a sphere.
+// For automatic selection, the sum of all three pairwise differences in absolute value
+// must be below this fraction of the sum of the diagonal inertia terms to choose sphere motion.
 #define k_havok_sphere_inertia_spread 0.1f
 
 // Where a motion's s_havok_query_placement starts, the part that collision queries read: the previous and
 // current centers of mass, then the world transform.
 #define k_havok_motion_placement_offset 0x60
 
-// The methods of a motion, in the order of its table. This file calls those with a comment, to read and change the
-// motion while the body switches between motion kinds. The others only keep their places in the table, without their
-// parameters. c_motion_dispatch in havok_motion_base.h declares them in full.
+// The methods of a motion appear in the order of its virtual table. This file calls the methods with
+// comments to read and change the motion when the body switches kinds. The others only keep their
+// places in the table and omit their parameters. c_motion_dispatch in havok_motion_base.h declares
+// the methods through snapshot_into in full. c_havok_keyframed_motion in havok_motion_accessors.h
+// declares set_source, which fixed motion inherits.
 class c_havok_body_motion
 {
 public:
@@ -61,7 +68,7 @@ public:
 	virtual void set_rotation() {}
 	virtual void set_position_rotation() {}
 	virtual void store_transform() {}
-	// These two set the linear and the angular velocity.
+	// Sets the linear velocity. The next method sets the angular velocity.
 	virtual void store_linear_velocity(void const *value) {}
 	virtual void store_angular_velocity(void const *value) {}
 	virtual void velocity_at() {}
@@ -73,6 +80,8 @@ public:
 	virtual void add_torque() {}
 	virtual void interpolate() {}
 	// Copies the pose, sweep and transform into another motion, leaving its mass and damping intact.
+	// The sweep records the previous and current centers of mass, the distance swept by rotation
+	// and the fraction of the step covered.
 	// Fixed motion writes zero velocities. Other motions copy their velocities.
 	virtual void snapshot_into(c_havok_body_motion *other) {}
 	// Saves the dynamic motion and copies its sweep radius and centres, keeping inverse mass zero.
@@ -82,16 +91,17 @@ public:
 	// Deletes the motion without a test for null. Written this way to match the original's code.
 	void havok_body_motion_destroy() { delete this; }
 
-	char unknown4[0x14 - 4];
+	// The reference header, solver offset, sweep radius and inverse inertia precede damping.
+	char reference_and_motion_parameters[0x14 - 4];
 	float linear_damping;
 	float angular_damping;
-	char unknown1c[0x20 - 0x1c];
+	char padding_before_center[0x20 - 0x1c];  // The center starts on a 16-byte boundary.
 	// The fourth component holds the inverse mass.
 	float local_center_of_mass[4];
 	float rotation[4];
 	char velocities[0x60 - 0x40];
 	// The s_havok_query_placement from here on ends with the position.
-	char centers_and_axes[0xb0 - 0x60];
+	char centers_and_axes[k_havok_motion_sweep_and_rotation_bytes];
 	float position[4];
 };
 CHECK_OFFSET(c_havok_body_motion, centers_and_axes, k_havok_motion_placement_offset);
@@ -105,9 +115,11 @@ struct s_havok_body_inertia_matrix
 };
 
 // Creates the requested kind of motion at the given position and rotation. Keyframed motion ignores
-// mass, inertia and center of mass. Any-dynamic motion compares the three diagonal inertia terms: it selects
-// sphere motion if the differences between each two of them add up to less than a tenth of the sum of all
-// three, and diagonal inertia otherwise.
+// mass, inertia and center of mass. Sphere motion uses one moment of inertia for all three axes.
+// Diagonal inertia motion uses a separate moment for each axis.
+// Any-dynamic motion selects sphere motion if the three absolute pairwise differences between
+// the diagonal inertia terms add up to less than a tenth of their sum. Otherwise it selects
+// diagonal inertia motion.
 // @retail 0x311940
 static c_havok_body_motion *__cdecl havok_body_create_motion(int kind, void const *position, void const *rotation,
 	float mass, s_havok_body_inertia_matrix const *inertia_matrix, void const *local_center_of_mass)
@@ -162,7 +174,9 @@ static c_havok_body_motion *__cdecl havok_body_create_motion(int kind, void cons
 	return motion;
 }
 
-// Wakes a body that sleeps, if it belongs to a simulation island, a group of bodies that sleep and wake together.
+// Requests activation if the body belongs to a sleeping simulation island.
+// An island is a group of bodies that sleep and wake together.
+// Activation leaves a fixed island asleep and does nothing outside a world.
 inline void c_havok_rigid_body::havok_body_activate_if_inactive()
 {
 	if (!((hkRigidBody const *)this)->body_is_simulating().m_bool && simulation_island != 0)
@@ -171,20 +185,23 @@ inline void c_havok_rigid_body::havok_body_activate_if_inactive()
 	}
 }
 
-// Builds a body from the described shape, pose, friction and restitution. Fixed bodies skip
-// velocity, damping and deactivator settings. Only nonfixed bodies with a shape compute a radius.
+// Builds a body from the described shape, pose, friction and restitution.
+// Fixed bodies skip velocity, damping and deactivator settings.
+// The deactivator decides when the body can sleep. Only nonfixed bodies with a shape
+// compute the radius of a sphere around the center of mass that encloses the shape.
 // @retail 0x311ba0
 c_havok_rigid_body::c_havok_rigid_body(s_havok_body_description const *description) : c_havok_physics_entity(description)
 {
-	bool const never_moves = description->dynamics_kind == _havok_motion_kind_fixed;
-	if (never_moves)
+	bool const starts_fixed = description->dynamics_kind == _havok_motion_kind_fixed;
+	if (starts_fixed)
 	{
 		is_immovable = true;
 		motion = (c_havok_body_motion *)new c_havok_fixed_motion(&description->transform_translation, &description->orientation);
-		placement = (char *)motion + k_havok_motion_placement_offset;
+		placement = motion->centers_and_axes;
 	}
 	else
 	{
+		// The selector reads the diagonal as floats from the three vector columns.
 		motion = havok_body_create_motion(description->dynamics_kind, &description->transform_translation, &description->orientation,
 			description->inertial_mass, (s_havok_body_inertia_matrix const *)&description->local_inertia_matrix,
 			&description->local_center_of_mass);
@@ -194,7 +211,7 @@ c_havok_rigid_body::c_havok_rigid_body(s_havok_body_description const *descripti
 		motion->store_angular_velocity(&description->angular_velocity);
 		motion->linear_damping = description->linear_damping;
 		motion->angular_damping = description->angular_damping;
-		placement = (char *)motion + k_havok_motion_placement_offset;
+		placement = motion->centers_and_axes;
 		((c_havok_entity_deactivator_view *)this)->update(description->deactivator_type);
 		if (collision_shape != 0)
 		{
@@ -206,6 +223,7 @@ c_havok_rigid_body::c_havok_rigid_body(s_havok_body_description const *descripti
 }
 
 // The old motion supplies the inertia matrix for the new motion.
+// The casts to s_havok_body_inertia_matrix expose the floats in these three aligned columns.
 struct s_havok_saved_inertia
 {
 	__m128 columns[3];
@@ -219,7 +237,8 @@ static inline bool havok_motion_is_dynamic(int kind)
 
 // Changes a rigid body's kind of motion. Fixed and keyframed bodies need a saved motion to resume
 // dynamic motion. Any-dynamic accepts any current or saved dynamic kind. When fixed status changes,
-// the world adjusts constraints and reinserts the body even if detachment is still queued.
+// the world adjusts constraints and reinserts the body even if the request to remove the body
+// from the world is still in the queue.
 // @retail 0x311e40
 void c_havok_body_motion_view::havok_body_set_motion_type(int kind)
 {
@@ -331,8 +350,8 @@ void c_havok_body_motion_view::havok_body_set_motion_type(int kind)
 	}
 	// Collision queries now read the placement in the new motion. A body whose fixed status changed goes into
 	// the world anew.
-	char *const placed = (char *)body->motion;
-	body->placement = placed + k_havok_motion_placement_offset;
+	c_havok_body_motion *const placed = body->motion;
+	body->placement = placed->centers_and_axes;
 	body->is_immovable = kind == _havok_motion_kind_fixed;
 	if (world)
 	{

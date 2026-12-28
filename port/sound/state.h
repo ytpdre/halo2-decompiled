@@ -1,7 +1,7 @@
-/* What the files of the sound device share: the device with its buffers and
-   streams, the settings that the game gives each of them, and the functions
-   that one file calls in another. The tests in C++ see the first part, the
-   settings. */
+/* Defines the records and functions that the sound device's files share.
+   Start at struct IDirectSound for the device and its lists of buffers and
+   streams. Their records are just above it. The settings that the game
+   gives them come first and are the only part the C++ tests see. */
 #ifndef PORT_SOUND_STATE_H
 #define PORT_SOUND_STATE_H
 
@@ -143,10 +143,10 @@ static inline double sound_low_band(struct sound_split *s, double input, double 
     return s->low;
 }
 
-/* Once a block, for what a filter keeps: a value too small for a normal float counts
-   as silence. Left alone it may never get to zero, since each step among
-   the smallest numbers rounds back to the same one, and a processor can take
-   a hundred times as long over those. */
+/* Sets a filter's saved value to zero if it is too small for a normal float.
+   Call this once per block. Otherwise the value may never reach zero because
+   each step rounds back to the same number. A processor can take a hundred
+   times as long to work with numbers that small. */
 static inline void sound_settle(double *kept)
 {
     if (fabs(*kept) < FLT_MIN)
@@ -164,6 +164,21 @@ struct sound_biquad {
     double b0, b1, b2, a1, a2;
     double x1, x2, y1, y2;
 };
+/* Filters one sample: gives the output, and keeps the last two inputs and outputs for the next step.
+   Inline for the same reason as sound_low_band. */
+static inline double sound_biquad_step(struct sound_biquad *s, double x)
+{
+    double y = s->b0 * x + s->b1 * s->x1 + s->b2 * s->x2 - s->a1 * s->y1 - s->a2 * s->y2;
+    s->x2 = s->x1;
+    s->x1 = x;
+    s->y2 = s->y1;
+    s->y1 = y;
+    return y;
+}
+void sound_peak_set(struct sound_biquad *s, double hz, double gain, double quality);
+void sound_biquad_settle(struct sound_biquad *s);
+int sound_biquad_rings(const struct sound_biquad *s);
+
 struct sound_filter {
     DSFILTERDESC applied;
     double shift;
@@ -172,10 +187,17 @@ struct sound_filter {
 };
 void sound_filter_apply(struct sound_filter *filter, const DSFILTERDESC *desc, unsigned channels,
                         double shift, struct sound_pair *samples, unsigned frames);
-void sound_filter_apply_two(struct sound_filter *first, struct sound_filter *second, const DSFILTERDESC *desc,
-                            unsigned channels, double shift, struct sound_pair *a, struct sound_pair *b,
-                            unsigned frames);
 int sound_filter_tail(const struct sound_filter *filter);
+
+/* distortion.c: what speech by radio goes through, ON once the game has set it */
+struct sound_distortion {
+    int on;
+    double level;
+    struct sound_biquad equalizer[2];   /* before the curve and behind it */
+};
+void sound_distortion_set(struct sound_distortion *distortion, const DSFX_HIGH_LEVEL_EFFECT_DESCRIPTION *desc);
+void sound_distortion_apply(struct sound_distortion *distortion, struct sound_pair *samples, unsigned frames);
+int sound_distortion_tail(const struct sound_distortion *distortion);
 
 /* What an input buffer takes in during a block (bus.c), for its direct path
    and for its way to the rooms. While every input brings the same block for
@@ -259,6 +281,7 @@ struct sound_image {
     DSEFFECTIMAGELOC location;
     DSFX_HIGH_LEVEL_EFFECT_DESCRIPTION settings[effect_count];
     struct sound_reverb *rooms[sound_rooms];
+    struct sound_distortion distortion;
     DWORD state[effect_count][state_bytes / sizeof(DWORD)];
 };
 struct IDirectSound {

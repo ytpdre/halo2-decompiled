@@ -62,7 +62,7 @@ bool __stdcall message_broadcast_search_decode(s_bitstream *stream, long size, s
 	return stream_overflowed(stream) ? false : true;
 }
 
-// The reply identifies the search and describes the game the browser found.
+// Write the host's search reply with the version, search ID and description of its session.
 // search_id echoes the query's session_id. The ID of the game itself is in description.session_id.
 // @retail 0x000ac730
 void __stdcall message_broadcast_reply_encode(s_bitstream *stream, long size, s_network_message_search_reply *message)
@@ -97,7 +97,7 @@ void network_message_types_register_discovery(c_network_message_type_table *coll
 		message_broadcast_reply_encode, message_broadcast_reply_decode);
 }
 
-// The connection request carries the sender's sequence number and connection flags.
+// Write the sender's sequence number and connection flags into the connection request.
 // The observer swaps the near and far end flags because the sender's near end is the receiver's far end.
 // @retail 0x000ac8a0
 void __stdcall message_connect_request_encode(s_bitstream *stream, long size, s_network_message_connect_request *message)
@@ -129,7 +129,7 @@ bool __stdcall message_connect_refuse_decode(s_bitstream *stream, long size, s_n
 	return stream_overflowed(stream) ? false : true;
 }
 
-// The reply acknowledges the requester's sequence number and supplies the responder's.
+// Write the connection reply by echoing the requester's sequence number first and supplying the responder's second.
 // @retail 0x000ac9e0
 void __stdcall message_connect_establish_encode(s_bitstream *stream, long size, s_network_message_connect_establish *message)
 {
@@ -153,8 +153,8 @@ void __stdcall message_connect_closed_encode(s_bitstream *stream, long size, s_n
 	stream_write_checked(stream, message->reason, k_close_reason_bits);
 }
 
-// Read both sequence numbers and the close reason. Return true if the stream has enough
-// data and the reason is in the game's range.
+// Read both sequence numbers and the close reason and return true if the stream has
+// enough data and the game recognizes the reason.
 // @retail 0x000acab0
 bool __stdcall message_connect_closed_decode(s_bitstream *stream, long size, s_network_message_connect_closed *message)
 {

@@ -1,5 +1,7 @@
-// Test a grenade throw near more than 32 friendly actors and up to four players. The game caps the actor
-// list at 32 and appends the players. Check that it tests every player without overwriting the stack.
+// Test a grenade throw near more than 32 friendly actors and up to four players.
+// The game keeps up to 32 friendly actors and adds the players after them. It tests the grenade's
+// path against a capsule around each person, an upright cylinder with rounded ends.
+// Check that the number of player capsule tests matches the number of players and that the stack guard stays intact.
 // @with src/ai.cpp
 // @flags -fstack-protector-all
 //
@@ -7,6 +9,8 @@
 
 #include "../../../src/ai_projectile_clearance.cpp"
 #include "actor_datum.h"
+#include "bit_vector.h"
+#include "game_allegiances.h"
 #include "game_loop.h"
 #include "globals.h"
 #include "object_kinds.h"
@@ -19,7 +23,9 @@
 enum
 {
 	k_friend_limit = 32, k_friends = 40, k_most_players = 4,
-	k_units = k_friends + k_most_players, k_actor_salt = 0x10000
+	k_units = k_friends + k_most_players,
+	/* The salt identifies this use of a slot in the actor pool. */
+	k_actor_salt_bits = 1 << k_record_pool_salt_shift
 };
 
 static s_record_pool actors, clumps, players, objects;
@@ -30,12 +36,12 @@ static s_player_datum player_records[k_most_players];
 static dword player_bits;
 static s_object_header_datum headers[k_units];
 static s_unit_record units[k_units];
-static byte all_at_peace[0x100];
-s_game_allegiance_globals *g_game_allegiance_globals = (s_game_allegiance_globals *)all_at_peace;
+static s_game_allegiance_globals all_at_peace;
+s_game_allegiance_globals *g_game_allegiance_globals = &all_at_peace;
 static s_current_game campaign;
 s_current_game *g_current_game = &campaign;
 
-static int tested, players_tested;
+static int capsule_tests, player_capsule_tests;
 
 extern "C" void __cdecl exit(int);
 extern "C" unsigned long __security_cookie = 0x9d2c5681;
@@ -53,12 +59,12 @@ extern "C" __attribute__((fastcall, no_stack_protector)) void __security_check_c
 /* Store the unit index in the capsule's x coordinate so the distance test can count players separately. */
 void __stdcall biped_get_collision_capsule(long object_index, point3f *center, real *height, real *radius)
 {
-	center->x = (real)(object_index & 0xffff);
+	center->x = (real)(object_index & k_object_pool_index_mask);
 	center->y = center->z = 0.0f;
 	*height = 0.0f;
 	*radius = 0.25f;
 }
-bool bit_vector_has_bit(dword const *bits, long index) { return bits[index >> 5] >> (index & 31) & 1; }
+bool bit_vector_has_bit(dword const *bits, long index) { return bit_vector_test(bits, index); }
 long actor_resolve_object_prop(long, long, bool) { return NONE; }
 bool __stdcall collision_trace_line(long, point3f const *, vector3f const *, long, long, s_collision_test_result *)
 {
@@ -66,8 +72,8 @@ bool __stdcall collision_trace_line(long, point3f const *, vector3f const *, lon
 }
 long segments_are_within_radius(point3f const *, vector3f const *, point3f const *friend_center, vector3f const *, real)
 {
-	tested++;
-	players_tested += friend_center->x >= (real)k_friends;
+	capsule_tests++;
+	player_capsule_tests += friend_center->x >= (real)k_friends;
 	return 0;
 }
 
@@ -79,18 +85,18 @@ static void throw_beside(long player_count)
 
 	players.high_water_index = players.actual_count = player_count;
 	player_bits = (1 << player_count) - 1;
-	tested = players_tested = 0;
-	bool is_clear = ai_projectile_path_is_clear(k_actor_salt | k_friends, &origin, &velocity,
-		0.2f, -1.0f, NONE, false);
+	capsule_tests = player_capsule_tests = 0;
+	bool is_clear = ai_projectile_path_is_clear(k_actor_salt_bits | k_friends, &origin, &velocity,
+		k_projectile_step_seconds, -1.0f, NONE, false);
 	port_check(is_clear, "nobody is in the grenade's way");
-	port_check(tested == k_friend_limit + player_count && players_tested == player_count,
+	port_check(capsule_tests == k_friend_limit + player_count && player_capsule_tests == player_count,
 		"each player is looked at, behind the 32 friends");
 }
 
 static void port_test(void)
 {
 	campaign.game_type = _game_state_campaign;
-	memset(all_at_peace, 0xff, sizeof(all_at_peace));
+	memset(&all_at_peace, 0xff, sizeof(all_at_peace));
 	actors.data = (byte *)friends;
 	clumps.data = (byte *)&group;
 	objects.data = (byte *)headers;
@@ -100,10 +106,10 @@ static void port_test(void)
 	players.bitmap = &player_bits;
 
 	/* Link all 40 friends into the thrower's clump. The thrower occupies the last actor slot. */
-	group.first_actor_index = k_actor_salt;
+	group.first_actor_index = k_actor_salt_bits;
 	for (long i = 0; i <= k_friends; i++)
 	{
-		friends[i].next_index = i < k_friends ? k_actor_salt | (i + 1) : NONE;
+		friends[i].next_clump_actor_index = i < k_friends ? k_actor_salt_bits | (i + 1) : NONE;
 		friends[i].unit_index = i < k_friends ? i : NONE;
 		friends[i].vehicle_index = friends[i].first_prop_ref_index = NONE;
 	}

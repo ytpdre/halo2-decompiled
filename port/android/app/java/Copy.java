@@ -22,8 +22,13 @@ final class Copy {
     private final byte[] buffer = new byte[256 * 1024];
     volatile boolean stopRequested;
 
+    // Return the installation path without recovering or changing anything on disk.
+    static File gameFolder(File parent) {
+        return new File(parent, "game");
+    }
+
     Copy(File parent) {
-        game = new File(parent, "game");
+        game = gameFolder(parent);
         old = new File(parent, "previous");
         incoming = new File(parent, "incoming");
         ready = new File(incoming, "ready");
@@ -54,7 +59,9 @@ final class Copy {
             throw new IOException();
     }
 
-    // A process kill can fall between the two directory renames. Keep the
+    // Recover an interrupted game or map pack installation and return the game
+    // folder's path. The folder may not exist yet.
+    // Android can kill the process between two directory renames. Keep the
     // previous copy until its replacement and any inherited packs are in place.
     File installed() throws IOException {
         if (old.exists()) {
@@ -109,6 +116,11 @@ final class Copy {
         Files.write(index.toPath(), contents);
     }
 
+    // A file in ready is complete only if its size matches the selection.
+    private static boolean complete(File file, long bytes) {
+        return file.isFile() && file.length() == bytes;
+    }
+
     // Copies the whole selection into "ready", or goes on where the last try ended.
     private void fetch(GameFiles source, String location, LongSupplier space, Progress bar) throws IOException {
         checkStop();
@@ -118,8 +130,7 @@ final class Copy {
         for (String path : source.files.keySet()) {
             checkStop();
             long length = source.files.get(path).bytes;
-            File done = new File(ready, path);
-            if (done.isFile() && done.length() == length)
+            if (complete(new File(ready, path), length))
                 continue;
             File part = new File(parts, path);
             if (part.length() > length)
@@ -137,7 +148,7 @@ final class Copy {
             checkStop();
             GameFiles.Entry file = source.files.get(path);
             File done = new File(ready, path);
-            if (done.isFile() && done.length() == file.bytes)
+            if (complete(done, file.bytes))
                 continue;
             File part = new File(parts, path);
             Files.createDirectories(part.getParentFile().toPath());
@@ -176,7 +187,7 @@ final class Copy {
 
     // The game's files in place of the ones that are there. Packs that were
     // added to those stay, unless the new files bring their own.
-    void run(GameFiles source, String location, LongSupplier space, Progress bar) throws IOException {
+    void installGame(GameFiles source, String location, LongSupplier space, Progress bar) throws IOException {
         if (source.missing() != null)
             throw new IOException();
         fetch(source, location, space, bar);
@@ -190,9 +201,10 @@ final class Copy {
         remove(incoming);
     }
 
-    // Map packs beside the maps that are there. A same-named folder in content is replaced in full.
-    void add(GameFiles source, String location, LongSupplier space, Progress bar) throws IOException {
-        if (source.packs().isEmpty() || !game.exists())
+    // Map packs beside the maps that are there, or alone, for a game that plays from a disc image.
+    // A same-named folder in content is replaced in full.
+    void installPacks(GameFiles source, String location, LongSupplier space, Progress bar) throws IOException {
+        if (source.packs().isEmpty())
             throw new IOException();
         fetch(source, location, space, bar);
         Files.createDirectories(packs.toPath());

@@ -3,6 +3,8 @@
 // An AI index selects a squad, a squad group, an actor or a starting location. Start with ai_actor_iterator_new
 // and ai_squad_iterator_new to see which actors or squads each selection yields.
 // Scripts can also queue command scripts, which direct the current actor's movement, targeting and animation.
+// A script definition can run on several actors. Each queue entry is a separate instance with its own orders.
+// Other commands control perception, health, dialogue and where an actor looks, or create a named flock.
 
 #include "object_kinds.h"
 #include "unit_request_dispatch.h"
@@ -94,9 +96,6 @@ enum
 	k_script_gaze_priority = 1,
 	k_vehicle_entry_level = 1,
 	k_squad_seat_capacity = 320,
-	k_bitmap_word_shift = 5,
-	k_bitmap_bit_mask = 0x1f,
-	k_seats_per_word = 32,
 	k_clump_mask_words = 1,
 	k_vehicle_load_candidate_limit = 64
 };
@@ -118,14 +117,16 @@ enum
 #define k_squad_gunner_score 20.0f
 #define k_squad_passenger_score 1.0f
 
+// Returns the common fields of a live object, including the vitality flags used by scripts.
 inline s_object_common_datum *ai_script_object_get(long object_index)
 {
 	return (s_object_common_datum *)object_header_get(object_index)->object;
 }
 
-// Returns the actor named by an AI index, or NONE. A starting location selects the first squad member
-// with the same starting location name. An actor reference supplies the pool index and gets the current
-// generation number (salt) from the pool.
+// Return an actor handle for an actor reference or a matching starting location, or NONE otherwise.
+// A starting location selects the first squad member with the same starting location name.
+// An actor reference must supply an occupied pool slot. The lookup reads its current generation
+// number (salt) without checking whether the slot is occupied.
 // @retail 0x272b70
 long ai_index_resolve_actor(long ai_index)
 {
@@ -284,7 +285,8 @@ s_actor_datum *ai_actor_iterator_next(s_ai_actor_iterator *iterator)
 	return NULL;
 }
 
-/* Prepends a swarm creature to the script list. The count rises even if allocation fails. */
+/* Prepends a swarm creature to the script list. One actor controls all the creatures in a swarm.
+   The count rises even if allocation fails. */
 inline void ai_script_object_list_add(long list_index, long object_index)
 {
 	s_script_object_list *list = &((s_script_object_list *)g_object_list_headers->data)[list_index & k_record_pool_index_mask];
@@ -351,6 +353,8 @@ long ai_get_unit_actor_reference(long object_index)
 	return k_ai_index_none;
 }
 
+// Return the object record for a live object, or NULL for NONE.
+// Any index other than NONE must name a live object.
 inline s_slot_object_view *object_get_or_null(long object_index)
 {
 	return object_index == NONE ? NULL : object_get(object_index);
@@ -373,6 +377,7 @@ void ai_detach_list_actors(long list_index)
 	}
 }
 
+// Sets or clears death protection on one object, skipping NONE.
 inline void ai_script_object_set_death_protection(long object_index, bool prevent_death)
 {
 	if (object_index != NONE)
@@ -542,6 +547,7 @@ void ai_suppress_squad_hearing(long ai_index, bool is_deaf)
 	}
 }
 
+// Sets whether members of this squad can see.
 PRIVATE __forceinline void squad_set_blind(s_squad_datum *squad, bool is_blind)
 {
 	if (is_blind)
@@ -582,6 +588,7 @@ void ai_set_blindness(long ai_index, bool is_blind)
 	}
 }
 
+// Returns the nearest whole number of ticks at the current tick rate.
 inline long ai_seconds_to_ticks_round(real seconds)
 {
 	return real_to_long((real)g_game_time_globals->ticks_per_second * seconds);
@@ -602,6 +609,7 @@ static inline s_actor_datum *squad_actor_iterator_next_inlined(s_squad_actor_ite
 }
 
 // Reveal the object for five seconds to squad members who already have a reference to it.
+// A prop is the clump's shared record of the object. Its references identify individual observers.
 // Only a squad index is accepted.
 // @retail 0x273d30
 void ai_reveal_object_to_squad(long ai_index, long object_index)
@@ -630,16 +638,17 @@ void ai_reveal_object_to_squad(long ai_index, long object_index)
 				s_ai_prop *prop = &((s_ai_prop *)g_props->data)[prop_index & k_record_pool_index_mask];
 				if (prop->object_index == object_index)
 				{
-					long member_index = prop->first_node_index;
-					while (member_index != NONE)
+					long reference_index = prop->first_node_index;
+					while (reference_index != NONE)
 					{
-						s_prop_datum *member = &((s_prop_datum *)g_prop_references->data)[member_index & k_record_pool_index_mask];
-						if (actor_datum_get(member->actor_index)->squad_index == squad_index)
+						s_prop_datum *reference = &((s_prop_datum *)g_prop_references->data)[
+							reference_index & k_record_pool_index_mask];
+						if (actor_datum_get(reference->actor_index)->squad_index == squad_index)
 						{
-							member->recent_event_type = _prop_event_scripted;
-							member->event_remaining_ticks = (short)ai_seconds_to_ticks_round(k_script_reveal_seconds);
+							reference->recent_event_type = _prop_event_scripted;
+							reference->event_remaining_ticks = (short)ai_seconds_to_ticks_round(k_script_reveal_seconds);
 						}
-						member_index = member->next_for_prop;
+						reference_index = reference->next_for_prop;
 					}
 				}
 				prop_index = prop->next_index;
@@ -693,7 +702,7 @@ void ai_spawn_selection(long ai_index)
 			ai_squad_iterator_new_inline(&iterator, ai_index);
 			while (ai_squad_iterator_next(&iterator))
 				squad_spawn(NONE, iterator.squad_index, NONE, false, true);
-			g_ai_shared_state->last_spawned_index = ai_index;
+			g_ai_shared_state->last_spawn_selection = ai_index;
 		}
 		else if (type == _ai_index_type_starting_location)
 		{
@@ -704,7 +713,7 @@ void ai_spawn_selection(long ai_index)
 				starting_location_index < g_scenario->squads[(word)squad_index].count)
 			{
 				squad_spawn(1, squad_index, ai_index, false, true);
-				g_ai_shared_state->last_spawned_index = (word)squad_index;
+				g_ai_shared_state->last_spawn_selection = (word)squad_index;
 			}
 		}
 	}
@@ -744,7 +753,8 @@ bool ai_index_has_squad(long ai_index, long squad_index)
 	return result;
 }
 
-// Transfer the selected actors and squad vehicles. Actors waiting to rejoin wait for the new squad instead.
+// Transfer the selected actors and squad vehicles to the destination squad.
+// Unassigned actors waiting to rejoin a selected squad now wait for the destination squad.
 // @retail 0x274140
 void ai_transfer_to_squad(long ai_index, long squad_index)
 {
@@ -819,7 +829,7 @@ void ai_spawn_aboard_transports(long ai_index, long squad_ai_index)
 			squad_spawn(NONE, iterator.squad_index, NONE, false, true);
 			squad_board_transport_vehicles(target_squad_index, iterator.squad_index);
 		}
-		g_ai_shared_state->last_spawned_index = ai_index;
+		g_ai_shared_state->last_spawn_selection = ai_index;
 	}
 }
 
@@ -869,9 +879,9 @@ short ai_get_combatant_count(long ai_index)
 }
 
 // Reset the unit's controls or the swarm's orientations before the next activation.
-// The squad lookup returns s_actor_datum. The activity mode is in s_actor_view.
 inline void actor_reset_movement_controls(long actor_index)
 {
+	// This view matches the one in actor_set_braindead to preserve the code in both callers.
 	s_actor_view *actor = (s_actor_view *)actor_datum_get(actor_index);
 	if (actor->is_swarm && actor->swarm_index != NONE)
 		swarm_reset_orientations(actor->swarm_index);
@@ -882,6 +892,7 @@ inline void actor_reset_movement_controls(long actor_index)
 
 // Stops or restarts an actor's thinking. Stopping also resets its movement controls.
 // Restarting raises an inactive actor to intermediate activity. An active actor keeps its current level.
+// The squad lookup returns s_actor_datum. The activity mode is in s_actor_view.
 inline void actor_set_braindead(long actor_index, bool stop_thinking)
 {
 	s_actor_view *actor = (s_actor_view *)actor_datum_get(actor_index);
@@ -1186,7 +1197,7 @@ struct s_vehicle_load_candidate
 };
 CHECK_SIZE(s_vehicle_load_candidate, 0xc);
 
-// The loader sets individual bits of s_vehicle_entry_slot. Unlike s_cs_vehicle_entry_slot in
+// The loader sets individual bits of s_vehicle_entry_slot. Unlike the enter_vehicle order in
 // command_scripts.cpp, it skips the range check during the approach.
 struct s_vehicle_enter_slot
 {
@@ -1231,7 +1242,8 @@ short vehicle_driver_seat_index(long vehicle_index)
 	return result;
 }
 
-// Prefer actors without an entry order, then the shorter distance.
+// Returns a negative value if the left actor chooses first, positive for the right or zero for a tie.
+// Actors without an entry order go first, then those closer to the vehicle.
 // @retail 0x274a10
 PRIVATE int __cdecl vehicle_load_candidate_compare(void const *left, void const *right)
 {
@@ -1247,15 +1259,16 @@ PRIVATE int __cdecl vehicle_load_candidate_compare(void const *left, void const 
 	return 0;
 }
 
-// Offer each actor its best compatible seat. Actors already boarding choose
-// last. Within each group the nearest actor chooses first.
+// Offer each candidate its best compatible seat. Take the first 64 selected actors
+// who are not already riding this vehicle. Actors already boarding choose last.
+// Within each group the nearest actor chooses first.
 // @retail 0x274a50
 void ai_load_vehicle(long ai_index, long vehicle_index, long filter_range, bool immediate)
 {
 	if (ai_index != NONE && object_try_get(vehicle_index, k_object_unit_mask))
 	{
 		short candidate_count = 0;
-		long unit_index = vehicle_get_outermost(vehicle_index);
+		long outermost_vehicle_index = vehicle_get_outermost(vehicle_index);
 		point3f position;
 		s_object_seat seats[k_vehicle_seat_capacity];
 		s_vehicle_load_candidate candidates[k_vehicle_load_candidate_limit];
@@ -1267,8 +1280,8 @@ void ai_load_vehicle(long ai_index, long vehicle_index, long filter_range, bool 
 		} walk;
 
 		// Include seats on attached parts of the outermost vehicle.
-		object_get_world_position(unit_index, &position);
-		seat_count = unit_collect_filtered_seats(unit_index, filter_range, _seat_filter_any_controls,
+		object_get_world_position(outermost_vehicle_index, &position);
+		seat_count = unit_collect_filtered_seats(outermost_vehicle_index, filter_range, _seat_filter_any_controls,
 			_seat_filter_empty, seats, NUMBEROF(seats));
 		if (seat_count > 0)
 		{
@@ -1278,7 +1291,7 @@ void ai_load_vehicle(long ai_index, long vehicle_index, long filter_range, bool 
 			ai_actor_iterator_new(ai_index, &walk.iterator);
 			while ((actor = ai_actor_iterator_next(&walk.iterator)) != NULL)
 			{
-				if (actor->vehicle_index != unit_index && candidate_count < NUMBEROF(candidates))
+				if (actor->vehicle_index != outermost_vehicle_index && candidate_count < NUMBEROF(candidates))
 				{
 					vector3f to_vehicle;
 
@@ -1417,6 +1430,7 @@ void ai_exit_vehicles(long ai_index, long filter_range)
 	}
 }
 
+// Returns the character settings for the selected grenade, or NULL without a unit or selection.
 inline s_character_grenade_settings *actor_get_grenade_properties(long actor_index)
 {
 	s_character_grenade_settings *result = NULL;
@@ -1430,6 +1444,7 @@ inline s_character_grenade_settings *actor_get_grenade_properties(long actor_ind
 	return result;
 }
 
+// Returns the supply of the selected grenade type, or zero if none is selected.
 inline short unit_get_current_grenade_count(long unit_index)
 {
 	s_unit_record *unit = UNIT_RECORD_AT(unit_index);
@@ -1442,6 +1457,7 @@ inline short unit_get_current_grenade_count(long unit_index)
 	return count;
 }
 
+// Adds grenades and switches both the current and next selection to that type.
 inline void unit_add_grenades(long unit_index, short grenade_type, char count)
 {
 	UNIT_RECORD_AT(unit_index)->grenade_counts[grenade_type] += count;
@@ -1492,6 +1508,7 @@ void ai_restore_vitality_and_grenades(long ai_index)
 }
 
 // Sets whether the selected squads stay active outside the active clusters of the loaded level section.
+// A cluster is a region of the level that the game can activate separately.
 // @retail 0x275a50
 void ai_squads_set_always_active(long ai_index, bool always_active)
 {
@@ -1583,6 +1600,7 @@ short ai_get_spawn_count(long ai_index)
 
 // Scripts block seats even when the actor can ignore temporary reservations.
 // The all-seats assignment uses a signed long for the seat mask to match the original's code.
+// Single-seat changes use the same signed mask. The slot view declares blocked_seats unsigned.
 struct s_ai_script_seat_unit
 {
 	byte unknown000[0x3b0];
@@ -1591,7 +1609,7 @@ struct s_ai_script_seat_unit
 CHECK_OFFSET(s_ai_script_seat_unit, blocked_seats, offsetof(s_slot_object_view, blocked_seats));
 
 // Block or reopen the first vehicle seat with the given label and return true if one is found.
-// The search includes seats on attached vehicles.
+// The search includes vehicles attached by the model variant.
 // @retail 0x275eb0
 bool ai_set_seat_reserved(long vehicle_index, long seat_label, bool block_seat)
 {
@@ -1667,17 +1685,19 @@ short ai_get_maximum_alertness(long ai_index)
 	return highest_alertness;
 }
 
-/* Plays a sound on the actor's unit and returns its duration in seconds multiplied by scale.
-   The script waits for the scaled duration rounded to ticks. Without a script, the same tick count
-   extends the actor's fire delay only if it exceeds the current delay. */
+/* Plays a sound on the actor's unit and returns its duration in seconds multiplied by wait_scale.
+   The script waits for the scaled duration rounded to ticks. A negative tick count never expires.
+   Without a script, the actor uses the low 16 bits of the tick count as a signed number.
+   This extends the actor's fire delay only if that number exceeds the current delay. */
 // @retail 0x2760a0
-real ai_play_sound_and_wait(long actor_index, long script_index, long label, long sound_index, real scale, real sound_scale)
+real ai_play_sound_and_wait(long actor_index, long command_script_instance_index, long label,
+	long sound_index, real wait_scale, real sound_scale)
 {
 	real duration;
 	sound_impulse_slot_play_permutation(sound_index, actor_datum_get(actor_index)->unit_index, sound_scale,
 		g_sound_source_default_gain, g_sound_source_default_gain, label, (long)&duration);
 
-	real seconds = duration * scale;
+	real seconds = duration * wait_scale;
 	real exact_ticks = (real)g_game_time_globals->ticks_per_second * seconds;
 	/* From here on duration holds the ticks as a whole number. */
 	__asm
@@ -1686,9 +1706,9 @@ real ai_play_sound_and_wait(long actor_index, long script_index, long label, lon
 		fistp duration
 	}
 
-	if (script_index != NONE)
+	if (command_script_instance_index != NONE)
 	{
-		s_command_script *script = command_script_get(script_index);
+		s_command_script *script = command_script_get(command_script_instance_index);
 		real wait_ticks = (real)*(long *)&duration;
 		script->type = _script_order_wait;
 		script->primary_argument = wait_ticks;
@@ -1731,14 +1751,15 @@ struct s_ai_actor_prop_iterator
 };
 
 /* Starts a walk through the actor's prop references. Each reference links the actor to its
-   group's record of an object or swarm. The original inlines actor_prop_iterator_begin
-   and actor_advance_contact_walk here. */
+   group's record of an object or swarm. The original inlines actor_prop_iterator_begin here
+   and actor_advance_contact_walk in actor_prop_iterator_next. */
 static inline void actor_prop_iterator_new(long actor_index, s_ai_actor_prop_iterator *iterator)
 {
 	s_actor_view *actor = &((s_actor_view *)g_actors->data)[actor_index & k_record_pool_index_mask];
 	iterator->next = actor->first_prop_ref_index;
 }
 
+// Returns the next reference on this actor's list, or NULL at the end.
 static inline s_prop_datum *actor_prop_iterator_next(s_ai_actor_prop_iterator *iterator)
 {
 	s_prop_datum *reference = NULL;
@@ -1827,7 +1848,7 @@ static inline long player_data_next_index(s_record_pool *pool, long index)
 		dword *occupied = pool->bitmap;
 		do
 		{
-			if (occupied[index >> k_bitmap_word_shift] & (1 << (index & k_bitmap_bit_mask)))
+			if (occupied[index >> k_record_pool_word_shift] & (1 << (index & k_record_pool_bit_mask)))
 				return index;
 			index++;
 		} while (index < count);
@@ -1835,6 +1856,7 @@ static inline long player_data_next_index(s_record_pool *pool, long index)
 	return NONE;
 }
 
+// Returns the next player record and rebuilds its index from the generation and slot, or returns NULL.
 static inline byte *player_iterator_next(s_record_pool_iterator *iterator)
 {
 	s_record_pool *pool = iterator->data;
@@ -2044,7 +2066,8 @@ inline real ai_distance_squared3d(point3f const *first, point3f const *second)
 	return offset.j * offset.j + (offset.i * offset.i + offset.k * offset.k);
 }
 
-/* Returns true if any player unit's bounds center is strictly closer than distance to a selected actor. */
+/* Returns true if the center of any player unit's bounds is closer to a selected actor
+   than the absolute value of distance. A distance exactly equal to the limit does not count. */
 // @retail 0x2765e0
 bool ai_has_player_in_range(long ai_index, real distance)
 {
@@ -2080,6 +2103,7 @@ bool ai_has_player_in_range(long ai_index, real distance)
 }
 
 // A joint script can run without a scene. Only a scene supplies named roles.
+// This view of s_joint_cs_datum in command_scripts.cpp needs only the scene index.
 struct s_ai_script_joint
 {
 	byte unknown00[8];
@@ -2095,15 +2119,16 @@ CHECK_SIZE(s_ai_script_joint, 0x8c);
 // @retail 0x276860
 void command_script_transfer_to_actor(long ai_index, short mode)
 {
-	long script_index = g_command_script_current_index;
-	if (script_index != NONE)
+	long command_script_instance_index = g_command_script_current_index;
+	if (command_script_instance_index != NONE)
 	{
-		command_script_get(script_index)->type = _script_order_end;
+		command_script_get(command_script_instance_index)->type = _script_order_end;
 
 		s_ai_actor_iterator iterator;
 		ai_actor_iterator_new(ai_index, &iterator);
 		if (ai_actor_iterator_next(&iterator) && g_command_script_current_actor_index != iterator.actor_index)
-			command_script_transfer(script_index, mode, g_command_script_current_actor_index, iterator.actor_index);
+			command_script_transfer(command_script_instance_index, mode,
+				g_command_script_current_actor_index, iterator.actor_index);
 	}
 }
 
@@ -2120,6 +2145,7 @@ void joint_command_script_select_role(long role_name)
 		script->type = _script_order_select_joint_role;
 		if (joint_index != NONE)
 		{
+			// The lookup stays expanded here for the original compiler. joint_cs_get uses the full record.
 			s_ai_script_joint *joint = (s_ai_script_joint *)(g_joint_command_scripts->data +
 				(joint_index & k_record_pool_index_mask) * sizeof(s_ai_script_joint));
 
@@ -2151,7 +2177,8 @@ void joint_command_script_select_role(long role_name)
 	}
 }
 
-// Checks whether any selected actor is running the named command script.
+// Return true if any selected actor has this command script as its active script.
+// The script can be active before its thread runs.
 // @retail 0x2766f0
 bool ai_is_command_script_running(long ai_index, long script_definition_index)
 {
@@ -2182,16 +2209,16 @@ bool ai_has_command_script_queued(long ai_index, long script_definition_index)
 	s_actor_datum *actor = ai_actor_iterator_next(&iterator);
 	while (actor)
 	{
-		long script_index = actor->first_command_script_index;
-		while (script_index != NONE)
+		long command_script_instance_index = actor->first_command_script_index;
+		while (command_script_instance_index != NONE)
 		{
-			s_command_script *script = command_script_get(script_index);
+			s_command_script *script = command_script_get(command_script_instance_index);
 			if (script->script_index == script_definition_index)
 			{
 				result = true;
 				break;
 			}
-			script_index = script->next_index;
+			command_script_instance_index = script->next_index;
 		}
 		if (result)
 			break;
@@ -2211,10 +2238,10 @@ short ai_command_script_count(long ai_index)
 		long actor_index = ai_index_resolve_actor(ai_index);
 		if (actor_index != NONE)
 		{
-			long script_index = actor_datum_get(actor_index)->first_command_script_index;
-			while (script_index != NONE)
+			long command_script_instance_index = actor_datum_get(actor_index)->first_command_script_index;
+			while (command_script_instance_index != NONE)
 			{
-				script_index = command_script_get(script_index)->next_index;
+				command_script_instance_index = command_script_get(command_script_instance_index)->next_index;
 				count++;
 			}
 		}
@@ -2227,10 +2254,10 @@ short ai_command_script_count(long ai_index)
 // @retail 0x276990
 void command_script_move_to_point(long point_reference)
 {
-	long script_index = g_command_script_current_index;
-	if (script_index != NONE)
+	long command_script_instance_index = g_command_script_current_index;
+	if (command_script_instance_index != NONE)
 	{
-		s_command_script *script = command_script_get(script_index);
+		s_command_script *script = command_script_get(command_script_instance_index);
 		script->type = _script_order_move_to;
 		script->reference = point_reference;
 		script->primary_argument = 0.0f;
@@ -2244,7 +2271,7 @@ void command_script_move_to_nearest(long point_reference)
 {
 	if (g_command_script_current_actor_index != NONE)
 	{
-		s_scenario_scripting_view *scenario = (s_scenario_scripting_view *)g_scenario;
+		s_loaded_scenario *scenario = g_scenario;
 		if (scenario->scripting_data_count > 0)
 		{
 			s_actor_datum *actor = actor_datum_get(g_command_script_current_actor_index);
@@ -2255,7 +2282,7 @@ void command_script_move_to_nearest(long point_reference)
 				short nearest_point_index = NONE;
 				// Keep the second scenario lookup here for the original compiler.
 				s_scenario_point_set *point_set =
-					&((s_scenario_scripting_view *)g_scenario)->scripting_data->point_sets[point_set_index];
+					&g_scenario->scripting_data->point_sets[point_set_index];
 				for (short point_index = 0; point_index < point_set->point_count; point_index++)
 				{
 					s_path_node_position *point = &point_set->points[point_index].position;
@@ -2274,7 +2301,8 @@ void command_script_move_to_nearest(long point_reference)
 }
 
 /* Plays an animation on the current actor's unit. The script waits for the remaining animation time
-   multiplied by scale and rounded to game ticks. There is no wait if the animation cannot start. */
+   multiplied by scale and rounded to game ticks. A negative tick count never expires.
+   There is no wait if the animation cannot start. */
 // @retail 0x2772b0
 void __stdcall command_script_play_animation(long animation_graph_index, long animation_name, real scale, bool interpolate)
 {
@@ -2323,9 +2351,10 @@ struct s_command_script_teleport_pose
 	point3f destination;
 };
 
+// Returns a script point by its packed reference. The high word selects the set and the low word the point.
 inline s_path_node_position *scenario_point_get(long point_reference)
 {
-	s_scenario_scripting_view *scenario = (s_scenario_scripting_view *)g_scenario;
+	s_loaded_scenario *scenario = g_scenario;
 	return &scenario->scripting_data->point_sets[(point_reference >> k_high_word_shift) & k_point_reference_mask]
 		.points[point_reference & k_point_reference_mask].position;
 }
@@ -2338,6 +2367,7 @@ void command_script_teleport_actor(long point_reference, long facing_point_refer
 {
 	if (g_command_script_current_actor_index != NONE && command_script_point_is_valid(point_reference))
 	{
+		// The behavior view supplies the flying flag.
 		s_actor_view *actor = (s_actor_view *)actor_datum_get(g_command_script_current_actor_index);
 		s_command_script_teleport_pose pose;
 		pose.unit_index = actor->unit_index;
@@ -2348,7 +2378,7 @@ void command_script_teleport_actor(long point_reference, long facing_point_refer
 		object_get_facing_vector(unit_index, &pose.forward);
 		if (command_script_point_is_valid(facing_point_reference))
 		{
-			s_scenario_scripting_view *scenario = (s_scenario_scripting_view *)g_scenario;
+			s_loaded_scenario *scenario = g_scenario;
 			// The original compiler needs the second point lookup written out here.
 			s_path_node_position *facing = &scenario->scripting_data->point_sets[
 				(facing_point_reference >> k_high_word_shift) & k_point_reference_mask]
@@ -2365,11 +2395,11 @@ void command_script_teleport_actor(long point_reference, long facing_point_refer
 			{
 				pose.forward.k = 0.0f;
 				// Ground units turn in the horizontal plane. Normalize only the first two components.
-				if (normalize2d((point2f *)&pose.forward) == 0.0f)
+				if (normalize2d(&pose.forward.xy) == 0.0f)
 				{
 					object_get_facing_vector(unit_index, &pose.forward);
 					pose.forward.k = 0.0f;
-					if (normalize2d((point2f *)&pose.forward) == g_math_real_zero)
+					if (normalize2d(&pose.forward.xy) == g_math_real_zero)
 						pose.forward = *g_real_math_forward3d;
 				}
 				pose.facing_point_or_up.up = *g_real_math_up3d;
@@ -2384,18 +2414,19 @@ void command_script_teleport_actor(long point_reference, long facing_point_refer
 	}
 }
 
-// Approach a target within the acquisition radius. Once the actor arrives,
-// measure the follow radius from that position. NONE selects the nearest player.
-// The volatile writes match the original's code.
+// Order the actor to approach the target until it is within stop_distance.
+// Acquire the target within acquisition_radius. NONE selects the nearest player in range.
+// The script waits for arrival or loss of the target. Measure follow_radius from the
+// actor's position when it first arrives. The volatile writes match the original's code.
 // @retail 0x276b40
 void command_script_approach_object(long object_index, real stop_distance, real acquisition_radius, real follow_radius)
 {
 	if (g_command_script_current_index != NONE)
 	{
-		long script_index = g_command_script_current_index;
-		s_command_script *script = command_script_get(script_index);
+		long command_script_instance_index = g_command_script_current_index;
+		s_command_script *script = command_script_get(command_script_instance_index);
 
-		command_script_clear_follow_target(script_index);
+		command_script_clear_follow_target(command_script_instance_index);
 		script->stop_distance_squared = stop_distance * stop_distance;
 		script->acquisition_radius_squared = acquisition_radius * acquisition_radius;
 		script->type = _script_order_follow;
@@ -2406,20 +2437,20 @@ void command_script_approach_object(long object_index, real stop_distance, real 
 
 		if (object_index != NONE)
 		{
-			s_command_script *target = command_script_get(script_index);
+			s_command_script *aim_script = command_script_get(command_script_instance_index);
 
-			((s_command_script volatile *)target)->has_aim_target = true;
-			((s_command_script volatile *)target)->has_look_target = false;
-			((s_command_script volatile *)target)->lowers_weapon = false;
-			target->aim_target_type = _script_target_object;
-			target->aim_target_index = object_index;
+			((s_command_script volatile *)aim_script)->has_aim_target = true;
+			((s_command_script volatile *)aim_script)->has_look_target = false;
+			((s_command_script volatile *)aim_script)->lowers_weapon = false;
+			aim_script->aim_target_type = _script_target_object;
+			aim_script->aim_target_index = object_index;
 			// Setting the look target uses a second script lookup to match the original's code.
-			s_command_script *look_script = command_script_get(script_index);
+			s_command_script *look_script = command_script_get(command_script_instance_index);
 			look_script->has_look_target = true;
 			look_script->look_target_type = _script_target_object;
 			look_script->look_target_index = object_index;
-			target->should_face_target = true;
-			target->lowers_weapon = true;
+			aim_script->should_face_target = true;
+			aim_script->lowers_weapon = true;
 		}
 	}
 }
@@ -2517,11 +2548,12 @@ void __stdcall ai_reveal_target_actors(long ai_index, long target_ai_index)
 				// Each reference belongs to one observer. Check that observer separately.
 				if (target_matches)
 				{
-					long member_index = prop->first_node_index;
-					while (member_index != NONE)
+					long reference_index = prop->first_node_index;
+					while (reference_index != NONE)
 					{
-						s_prop_datum *member = &((s_prop_datum *)g_prop_references->data)[member_index & k_record_pool_index_mask];
-						long observer_index = member->actor_index;
+						s_prop_datum *reference = &((s_prop_datum *)g_prop_references->data)[
+							reference_index & k_record_pool_index_mask];
+						long observer_index = reference->actor_index;
 						bool observer_matches = false;
 						switch (ai_index_get_type(ai_index))
 						{
@@ -2544,11 +2576,12 @@ void __stdcall ai_reveal_target_actors(long ai_index, long target_ai_index)
 						// Repeat the lookup for the write as the original compiler does.
 						if (observer_matches)
 						{
-							s_prop_datum *update = &((s_prop_datum *)g_prop_references->data)[member_index & k_record_pool_index_mask];
+							s_prop_datum *update = &((s_prop_datum *)g_prop_references->data)[
+								reference_index & k_record_pool_index_mask];
 							update->recent_event_type = _prop_event_scripted;
 							update->event_remaining_ticks = (short)ai_seconds_to_ticks_round(k_script_reveal_seconds);
 						}
-						member_index = member->next_for_prop;
+						reference_index = reference->next_for_prop;
 					}
 				}
 			}
@@ -2616,7 +2649,8 @@ void __stdcall ai_erase_selection(long ai_index)
 	}
 }
 
-/* Whether a seat is taken, or closed or reserved on its vehicle. */
+/* Return true if the seat is occupied or if its vehicle blocks or reserves it.
+   For other units, check only whether the seat is occupied. */
 PRIVATE __forceinline bool vehicle_seat_is_unavailable(long unit_index, short seat_index, s_slot_object_view *object)
 {
 	bool result = false;
@@ -2628,7 +2662,8 @@ PRIVATE __forceinline bool vehicle_seat_is_unavailable(long unit_index, short se
 	return result;
 }
 
-// Follow model-created parts up to the vehicle that controls them.
+// Return the vehicle that controls a model-created part. Follow the parent links through
+// model-created parts. If the chain ends at an object other than a vehicle, return the original object.
 PRIVATE __forceinline long vehicle_resolve_controlling_parent(long object_index)
 {
 	long result = object_index;
@@ -2636,6 +2671,7 @@ PRIVATE __forceinline long vehicle_resolve_controlling_parent(long object_index)
 	while (controller_index != NONE)
 	{
 		s_slot_object_view *object = object_get(controller_index);
+		// The common record exposes the flags that identify a model-created child.
 		if (!TEST_FIELD_BIT((((s_object_common_datum *)object)->object_flags >> _object_variant_child_bit) & 1))
 			break;
 		controller_index = object->parent_index;
@@ -2647,7 +2683,8 @@ PRIVATE __forceinline long vehicle_resolve_controlling_parent(long object_index)
 
 // Assigns seats in the selected squads' vehicles and returns the number of successful entry orders.
 // Each round picks the best remaining seat and offers it to the nearest eligible actor on foot.
-// Gunners and passengers need a driver seat that is occupied, blocked or reserved.
+// A seat that cannot steer gets a score only if the driver's seat is occupied, blocked or reserved.
+// A seat that both steers and controls a weapon counts as a driver's seat.
 // @retail 0x274470
 short __stdcall ai_board_squad_vehicles(long ai_index)
 {
@@ -2656,7 +2693,7 @@ short __stdcall ai_board_squad_vehicles(long ai_index)
 		s_vehicle_enter_slot enter_slot;
 		s_ai_actor_iterator boarding_iterator;
 	} walk;
-	dword unavailable_seats[k_squad_seat_capacity / k_seats_per_word];
+	dword unavailable_seats[k_squad_seat_capacity / k_bit_vector_dword_bits];
 	s_object_seat seats[k_squad_seat_capacity];
 	short seat_count = 0;
 	short assigned_count = 0;

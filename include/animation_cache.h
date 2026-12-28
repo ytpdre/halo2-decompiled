@@ -34,7 +34,9 @@ CHECK_SIZE(s_cache_resource, 0x14);
 CHECK_OFFSET(s_cache_resource, block_index, 0xc);
 
 /* Each block has a load at the same index in g_animation_cache_loads. The done flag records completion.
-   The handle is NONE before the read starts and after animation_cache_load_wait clears it. */
+   The handle is NONE before the read starts and after animation_cache_load_wait clears it.
+   In both load and request records, the salt forms the high 16 bits of the pool handle.
+   A changed salt lets the pool recognize an old handle after it reuses a slot. */
 struct s_animation_cache_load
 {
 	short salt;
@@ -83,7 +85,8 @@ long animation_cache_find_request(s_cache_resource *resource);
    is still pending. */
 void animation_cache_request_resource(s_cache_resource *resource, bool urgent);
 
-/* Remove any queued request and wait for the bytes. Return the start of the cache block.
+/* Wait for the read to finish and return the start of the cache block, even after a short read.
+   If the resource has no block yet, remove any queued request before starting the read.
    The caller supplies the clip name, but the file queue never receives it. */
 void *animation_cache_get_resource(s_cache_resource *resource, long name);
 

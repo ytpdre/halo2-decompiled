@@ -17,14 +17,16 @@
    - say, note: a line for the player, with and without a message;
    - window: the game's window cannot be opened;
    - hold: the game's begin, and the end once the standard input ends;
-   - crash, crash-library, crash-nowhere, crash-thread, divide, abort: the
-     ends by a fault; with PORT_TEST_HANDLER the program has its own handler
+   - log-back: the log's disk goes away for one line, and is back;
+   - crash, crash-library, crash-driver, crash-nowhere, crash-thread, divide,
+     abort: the ends by a fault; with PORT_TEST_HANDLER the program has its own handler
      of a bad address, put in before the runtime's. */
 
 #include "test.h"
 #include "test_root.h"
 #include "host_memory.h"
 #include "host_player.h"
+#include "host_faults.h"
 
 extern "C" int __cdecl fflush(void *stream);
 extern "C" char *__cdecl getenv(const char *name);
@@ -38,6 +40,9 @@ extern "C" test_handler __cdecl signal(int number, test_handler taker);
 extern "C" int __cdecl dladdr(const void *address, void *information);
 extern "C" void *__cdecl dlsym(void *library, const char *name);
 extern "C" int __cdecl port_root_folder(char *folder, unsigned long size);
+extern "C" void __cdecl port_player_log_back(void);
+extern "C" int __cdecl open(const char *path, int flags, ...);
+extern "C" int __cdecl dup2(int from, int to);
 
 /* the runtime's question for the other end of its standard error (the
    linker's --wrap): PORT_TEST_PEER is the answer, so no test needs the
@@ -79,9 +84,20 @@ static bool root_is(const char *want)
 	return port_root_folder(folder, sizeof(folder)) == 0 && test_same(folder, want);
 }
 
+/* Check the default save path under the home or program folder. */
+static bool root_under(const char *folder)
+{
+	static const char suffix[] = "/.local/share/halo2-port";
+	char want[600];
+	if (test_length(folder) + sizeof(suffix) > sizeof(want))
+		return false;
+	test_copy(want, folder);
+	test_copy(want + test_length(want), suffix);
+	return root_is(want);
+}
+
 static void roots()
 {
-	char want[600];
 	const char *home = getenv("PORT_TEST_HOME");
 	setenv("HALO2_PORT_ROOT", "/a/b", 1);
 	setenv("XDG_DATA_HOME", "/data", 1);
@@ -94,24 +110,19 @@ static void roots()
 	setenv("XDG_DATA_HOME", "", 1);
 	TEST_CHECK("port_root_folder", "then the home", root_is("/srv/player/.local/share/halo2-port"));
 	setenv("HOME", "", 1);
-	test_copy(want, home ? home : "");
-	test_copy(want + test_length(want), "/.local/share/halo2-port");
-	TEST_CHECK("port_root_folder", "with no HOME the home of the system's list of users", home && root_is(want));
+	TEST_CHECK("port_root_folder", "with no HOME the home of the system's list of users", home && root_under(home));
 	char small[8];
 	TEST_CHECK("port_root_folder", "one that does not fit is refused", port_root_folder(small, sizeof(small)) == -1);
 }
 
 static void homeless()
 {
-	char want[600];
 	const char *program = getenv("PORT_TEST_HOME");
 	setenv("HALO2_PORT_ROOT", "", 1);
 	setenv("XDG_DATA_HOME", "", 1);
 	setenv("HOME", "", 1);
-	test_copy(want, program ? program : "");
-	test_copy(want + test_length(want), "/.local/share/halo2-port");
-	TEST_CHECK("port_root_folder", "with no home at all the folder the program is in", program && root_is(want));
-	TEST_CHECK("port_root_folder", "the same when it is asked again", root_is(want));
+	TEST_CHECK("port_root_folder", "with no home at all the folder the program is in", program && root_under(program));
+	TEST_CHECK("port_root_folder", "the same when it is asked again", root_under(program ? program : ""));
 }
 
 static void line(const char *text)
@@ -150,10 +161,11 @@ static void play()
 }
 
 /* what a test host or the whole game's own report of a fault does: it says
-   so and ends the program */
+   so, has the runtime write the last line and ends the program */
 static void __cdecl handler(int)
 {
 	line("the program's own report");
+	port_fault_last_words();
 	_exit(99);
 }
 
@@ -185,9 +197,10 @@ static __declspec(noinline) void call_nowhere()
 	g_nowhere = NULL; /* so that the call is no jump */
 }
 
-/* the C library's own code reads there: the call is made through a pointer,
-   so the compiler makes nothing of it. Asking for its frame's address gives the
-   function a frame pointer, as every function of the game has */
+/* Cause a fault inside the C library by calling strlen with a null pointer.
+   Call through a volatile pointer so the compiler keeps the call.
+   Asking for the frame's address gives this function a frame pointer,
+   as every function of the game has. */
 static void *volatile g_frame;
 static __declspec(noinline) void call_library()
 {
@@ -195,6 +208,21 @@ static __declspec(noinline) void call_library()
 	unsigned int (__cdecl *volatile length)(const char *) = strlen;
 	g_frame = __builtin_frame_address(0);
 	g_never = length(no_text);
+}
+
+/* Cause a fault in strlen with CALLS frames of call_driver on the stack.
+   The last call puts another value in the frame pointer register, as a
+   graphics driver can do. The crash report must still find the caller
+   and the calls above it. */
+static __declspec(noinline) void call_driver(int calls)
+{
+	unsigned int (__cdecl *volatile length)(const char *) = strlen;
+	g_frame = __builtin_frame_address(0);
+	if (calls > 1)
+		call_driver(calls - 1);
+	else
+		__asm__ volatile("pushl $0\n\tmovl $16, %%ebp\n\tcall *%0" : : "a"(length) : "memory");
+	g_frame = NULL; /* so that the call is no jump */
 }
 
 static void ends()
@@ -212,6 +240,12 @@ static void ends()
 		printf("library at 0x%08lx\ncalled in 0x%08lx\n", (unsigned long)library[1], (unsigned long)call_library);
 		fflush(NULL);
 		call_library();
+	}
+	if (mode_is("crash-driver"))
+	{
+		printf("called in 0x%08lx\n", (unsigned long)call_driver);
+		fflush(NULL);
+		call_driver(4);
 	}
 	if (mode_is("crash-nowhere"))
 	{
@@ -258,6 +292,14 @@ int main()
 		}
 		else if (mode_is("note"))
 			port_host_player_note("port test: ", message);
+		else if (mode_is("log-back"))
+		{
+			line("before the log's disk went");
+			dup2(open("/dev/full", 1 /* to write */), 2);
+			line("while it was away");
+			port_player_log_back();
+			line("once it was back");
+		}
 		else if (mode_is("hold"))
 		{
 			char byte;

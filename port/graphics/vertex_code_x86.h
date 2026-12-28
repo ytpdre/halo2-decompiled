@@ -1,5 +1,7 @@
-/* port/graphics/vertex_code_x86.h: 32-bit x86 instructions for a vertex program's plan in rows. Included by
-   graphics_program_code.c, as vertex_code_arm64.h is for ARM64.
+/* port/graphics/vertex_code_x86.h turns a vertex program's plan in rows into 32-bit x86 instructions.
+   Start at port_row_code_write at the end of this file. It writes the loop over groups of vertices.
+   Follow port_rc_step to see how it writes the instructions for one step of the plan.
+   graphics_program_code.c includes this file on x86 and vertex_code_arm64.h on ARM64.
 
    The code is straight-line code for one group of four vertices, run for each group of the block in turn (ebx: the
    group's rows; esi: the groups left). Each product and sum takes its operands in the loops' order
@@ -18,11 +20,14 @@
    A group is one after another rather than each step over every group: no lane reads another's numbers, and the address
    register is a row of the group's own. */
 
-/* the numbers the code reads, a lane each */
-static union { DWORD words[4]; __m128 v; } const port_row_code_sign = { { 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u } };
-static union { float f[4]; __m128 v; } const port_row_code_one = { { 1.0f, 1.0f, 1.0f, 1.0f } },
-	port_row_code_least = { { 5.42101e-20f, 5.42101e-20f, 5.42101e-20f, 5.42101e-20f } },
-	port_row_code_most = { { 1.884467e19f, 1.884467e19f, 1.884467e19f, 1.884467e19f } };
+/* Each constant has the same value in all four lanes.
+   The two limits clamp the reciprocal's magnitude as in port_row_rcc. */
+#define PORT_RC_LANES(value) { { value, value, value, value } }
+static union { DWORD words[4]; __m128 v; } const port_row_code_sign = PORT_RC_LANES(0x80000000u);
+static union { float f[4]; __m128 v; } const port_row_code_one = PORT_RC_LANES(1.0f),
+	port_row_code_least = PORT_RC_LANES(5.42101e-20f),
+	port_row_code_most = PORT_RC_LANES(1.884467e19f);
+#undef PORT_RC_LANES
 
 /* the packed operations (the byte after 0x0f) */
 enum
@@ -244,10 +249,13 @@ static unsigned port_rc_dot(struct port_row_writer *c)
 	return 1;
 }
 
-/* the calls the code makes, a group at a time (cdecl; the code keeps
-   nothing in a register over them but the two it saved for itself, and
-   the stack's alignment is not kept for them: each host function of the
-   port aligns its own, -mstackrealign) */
+/* Runs the scalar operation on each of four vertices and puts the results
+   back in the group's scratch rows.
+
+   The generated code calls these helpers with the C calling convention
+   (cdecl). Only ebx and esi need to keep their values across a call.
+   The generated code does not keep the stack aligned for calls.
+   Each host function aligns its own stack with -mstackrealign. */
 static void port_row_code_scalar(__m128 *group, int scalar_op)
 {
 	float parts[4][4], lane[4], result[4][4];
@@ -256,9 +264,9 @@ static void port_row_code_scalar(__m128 *group, int scalar_op)
 	{
 		__m128 part = group[(PORT_ROW_SCRATCH + i) * PORT_PROGRAM_GROUPS];
 		_mm_storeu_ps(parts[i], part);
-		/* a NaN these operations take in is said to
-		   port_row_code_run, as the lighting operation answers one
-		   with 0 where the number it should have been has another answer */
+		/* Set the invalid-operation flag for port_row_code_run if an input is NaN.
+		   Lighting can turn a NaN into zero before the output check sees it.
+		   The loops can give a different result for the original input. */
 		__asm__ volatile("minps %0, %0" : "+x"(part));
 	}
 	for (l = 0; l < 4; l++)
@@ -272,7 +280,11 @@ static void port_row_code_scalar(__m128 *group, int scalar_op)
 			_mm_setr_ps(result[0][i], result[1][i], result[2][i], result[3][i]);
 }
 
-/* the same where only the exponents are taken: step is the operation and, from its fifth bit on, the parts */
+/* Computes the requested parts of a power or logarithm for four vertices in the scratch rows.
+   The caller must ignore z. A power can still supply its whole power of two and its fraction.
+   A logarithm can supply its exponent and mantissa. Both give 1 in w.
+   If any lane needs the C library, all four use it.
+   The low four bits of step hold the operation. The remaining bits hold the parts mask. */
 static void port_row_code_exponent(__m128 *group, int step)
 {
 	__m128 result[4];
@@ -297,7 +309,7 @@ static void port_row_code_indexed(__m128 *group, int constant)
 		group[(PORT_ROW_CONSTANT + i) * PORT_PROGRAM_GROUPS] = part[i];
 }
 
-/* call to(the group, number) */
+/* Emit a call to the given function with the group and number as arguments. */
 static void port_rc_call(struct port_row_writer *c, void (*to)(__m128 *group, int number), int number)
 {
 	port_rc_byte(c, 0x68);                  /* push number */
@@ -310,8 +322,9 @@ static void port_rc_call(struct port_row_writer *c, void (*to)(__m128 *group, in
 	port_rc_byte(c, 8);
 }
 
-/* HALO2_PORT_VERTEX_INDEXED=0: a constant that a step reads through the address register comes by a call of
-   port_row_code_indexed for each group, not by instructions written in line (port_rc_indexed) */
+/* Returns 1 if port_rc_indexed may write instructions to read a constant through the address register.
+   HALO2_PORT_VERTEX_INDEXED=0 makes it return 0. The generated code then calls port_row_code_indexed
+   once per group. */
 static int port_rc_indexed_inline(void)
 {
 	static int on = -1;
@@ -323,10 +336,12 @@ static int port_rc_indexed_inline(void)
 	return on;
 }
 
-/* the address register's whole numbers, made where the step that writes it stores its floats (register 0 holds them), so
-   that an inline read of a constant through it need not do so. Each lane is cut toward 0, made a float again, and 1 taken where
-   that float is above the lane's own (the compare gives all ones there, which is -1 as a whole number, and zeros for a
-   NaN). Registers 0 to 2 are used */
+/* Writes instructions to round each address down to an integer and save it in PORT_ROW_WHOLE.
+   The step that writes the address register does this once so inline reads can reuse the integers.
+   Register 0 holds the original floats. The code uses registers 0 to 2.
+
+   Each lane converts to an integer toward zero and back to a float. If that float exceeds the original,
+   the comparison gives all ones, which adds -1 to the integer. For a NaN the comparison gives zero. */
 static void port_rc_whole(struct port_row_writer *c)
 {
 	port_rc_byte(c, 0xf3);                  /* cvttps2dq xmm1, xmm0 */
@@ -340,28 +355,30 @@ static void port_rc_whole(struct port_row_writer *c)
 	port_rc_row(c, 0x7f, 1, PORT_ROW_WHOLE);
 }
 
-/* the constant a step reads through the address register, written as
-   the host's own instructions. For each of the group's four lanes: the
-   address row's number made a whole number not above it (the conversion
-   that cuts towards 0, less 1 where that came out above the number:
-   port_floorf's value for every float the conversion can hold;
-   port_rc_whole does this once, where the address register is written,
-   and the lane reads its row), the step's own constant number added, and
-   that constant's four floats read into the lane's register, or zeros
-   where the sum is no constant's number (compared as an unsigned number,
-   so a negative one is none as well). A float the conversion cannot hold
-   (a NaN, a number below -2^31 or one at least 2^31) gives no constant's
-   number either way. The call adds -256, the inline code -2^31, less 1
-   for a number below -2^31. With a constant number of 0 to 255 neither
-   sum lies in 0 to 191. The four lanes are then
-   turned into the four shared rows (first parts, second parts, ...), by
-   moves alone, as the call's transpose does. It uses registers 0 to 5 and
-   eax: nothing of the step is in a register yet. */
+/* Writes code to read one constant per lane through the address register and put
+   the four x values in one row, the four y values in the next, and so on.
+   The step supplies an eight-bit constant number. When inline reads are off,
+   the code calls port_row_code_indexed.
+
+   For inline reads, port_rc_whole rounds each address down once when the step
+   writes the address register. It converts toward zero and subtracts 1 if the
+   result exceeds the address. This matches port_floorf for every float the
+   conversion can hold. Each lane adds the step's constant number to that integer.
+   An unsigned comparison rejects negative indices as well as indices above 191.
+   The lane gets four zeros for a rejected index.
+
+   A NaN, a number below -2^31 or a number at least 2^31 gives zeros either way.
+   The call uses an offset of -256. The inline code uses -2^31 and subtracts 1
+   for a number below -2^31. Adding any constant number from 0 to 255 leaves
+   both results outside 0 to 191.
+
+   The inline code transposes the four lanes with moves alone, as the call does.
+   It uses xmm0 through xmm5 and eax. No register holds a value from this step yet. */
 static void port_rc_indexed(struct port_row_writer *c, int constant)
 {
 	DWORD const whole = (DWORD)PORT_ROW_PLACE(PORT_ROW_WHOLE);
 	unsigned l;
-	if (!port_rc_indexed_inline() || constant < 0 || constant > 255)
+	if (!port_rc_indexed_inline())
 	{
 		port_rc_call(c, port_row_code_indexed, constant);
 		return;
@@ -426,7 +443,7 @@ static struct port_rc_rows port_rc_rows_of(struct port_row_step const *s, int is
 	{
 		unsigned const bit = 8u >> i;
 		to.temporary[i] = mask & bit ? first + i : -1;
-		to.output[i] = !s->output_from_scalar == !is_scalar && (s->output_mask & bit) ? s->output_row + i : -1;
+		to.output[i] = s->output_from_scalar == is_scalar && (s->output_mask & bit) ? s->output_row + i : -1;
 	}
 	return to;
 }
@@ -472,9 +489,11 @@ static int port_rc_scalar_move(struct port_row_writer *c, unsigned xmm)
 	return several;
 }
 
-/* the clamped reciprocal of C's first part into xmm; 1 to 3 are used. The size kept within the two bounds: below < least ?
-   least : size is the maximum with the bound first, above > most ? most : size the minimum with it first (each its
-   second operand for a NaN or two equal ones); the sign put back where 1 / c < 0 */
+/* Writes instructions to put the clamped reciprocal of C's first part in xmm.
+   The instructions use registers 1 through 3. They clamp the magnitude with a maximum
+   against the lower bound and a minimum against the upper bound. Each bound comes
+   first because both instructions keep the second operand for a NaN or a tie.
+   The result gets a negative sign only where the reciprocal is below zero. */
 static void port_rc_scalar_rcc(struct port_row_writer *c, unsigned xmm)
 {
 	port_rc_address(c, PORT_RC_LOAD, 1, &port_row_code_one);
@@ -590,20 +609,22 @@ static void port_rc_step(struct port_row_writer *c)
 		}
 }
 
-/* a look at what a vertex's result takes from the group
-   (port_row_code_run). The host's minimum with a NaN on either
-   side sets the processor's flag for an operation with no answer: two
-   parts at a time, each two in a register of their own, so no look waits
-   for another */
+/* Writes instructions to check the output parts a vertex uses for NaNs.
+   A minimum with a NaN in either operand sets the processor's invalid-operation
+   flag. port_row_code_run checks that flag to decide whether to rerun the block
+   in the loops. Successive pairs cycle through eight registers so checks on
+   different registers can run independently. */
 static void port_rc_look(struct port_row_writer *c)
 {
-	static unsigned char const results[11] = { 0, 3, 4, 9, 10, 11, 12, 7, 8, 5, 6 };
+	/* Follow port_row_results in graphics_program_rows.c. Only fog and point size use a single part. */
+	static unsigned char const results[] = { 0, 3, 4, 9, 10, 11, 12, 7, 8, PORT_OUTPUT_FOG, PORT_OUTPUT_POINT_SIZE };
+	enum { RESULTS = sizeof(results) / sizeof(results[0]), WHOLE = RESULTS - 2 };
 	int k, i, n = 0;
-	for (k = 0; k < 11; k++)
+	for (k = 0; k < RESULTS; k++)
 	{
 		if (results[k] && !(port_row_shape.outputs & (1u << results[k])))
 			continue;
-		for (i = 0; i < (k < 9 ? 4 : 1); i++, n++)
+		for (i = 0; i < (k < WHOLE ? 4 : 1); i++, n++)
 			port_rc_row(c, n & 1 ? PORT_RC_MIN : PORT_RC_LOAD, (unsigned)(n >> 1) & 7,
 				PORT_ROW_OUTPUT + 4 * results[k] + i);
 	}
@@ -611,8 +632,11 @@ static void port_rc_look(struct port_row_writer *c)
 		port_rc_registers(c, PORT_RC_MIN, (unsigned)(n >> 1) & 7, (unsigned)(n >> 1) & 7);
 }
 
-/* the plan (port_row_steps, count of them) as code at `at`; 0 where a step is not taken. *end: where the code ends. The
-   caller reserves enough room (PORT_ROW_CODE_STEP). The writer does not check it */
+/* Writes x86 code for count steps of port_row_steps at `at`.
+   Returns 1 if the code can run. Returns 0 if the writer rejects any step.
+   In either case, *end points to the first byte after the code written.
+   The caller must reserve PORT_ROW_CODE_STEP bytes per step and one extra
+   share for entry and exit together. The writer does not check room. */
 static int port_row_code_write(unsigned char *at, size_t room, int count, unsigned char **end)
 {
 	struct port_row_writer c;

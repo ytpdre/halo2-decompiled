@@ -1,5 +1,6 @@
 /* The session manager advertises matches to other parties and the party itself to the session browser.
-   Both listings track online tasks, publish available places and answer probes from other machines. */
+   Both listings track online tasks and publish available places. Other machines send probes to measure
+   the quality of the connection. The host can include a session description in its reply. */
 
 #ifndef SESSION_LISTINGS_H
 #define SESSION_LISTINGS_H
@@ -29,22 +30,24 @@ public:
 	virtual void update();
 
 	/* Fills out with the properties that other machines can search for. The party gives only its free places,
-	   in available_slot_count, and the party sizes that fit. The match adds its public places and players,
-	   its playlist and its players' levels. Bit zero of party_size_mask admits one player, bit one admits two,
-	   and so on. */
+	   in available_slot_count, and the party sizes that fit. The match adds its public slot counts, playlist,
+	   age in seconds and three player levels: the average, adjusted minimum and maximum.
+	   Bit zero of party_size_mask admits one player, bit one admits two, and so on. */
 	virtual void fill_properties(s_session_listing_properties *out);
 
-	/* Minimum milliseconds between changes to the listed properties. The first update and changes
-	   to the party size mask or either level limit bypass the wait. */
+	/* Returns the minimum wait in milliseconds between attempts to update the listed properties.
+	   The first update and changes to the party size mask or either level limit bypass the wait. */
 	virtual long get_update_interval();
 
 	/* Return the bytes written, rounded up, or zero to omit the description. */
 	virtual long write_probe_reply(long buffer_size, void *buffer) { return 0; }
 
-	/* Probe reply bandwidth in bits per second. The party uses a separate rate during play. */
+	/* Returns the bandwidth in bits per second for replies to probes from other machines.
+	   The party uses a separate rate during play. */
 	virtual long get_probe_bandwidth();
 
-	/* A signed-in host can list a party once the manager has a session, unless the game is offline. */
+	/* Returns true when this machine is signed in, the manager has a session and this machine
+	   hosts a party whose network type is not offline. */
 	virtual bool should_advertise();
 
 	s_session_owner_view *source;      /* The session manager's state and its three sessions. */
@@ -67,8 +70,9 @@ public:
 	s_online_match_session_info info;
 };
 
-/* The match listing advertises the match while the host gathers players. It includes the players' levels
-   and the index of the hopper, as the code calls a matchmaking playlist. */
+/* The match listing advertises the match while the host gathers players. It gives the average,
+   adjusted minimum and maximum player levels. It also gives the index of the hopper, as the code
+   calls a matchmaking playlist. */
 class c_match_listing : public c_session_listing
 {
 public:

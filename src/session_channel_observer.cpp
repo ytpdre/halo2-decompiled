@@ -4,13 +4,18 @@
    from packet loss and delay. The bandwidth estimate limits how many machines receive
    voice directly, and congestion can force voice through a relay.
    Start at network_observer_update, near the end. It runs once per frame.
+   The clock functions at the start of the file give network time and elapsed session time.
+   Network time stands still during an update. Session time uses the live system clock.
+   A session or simulation that shares a channel is one of its owners.
    A channel has three limits: its budget in bits per second, its burst in bytes awaiting acknowledgement and
    its packet rate. A probe or trial raises a limit that holds traffic back. A faster packet rate can
    require a larger budget, and a larger budget can require a larger burst. A trial passes if delivery
-   improves at an acceptable delay. An unconstrained cycle ends the trial without judging it or
-   restoring the old limits.
-   The quality probe is something else, a single measurement of a new connection (network_qos.h). A callback
-   is what the simulation attaches to a connection, active on the machine that runs the simulation. */
+   improves at an acceptable delay. If the channel still has an unconstrained cycle on record
+   at the next probe round, the observer ends the trial without judging it or restoring the old limits.
+   The quality of service (QoS) lookup measures the connection to the remote machine with eight
+   probes (network_qos.h). Once the lookup finishes, the channel keeps its result across reconnects.
+   A callback is what the simulation attaches to a connection. It is active on the machine
+   that runs the simulation. */
 
 #include "base_definitions.h"
 #include "globals.h"
@@ -45,6 +50,9 @@ enum
 	k_connection_name_length = 256,
 	k_round_trip_deviations_per_burst = 2,
 	k_newest_packet_lost_flag = 1,
+	k_ipv4_octet_mask = 255,
+	k_ipv4_second_octet_mask = 0xff00,  /* counted from the low byte */
+	k_ipv4_third_octet_mask = 0xff0000,
 	k_initial_budget_ceiling = 1024,        /* kilobits per second */
 	k_kilobit_shift = 10,
 	k_bits_per_kilobit = 1 << k_kilobit_shift,
@@ -152,6 +160,7 @@ void network_observer_set_owner_key(s_network_observer *observer, long owner, lo
 		s_network_observer_owner *record = &observer->owners[owner];
 		record->local = uses_local_addresses;
 		record->id = *id;
+		// Each owner stores a full XNKEY in its byte array.
 		*(XNKEY *)record->key = *(const XNKEY *)key;
 	}
 	else
@@ -189,6 +198,7 @@ long network_observer_find_channel_by_machine(s_network_observer *observer, long
 		if (observer->channels[i].state && (observer->channels[i].owner_mask & (1 << owner)))
 		{
 			s_network_observer_channel *channel = &observer->channels[i];
+			// remote_id stores the console address (XNADDR) as words.
 			s_machine_address machine = *(s_machine_address *)(((const XNADDR *)channel->remote_id)->abEnet);
 			if (memcmp(address, &machine, sizeof(machine)) == 0)
 			{
@@ -213,9 +223,9 @@ void network_observer_close_channel(s_network_observer *observer, long channel_i
 	}
 }
 
-/* Looks up a remote machine's address with one owner's session credentials and starts to connect it. Success
-   means that the attempt has started, and the address and credentials are written out. On failure only the
-   address is cleared. */
+/* Looks up a remote machine's address with one owner's session credentials and returns true if
+   the connection attempt starts. On success it writes the address and credentials.
+   On failure it clears only the address. */
 // @retail 0x783d0
 bool network_observer_get_owner_address(s_network_observer *observer, long owner, const XNADDR *xnaddr,
 	s_network_address_and_port *address, long *key_index, s_session_id *id, XNKEY *key)
@@ -345,8 +355,9 @@ void network_observer_set_channel_state(s_network_observer *observer, long state
 	}
 }
 
-// Gives the measured bandwidth: the peak and smoothed rates in bits per second and the fraction of completed
-// measurement periods that were unconstrained. Returns false until both rates and a period exist.
+// Returns true and writes the bandwidth measurements when both rates and at least one completed period exist.
+// It gives the peak and smoothed rates in bits per second and the fraction of completed periods that were
+// unconstrained. Otherwise it returns false and leaves the outputs untouched.
 // @retail 0x75c80
 bool network_observer_get_bandwidth(s_network_observer *observer, long *peak_bandwidth,
 	real *unconstrained_fraction, long *smoothed_bandwidth)
@@ -368,8 +379,8 @@ bool network_observer_get_bandwidth(s_network_observer *observer, long *peak_ban
 	return result;
 }
 
-// Tells whether the machine at the other end still answers. False means that the connection is not established
-// or that reliable sends are recent but acknowledgements are overdue. It lets a peer consider a new host.
+// Returns true if the connection is established and either the last reliable send is no longer recent
+// or the acknowledgment timer has not expired. A false result lets a peer consider a new host.
 // @retail 0x769a0
 bool network_observer_channel_is_responsive(s_network_observer *observer, long owner, long channel_index)
 {
@@ -438,9 +449,11 @@ static inline long observer_time_since(long time)
 	return observer_time_get() - time;
 }
 
-/* Checks whether to stop waiting for an unused channel to drain its messages.
-   The observer closes the connection when the send window empties. The idle timer runs
-   throughout the wait, but the blocked timer stays clear while messages can still drain. */
+/* Returns true when the observer should stop waiting for an unused channel to drain its messages.
+   The wait ends when either timer expires or the channel has no address.
+   The idle timer runs throughout the wait. The blocked timer stays clear while an established
+   connection still has messages to drain. An empty send window closes the connection,
+   but the observer can still wait for a timer to expire. */
 // @retail 0x77580
 bool network_observer_channel_stalled(s_network_observer *observer, long channel_index, long reason)
 {
@@ -514,7 +527,7 @@ long network_observer_required_bits_per_second(s_network_observer *observer, boo
 }
 
 /* Drops a channel's address. The observer first closes the connection and flushes pending out-of-band messages.
-   It also calls XNetConnect again for a secure address.
+   For a secure address it also closes the network library's connection behind it.
    Marking the owner excludes it from address searches until the channel clears its owner flags. */
 // @retail 0x784a0
 void network_observer_channel_forget_address(s_network_observer *observer, long channel_index, bool mark_owner, long reason)
@@ -536,7 +549,7 @@ void network_observer_channel_forget_address(s_network_observer *observer, long 
 			channel->owner_flags |= 1 << channel->owner_index;
 		dword ipv4_address;
 		if (transport_address_to_secure_xnet_ip(address, &ipv4_address))
-			XNetConnect(*(IN_ADDR *)&ipv4_address);
+			XNetUnregisterInAddr(*(IN_ADDR *)&ipv4_address);
 		memset(address, 0, sizeof(*address));
 	}
 }
@@ -557,6 +570,7 @@ void network_observer_channel_dispose(s_network_observer *observer, long channel
 		qos_release(channel->qos_handle);
 		channel->qos_handle = NONE;
 	}
+	// Clearing the slot also clears the two NONE values, so both are set again below.
 	memset(channel, 0, sizeof(*channel));
 	channel->connection_index = NONE;
 	channel->qos_handle = NONE;
@@ -725,9 +739,9 @@ static inline bool observer_voice_enabled(void)
 	return result;
 }
 
-// Tells whether the channel has voice to carry. With target set, the caller only asks whether voice routes to
-// the session member at the other end. Otherwise a successful lookup also reports how many bytes the queued
-// voice needs.
+// Returns true if the remote member is a voice route target when target is set, or if this machine
+// has voice waiting to send to that member otherwise. The route test leaves voice_bytes_needed
+// untouched. A successful queue test writes the number of bytes needed.
 // @retail 0x76520
 bool network_observer_channel_has_voice(long channel_index, bool target, long *voice_bytes_needed)
 {
@@ -763,8 +777,10 @@ bool network_observer_channel_has_voice(long channel_index, bool target, long *v
 	return result;
 }
 
-// Tells whether the channel is due for a packet that keeps the link to or from a host alive. It is due after a
-// gap in reliable sends if, for any owner, this machine or the one at the other end is the host.
+// Returns true when the channel needs a reliable packet to keep the connection open.
+// The connection must have reached the establishing state, the gap in reliable sends must be long enough
+// and at least one owner must accept the channel. A live session accepts links to or from its host.
+// The simulation watcher accepts every channel it owns.
 // @retail 0x77940
 bool network_observer_channel_needs_host_keepalive(s_network_observer *observer, long channel_index)
 {
@@ -782,7 +798,7 @@ bool network_observer_channel_needs_host_keepalive(s_network_observer *observer,
 			{
 				for (long owner = 0; owner < MAXIMUM_OBSERVER_OWNERS; owner++)
 				{
-					if ((channel->owner_mask & (1 << owner)) && observer->owners[owner].active->channel_is_host_or_local(channel_index))
+					if ((channel->owner_mask & (1 << owner)) && observer->owners[owner].active->accepts_channel(channel_index))
 					{
 						result = true;
 						goto finish_host_check;
@@ -916,6 +932,7 @@ void network_observer_update_connection(s_network_observer *observer, long chann
 			long refresh = g_video_refresh_rate;
 			if (refresh <= 0)
 				refresh = k_default_video_refresh_rate;
+			// The vertical blank count advances once per screen refresh.
 			// The cast reads the counter's 64-bit value member. Taking the address of the count
 			// matches the original's code here and in the other functions that read it.
 			CHANNEL_MEMBER(__int64, channel, send_clock_vblank_count) =
@@ -940,16 +957,19 @@ static inline void observer_statistics_initialize(s_network_statistics *statisti
 	observer_statistics_reset(statistics);
 }
 
-/* Writes a machine's address as text, for the name of its connection. New channels append the hardware address
-   to the dotted IP address. Recreated connections use just the IP address. The byte swap matches the
+/* Writes a machine's address as the connection name and returns the string.
+   New channels append the hardware address to the dotted IP address. Recreated connections use just the IP address. The byte swap matches the
    original's code. */
 static __forceinline char *format_title_address(const XNADDR *address, char *string, long length, bool include_hardware)
 {
 	XNADDR remote = *address;
 	byte const *hardware = remote.abEnet;
+	// The address arrives in network byte order. The middle octets move one byte each.
 	dword ip = remote.ina.s_addr;
-	ip = (((ip & 0xff0000) | (ip >> 16)) >> 8) | (((ip << 16) | (ip & 0xff00)) << 8);
-	string_format_bounded(string, length, "%hd.%hd.%hd.%hd", ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255);
+	ip = (((ip & k_ipv4_third_octet_mask) | (ip >> 16)) >> 8) |
+		(((ip << 16) | (ip & k_ipv4_second_octet_mask)) << 8);
+	string_format_bounded(string, length, "%hd.%hd.%hd.%hd", ip >> 24,
+		(ip >> 16) & k_ipv4_octet_mask, (ip >> 8) & k_ipv4_octet_mask, ip & k_ipv4_octet_mask);
 	if (include_hardware)
 		string_append_formatted(string, length, "!MAC=%02X:%02X:%02X:%02X:%02X:%02X",
 			hardware[0], hardware[1], hardware[2], hardware[3], hardware[4], hardware[5]);
@@ -1237,8 +1257,9 @@ static inline void observer_statistics_reset(s_network_statistics *statistics)
 	memset(&statistics->total, 0, sizeof(statistics->total));
 }
 
-/* Starts bandwidth control and its measurements afresh. The shared budget begins at the estimated rate less a
-   reserve, in units of 1,024 bits per second. Active channels get fresh limits on the next bandwidth update. */
+/* Resets the bandwidth measurements and shared budget without changing whether bandwidth control is enabled.
+   The budget starts at the estimated rate less a reserve, subject to the configured floor.
+   Its units are 1,024 bits per second. Active channels get fresh limits on the next bandwidth update. */
 // @retail 0x75af0
 void network_observer_reset_bandwidth(s_network_observer *observer)
 {
@@ -1290,6 +1311,7 @@ void network_observer_channel_probe(s_network_observer *observer, long channel_i
 			if ((channel->owner_mask & (1 << owner)) && observer->owners[owner].key_index != NONE)
 			{
 				s_qos_target target;
+				// The lookup uses the console types for the same session ID, key and address.
 				*(s_session_id *)&target.session_id = observer->owners[owner].id;
 				target.key = *(XNKEY *)observer->owners[owner].key;
 				target.address = *(XNADDR *)channel->remote_id;
@@ -1493,7 +1515,7 @@ void network_observer_channel_back_off(s_network_observer *observer, long index)
 }
 
 // Records whether the peer received the packet and backs off when too many recent packets were lost.
-// The low bit marks the newest loss. A backoff clears the loss window.
+// The low bit represents the newest packet. A set bit means loss. A backoff clears the loss window.
 // @retail 0x797b0
 void network_observer_channel_record_outcome(s_network_observer *observer, long index, bool received)
 {
@@ -1729,9 +1751,9 @@ void s_network_observer::channel_reduce_bandwidth(long channel_index, bool pass_
 	network_observer_channel_reset_probe(observer, channel_index);
 }
 
-// Counts a failed trial or a delay too long to start one. At the configured number of failures the observer cuts
-// the budget and resets the count. If the count reaches the baseline threshold first, each failure raises the
-// baseline delay instead.
+// Counts a failed trial or a delay too long to start one. At or above the baseline threshold,
+// each failure raises the baseline delay. Below that threshold, reaching the configured number
+// of failures cuts the budget and resets the count.
 // @retail 0x7a160
 void network_observer_channel_probe_failed(s_network_observer *observer, long index)
 {
@@ -1942,9 +1964,10 @@ void network_observer_channel_reset_probe(s_network_observer *observer, long ind
 	}
 }
 
-// Reports how well an active channel works: its round-trip delay in milliseconds, the rate limit in packets per
-// second, bits delivered per second and the percentage of packets lost in the sample window. Returns false
-// for any other channel.
+// Returns true and writes the quality measurements for an active channel.
+// These are the smoothed round-trip delay in milliseconds, the rate limit in packets per second,
+// bits delivered per second and the percentage of packets lost in the sample window.
+// For any other channel it returns false and leaves the outputs untouched.
 // @retail 0x78a10
 bool network_observer_channel_get_quality(long channel_index, s_network_observer *observer, long *delay, real *rate,
 	long *received_rate, long *loss_percent)
@@ -2018,7 +2041,7 @@ void network_observer_channel_undo_probe(s_network_observer *observer, long inde
 
 // Moves a channel to its next stage of probing, once per probe round. A channel that stays constrained long
 // enough moves from idle to ready. The next trial must improve delivery without excessive delay to succeed.
-// A cycle without a constraint ends probing.
+// Probing ends if the most recent completed cycle has no recorded constraint when the probe round begins.
 // @retail 0x7a330
 void network_observer_channel_update_probe(s_network_observer *observer, long index)
 {
@@ -2133,9 +2156,10 @@ void network_observer_finish_bandwidth_cycle(s_network_observer *observer)
 	observer->cycle_start_time = now;
 }
 
-// Takes in one acknowledgement: updates the average delay and the interval between replies and can end a
-// backoff. It gives the old limits back once the wait has reached the configured multiple of the larger of
-// the current delay and the delay when backoff began. Without an acknowledgement the limits stay low.
+// Counts the acknowledged bytes, updates the average delay and interval between replies and checks
+// whether backoff can end. The wait is the configured multiple of the larger of the current delay and
+// the delay when backoff began. Once the wait ends, an acknowledgment restores the saved limits.
+// A budget cut during backoff can lower those saved limits. Without an acknowledgment the limits stay low.
 // @retail 0x79660
 void network_observer_channel_receive_sample(s_network_observer *observer, long index, long bytes, long delay, long stream_delay)
 {
@@ -2321,34 +2345,36 @@ bool __stdcall probe_priority_compare(long first, long second, const void *conte
 	return priorities[first] < priorities[second];
 }
 
-/* Each helper returns true and supplies the requested session if the manager is initialized
-   and that session has a nonzero state. Otherwise it leaves the output untouched.
-   These are the lookups in network_session_manager_get_party and network_session_manager_get_match,
-   written out as the original has them in network_observer_control_bandwidth. */
+/* Returns true and writes the party session if the manager is initialized and the party has
+   a nonzero state. Otherwise it returns false and leaves the output untouched.
+   This helper and observer_match_get repeat the lookups in network_session_manager_get_party
+   and network_session_manager_get_match as the original has them in network_observer_control_bandwidth. */
 static inline bool observer_party_get(c_network_game_session **session)
 {
 	bool result = false;
 	if (g_session_lifecycle_state.initialized)
 	{
-		c_network_game_session *current = (c_network_game_session *)g_session_lifecycle_state.party_session;
-		if (current->state)
+		c_network_game_session *party = (c_network_game_session *)g_session_lifecycle_state.party_session;
+		if (party->state)
 		{
-			*session = current;
+			*session = party;
 			result = true;
 		}
 	}
 	return result;
 }
 
+// Returns true and writes the match session if the manager is initialized and the session has a nonzero
+// state. Otherwise it returns false and leaves the output untouched.
 static inline bool observer_match_get(c_network_game_session **session)
 {
 	bool result = false;
 	if (g_session_lifecycle_state.initialized)
 	{
-		c_network_game_session *other = (c_network_game_session *)g_session_lifecycle_state.match_session;
-		if (other->state)
+		c_network_game_session *match = (c_network_game_session *)g_session_lifecycle_state.match_session;
+		if (match->state)
 		{
-			*session = other;
+			*session = match;
 			result = true;
 		}
 	}
@@ -2357,9 +2383,11 @@ static inline bool observer_match_get(c_network_game_session **session)
 
 // Runs the bandwidth measurement and the trials of higher limits on all channels, once per update.
 // A channel whose simulation callback comes, goes or changes its active flag starts measuring again.
-// The delay of every trial is checked at each update. Only a probe round, at the configured interval, judges
-// trials and starts new ones, highest priority first. A measurement cycle is something else: it collects the
-// traffic counts that the trials are judged by, and it can end between two probe rounds.
+// Each update checks for excessive delay while the channel still has saved limits to restore.
+// This check continues even after a trial succeeds or probing stops.
+// At each probe round the observer judges trials and starts new ones, highest priority first.
+// Probe rounds run at the configured interval. A measurement cycle collects the traffic counts
+// used to judge trials. It can end between two probe rounds.
 // @retail 0x78ac0
 void network_observer_control_bandwidth(s_network_observer *observer)
 {
@@ -2426,7 +2454,8 @@ void network_observer_control_bandwidth(s_network_observer *observer)
 		}
 	}
 
-	// Roll back even a successful trial if the delay grows too much.
+	// Restore the saved limits and cut the budget if the delay grows too much, even after a successful trial.
+	// The busiest channel may also take a cut.
 	i = 0;
 	flag_cursor = (byte *)observer->channels + offsetof(s_network_observer_channel, probe_pending);
 	for (; i < MAXIMUM_OBSERVER_CHANNELS; i++, flag_cursor += sizeof(s_network_observer_channel))
@@ -2512,9 +2541,9 @@ s_network_observer::s_network_observer()
 	memset(owners, 0, sizeof(owners));
 }
 
-// Returns the packet rate that a channel's share of the shared budget can pay for, by the rule of
-// network_observer_packet_rate_for_budget but always with the callback payload size. An inactive callback
-// limits the rate to one packet every two frames.
+// Returns the first configured packet rate the channel's share can cover, or the last rate if it covers none.
+// This follows network_observer_packet_rate_for_budget and always uses the callback payload size.
+// An inactive callback limits the rate to one packet every two frames.
 static __forceinline real observer_budget_rate(s_network_observer *observer, long budget, bool cap_at_half_rate)
 {
 	real frame_rate = network_frame_rate();
@@ -2950,7 +2979,7 @@ invalid_request:
 			goto send_refusal;
 		}
 
-		// Match the full machine address to a channel still in use by a session.
+		// Match the full machine address to a channel that still has at least one owner.
 		long key_index;
 		XNKEY key;
 		XNADDR remote;
@@ -2989,6 +3018,7 @@ invalid_request:
 						transport_security_connect(address);
 						channel->address = *address;
 						channel->key_index = key_index;
+						// The transport supplies the same eight bytes as an XNKID.
 						channel->id = *(s_session_id *)&outcome.session_id;
 						channel->key = key;
 						channel->owner_index = NONE;
@@ -3065,8 +3095,9 @@ void network_observer_update(s_network_observer *observer)
 	network_observer_set_voice_restriction(observer);
 }
 
-// Gives each surviving channel a new link connection once the connection pool is available again. The channel then
-// resumes its attempts to reach the same machine.
+// Tries to give each surviving channel a new link connection once the connection pool is available again.
+// A channel that gets a connection resumes its attempts to reach the same machine.
+// If allocation fails, the channel closes and cannot retry until it has a connection slot.
 // @retail 0x78900
 void network_observer_recreate_connections(s_network_observer *observer)
 {
@@ -3078,10 +3109,10 @@ void network_observer_recreate_connections(s_network_observer *observer)
 			XNADDR const *channel_xnaddr = (XNADDR const *)channel->remote_id;
 			char name[k_connection_name_length];
 			format_title_address(channel_xnaddr, name, sizeof(name), false);
-			long connection = link_connection_allocate((long)name, k_observer_connection_flags);
-			channel->connection_index = connection;
-			if (connection != NONE)
-				link_connection_get(connection)->owner = (c_connection_owner *)observer;
+			long connection_index = link_connection_allocate((long)name, k_observer_connection_flags);
+			channel->connection_index = connection_index;
+			if (connection_index != NONE)
+				link_connection_get(connection_index)->owner = (c_connection_owner *)observer;
 			network_observer_channel_check_connect(observer, i);
 			network_observer_update_connection(observer, i);
 			observer->channel_advance_connection(i);

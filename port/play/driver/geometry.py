@@ -11,6 +11,7 @@ DEEP, TO_THE_RIM = 1.5, 1.2
 # a box in space: its three ways, one of its corners, and how far it reaches from there along each of them
 Box = collections.namedtuple("Box", "forward left up corner extent")
 Axes = collections.namedtuple("Axes", "forward left up place")     # what a thing of the game stands by, and where
+UNIT_MIDDLE = 0.39       # how high the middle of a standing unit is over its feet
 
 
 def flat(a, b):
@@ -24,7 +25,7 @@ def heading(a, b):
 
 
 def bearing(a, b):
-    """The same in degrees."""
+    """Return the direction from a to b in degrees, measured from the positive x axis."""
     return math.degrees(heading(a, b))
 
 
@@ -78,6 +79,13 @@ def inside(p, b):
     return all(0.0 <= loc[k] <= b.extent[k] for k in range(3))
 
 
+def unit_inside(p, b):
+    """Return True if both the unit's feet at p and its estimated center are inside the volume.
+    The game checks the center in trigger_volume_contains_object. The driver also checks
+    the feet because it uses their position to find the floors leading into the volume."""
+    return inside(p, b) and inside((p[0], p[1], p[2] + UNIT_MIDDLE), b)
+
+
 def centre(b):
     vf, vl, vu, vp, ve = b
     return tuple(vp[i] + vf[i] * ve[0] / 2 + vl[i] * ve[1] / 2 + vu[i] * ve[2] / 2 for i in range(3))
@@ -87,8 +95,9 @@ OffLine = collections.namedtuple("OffLine", "beside along height")
 
 
 def off_line(a, b, p):
-    """A place p against the line from a to b, all in the start's frame: how far beside it, how far along (0 to 1 and
-    past 1), and the line's height there."""
+    """Return the horizontal distance from p to segment ab, the fraction along it, and the segment's height
+    at the nearest point. All places use the start's frame. The fraction stops at zero before a and can
+    exceed 1 beyond b. The distance and height use b beyond that end."""
     dx, dy = b[0] - a[0], b[1] - a[1]
     t = max(0.0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (dx * dx + dy * dy or 1.0))
     k = min(1.0, t)
@@ -96,7 +105,9 @@ def off_line(a, b, p):
 
 
 def road_ahead(road, i, t, far):
-    """The road's place far ahead of the one a share t along its line from place i - 1 to i."""
+    """Return the point far units ahead along the road, measuring distance horizontally.
+    Start at fraction t of the segment from point i - 1 to point i. If t exceeds 1, start at point i.
+    Follow the remaining segments and stop at the end of the road."""
     a, b = road[i - 1], road[i]
     at = [a[k] + min(1.0, t) * (b[k] - a[k]) for k in range(3)]
     while True:

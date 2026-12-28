@@ -1,15 +1,14 @@
 """The programs a link needs, looked for before it builds anything (--check-tools lists them)."""
 
-import glob
 import os
 import shutil
 import subprocess
 import sys
 
 from .commands import folder_c_command, load_probe, microsoft_names
-from .common import ROOT, environment, find_tool, gnu_ld
+from .common import environment, find_tool, gnu_ld
 from .host import HOST_LINK_FILES, HOST_LINK_PACKAGE, host_link_files
-from .port_files import PORT_SOURCE_GLOBS, is_port_test
+from .port_files import port_link_files
 
 
 # the package that has each tool on Debian and Ubuntu
@@ -26,15 +25,11 @@ TOOL_PACKAGES = {
 def port_c_compilers(args):
     """{compiler: [the port's folders whose C files it builds]}."""
     seen = {}
-    for pat in PORT_SOURCE_GLOBS:
-        for h in sorted(glob.glob(str(ROOT / pat))):
-            rel = os.path.relpath(h, ROOT)
-            if rel.endswith(".c") and not is_port_test(rel):
-                folder = os.path.dirname(rel)
-                if any(folder in folders for folders in seen.values()):
-                    continue
-                cc = (folder_c_command(folder) or ["gcc" if args.compiler == "gcc" else "clang"])[0]
-                seen.setdefault(cc, []).append(folder)
+    folders = dict.fromkeys(os.path.dirname(file) for file in port_link_files() if file.endswith(".c"))
+    for folder in folders:
+        command = folder_c_command(folder)
+        cc = command[0] if command else args.compiler
+        seen.setdefault(cc, []).append(folder)
     return seen
 
 
@@ -60,7 +55,7 @@ def add_linux_tools(tools, args, game):
     tools.add("g++", "finds the host's 32-bit libraries (g++ -m32)")
     for cc, folders in sorted(port_c_compilers(args).items()):
         tools.add(cc, "compiles the port's C files (%s)" % ", ".join(folders[:4] + (["..."] if len(folders) > 4 else [])))
-    tools.add("gcc" if args.compiler == "gcc" else "clang", "assembles the run image's stand-ins")
+    tools.add(args.compiler, "assembles the run image's stand-ins")
     if microsoft_names(args):
         tools.add("ld.bfd", "links the objects: GNU ld (ld itself when it is GNU ld), as the objects carry "
                   "Microsoft names, which ld.lld cannot link", path=gnu_ld() or "")
@@ -92,7 +87,7 @@ def add_windows_tools(tools, args, probe):
         tools.add(name, "the Windows link (--windows)")
     nm = probe.nm_tool()                # the probe's own choice of the tool that reads COFF objects' names
     tools.add("llvm-nm", "the Windows link (--windows): reads the COFF objects' names (llvm-nm, or nm)",
-              path=(shutil.which(nm) or nm if nm else "") or "")
+              path=(shutil.which(nm) or nm) if nm else "")
     tools.add("llvm-objcopy", "the Windows link (--windows): copies the game objects that call the sound work call, "
               "with the call pointed at its counting entry (without it the work call is not counted)", needed=False)
     tools.add("Windows DLLs", "a folder of 32-bit Windows DLLs, whose export lists make the Windows link's import libraries "

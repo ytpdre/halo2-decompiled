@@ -8,18 +8,11 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
-/* calls itself until the stack is used up */
-static int port_test_deep(int n)
-{
-	volatile char frame[1024];
-	memset((char *)frame, n, sizeof(frame));
-	if (n > 1000000)
-		return 0;
-	return port_test_deep(n + 1) + frame[n & 1023];
-}
+#include "threadstack_test.h"
+
 void port_test_deep_stack(void)
 {
-	port_test_deep(1);
+	port_test_consume_stack(1);
 }
 void port_test_null_write(void)
 {
@@ -31,7 +24,7 @@ static void *port_test_thread(void *unused)
 	(void)unused;
 	write(2, "port test: thread ready\n", 24);
 	usleep(500000);
-	port_test_deep(1);
+	port_test_consume_stack(1);
 	return 0;
 }
 void port_test_thread_overflow(void)
@@ -43,8 +36,8 @@ void port_test_thread_overflow(void)
 	if (pthread_create(&thread, &attributes, port_test_thread, 0) == 0)
 		pthread_join(thread, 0);
 }
-/* a library loaded while the program runs, as the port loads the graphics driver: a
-   function of its own starts its thread */
+/* Load the library and ask it to start its own stack overflow thread.
+   The port loads the graphics driver this way while the program runs. */
 void port_test_library_thread(const char *library)
 {
 	void *handle = dlopen(library, RTLD_NOW | RTLD_LOCAL);
@@ -54,9 +47,7 @@ void port_test_library_thread(const char *library)
 	else
 		write(2, "port test: no library\n", 22);
 }
-/* Keeps the port's thread waiting for the census. The census also includes a library
-   thread started with all four fault signals blocked and the C library's helper,
-   which its first timer with a callback starts. */
+/* Keep the port's thread alive for the census. */
 static void *port_test_idle(void *unused)
 {
 	(void)unused;

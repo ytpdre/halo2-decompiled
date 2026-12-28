@@ -1,5 +1,6 @@
 /* Create actors, update them each tick and remove them on death.
    Actors start at squad placements or take over existing units.
+   Nearby actors on the same team form a clump and share sightings.
    Search for nearby actors and handle damage, impulses, weapon trades and attached projectiles.
    A death can leave equipment or spawn another actor. */
 
@@ -30,7 +31,7 @@ struct s_actor_spawn_placement
 	s_actor_spawn_placement();
 	volatile long location_name;
 	point3f position;
-	short output_index; /* Path node, or NONE for world coordinates. */
+	short binding_index; /* Identifies the object node for this position, or NONE for world coordinates. */
 	byte unknown12[2];
 	union
 	{
@@ -70,38 +71,46 @@ CHECK_OFFSET(s_actor_spawn_placement, command_script_index, 0x60);
    6 units beyond the radius. */
 s_actor_moving *__fastcall actor_find_next_nearby(s_actor_point_request *request);
 
-/* Search around point in world units. The filter tests each clump's hostility toward team. */
+/* Set up a search for actors within radius world units of point.
+   The filter tests each clump's hostility toward team.
+   Call actor_find_next_nearby to get each result. */
 void __fastcall actor_radius_iterator_initialize(
 	s_actor_point_request *request, short team, const point3f *point, short filter, real radius);
 
 /* Record the strength and direction of an impulse above the character's threshold.
-   Pass a valid direction pointer. Normalize the direction, using world forward for a zero vector. */
+   Pass a valid direction pointer. The actor stores a unit vector and uses world forward
+   if the supplied direction is shorter than 0.0001. */
 void __fastcall actor_record_impulse(long actor_index, const vector3f *direction, real magnitude);
 
-/* Writes a normalized vector3f to direction_out, along the steering vector while moving or toward
-   the path destination at rest. Returns false for a swarm, a stationary actor without a valid path
-   or a zero-length direction. */
+/* Return true if the actor supplies a direction of length at least 0.0001 and write it to direction_out
+   as a normalized vector3f. Use the steering direction while moving or the direction to the path
+   destination at rest. Return false for a swarm, a stationary actor without a valid path or a
+   direction shorter than 0.0001. */
 bool __fastcall actor_get_movement_direction(long actor_index, void *direction_out);
 
-/* Return true for a nonzero combat direction when the actor has a target, runs combat behavior
-   and tracks a threat above the perceived level. */
+/* Copy the actor's combat direction to direction and return true if the copied vector is nonzero.
+   If the actor lacks a firing target, is not running combat behavior or does not track its
+   current target above the perceived threat level, leave direction unchanged and return false. */
 bool __fastcall actor_get_firing_direction(long actor_index, vector3f *direction);
 
 /* Returns the vertical speed for the character's jump height class, in world units per second.
    Class 7 gives 100000 for unlimited height. Class 0 gives zero. */
 real __fastcall actor_get_jump_speed(long actor_index);
 
-/* Caches the unit's motion, body marker zone test, vehicle role, flight and airborne states, vitality,
-   combat strength and directions for facing, aiming and looking. A swarm takes its motion from its
-   creatures. */
+/* Cache the unit's motion, vehicle role, flight and airborne states, vitality, combat strength
+   and directions for facing, aiming and looking. Record whether its body marker is submerged.
+   A swarm takes its motion from its creatures. */
 void __fastcall actor_refresh_movement_state(long actor_index);
 
-/* Update the attacker's prop, the record of what the AI knows about it, if found. Its tracking record counts one fifth
-   of damage from players and all damage from others. The direction is a vector address or zero. */
+/* Handle damage to the actor, request spoken reactions and check whether to flee from attached projectiles.
+   If the attacker's prop exists, update this record of what the AI knows about the attacker.
+   Its tracking record counts one fifth of damage from players and all damage from others.
+   The direction is a vector address or zero. */
 void __stdcall actor_on_damage(
 	long actor_index, word damage_type, long attacker_index, real amount, long damage_direction_address);
 
-/* Chooses a response by comparing the combat strengths of the two weapons. */
+/* Request a spoken reaction to a weapon trade with a player.
+   Compare the combat strengths of the old and new weapons. An empty hand counts as zero. */
 void __fastcall actor_on_weapon_trade(long actor_index, long old_weapon, long player_index, long new_weapon);
 
 /* Return the actor index or NONE. With substitute set, the squad may choose a replacement
@@ -123,7 +132,7 @@ void __fastcall actor_update_all();
 long __fastcall actor_spawn_on_unit_death(
 	point3f const *point, long unit_index, long character_index, short creature_count);
 
-/* Adds an attached projectile to the props known to the actor if its configured radius is positive. */
+/* Try to add the attached projectile to the actor's known objects if its hazard radius is positive. */
 void __stdcall actor_on_projectile_attached(long object_index, long actor_index);
 
 /* Adjusts weapon and grenade drops before unlinking the actor and counts a casualty in its clump. */

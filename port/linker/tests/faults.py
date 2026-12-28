@@ -1,15 +1,23 @@
-"""Checks for port/link/link_test.py that use small programs to test stand-ins for missing functions and globals,
-fault reports, stack limits and timeouts."""
+"""Check stand-ins for missing functions and globals, fault reports, stack limits, timeouts and ELF object data for port/link/link_test.py.
+
+Start with Calls for the three ways to link and run sources/calls_test.cpp.
+check_calls tests returning stand-ins. check_first_missing tests a stand-in that stops the program.
+check_fault starts the fault cases. check_time_limit tests a running thread and a waiting one.
+check_runtime_overflow and check_run_order use sample reports. check_stack_limit runs a shell.
+For ELF objects, start with check_elf_sections for section indexes, alignment and offsets.
+check_rela_offsets tests offsets stored in relocation entries."""
 
 import functools
 import re
 import resource
 import shutil
+import signal
+import struct
 import subprocess
 import sys
 import types
 
-from .case import ROOT, failed, passed, rel, source, verdict
+from .case import ROOT, failed, fresh, passed, rel, source, verdict
 
 # Link port_test_right::same separately from port_test_left::same in calls_test.cpp. The two must return different values.
 SECOND = """
@@ -34,6 +42,7 @@ CALL_ORDER = ["port_test_c", "port_test_std", "port_test_fast", "port_test_cpp_s
               "port_test_make", "port_test_cpp_make", "port_test_reg_make"]
 SAME_STATUS = 16            # the program's exit status when two classes' functions of one name were linked as one
 STACK_LINE_RE = re.compile(r"port link: stack 0x([0-9a-f]{8})")
+LAST_WORDS = "port test: last words\n"      # what calls_test.cpp writes in the runtime's place at a report's end
 
 
 class Calls:
@@ -61,8 +70,8 @@ class Calls:
             keys = [rel(o) for o in self.objects]
             tables = dict((key, link.read_symbols(ROOT / key)) for key in keys)
             self.link_names, self.unlink = link.link_name_map(tables)
-            self.renamed, self.note = link.rename_objects(self.objects, keys, tables, self.link_names,
-                                                          self.folder / "link-objects", 1)
+            self.renamed, _ = link.rename_objects(self.objects, keys, tables, self.link_names,
+                                                  self.folder / "link-objects", 1)
 
     @functools.cached_property
     def sizes(self):
@@ -176,28 +185,31 @@ def check_fault(calls):
         status, text = calls.run(mode, *words)
         report = calls.fault(text)
         note = link.fault_note(*report, len(calls.data) if mode == "stop" else 0) if report else ""
-        if status != link.STOP_EXIT or not report or report[0] != 11 or report[2] not in address or said not in note or \
-                link.fault_access(report[0], *report[3:]) != access:
+        if status != link.STOP_EXIT or not report or report[0] != signal.SIGSEGV or report[2] not in address or said not in note or \
+                link.fault_access(report[0], *report[3:]) != access or \
+                not text.endswith(LAST_WORDS) or text.count(LAST_WORDS) != 1:
             faults.append("%s: exit %s, %r read as %r" % (" ".join(words), status, text[:200], note))
+    # The test program discards the sum. A clean exit only tells us the read succeeded without a fault.
     status, text = calls.run("globals", "fault")
     if status or "port link: signal" in text:
         faults.append("a read of a global with a stand-in: exit %s, %r" % (status, text[:200]))
-    return verdict("fault", faults, "a read of a missing global and a write past a null pointer named; a global with a "
-                   "zero-filled stand-in reads as zero")
+    return verdict("fault", faults, "a read of a missing global and a write past a null pointer named, the runtime's words "
+                   "last; a global with a zero-filled stand-in reads as zero")
 
 
 def check_traps(calls):
     """Faults the processor gives no address for, named from the instruction: the compiler's trap for unreachable code, and an
     aligned store to an address that is not, with the operand's address from the registers."""
     link, faults = calls.link, []
-    for word, signal, trap, instruction, said in (
-            ("unreachable", 4, link.INVALID_OPCODE_TRAP, "ud2", ["unreachable"]),
-            ("aligned", 11, link.PROTECTION_TRAP, "movaps", ["16-byte aligned", "port_test_bytes+0x4 ", "4 bytes past a 16-byte"])):
+    for word, expected_signal, trap, instruction, said in (
+            ("unreachable", signal.SIGILL, link.INVALID_OPCODE_TRAP, "ud2", ["unreachable"]),
+            ("aligned", signal.SIGSEGV, link.PROTECTION_TRAP, "movaps",
+             ["16-byte aligned", "port_test_bytes+0x4 ", "4 bytes past a 16-byte"])):
         status, text = calls.run("stop", word)
         report = calls.fault(text)
         found = link.instruction_at(calls.program("stop"), report[1]) if report else ""
         note = calls.described("stop", text)[1] if report else ""
-        if status != link.STOP_EXIT or not report or (report[0], report[4]) != (signal, trap) or \
+        if status != link.STOP_EXIT or not report or (report[0], report[4]) != (expected_signal, trap) or \
                 not (found or "").startswith(instruction) or any(words not in note for words in said):
             faults.append("%s: exit %s, %s at %r read as %r" % (word, status, report, found, note))
     return verdict("traps", faults, "ud2 and a store to an address that is not aligned, with its operand")
@@ -231,16 +243,17 @@ def check_chain(calls):
 
 
 def check_overflow(calls):
-    """A stack overflow on a thread with an alternate signal stack is reported whole, its stack words from the page past the
-    missing one, and without such a stack the program still ends by the signal, with no report. A call at a page's first byte
-    writes into the page below the stack pointer's: the stack's place is random, so the program runs until one ends so, 600
-    times at most."""
+    """Check how the program reports a stack overflow with and without an alternate signal stack.
+    With one, the handler gives a full report. It reads stack words from the page after the missing page.
+    Without one, the signal ends the program without a report.
+    When the stack pointer is at the first byte of a page, a call pushes its return address into the page below.
+    The stack starts at a random address. Try up to 600 runs to catch an overflow at that boundary."""
     link, faults, edge, runs = calls.link, [], False, 0
     while not edge and runs < 600 and not faults:
         status, text = calls.run("stop", "overflow")
         runs += 1
         registers, report = link.REGISTERS_RE.search(text), calls.fault(text)
-        if status != link.STOP_EXIT or not registers or not report or report[0] != 11:
+        if status != link.STOP_EXIT or not registers or not report or report[0] != signal.SIGSEGV:
             faults.append("exit %s, %r" % (status, text[-300:]))
             break
         # Group 5 is ESP. At a page boundary the call pushes its return address into the page below.
@@ -252,7 +265,7 @@ def check_overflow(calls):
                 words != link.STACK_WORDS or len(chain) < 8 or set(chain) != {"port_test_overflow"}:
             faults.append("run %d: %d stack words, the chain %s, read as %r" % (runs, words, chain[:4], note))
     status, text = calls.run("stop", "overflow", "plain")
-    if status != -11 or "port link: signal" in text:
+    if status != -signal.SIGSEGV or "port link: signal" in text:
         faults.append("with no alternate stack: exit %s, %r" % (status, text[-200:]))
     return verdict("overflow", faults, "reported whole on a thread with an alternate stack, and by the signal alone without one; "
                    "%s" % ("a call at a page's first byte too (run %d)" % runs if edge else
@@ -279,7 +292,7 @@ def check_time_limit(calls, out):
     run = link.Run(calls.program("stop"), out, 2, ["fault", "spin"]).go()
     report = calls.fault(run.err)
     main = next((t for t in run.threads if t[1]), (None,) * 6)
-    if run.status is not None or not report or report[0] != link.TIME_SIGNAL or \
+    if run.status is not None or not report or report[0] != link.TIME_SIGNAL or LAST_WORDS in run.err or \
             "port_test_calls" not in calls.function_at("stop", report[1]):
         faults.append("running: exit %s, %r" % (run.status, run.err[:300]))
     if main[2] != -1 or "port_test_calls" not in calls.function_at("stop", main[4]):
@@ -365,7 +378,6 @@ def check_stack_limit(link, out):
     """--stack-limit with no game run: the run's soft stack limit is the one asked for, set in the started process alone
     (a shell run by Run.go says it; the test's own is unchanged, and a run without the option gets the test's), and the
     option is refused before anything is built without --run or under the least."""
-    import resource
     sdir = out / "stacklimit"
     sdir.mkdir(parents=True, exist_ok=True)
     before = resource.getrlimit(resource.RLIMIT_STACK)
@@ -388,3 +400,61 @@ def check_stack_limit(link, out):
     return passed("stacklimit: --stack-limit 200 gives the run 200 KB (link.py's own %s, kept, and a run without it "
                   "gets that); without --run and under %d KB it is refused before anything is built" % (
                       own, link.STACK_LIMIT_LEAST))
+
+
+def check_fault_pages(link):
+    """Check the push below a page boundary, the last accepted page and the page fault error bits."""
+    for signal in (7, 11):
+        access = [link.fault_access(signal, error, 14) for error in (0, 2, 18, None)]
+        if access != ["read", "write", "call", None]:
+            return failed("fault pages: signal %s gave %r" % (signal, access))
+        for address, error, want in ((0xfff, 2, False), (0x1000, 2, True), (0x1fff, 3, False),
+                                     (0x101fff, 2, True), (0x102000, 2, False)):
+            if link.stack_overflow_at(signal, address, error, 14, 0x2000) != want:
+                return failed("fault pages: signal %s at %#x, error %d" % (signal, address, error))
+    note = link.fault_note(11, 0, 0x1ffc, 2, 14, overflow=0x2000)
+    if "just below" not in note or "page past it, 0x2000" not in note or link.fault_access(4, 0, 14) is not None:
+        return failed("fault pages: " + note)
+    return passed("fault pages: read, write, instruction fetch and stack overflow boundaries")
+
+
+def check_elf_sections(case, link, out):
+    """An extended section count is usable for alignments but left to the tools for symbol lookup."""
+    folder = fresh(out / "elf-sections")
+    source = folder / "offsets.s"
+    source.write_text(".data\n.balign 16\n.globl slot\n.type slot,@object\nslot:\n"
+                      ".long missing+4, missing+16777215, missing+16777216, missing-1\n")
+    obj = case.built(case.asm, folder / "offsets.o", source)
+    if link.data_offsets([obj], ["missing"]) != {"missing": 16777215}:
+        return failed("ELF sections: wrong highest offset")
+    if link.stand_in_size((None, None, None), 8192, [], 0)[0] != 8208:
+        return failed("ELF sections: missing room for access at the last offset")
+    data = bytearray(obj.read_bytes())
+    offset, = struct.unpack_from("<I", data, 32)
+    count, strings = struct.unpack_from("<HH", data, 48)
+    struct.pack_into("<HH", data, 48, 0, 0xffff)
+    struct.pack_into("<II", data, offset + 20, count, strings)
+    obj.write_bytes(data)
+    if link.elf_symbols(data) is not None or link.data_offsets([obj], ["missing"]) or \
+            link.object_alignments(obj).get("slot") != (16, ".data"):
+        return failed("ELF sections: extended section count or name index")
+    return passed("ELF sections: extended indexes, exclusive offset limit and fallback size")
+
+
+def check_rela_offsets(link):
+    """Only matching symbols need their RELA addends, which are signed and stored in the entry."""
+    names = b"wanted\0other\0"
+    symbols = b"".join(link.ELF_SYMBOL_ENTRY.pack(at, 0, 0, 0, 0, 0) for at in (0, names.index(b"other")))
+    rela = struct.Struct("<IIi")
+    entries = b"".join(rela.pack(0, link.R_386_32, add) for add in (-1, 17))
+    # The last reference names the other symbol and ends just before its addend.
+    entries += struct.pack("<II", 0, (1 << 8) | link.R_386_32)
+    data = names + symbols + entries
+    section = types.SimpleNamespace
+    sections = [section(kind=0, start=0), section(kind=link.SHT_SYMTAB, start=len(names), link=0),
+                section(kind=link.SHT_RELA, start=len(names + symbols), length=3 * rela.size, link=1, of=0)]
+    with link.replaced(read_elf_object=lambda path: data, elf_section_table=lambda data: (),
+                       elf_sections=lambda data: sections):
+        offsets = link.data_offsets(["object"], ["wanted"])
+    return verdict("RELA offsets", [] if offsets == {"wanted": 17} else [str(offsets)],
+                   "signed addends and an unrelated entry cut short")

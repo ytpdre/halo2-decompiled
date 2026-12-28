@@ -5,8 +5,10 @@
    Read up to 4 MiB from FILE starting at OFFSET (default 0). The input
    callback supplies at most 7,000 bytes per call to exercise short reads.
    Ask the decoder for REQUEST bytes at a time (65,536 in the main menu,
-   16,384 during play) and
-   write the decoded samples to OUT. Report bytes, calls and timings.
+   16,384 during play). REQUEST must be a positive multiple of four,
+   the size of one stereo frame in bytes. The test stops at the first
+   short output packet. It writes the decoded samples to OUT and
+   reports bytes, calls and timings.
    MUSIC_TEST_NO_OUTPUT=1 simulates an inactive output.
    MUSIC_TEST_OTHER_THREAD=1 prepares the decoder on a separate thread. */
 #define _POSIX_C_SOURCE 200809L
@@ -17,7 +19,7 @@
 #include <stdlib.h>
 #include "../runtime/monotonic.h"
 
-ENTRY(WmaCreateInMemoryDecoder, 20);
+ENTRY(WmaCreateInMemoryDecoderEx, 20);
 
 int sound_output_active(void)
 {
@@ -44,12 +46,13 @@ static double now_ms(void)
 /* The decoder's table, as the game's calls go through it. */
 struct methods {
     void *unused0;
-    void (METHOD *release)(struct XMediaObject *);
+    void (METHOD *release)(struct XWmaFileMediaObject *);
     void *unused2, *unused3;
-    HRESULT (METHOD *process)(struct XMediaObject *, XMEDIAPACKET *, XMEDIAPACKET *);
+    HRESULT (METHOD *process)(struct XWmaFileMediaObject *, XMEDIAPACKET *, XMEDIAPACKET *);
 };
 
-/* The device can start on one thread and ask for music on another. */
+/* Prepares the music decoder on a separate thread. The device can start
+   on one thread and ask for music on another. */
 static void *prepare(void *unused)
 {
     port_host_fault_stack();
@@ -81,8 +84,8 @@ int main(int argc, char **argv)
     }
     double loaded = now_ms() - began, longest = 0, whole = 0;
     WAVEFORMATEX format;
-    struct XMediaObject *decoder = NULL;
-    WmaCreateInMemoryDecoder(read_file, &file, 1, &format, &decoder);
+    struct XWmaFileMediaObject *decoder = NULL;
+    WmaCreateInMemoryDecoderEx(read_file, &file, PORT_WMA_YIELD_RATE, &format, &decoder);
     if (!decoder)
         return 2;
     const struct methods *methods = *(const struct methods *const *)decoder;

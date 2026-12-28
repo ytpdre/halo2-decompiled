@@ -8,6 +8,7 @@ from measure.text_table import table
 LATE_MS = 41.7                  # half way between two blanks (33.3 ms) and three (50 ms)
 WAITS = ("pace",)               # Exclude the wait for the presentation interval from frame work.
 PARTS_SHOWN, PART_LEAST = 4, 0.05       # Maximum parts to show and minimum mean time in ms.
+PROCESSOR_USAGE = "got"         # Key printed with the frame summary in the speed checks.
 TIMES, LOOKS, SETTINGS = "times.tsv", "looks.tsv", "settings.txt"
 
 
@@ -31,7 +32,10 @@ def read_times(path):
 
 
 def read_looks(path):
-    """The looks at the run, one a second: [{column: number}]."""
+    """Read the run's measurements, one per second, as a list of dictionaries keyed by column name.
+    Each reading gives elapsed seconds, the frame count and the host load. The processor times
+    are cumulative seconds. "busy" covers all programs on the selected processors, "ran" covers
+    the game and "main" covers its main thread. Return an empty list if the file is absent."""
     if not os.path.exists(path):
         return []
     with open(path) as f:
@@ -48,8 +52,8 @@ def set_times(rows, looks):
         total += r["ms"] / 1000.0
         ends.append(total)
 
-    start = min([look["seconds"] - ends[int(look["frames"]) - 1]
-                 for look in looks if 1 <= look["frames"] <= len(rows)] or [0.0])
+    starts = (look["seconds"] - ends[int(look["frames"]) - 1] for look in looks if 1 <= look["frames"] <= len(rows))
+    start = min(starts, default=0.0)
     for r, end in zip(rows, ends):
         r["at"] = start + end
 
@@ -71,13 +75,20 @@ def every_seconds(first, last, seconds):
     return out
 
 
+def other_processors(first, last, seconds):
+    """Return the average number of processors used by other programs between two readings."""
+    busy = last["busy"] - first["busy"]
+    ran = last["ran"] - first["ran"]
+    return (busy - ran) / seconds
+
+
 def quiet_frames(rows, looks, most):
     """Keep frames ending in intervals where other programs use at most MOST processors on average.
     Each pair of consecutive readings defines one interval."""
     out, i = [], 0
     for a, b in zip(looks, looks[1:]):
         seconds = b["seconds"] - a["seconds"]
-        quiet = seconds > 0 and (b["busy"] - a["busy"] - (b["ran"] - a["ran"])) / seconds <= most
+        quiet = seconds > 0 and other_processors(a, b, seconds) <= most
         while i < len(rows) and rows[i]["at"] < b["seconds"]:
             if quiet and rows[i]["at"] >= a["seconds"]:
                 out.append(rows[i])
@@ -97,19 +108,22 @@ def processors_in(looks, a, b):
     seconds, frames = last["seconds"] - first["seconds"], last["frames"] - first["frames"]
     ran = last["ran"] - first["ran"]
     return {"from": first["seconds"], "to": last["seconds"], "ours": ran / seconds,
-            "others": max(0.0, (last["busy"] - first["busy"] - ran) / seconds), "ms": 1000 * ran / max(1.0, frames),
+            "others": max(0.0, other_processors(first, last, seconds)), "ms": 1000 * ran / max(1.0, frames),
             "main ms": 1000 * (last["main"] - first["main"]) / max(1.0, frames), "fps": frames / seconds,
             "load": sum(look["load"] for look in inside) / len(inside)}
 
 
-def below(values, part):
+def quantile(values, part):
     """The value at fraction PART (0 to 1) of the sorted list."""
     return sorted(values)[min(len(values) - 1, int(part * len(values)))]
 
 
 def summary(name, parts, rows, looks):
-    """Summarise the selected frames, or return None if there are none.
-    Frame work excludes pacing. Processor use covers the interval from the first selected frame to the last."""
+    """Summarize the selected frames, or return None if there are none.
+    Frame work excludes the wait for the next presentation.
+    For processor use, take the first and last readings between the end of the first selected frame
+    and the end of the last. This includes time between separate groups of selected frames.
+    Processor use is None if fewer than two readings fall in that interval."""
     if not rows:
         return None
     count = float(len(rows))
@@ -117,9 +131,9 @@ def summary(name, parts, rows, looks):
     means = sorted(((sum(r[part] for r in rows) / count, part) for part in parts if part not in WAITS), reverse=True)
     return {"name": name, "frames": len(rows), "fps": 1000.0 * count / sum(r["ms"] for r in rows),
             "late": sum(1 for r in rows if r["ms"] > LATE_MS) / count, "work": sum(work) / count,
-            "work95": below(work, 0.95), "work99": below(work, 0.99), "parts": means,
+            "work95": quantile(work, 0.95), "work99": quantile(work, 0.99), "parts": means,
             "draws": sum(r["draws"] for r in rows) / count, "from": rows[0]["at"], "to": rows[-1]["at"],
-            "got": processors_in(looks, rows[0]["at"], rows[-1]["at"])}
+            PROCESSOR_USAGE: processors_in(looks, rows[0]["at"], rows[-1]["at"])}
 
 
 # ---- the tables
@@ -127,28 +141,32 @@ def summary(name, parts, rows, looks):
 def times_table(summaries):
     rows = []
     for r in summaries:
-        got = r["got"]
+        usage = r[PROCESSOR_USAGE]
         rows.append((r["name"], "%.0f to %.0f" % (r["from"], r["to"]), "%d" % r["frames"], "%.0f" % r["draws"],
                      "%.1f" % r["fps"], "%.1f%%" % (100 * r["late"]), "%.1f ms" % r["work"], "%.1f" % r["work95"],
                      "%.1f" % r["work99"],
                      ", ".join("%s %.1f" % (part, ms) for ms, part in r["parts"][:PARTS_SHOWN] if ms >= PART_LEAST),
-                     "%.1f, %.1f" % (got["ours"], got["others"]) if got else "?", "%.1f ms" % got["ms"] if got else "?"))
+                     "%.1f, %.1f" % (usage["ours"], usage["others"]) if usage else "?",
+                     "%.1f ms" % usage["ms"] if usage else "?"))
     return table(["Part of the run", "Seconds", "Frames", "Draws", "Frames a second", "Late frames",
                   "The frame's work, mean", "95 of 100 are under", "99 of 100", "Its longest parts",
                   "Processors: ours, others'", "All threads' work a frame"], rows)
 
 
 def plain_table(looks, windows, by):
-    """The table of a run that wrote no times: from its looks alone."""
+    """Build the table for a run without individual frame timings.
+    Use changes in the frame counter and processor times between readings.
+    Select windows by time because the readings give no draw counts."""
     windows = windows + (every_seconds(looks[0]["seconds"], looks[-1]["seconds"], by) if by else [])
     rows = []
     for w in windows or [Window("all", looks[0]["seconds"], looks[-1]["seconds"], None)]:
         if w.draws is not None:
             raise SystemExit("speed: a run without times has no draws to tell a scene by; give the window's seconds")
-        got = processors_in(looks, w.start, w.end)
-        if got:
-            rows.append((w.name, "%.0f to %.0f" % (got["from"], got["to"]), "%.1f" % got["fps"], "%.1f ms" % got["main ms"],
-                         "%.1f ms" % got["ms"], "%.1f, %.1f" % (got["ours"], got["others"]), "%.0f" % got["load"]))
+        usage = processors_in(looks, w.start, w.end)
+        if usage:
+            rows.append((w.name, "%.0f to %.0f" % (usage["from"], usage["to"]), "%.1f" % usage["fps"],
+                         "%.1f ms" % usage["main ms"], "%.1f ms" % usage["ms"],
+                         "%.1f, %.1f" % (usage["ours"], usage["others"]), "%.0f" % usage["load"]))
     return table(["Part of the run", "Seconds", "Frames a second", "The main thread's processor time a frame",
                   "All threads'", "Processors: ours, others'", "Load"], rows) + [
         "", "The main thread's time has the game's wait for the blank in it, which does not sleep: where "

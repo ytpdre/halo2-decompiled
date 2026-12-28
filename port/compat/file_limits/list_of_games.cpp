@@ -1,5 +1,6 @@
-// The list of the games that a player can search for. It comes from the other side of the network and lies in a file. A
-// game has at most 100 maps to choose from.
+// Check that the host chooses a map for a game with 1 or 100 maps and chooses none for 0 or 101.
+// The list of games a player can search for comes over the network and is saved in a file.
+// Each game can have at most 100 maps.
 
 #include "../../../src/matchmaking_hopper_list.cpp"
 #include "../network_limits/limits.h"
@@ -19,7 +20,8 @@ bool __fastcall matchmaking_hopper_verify_common(s_matchmaking_hopper *) { retur
 byte __fastcall matchmaking_hopper_verify_players(s_matchmaking_hopper *) { return true; }
 s_multiplayer_level_entry *__fastcall level_find_multiplayer_map(long map_id) { return map_id == MAP ? &level : NULL; }
 
-/* The file names the same map all the way. */
+/* Fill the map block and return true to report a successful read.
+   Every entry names the same map. The reported count can exceed the number of entries. */
 bool __fastcall file_ref_read(s_file_location *, dword, void *buffer, bool)
 {
 	s_matchmaking_hopper_map_block *block = (s_matchmaking_hopper_map_block *)buffer;
@@ -33,7 +35,7 @@ bool __fastcall file_ref_read(s_file_location *, dword, void *buffer, bool)
 	return true;
 }
 
-/* Whether the host finds a map for a game that has so many. */
+/* Returns true if the host chooses MAP when the file claims to have count entries. */
 static bool finds_a_map(long count)
 {
 	long map_id = NONE;
@@ -49,7 +51,7 @@ static void port_test(void)
 
 	g_random_seeds = &seeds;
 	g_matchmaking_hoppers[0].type = _matchmaking_hopper_type_players;
-	g_matchmaking_hopper_request.kind = 1;
+	g_matchmaking_hopper_request.kind = _pending_request_kind_buffer;
 	g_matchmaking_hopper_request.all_flags = _pending_request_has_data_flag;
 	limit_check(finds_a_map(1), "a game with one map gets it");
 	limit_check(finds_a_map(k_hopper_map_limit), "a game with 100 maps gets one of them");

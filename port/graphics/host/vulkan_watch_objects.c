@@ -1,38 +1,46 @@
-/* port/graphics/host/vulkan_watch_objects.c: the watch tracks live objects by kind and handle.
-   Each image and buffer has a list of outstanding reads and writes. Barriers record which later
-   accesses must wait and which can see earlier writes. The watch reports conflicting accesses
-   without the required order or visibility. */
+/* port/graphics/host/vulkan_watch_objects.c tracks live Vulkan objects and reports conflicting
+   reads and writes that lack the required order or visibility.
+   Start at object_find for lookup by kind and handle. For each image and buffer, access_check
+   checks and records reads and writes. access_order records which later accesses must wait
+   at a barrier and which can see earlier writes. submissions_end removes the records of
+   finished work. */
 
 #include "vulkan_watch.h"
 
-/* the stages and accesses that ../vulkan_api.h has no name for, as the port itself never uses them */
+/* the accesses that ../vulkan_api.h has no name for, as the port itself never uses them */
 enum
 {
-	STAGE_DRAW_INDIRECT = 0x2, STAGE_VERTEX_SHADER = 0x8, STAGE_TESSELLATION_CONTROL = 0x10,
-	STAGE_TESSELLATION_EVALUATION = 0x20, STAGE_GEOMETRY_SHADER = 0x40, STAGE_BOTTOM_OF_PIPE = 0x2000,
-	STAGE_ALL_GRAPHICS = 0x8000, STAGE_ALL_COMMANDS = 0x10000,
-	STAGE_DEPTH_TESTS = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
 	ACCESS_INDIRECT_READ = 0x1, ACCESS_INDEX_READ = 0x2, ACCESS_MEMORY = 0x18000, ACCESS_ALL = 0x1ffff
 };
 
 char const *const kind_names[] = { "", "image", "view", "buffer", "memory", "framebuffer", "pass", "pipeline", "set",
 	"set pool", "module", "fence", "command buffer", "query pool", "sampler", "cache object", "set layout" };
-struct object *object_table[65536], *objects_followed;
+struct object *object_table[OBJECT_BUCKETS], *objects_followed;
 
 static unsigned object_slot(int kind, uint64_t handle)
 {
-	return (unsigned)((handle ^ handle >> 16 ^ (uint64_t)kind << 11) * 2654435761u >> 16) & 65535;
+	return (unsigned)((handle ^ handle >> 16 ^ (uint64_t)kind << 11) * 2654435761u >> 16) & (OBJECT_BUCKETS - 1);
 }
 
-/* Pipeline threads create and destroy shader modules while the drawing thread records commands.
-   object_find, object_make and object_drop take watch_lock themselves. Callers hold the same
-   recursive lock across a sequence of operations on an object. */
+/* With watch_lock held, find the link to this object or the null link at the end of its bucket. */
+static inline __attribute__((always_inline)) struct object **object_link(int kind, uint64_t handle)
+{
+	struct object **link = &object_table[object_slot(kind, handle)];
+	while (*link && ((*link)->kind != kind || (*link)->handle != handle))
+		link = &(*link)->next;
+	return link;
+}
+
+/* Return the live object with this kind and handle, or NULL if there is none.
+   object_find releases its own lock before it returns. Callers hold watch_lock across
+   a sequence of operations on an object. The lock is recursive because object_find,
+   object_make and object_drop also take it themselves. Pipeline threads create and
+   destroy shader modules while the drawing thread records commands. */
 struct object *object_find(int kind, uint64_t handle)
 {
 	struct object *o;
 	pthread_mutex_lock(&watch_lock);
-	for (o = object_table[object_slot(kind, handle)]; o && !(o->kind == kind && o->handle == handle);)
-		o = o->next;
+	o = *object_link(kind, handle);
 	pthread_mutex_unlock(&watch_lock);
 	return o;
 }
@@ -54,7 +62,7 @@ struct object *object_make(int kind, uint64_t handle)
 		objects_followed = o;
 	}
 	if (kind == QUERIES)
-		o->query = calloc(1, 4096);
+		o->query = calloc(TRACKED_QUERIES, sizeof(*o->query));
 	pthread_mutex_unlock(&watch_lock);
 	return o;
 }
@@ -66,14 +74,13 @@ void object_use(struct object *o) { if (o) o->used = submission_recorded; }
 
 void object_drop(int kind, uint64_t handle)
 {
-	struct object **at = &object_table[object_slot(kind, handle)], *o;
+	struct object **at, *o;
 	if (!handle)
 		return;
 	pthread_mutex_lock(&watch_lock);
 	if (device_hangs)
 		report("%s of a device that hangs let go", kind_names[kind]);
-	while (*at && !((*at)->kind == kind && (*at)->handle == handle))
-		at = &(*at)->next;
+	at = object_link(kind, handle);
 	if (!(o = *at))
 	{
 		report("destroyed twice or never made: %s", kind_names[kind]);
@@ -167,6 +174,7 @@ static uint32_t stage_accesses(uint32_t stages)
 	return a;
 }
 
+/* Check the stages and accesses that one side of a barrier or of a pass's dependency names. */
 void check_accesses(uint32_t stages, uint32_t access, char const *what)
 {
 	if (!stages)
@@ -174,6 +182,8 @@ void check_accesses(uint32_t stages, uint32_t access, char const *what)
 	else if (access & ~stage_accesses(stages))
 		report("%s names an access its stages never make (%x of stages %x)", what, access & ~stage_accesses(stages),
 			stages);
+	if ((stages & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) && families_played && !family_computes[family_open])
+		report("%s names the compute shaders' stage on a queue that runs none", what);
 }
 
 /* the graphics stages in their order */
@@ -229,8 +239,10 @@ int pass_number, in_pass;
 VkCommandBuffer frame_commands;
 int into_buffer_ahead, pass_of_frame;
 
-/* The watch sees commands in recording order, but the second buffer runs first.
-   Report any image it touches that the frame buffer already uses in this submission. */
+/* Record which images the frame's command buffer uses in this submission.
+   Report an image if the second command buffer touches it after the watch records
+   its use by the frame. The watch sees commands in recording order, but the second
+   command buffer runs first. */
 static void check_ahead_of_frame(struct object *o)
 {
 	if (o->kind != IMAGE)
@@ -251,7 +263,8 @@ static char const *stage_name(uint32_t s)
 		s & VK_PIPELINE_STAGE_HOST_BIT ? "host" : "?";
 }
 
-char const *image_name(struct object *o)
+/* Give the resource kind for a diagnostic, distinguishing images by their use. */
+char const *resource_description(struct object const *o)
 {
 	return o->kind == BUFFER ? "buffer" : o->depth ? "depth image" :
 		o->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT ? "colour image" : "texture image";
@@ -290,7 +303,8 @@ static void access_add(struct object *o, uint32_t stage, uint32_t access, int wr
 	snprintf(a->what, sizeof(a->what), "%s", what);
 }
 
-/* a command reads or writes an image or the bytes of a buffer from START to END (~0 at an image: all of it) */
+/* Check a command's read or write against earlier accesses and record it for later checks.
+   A buffer range includes START and excludes END. For a whole image, use START 0 and END ~0. */
 void access_check(struct object *o, uint32_t stage, uint32_t access, int write, uint64_t start, uint64_t end,
 	char const *what)
 {
@@ -327,13 +341,13 @@ void access_check(struct object *o, uint32_t stage, uint32_t access, int write, 
 		if (a->start >= end || start >= a->end || (!a->write && !write))
 			continue;
 		if (in_pass && a->pass == pass_number)
-			continue;       /* one pass's own attachments: in the order drawn */
+			continue;       /* Attachments follow draw order. The watch skips all accesses in the same pass. */
 		if (a->write)
 			safe = a->avail && (a->seen_stage & stage) && (write || (a->seen_access & access) == access);
 		else
 			safe = (a->chain & stage) != 0;
 		if (!safe)
-			report("no order: %s, %s (%s) after %s", image_name(o), what, stage_name(stage), a->what);
+			report("no order: %s, %s (%s) after %s", resource_description(o), what, stage_name(stage), a->what);
 	}
 	/* A write replaces earlier accesses whose entire range it covers. Keep those in the current pass. */
 	if (write)
@@ -347,6 +361,12 @@ void access_check(struct object *o, uint32_t stage, uint32_t access, int write, 
 	access_add(o, stage, access, write, start, end, what);
 }
 
+/* A write is available if an earlier barrier made it so or this source covers both its stage and access. */
+static inline __attribute__((always_inline)) int write_available(struct access const *a, uint32_t src, uint32_t sa)
+{
+	return a->avail || ((a->stage & stages_whole(src)) && (a->access & sa));
+}
+
 /* Extend the execution order from source stages SRC to destination stages DST.
    For a memory barrier, use access masks SA and DA to track which writes become available and visible. */
 void access_order(struct object *o, uint32_t src, uint32_t sa, uint32_t dst, uint32_t da, int memory)
@@ -358,20 +378,20 @@ void access_order(struct object *o, uint32_t src, uint32_t sa, uint32_t dst, uin
 		struct access *a = &o->list[i];
 		if (!((a->stage | a->chain) & s))
 			continue;
-		if (memory && a->write)
+		if (memory && a->write && write_available(a, src, sa))
 		{
-			if (a->avail || ((a->stage & stages_whole(src)) && (a->access & sa)))
-			{
-				a->avail = 1;
-				a->seen_stage |= stages_whole(dst);
-				a->seen_access |= da;
-			}
+			a->avail = 1;
+			a->seen_stage |= stages_whole(dst);
+			a->seen_access |= da;
 		}
 		a->chain |= d;
 	}
 }
 
-/* a layout change: a write of its own between the two scopes */
+/* Check that earlier accesses finish before the layout change and that earlier writes
+   are available to it. Replace those accesses with one write for the layout change.
+   This write falls between the barrier's source and destination stages. The destination
+   masks say which stages and accesses can see it. */
 void image_change_layout(struct object *o, uint32_t src, uint32_t sa, uint32_t dst, uint32_t da, uint32_t to,
 	char const *what)
 {
@@ -382,9 +402,9 @@ void image_change_layout(struct object *o, uint32_t src, uint32_t sa, uint32_t d
 	{
 		struct access *a = &o->list[i];
 		int const ordered = ((a->stage | a->chain) & s) != 0;
-		int const safe = a->write ? ordered && (a->avail || ((a->stage & stages_whole(src)) && (a->access & sa))) : ordered;
+		int const safe = ordered && (!a->write || write_available(a, src, sa));
 		if (!safe)
-			report("no order: %s, %s after %s", image_name(o), what, a->what);
+			report("no order: %s, %s after %s", resource_description(o), what, a->what);
 	}
 	o->count = 0;
 	access_add(o, 0, 0, 1, 0, ~0ull, what);

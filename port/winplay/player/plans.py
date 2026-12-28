@@ -3,8 +3,8 @@
 The planner answers asynchronously. If the unit has moved too far, joining the first waypoint could
 take it across an obstacle. A new request includes places where earlier walks got stuck."""
 
-from winplay.geometry import flat, frame_to_world
-from winplay.player.common import PLAN_HUNTS, PLAN_WAIT, STAND_FAR, STAND_FARTHER
+from winplay.geometry import flat
+from winplay.player.common import PLAN_HUNTS, PLAN_WAIT
 from winplay.player.way_files import way_name
 
 PLAN_LEFT, PLAN_STALES = 1.0, 3     # distance from the requested start, and consecutive answers we may discard
@@ -22,7 +22,7 @@ class Plans:
     def fresh(self):
         self.planner = None                         # what plans the ways (planner.WayPlanner), if anything does
         self.plan_via = []                          # the places of the file's way sent with the last question about a wait
-        self.plan_stale, self.stales = {}, 0        # the questions whose answer came too late; how many in all
+        self.plan_stale, self.stales = {}, 0        # consecutive answers discarded per key because the unit moved, and total discards
         self.plans = []                             # each plan's note
         Plans.begin_again(self)
 
@@ -47,9 +47,12 @@ class Plans:
     def ask_way(self, u, to, **more):
         """A way asked for from the unit at U to the place TO, giving preference to steps clear of known obstacles.
         The question's number, or None."""
-        return self.planner.ask(dict(self.carriers_asked(u), **dict({
+        return self.planner.ask({
+            **self.carriers_asked(u),
             "from": list(u), "to": list(to), "blocked": self.plan_held[-HELD_TOLD:],
-            "avoid": self.edge_holes() + [list(t) for t in self.things.values()]}, **more)))
+            "avoid": self.edge_holes() + [list(t) for t in self.things.values()],
+            **more,
+        })
 
     def planned_way(self, way, second, volume=None, run=False, **more):
         """The planner's WAY [(x, y, z, how)] as one to walk, with its note."""
@@ -81,22 +84,29 @@ class Plans:
         short = PLAN_HUNT_SHORT if volume is None else flat(r["unit centre"], self.centre) - PLAN_GAINS
         if not answer.get("whole") and answer["left"] > short:
             return None
-        farther = STAND_FARTHER if self.nobody(second) >= STAND_FAR else 1.0
-        if volume is None and answer["length"] > PLAN_HUNT_LONG * farther:
+        if volume is None and answer["length"] > PLAN_HUNT_LONG * self.hunt_distance_factor(second):
             note["why"] = "%.0f long" % answer["length"]
             return None
         return way
+
+    def plan_reply(self, number, asked, second):
+        """Return the planner's answer, None while waiting, or a reason when the wait ends without an answer."""
+        answer = self.planner.answer(number)
+        if answer is not None:
+            return answer
+        if second - asked < PLAN_WAIT and self.planner.problem is None:
+            return None
+        return {"why": self.planner.problem or "no answer in %g s" % PLAN_WAIT}
 
     def take_plan(self, second, r):
         """Checks the planner's answer to the last request and adopts the way if usable.
         Returns True if a way was adopted, False if none was usable, or None to wait or retry.
         Discarding a stale answer refunds the attempt."""
         q = self.planned
-        a, note = self.planner.answer(q["id"]), q["note"]
+        a = self.plan_reply(q["id"], q["asked"], second)
         if a is None:
-            if second - q["asked"] < PLAN_WAIT and self.planner.problem is None:
-                return None
-            a = {"why": self.planner.problem or "no answer in %g s" % PLAN_WAIT}
+            return None
+        note = q["note"]
         self.planned = None
         if a.get("way") and self.stale(q["key"], q["from"], r):
             note["why"] = "the unit had left the place it was asked from"
@@ -149,8 +159,8 @@ class Plans:
         b = self.box
         ways = self.ways_here(b.get("volume count"))
         # If the box is unreachable, the planner can aim for the furthest reachable point on the file's way.
-        self.plan_via = [frame_to_world(self.frame, q) for q in ways["ways"].get(self.index) or ()] \
-            if ways and self.frame is not None else []
+        self.plan_via = self.way_places(self.index) \
+            if ways and self.frame is not None and ways["ways"].get(self.index) else []
         return self.ask_plan(self.target, {
             "box": dict((k, b["volume " + k]) for k in ("position", "forward", "up", "extents")),
             "avoid": self.avoided() + list(self.things.values()), "via": self.plan_via}, second, r)

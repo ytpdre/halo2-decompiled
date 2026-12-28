@@ -5,6 +5,7 @@ For a weapon never seen with rounds, infer that it is empty after ARMS_DRY ineff
 
 import struct
 
+from winplay.player.aim import AIM_FIRING_READS
 from winplay.player.common import (
     LEVEL_ARMS_SWAP, LEVEL_FIGHT_NEAR, LEVEL_PULL_ROUNDS, TRIGGER_HELD)
 from winplay.player.weapons import definition_field, weapon_charge, weapon_kind, weapon_trigger
@@ -97,10 +98,11 @@ class Arms:
             [x["index"] for x in before["held"]] != [x["index"] for x in self.arms["held"]]
 
     def fires_not(self, index, charge, second):
-        """Has the charge stayed constant for both MUTE_AFTER seconds and MUTE_READS firing reads?
-        Restart the count when the weapon, charge or fight changes, or the weapon needs to cool."""
+        """Return True if the charge stays constant for MUTE_AFTER seconds and MUTE_READS firing reads.
+        Restart the count when the weapon, charge or fight changes, or when hot() reports a need to cool.
+        During read_arms(), self.arms is still None here, so hot() cannot detect a hot weapon."""
         t, f = self.tried, self.fight
-        reads = f["note"].get("aim", [0, 0, 0])[2] if f is not None and not self.hot() else None
+        reads = f["note"].get("aim", [0, 0, 0])[AIM_FIRING_READS] if f is not None and not self.hot() else None
         if t is None or t["index"] != index or t["charge"] != charge or reads is None or t["fight"] is not f:
             self.tried = {"index": index, "charge": charge, "from": second, "fight": f, "reads": reads or 0}
             return False
@@ -162,7 +164,8 @@ class Arms:
         return self.swapped_at is None or second - self.swapped_at >= LEVEL_ARMS_SWAP
 
     def change_weapon(self, view, pad, now, second, r, words, quick=False):
-        """The other weapon taken in hand. QUICK: in a fight, whose next push does not wait until it is up."""
+        """Request a switch to the other weapon.
+        In a fight, QUICK lets the next push start without waiting for the weapon to come up."""
         self.swapped_at = second
         self.swaps += 1
         if quick:
@@ -171,14 +174,15 @@ class Arms:
             self._push(view, pad, now, second, r, "swap",
                        [("press", ["y-button", "4t"]), ("stick", ["right", "0", "0"], "+20t")], words)
 
-    def give_up_least(self, view, pad, now, second, r):
+    def give_up_least(self, view, pad, now, second, r, words=None):
         """Request a switch to the weapon with the fewest rounds so it can be given up.
-        Return True only when a switch is requested."""
+        Return True only when a switch is requested. Use the round count in the message unless WORDS is given."""
         hand, least = self.in_hand(), self.least_held()
         if hand is None or hand is least or not self.may_change(second):
             return False
-        self.change_weapon(view, pad, now, second, r,
-                           "the level: the other weapon in hand, to give it up (%d rounds)" % rounds_of(least))
+        if words is None:
+            words = "the level: the other weapon in hand, to give it up (%d rounds)" % rounds_of(least)
+        self.change_weapon(view, pad, now, second, r, words)
         return True
 
     def may_load(self, second):
@@ -209,7 +213,8 @@ class Arms:
         return short
 
     def load_step(self, view, pad, now, second, r, part=LOAD_PART):
-        """One push that loads a weapon the unit holds, or takes it in hand for that."""
+        """Request a reload or switch to a weapon that needs one.
+        Return True if either command goes out. A later increase in loaded rounds confirms a reload."""
         short = self.short_arms(second, part) if self.may_load(second) else []
         if not short:
             return False

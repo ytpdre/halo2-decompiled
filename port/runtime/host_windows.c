@@ -1,7 +1,16 @@
-/* port/runtime/host_windows.c: Windows implementations of the host calls
-   in host_windows.h for text output, player messages, memory, language
-   and user folders, dynamic libraries, gamepads, sound and math.
-   File operations are in host_windows_files.c. Clocks and threads are
+/* port/runtime/host_windows.c implements the Windows host calls in
+   host_windows.h and the sound library loader in host_wave.h.
+
+   Start in the text section for formatted output and the player's
+   windows section for console messages and warning boxes.
+   The memory sections cover allocation and shared views. Between them
+   are the language, text conversion and a check of the program's path.
+   For libraries loaded at run time,
+   start at port_host_dlopen. For gamepads the usual library misses,
+   start at port_host_other_gamepads. port_host_wave_calls loads the
+   sound calls. The math functions come last.
+
+   File and folder operations are in host_windows_files.c. Clocks and threads are
    in host_windows_threads.c. */
 
 #ifdef _WIN32
@@ -18,13 +27,20 @@ PORT_IMPORT void *__stdcall VirtualAllocEx(void *process, void *address, size_t 
 PORT_IMPORT int __stdcall VirtualFreeEx(void *process, void *address, size_t size, unsigned long type);
 PORT_IMPORT int __stdcall VirtualProtectEx(void *process, void *address, size_t size, unsigned long protection,
 	unsigned long *old_protection);
-/* SYSTEM_INFO (36 bytes for x86): its processors' count is the word at 20 */
-PORT_IMPORT void __stdcall GetSystemInfo(void *information);
+/* SYSTEM_INFO on 32-bit Windows. Only the highest address and processor count are used. */
+struct port_system_info
+{
+	unsigned long unused[3];
+	unsigned long highest_address;
+	unsigned long active_processor_mask;
+	unsigned long processor_count;
+	unsigned long rest[3];
+};
+PORT_IMPORT void __stdcall GetSystemInfo(struct port_system_info *information);
 PORT_IMPORT unsigned long __stdcall GetEnvironmentVariableW(const unsigned short *name, unsigned short *value,
 	unsigned long size);
 PORT_IMPORT unsigned long __stdcall GetLongPathNameW(const unsigned short *path, unsigned short *whole,
 	unsigned long size);
-PORT_IMPORT unsigned int __stdcall GetACP(void);
 
 /* MEMORYSTATUSEX */
 struct port_memory_status
@@ -69,6 +85,17 @@ int __cdecl port_c_fputc(int character, FILE *stream) __asm__("_fputc");
 
 /* ---- text ---- */
 
+/* Return the text length if it fits in the nonempty buffer, or -1 to retry.
+   Reserve one byte because _vsnprintf can fill its buffer without a final zero. */
+static int port_print_if_fits(char *buffer, size_t size, const char *format, va_list arguments)
+{
+	const int printed = _vsnprintf(buffer, size - 1, format, arguments);
+	if (printed < 0 || (size_t)printed >= size - 1)
+		return -1;
+	buffer[printed] = 0;
+	return printed;
+}
+
 /* Returns the formatted text in a new block and its length in *length, or NULL on failure.
    The block grows because _vsnprintf gives no required size on overflow.
    The newer C library DLL lacks _vscprintf, and ntdll.dll's version crashed under Wine. */
@@ -83,11 +110,10 @@ static char *port_print_whole(const char *format, va_list arguments, int *length
 		if (!text)
 			return NULL;
 		va_copy(copy, arguments);
-		printed = _vsnprintf(text, size - 1, format, copy);
+		printed = port_print_if_fits(text, size, format, copy);
 		va_end(copy);
-		if (printed >= 0 && (size_t)printed < size - 1)
+		if (printed >= 0)
 		{
-			text[printed] = 0;
 			*length = printed;
 			return text;
 		}
@@ -107,13 +133,10 @@ int port_host_snprintf(char *buffer, size_t size, const char *format, ...)
 	{
 		/* most texts fit the caller's buffer at once */
 		va_start(arguments, format);
-		needed = _vsnprintf(buffer, size - 1, format, arguments);
+		needed = port_print_if_fits(buffer, size, format, arguments);
 		va_end(arguments);
-		if (needed >= 0 && (size_t)needed < size - 1)
-		{
-			buffer[needed] = 0;
+		if (needed >= 0)
 			return needed;
-		}
 	}
 	va_start(arguments, format);
 	text = port_print_whole(format, arguments, &needed);
@@ -196,7 +219,9 @@ int port_host_fprintf(FILE *stream, const char *format, ...)
 	return needed;
 }
 
-/* For stderr return 0 even if the write fails. */
+/* Writes text to the stream without adding a newline. For stderr it
+   returns 0 even if the write fails. For other streams it returns
+   the C library's fputs result. */
 int port_host_fputs(const char *text, FILE *stream)
 {
 	if (stream != stderr)
@@ -220,16 +245,14 @@ char *port_host_strtok_r(char *text, const char *separators, char **next)
 	char *word;
 	if (!text)
 		text = *next;
-	while (*text && strchr(separators, *text))
-		text++;
+	text += strspn(text, separators);
 	if (!*text)
 	{
 		*next = text;
 		return NULL;
 	}
 	word = text;
-	while (*text && !strchr(separators, *text))
-		text++;
+	text += strcspn(text, separators);
 	if (*text)
 		*text++ = 0;
 	*next = text;
@@ -241,6 +264,13 @@ char *port_host_strtok_r(char *text, const char *separators, char **next)
 unsigned long port_host_process_id(void)
 {
 	return GetCurrentProcessId();
+}
+
+/* Release the caller's or worker's share of a line or message. The second to finish frees it. */
+static void port_release_shared(volatile int *done, void *block)
+{
+	if (__atomic_exchange_n(done, 1, __ATOMIC_ACQ_REL))
+		free(block);
 }
 
 /* a line for the player in the program's text window, when it has one and
@@ -261,8 +291,7 @@ static void __cdecl port_console_line_write(void *data)
 	unsigned long written;
 	WriteConsoleW(line->window, line->text, line->length, &written, NULL);
 	NtClose(line->window);
-	if (__atomic_exchange_n(&line->done, 1, __ATOMIC_ACQ_REL))
-		free(line);
+	port_release_shared(&line->done, line);
 }
 
 /* Writes the line to the console when standard error goes elsewhere.
@@ -298,31 +327,30 @@ void port_host_console_say(const char *line)
 	}
 	for (waited = 0; waited < 500 && !__atomic_load_n(&copy->done, __ATOMIC_ACQUIRE); waited++)
 		SleepEx(1, 0);
-	if (__atomic_exchange_n(&copy->done, 1, __ATOMIC_ACQ_REL))
-		free(copy);
+	port_release_shared(&copy->done, copy);
 }
 
 /* The game's window uses this title with an optional build name (port/window/window_backend.h). */
 #define PORT_MESSAGE_TITLE "Halo 2 (native port)"
 /* with seconds zero, a program that ends this soon after its line shows no window */
-#define PORT_MESSAGE_MOMENT 500
+#define PORT_MESSAGE_DELAY_MS 500
 
 struct port_message
 {
 	volatile int done; /* The window thread and caller each set this. The second frees the message. */
-	int moment;
+	int delay_ms;
 	unsigned short text[2 * PORT_HOST_WIDE_SIZE];
 };
 
 static void __cdecl port_message_show(void *data)
 {
-	static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
+	static pthread_mutex_t message_box_lock = PTHREAD_MUTEX_INITIALIZER;
 	struct port_message *message = (struct port_message *)data;
 	unsigned short title[sizeof(PORT_MESSAGE_TITLE)];
 	int (__stdcall *show)(void *owner, const unsigned short *text, const unsigned short *title, unsigned int kind);
 	void *library;
-	SleepEx((unsigned long)message->moment, 0);
-	pthread_mutex_lock(&one);
+	SleepEx((unsigned long)message->delay_ms, 0);
+	pthread_mutex_lock(&message_box_lock);
 	/* looked up as the window's calls are (port/window/window_system_calls.c): a
 	   program with no window needs none of that library */
 	library = LoadLibraryA("user32.dll");
@@ -334,9 +362,8 @@ static void __cdecl port_message_show(void *data)
 		show(NULL, message->text, title, 0x50030);
 	if (library)
 		FreeLibrary(library);
-	pthread_mutex_unlock(&one);
-	if (__atomic_exchange_n(&message->done, 1, __ATOMIC_ACQ_REL))
-		free(message);
+	pthread_mutex_unlock(&message_box_lock);
+	port_release_shared(&message->done, message);
 }
 
 void port_host_message(const char *text, int seconds)
@@ -345,7 +372,7 @@ void port_host_message(const char *text, int seconds)
 	struct timespec began, now;
 	if (!message)
 		return;
-	message->moment = seconds ? 0 : PORT_MESSAGE_MOMENT;
+	message->delay_ms = seconds ? 0 : PORT_MESSAGE_DELAY_MS;
 	if (MultiByteToWideChar(0 /* the process's code page */, 0, text, -1, message->text, 2 * PORT_HOST_WIDE_SIZE) <= 1 ||
 		_beginthread(port_message_show, 0, message) == (uintptr_t)-1)
 	{
@@ -361,24 +388,27 @@ void port_host_message(const char *text, int seconds)
 	}
 	while ((now.tv_sec - began.tv_sec) * 1000LL + (now.tv_nsec - began.tv_nsec) / 1000000 < seconds * 1000LL &&
 		!__atomic_load_n(&message->done, __ATOMIC_ACQUIRE));
-	if (__atomic_exchange_n(&message->done, 1, __ATOMIC_ACQ_REL))
-		free(message);
+	port_release_shared(&message->done, message);
 }
 
 /* ---- memory ---- */
 
-/* sysconf by name (the header): the page, and the system's count of
-   logical processors (SYSTEM_INFO's word at 20; for a 32-bit program
-   the system gives 32 at most) */
+/* Query the address range and logical processors visible to this process. */
+static struct port_system_info port_get_system_info(void)
+{
+	struct port_system_info information = {0};
+	GetSystemInfo(&information);
+	return information;
+}
+
 long port_host_sysconf(int name)
 {
 	if (name == _SC_PAGESIZE)
 		return 4096L;
 	if (name == _SC_NPROCESSORS_ONLN)
 	{
-		unsigned long information[9] = {0};
-		GetSystemInfo(information);
-		return information[5] ? (long)information[5] : 1L;
+		const unsigned long count = port_get_system_info().processor_count;
+		return count ? (long)count : 1L;
 	}
 	errno = EINVAL;
 	return -1L;
@@ -414,15 +444,12 @@ uint64_t port_host_free_memory(void)
 	return GlobalMemoryStatusEx(&status) ? status.available_physical : 0;
 }
 
-/* SYSTEM_INFO's word at 12: the highest address a program may use */
 uintptr_t port_host_highest_address(void)
 {
-	unsigned long information[9] = {0};
-	GetSystemInfo(information);
-	return information[3];
+	return port_get_system_info().highest_address;
 }
 
-/* ---- the user's language and folders ---- */
+/* ---- language, text conversion and the program's path ---- */
 
 /* the low ten bits of a language's number are the primary language, the
    rest its sublanguage */
@@ -446,16 +473,23 @@ char *port_host_from_utf8(const char *text)
 {
 	const int count = MultiByteToWideChar(65001 /* UTF-8 */, 8 /* reject invalid UTF-8 */, text, -1, NULL, 0);
 	unsigned short *wide = count > 0 ? (unsigned short *)malloc((size_t)count * 2) : NULL;
-	/* Convert back and compare with the original wide text to catch
-	   characters the process's code page can only approximate. */
 	unsigned short *back = count > 0 ? (unsigned short *)malloc((size_t)count * 2) : NULL;
 	char *letters = NULL;
-	int size;
-	if (wide && back && MultiByteToWideChar(65001, 8, text, -1, wide, count) == count &&
-		(size = WideCharToMultiByte(0 /* the process's code page */, 0, wide, -1, NULL, 0, NULL, NULL)) > 0 &&
-		(letters = (char *)malloc((size_t)size)) != NULL &&
-		(WideCharToMultiByte(0, 0, wide, -1, letters, size, NULL, NULL) != size ||
-			MultiByteToWideChar(0, 0, letters, -1, back, count) != count || memcmp(wide, back, (size_t)count * 2) != 0))
+	int size, exact = 0;
+	if (!wide || !back || MultiByteToWideChar(65001, 8, text, -1, wide, count) != count)
+		goto done;
+	size = WideCharToMultiByte(0 /* the process's code page */, 0, wide, -1, NULL, 0, NULL, NULL);
+	if (size <= 0)
+		goto done;
+	letters = (char *)malloc((size_t)size);
+	if (!letters)
+		goto done;
+	if (WideCharToMultiByte(0, 0, wide, -1, letters, size, NULL, NULL) != size)
+		goto done;
+	/* Convert back to catch characters the process's code page can only approximate. */
+	exact = MultiByteToWideChar(0, 0, letters, -1, back, count) == count && memcmp(wide, back, (size_t)count * 2) == 0;
+done:
+	if (!exact)
 	{
 		free(letters);
 		letters = NULL;
@@ -463,46 +497,6 @@ char *port_host_from_utf8(const char *text)
 	free(wide);
 	free(back);
 	return letters;
-}
-
-/* a folder's name from the system in the program's own letters; -1 where
-   Windows uses the default character, but best-fit substitutions can pass */
-static int port_host_folder_given(const unsigned short *name, char *folder, size_t size)
-{
-	int lost = 0;
-	int length = WideCharToMultiByte(0 /* the process's code page */, 0, name, -1, folder, (int)size, NULL,
-		GetACP() == 65001 ? NULL : &lost) - 1;
-	while (length > 0 && (folder[length - 1] == '\\' || folder[length - 1] == '/') && !(length == 3 && folder[1] == ':'))
-		folder[--length] = 0;
-	return length > 0 && !lost ? 0 : -1;
-}
-
-/* asked for by name, in a library only this needs */
-int port_host_user_folder(char *folder, size_t size)
-{
-	unsigned short name[PORT_HOST_WIDE_SIZE];
-	long (__stdcall *ask)(void *owner, int which, void *user, unsigned long flags, unsigned short *name);
-	int result;
-	void *library = LoadLibraryA("shell32.dll");
-	*(void **)&ask = library ? GetProcAddress(library, "SHGetFolderPathW") : NULL;
-	name[0] = 0;
-	/* 0x1c: the user's application data that stays on this PC */
-	result = ask && ask(NULL, 0x1c, NULL, 0, name) == 0 ? port_host_folder_given(name, folder, size) : -1;
-	if (library)
-		FreeLibrary(library);
-	return result;
-}
-
-int port_host_program_folder(char *folder, size_t size)
-{
-	unsigned short name[PORT_HOST_WIDE_SIZE];
-	unsigned long length = GetModuleFileNameW(NULL, name, PORT_HOST_WIDE_SIZE);
-	if (length >= PORT_HOST_WIDE_SIZE)
-		return -1; /* cut off */
-	while (length > 0 && name[length - 1] != '\\')
-		length--;
-	name[length] = 0;
-	return port_host_folder_given(name, folder, size);
 }
 
 static unsigned short port_fold_path_char(unsigned short letter)
@@ -586,13 +580,15 @@ int port_host_shared_close(void *block)
 
 /* ---- libraries loaded at run time ---- */
 
-/* A library that cannot be loaded gives NULL and nothing else. Without the
-   error mode, Windows may show a window for a library it finds but cannot
-   load (one of that library's own libraries missing, or a file that is
-   not a library of this kind) and wait for a click there, which a run
-   without a desktop would never get. The mode is the calling thread's
-   own, and is put back after the load. POSIX's NULL name, for the program
-   itself, is not given. */
+/* Loads the named library and returns its handle, or NULL on failure.
+   Each successful load needs a matching port_host_dlclose. The flags
+   have no effect. A NULL name returns NULL. POSIX uses that name for
+   the program itself.
+   Windows can ask for a click when it finds a library but cannot load
+   it because a dependency is missing or the file is the wrong kind.
+   A program without a desktop could wait forever. This call suppresses
+   those error windows for the calling thread and restores its previous
+   error mode after the load. */
 void *port_host_dlopen(const char *name, int flags)
 {
 	unsigned long before;
@@ -635,7 +631,7 @@ struct port_input_device
 	unsigned long kind; /* 2: neither a mouse nor a keyboard */
 };
 
-struct port_input_device_told
+struct port_input_device_info
 {
 	unsigned long size, kind;
 	unsigned long maker, model, version;
@@ -644,10 +640,20 @@ struct port_input_device_told
 };
 
 #define PORT_INPUT_NAME 0x20000007u
-#define PORT_INPUT_TOLD 0x2000000bu
+#define PORT_INPUT_INFO 0x2000000bu
 
 typedef unsigned int (__stdcall *port_input_list_call)(struct port_input_device *, unsigned int *, unsigned int);
-typedef unsigned int (__stdcall *port_input_tell_call)(void *, unsigned int, void *, unsigned int *);
+typedef unsigned int (__stdcall *port_input_info_call)(void *, unsigned int, void *, unsigned int *);
+
+/* Return true if this library supplies both calls for enumerating raw input devices. */
+static int port_find_input_calls(void *library, port_input_list_call *list, port_input_info_call *get_info)
+{
+	if (!library)
+		return 0;
+	*list = (port_input_list_call)port_host_dlsym(library, "GetRawInputDeviceList");
+	*get_info = (port_input_info_call)port_host_dlsym(library, "GetRawInputDeviceInfoA");
+	return *list && *get_info;
+}
 
 static int port_input_known_to_library(const char *name)
 {
@@ -684,49 +690,40 @@ static struct port_input_device *port_input_devices(port_input_list_call list, u
    Look for the device queries in a test library first, then in user32.dll. */
 int port_host_other_gamepads(void *library, struct port_host_pad *pads, int most)
 {
-	port_input_list_call list = NULL;
-	port_input_tell_call tell = NULL;
+	port_input_list_call list;
+	port_input_info_call get_info;
 	struct port_input_device *devices;
 	unsigned int count, i;
 	int found = 0;
-	if (library)
-	{
-		*(void **)&list = port_host_dlsym(library, "GetRawInputDeviceList");
-		*(void **)&tell = port_host_dlsym(library, "GetRawInputDeviceInfoA");
-	}
-	if (!list || !tell)
+	if (!port_find_input_calls(library, &list, &get_info))
 	{
 		/* (loaded once: the search asks every second) */
 		static void *system;
 		if (!system)
 			system = port_host_dlopen("user32.dll", RTLD_NOW);
-		if (!system)
-			return 0;
-		*(void **)&list = port_host_dlsym(system, "GetRawInputDeviceList");
-		*(void **)&tell = port_host_dlsym(system, "GetRawInputDeviceInfoA");
-		if (!list || !tell)
+		if (!port_find_input_calls(system, &list, &get_info))
 			return 0;
 	}
 	devices = port_input_devices(list, &count);
 	for (i = 0; devices && i < count; i++)
 	{
-		struct port_input_device_told told;
+		struct port_input_device_info info;
 		char name[PORT_HOST_PAD_NAME];
-		unsigned int size = sizeof(told);
+		unsigned int size = sizeof(info);
 		if (devices[i].kind != 2)
 			continue;
-		memset(&told, 0, sizeof(told));
-		told.size = sizeof(told);
-		if ((int)tell(devices[i].device, PORT_INPUT_TOLD, &told, &size) <= 0 ||
-			told.page != 1 || (told.use != 4 && told.use != 5))
+		memset(&info, 0, sizeof(info));
+		info.size = sizeof(info);
+		if ((int)get_info(devices[i].device, PORT_INPUT_INFO, &info, &size) <= 0 ||
+			info.page != 1 || (info.use != 4 && info.use != 5))
 			continue;
 		memset(name, 0, sizeof(name));
 		size = sizeof(name) - 1;
-		if ((int)tell(devices[i].device, PORT_INPUT_NAME, name, &size) <= 0 || port_input_known_to_library(name))
+		if ((int)get_info(devices[i].device, PORT_INPUT_NAME, name, &size) <= 0 || port_input_known_to_library(name))
 			continue;
 		if (found < most)
 		{
-			pads[found].model = (told.maker & 0xffff) << 16 | (told.model & 0xffff);
+			pads[found].model = (info.maker & 0xffff) << 16 | (info.model & 0xffff);
 			memcpy(pads[found].name, name, sizeof(name));
 		}
 		found++;
@@ -758,11 +755,13 @@ int port_host_report_pad(unsigned long model)
 
 /* ---- the system's wave calls (host_wave.h) ---- */
 
+#define PORT_WAVE_LIBRARY_NAME_SIZE 260
+
 /* the libraries loaded so far, by name, each with its table; guarded by
    one slim lock (a load is rare) */
 static struct
 {
-	char name[260];
+	char name[PORT_WAVE_LIBRARY_NAME_SIZE];
 	struct port_wave_calls calls;
 } port_wave_loaded[PORT_WAVE_LIBRARIES];
 static int port_wave_count;
@@ -812,19 +811,22 @@ const struct port_wave_calls *PORT_HOST_CALL port_host_wave_calls(const char *li
 		if (loaded)
 		{
 			struct port_wave_calls *calls = &port_wave_loaded[port_wave_count].calls;
-			int found_in = 0, found_out = 0;
 			memset(calls, 0, sizeof(*calls));
+			calls->input = calls->output = 1;
 			for (i = 0; i < PORT_WAVE_CALLS; i++)
 			{
 				port_library_call call = GetProcAddress(loaded, port_wave_names[i].name);
-				/* a function's address into its place: bytes, since C has no
-				   conversion between the two kinds of pointer */
+				/* Copy the function pointer into the field at this offset.
+				   Each field has its own function type. The loop uses the
+				   same byte copy for all of them. */
 				memcpy((char *)calls + port_wave_names[i].offset, &call, sizeof(call));
-				if (call && i < PORT_WAVE_INPUT_CALLS + PORT_WAVE_OUTPUT_CALLS)
-					*(i < PORT_WAVE_INPUT_CALLS ? &found_in : &found_out) += 1;
+				if (call)
+					continue;
+				if (i < PORT_WAVE_INPUT_CALLS)
+					calls->input = 0;
+				else if (i < PORT_WAVE_INPUT_CALLS + PORT_WAVE_OUTPUT_CALLS)
+					calls->output = 0;
 			}
-			calls->input = found_in == PORT_WAVE_INPUT_CALLS;
-			calls->output = found_out == PORT_WAVE_OUTPUT_CALLS;
 			strcpy(port_wave_loaded[port_wave_count].name, name);
 			result = calls;
 			port_wave_count++;
@@ -836,18 +838,25 @@ const struct port_wave_calls *PORT_HOST_CALL port_host_wave_calls(const char *li
 
 /* ---- math ---- */
 
-/* 2 to the power x: the floor of x by scaling and the rest through exp;
-   an exponent whose floor is outside (-2000, 2000), or NaN,
-   is left to exp */
+/* This covers every finite nonzero power of two in a double, down to
+   2^-1074, while keeping the whole exponent safe to convert to int. */
+#define PORT_EXP2_SPLIT_LIMIT 2000.0
+
+/* Returns 2 raised to the power x. When the floor is strictly within
+   the split limit, ldexp applies the whole power and exp handles the fraction.
+   For other exponents, including NaN, exp handles the whole calculation. */
 double port_host_exp2(double x)
 {
+	const double ln2 = 0.693147180559945309417;
 	double whole = floor(x);
-	if (!(whole > -2000.0 && whole < 2000.0))
-		return exp(x * 0.693147180559945309417);
-	return ldexp(exp((x - whole) * 0.693147180559945309417), (int)whole);
+	if (!(whole > -PORT_EXP2_SPLIT_LIMIT && whole < PORT_EXP2_SPLIT_LIMIT))
+		return exp(x * ln2);
+	return ldexp(exp((x - whole) * ln2), (int)whole);
 }
 
-/* here, where the compiler cannot see a 2 for x (host_windows.h) */
+/* Returns x raised to the power y as a float. Keeping the definition
+   outside host_windows.h hides a constant base of 2 from the compiler.
+   Otherwise it can replace pow with exp2, which msvcrt.dll lacks. */
 float port_host_powf(float x, float y)
 {
 	return (float)pow(x, y);

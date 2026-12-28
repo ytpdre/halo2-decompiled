@@ -24,7 +24,8 @@ struct s_havok_contact_modifier_view
 	float scale_b; // For velocity this holds the sign, -1 for body A or +1 for B
 };
 
-/* The solver keeps a linear direction and two angular terms for each friction row. */
+/* Each of the two sliding friction rows has a linear direction and two angular terms.
+   The separate row for turning friction has only angular terms. */
 struct s_havok_contact_solver_row
 {
 	float linear[k_havok_contact_vector_lanes]; // Fourth lane includes the velocity bias
@@ -39,7 +40,8 @@ struct s_havok_contact_velocity_bias
 	s_havok_contact_solver_row *terms;
 };
 
-/* The mass callbacks need only the beginning of each body's solver accumulator. */
+/* A solver accumulator holds a body's velocity and mass data for the current step.
+   The mass callbacks need only the beginning of this record. */
 struct s_havok_accumulator_prefix
 {
 	enum { k_accumulator_prefix_float_count = 12 };
@@ -68,7 +70,9 @@ extern void *g_havok_velocity_bias_contact_table;
 /* Adds the projection of the surface velocity along each friction direction to its row. */
 void __cdecl havok_contact_apply_velocity_bias(void *, s_havok_contact_velocity_bias *record);
 
-/* Scale both bodies for this contact and restore the saved terms before the next one. */
+/* havok_scale_masses multiplies each body's inverse mass and three inverse inertia terms
+   by its scale for this contact. havok_restore_masses restores the saved terms before
+   the next contact. */
 void __cdecl havok_scale_masses(void *, s_havok_mass_restore *record);
 void __cdecl havok_restore_masses(void *, s_havok_mass_restore *record);
 

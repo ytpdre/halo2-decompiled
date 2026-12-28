@@ -39,18 +39,21 @@ struct c_havok_level_tree_shape : c_havok_tree_shape
 	/* Registers a name for the shape. A null name removes the registered name. */
 	virtual void set_name(char const *name);
 	virtual void *get_type_descriptor() { return &g_havok_tree_shape_type; }
-	/* The pointer overload has its own virtual slot. The inherited dword slot stays in place. */
+	/* Ignores the supplied object. The pointer overload has its own virtual slot.
+	   The inherited dword slot stays in place. */
 	virtual void add_referenced_object(void *) {}
 	virtual long shape_kind() { return _havok_shape_type_mopp; }
 
-	/* Largest projection of a corner of the local bounds onto direction. */
+	/* Returns the largest dot product of direction with a corner of the local bounds.
+	   The direction need not have unit length. */
 	virtual float reach(__m128 const &direction) const;
 
 	/* Returns true if the ray hits a child closer than the initial hit fraction.
 	   The caller supplies that fraction in output. The closest hit and its key go there. */
 	virtual s_havok_tree_cast_answer cast_ray(void const *ray, void *output);
 
-	/* The callback receives hits as the search visits leaves and can shorten the ray. */
+	/* Tests the ray against the tree's children and reports hits to the callback as
+	   the search visits leaves. The callback can shorten the remaining search. */
 	virtual void collect_hits(s_havok_shape_ray const *ray, s_havok_ray_body *body, c_query_callback *callback);
 
 	/* Adds keys for level shapes the sphere may touch to the caller's list. Filtering
@@ -58,11 +61,14 @@ struct c_havok_level_tree_shape : c_havok_tree_shape
 	   of sphere give the center and the fourth gives the radius. */
 	virtual void query_sphere(const __m128 *sphere, s_surface_key_array *keys);
 
-	/* Search a transformed box given by its half extents and a distance tolerance. */
+	/* Appends candidate keys for a transformed box given by its half extents and a distance tolerance.
+	   Filtering and instance expansion also apply to keys already in the list. */
 	virtual void query_box(
 		const c_query_transform *matrix, const __m128 *extent, real tolerance, s_surface_key_array *keys);
 
-	/* Search an axis-aligned world box. Instance searches use a tolerance of 0.0001. */
+	/* Appends candidate keys for an axis-aligned box in world coordinates.
+	   Filtering and instance expansion also apply to keys already in the list.
+	   Instance searches use a tolerance of 0.0001. */
 	virtual void query_bounds(const s_query_bounds *bounds, s_surface_key_array *keys);
 };
 

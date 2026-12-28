@@ -15,7 +15,8 @@ enum
 	_child_transform_left,
 	_child_transform_up,
 	_child_transform_position,
-	k_child_transform_column_count
+	k_child_transform_column_count,
+	k_child_transform_floats_per_column = 4
 };
 
 /* The parent shape keeps three axes and a position, each in a four-float column. */
@@ -23,9 +24,10 @@ struct s_havok_child_transform
 {
 	__m128 columns[k_child_transform_column_count];
 
+	/* Returns one component of a column as a writable float. */
 	float &element(int row, int column)
 	{
-		return ((float *)columns)[column * k_child_transform_column_count + row];
+		return ((float *)columns)[column * k_child_transform_floats_per_column + row];
 	}
 
 	/* Aligns all three axes with the parent and clears the translation. */
@@ -60,7 +62,9 @@ public:
 			k_child_transform_block_size, k_child_transform_allocation_tag);
 	}
 
-	/* These queries also serve c_physics_transform_shape, which has the same layout. */
+	/* Returns the type descriptor for a transform shape.
+	   The two classes have the same layout, so these queries can use the implementations
+	   in c_physics_transform_shape. */
 	virtual void *get_type_descriptor()
 	{
 		return ((c_physics_transform_shape *)this)->c_physics_transform_shape::get_type_descriptor();
@@ -93,16 +97,18 @@ public:
 		havok_transform_shape_collect_hits(ray, body, collector);
 	}
 
-	/* Distance along a unit direction in the parent frame, including the child's offset. */
+	/* Returns how far the shape extends along a unit direction in the parent's frame.
+	   This includes the child's offset. */
 	float havok_transform_shape_get_reach(__m128 const &direction) const;
 
-	/* Tests the ray against the child in the child's frame. A nonzero result means the ray hits.
-	   On a hit, rotates the normal back into the parent frame. */
+	/* Returns a result with a nonzero value if the ray hits the child.
+	   Tests the ray in the child's frame. On a hit, rotates the normal back into the parent frame. */
 	c_havok_child_ray_result havok_transform_shape_cast_ray(
 		s_havok_child_ray const *ray, s_havok_child_ray_hit *hit) const;
 
-	/* Passes the ray, in child coordinates, to the child, which reports its hits to the collector. The collector sees
-	   the child at the parent's placement combined with this transform, and under the parent's shape key. */
+	/* Passes the ray in child coordinates to the child, which reports its hits to the collector.
+	   The collector sees the parent's placement combined with this transform. A shape key identifies
+	   a child within its parent shape. The child inherits the transform shape's key. */
 	void havok_transform_shape_collect_hits(
 		s_havok_child_ray const *ray, s_havok_child_collidable const *description, void *collector) const;
 };

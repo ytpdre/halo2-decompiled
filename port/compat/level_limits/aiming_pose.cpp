@@ -9,7 +9,7 @@
 #include "../../../src/animation_node_sampling.cpp"
 #include "../network_limits/limits.h"
 
-enum { NODES = 40, CODEC = 2, PACKED = 16, FLAGS = (NODES + 31) / 32 * 4 };
+enum { NODES = 40, UNCOMPRESSED_ANIMATED_CODEC = 2, PACKED = 16, POSE_DISTANCE = 10, FLAGS = NODE_FLAGS_SIZE(NODES) };
 
 s_animation_output *g_animation_decode_output;
 long g_animation_rotation_channel_index, g_animation_translation_channel_index, g_animation_scale_channel_index;
@@ -23,14 +23,14 @@ void animation_codec_uncompressed_rotation_sample()
 void animation_codec_uncompressed_translation_sample()
 {
 	g_animation_decode_output->position.i =
-		(real)(g_animation_translation_channel_index + 10 * g_sampling_settings.frame_index);
+		(real)(g_animation_translation_channel_index + POSE_DISTANCE * g_sampling_settings.frame_index);
 	g_animation_decode_output->position.j = g_animation_decode_output->position.k = 0.0f;
 }
 void animation_codec_uncompressed_scale_sample() { g_animation_decode_output->scale = 1.0f; }
 
 static s_animation animation;
 static s_animation_data_sizes sizes;
-static byte packed[PACKED + 3 * FLAGS];
+static byte packed[PACKED + k_animation_component_count * FLAGS];
 
 s_animation *animation_graph_resolve_and_request(s_graph_tag *, c_animation_in_graph) { return &animation; }
 void animation_graph_get_codec_input(s_animation_data *data, s_graph_tag *, c_animation_in_graph)
@@ -41,19 +41,22 @@ void animation_graph_get_codec_input(s_animation_data *data, s_graph_tag *, c_an
 	data->frame_count = animation.frame_count;
 }
 
-static short other_numbers[NODES];
+static short reversed_node_map[NODES];
 static byte every_node[FLAGS];
 
 /* Tells whether every node comes to lie this share of the way from the first pose to the second. */
 static bool aims(byte type, real share, bool other_body)
 {
 	static s_graph_inheritance body;
-	s_aiming_screen screen = { 0.0f, 0.0f, 0, 0, 0.0f, 1.0f, 0, 1 };
+	s_aiming_screen screen = {};
 	s_animation_output *nodes = (s_animation_output *)memory_before_a_wall(NODES * sizeof(s_animation_output));
 	c_animation_in_graph id;
 	bool right = true;
 
-	body.node_map = other_numbers;
+	/* With one frame per radian, the pitch is the share of the second pose. */
+	screen.up_pitch_per_frame = 1.0f;
+	screen.up_frame_count = 1;
+	body.node_map = reversed_node_map;
 	body.node_map_flags = every_node;
 	body.root_z_scale = 1.0f;
 	animation.type = type;
@@ -68,7 +71,7 @@ static bool aims(byte type, real share, bool other_body)
 	{
 		s_animation_output *node = &nodes[other_body ? NODES - 1 - i : i];
 
-		right = right && fabs(node->position.i - ((real)i + 10.0f * share)) < 0.001f && node->position.j == 0.0f &&
+		right = right && fabs(node->position.i - ((real)i + POSE_DISTANCE * share)) < 0.001f && node->position.j == 0.0f &&
 			fabs(node->rotation.w - 1.0f) < 0.001f && node->scale == 1.0f;
 	}
 	return right;
@@ -76,11 +79,11 @@ static bool aims(byte type, real share, bool other_body)
 
 static void port_test(void)
 {
-	packed[0] = CODEC;
-	memset(packed + PACKED, 0xff, 3 * FLAGS);
+	packed[0] = UNCOMPRESSED_ANIMATED_CODEC;
+	memset(packed + PACKED, 0xff, k_animation_component_count * FLAGS);
 	memset(every_node, 0xff, FLAGS);
 	for (long i = 0; i < NODES; i++)
-		other_numbers[i] = (short)(NODES - 1 - i);
+		reversed_node_map[i] = (short)(NODES - 1 - i);
 	sizes.animated_data_size = PACKED;
 	animation.frame_count = 2;
 	animation.node_count = NODES;

@@ -1,14 +1,26 @@
-"""Format LevelAnswer.summary() from player/level.py as the level section of the run report."""
+"""Format LevelAnswer.summary() from player/level.py as the level section of the run report.
+
+Start with level_text(). It calls the functions below to describe the player's unit, its errands,
+the routes it takes, the scripts it waits for and the changes to the level. It ends with the
+recorded waits and a table of the walk."""
 
 from winplay.player.common import LEVEL_VITALS_EVERY
 from winplay.player.doors import DOOR_NOT_ITSELF, DOOR_ONE_SIDE, DOOR_ONE_SIDE_PLAYER, DOOR_STAYS
 from winplay.player.vitals import LEVEL_NEAR_UNITS, VEHICLE_NEAR, strike_words
 from winplay.player.volume import VOLUME_ROW_KEYS
 from winplay.player.way_files import way_name
-from winplay.report_words import listed, place, plural, shown, table
+from winplay.report_words import ROWS_SHOWN, listed, place, plural, shown, table
 
 WALK_HEADS = ("Run second", "What", "Turned", "Moved", "To the way point", "To the centre", "Way point", "Inside")
-ROWS_SHOWN = 120                # the rows of the walk that the report shows; the others are in the run's table
+# Distances in the order of the counts from player.vitals.counts_within.
+ENEMY_DISTANCES = (5, 10, 20)
+# These limits apply only to the text report. The run keeps its full summary in report.json.
+NEAREST_UNITS_SHOWN, DEATHS_SHOWN, HITS_SHOWN = 3, 12, 8
+DODGES_SHOWN, HUNTS_SHOWN, FIGHTS_SHOWN, RETREATS_SHOWN = 16, 20, 30, 10
+WEAPON_READS_SHOWN, BURST_GROUPS_SHOWN, BARRED_WEAPONS_SHOWN = 24, 16, 20
+WEAPON_TRIPS_SHOWN, FETCHES_SHOWN = 12, 20
+VEHICLES_SHOWN, SIDED_DOORS_SHOWN, DOOR_READS_SHOWN = 60, 12, 24
+STRUCTURE_ROWS_SHOWN = 24
 
 
 def level_text(v):
@@ -48,7 +60,12 @@ def nearest_words(near):
     """The units near at a read, in words."""
     return "; ".join("%.1f away (%s, %+.1f high, at %s, body %.2f)" % (
         away, "a biped" if kind == 0 else "a vehicle", high, place(at[:2], "%.1f"), body)
-        for away, kind, high, at, body, *_ in near[:3]) or "none within %g" % LEVEL_NEAR_UNITS
+        for away, kind, high, at, body, *_ in near[:NEAREST_UNITS_SHOWN]) or "none within %g" % LEVEL_NEAR_UNITS
+
+
+def ending_text(event):
+    """Give the outcome and time of a hunt, retreat or fight, keeping the dash for an unknown time."""
+    return "%s at %s" % (event["ended"] or "still going", shown(event["to"], "%.1f s"))
 
 
 def vitality_text(vt):
@@ -56,67 +73,74 @@ def vitality_text(vt):
     if not vt["reads kept"] and not vt["last"]:
         return []
     hits, deaths, last = vt["hits"], vt["deaths"], vt["last"]
-    lines = ["  the player's unit (every %g s: body and shield vitality, and the enemies within 5, 10 and 20, flat): %d reads "
-             "kept, %d hits, %d deaths (set backs after its reads), %d retreats%s" % (
-                 LEVEL_VITALS_EVERY, len(vt["reads kept"]), len(hits), len(deaths), len(vt["retreats"]),
+    lines = ["  the player's unit (normally every %g s, more often in fights, while aiming or near fast-moving vehicles): "
+             "body and shield vitality, and the enemies within %g, %g and %g, flat: %d reads kept, %d hits, %d deaths "
+             "(set backs after its reads), %d retreats%s" % (
+                 LEVEL_VITALS_EVERY, *ENEMY_DISTANCES, len(vt["reads kept"]), len(hits), len(deaths), len(vt["retreats"]),
                  "" if vt["retreat"] else " (the retreat off)")]
     if last:
         lines.append("    the last read at %.1f s: body %.2f of %.2f, shield %.2f of %.2f at %s in the start frame; enemies "
-                     "within 5, 10, 20: %s; units at peace with it: %s; units in all %s" % (
+                     "within %s: %s; units at peace with it: %s; units in all %s" % (
                          last["second"], last["body"], last["max body"], last["shield"], last["max shield"], place(last["place"]),
-                         listed(last["others within"]), listed(last["team within"]), last["units"]))
-    lines += [death_line(d) for d in deaths[:12]]
+                         listed(ENEMY_DISTANCES), listed(last["others within"]), listed(last["team within"]), last["units"]))
+    lines += [death_line(d) for d in deaths[:DEATHS_SHOWN]]
     if hits:
         lines.append("    the first hits (run second, body, shield, the fall, place, the nearest enemies):")
         lines += ["      %.1f s  body %.2f  shield %.2f  -%.2f/-%.2f  at %s  %s" % (
             h["run second"], h["body"], h["shield"], h["fell"][0], h["fell"][1], place(h["place"]), nearest_words(h["nearest"]))
-            for h in hits[:8]]
+            for h in hits[:HITS_SHOWN]]
     fights = vt["fights"]
+    bursts, looks, gone, taken, let_be = (
+        sum(f[key] for f in fights) for key in ("bursts", "looks", "gone", "taken", "let be"))
     lines.append("    the fight%s: %d fights, %d bursts, %d look pushes, %d enemies gone, %.2f of their vitality taken, %d let "
-                 "be (no burst told); %d stands after a set back" % (("" if vt["fight"] else " (off)", len(fights)) + tuple(
-                     sum(f[k] for f in fights) for k in ("bursts", "looks", "gone", "taken", "let be")) + (
-                         len(vt["stands after a set back"]),)))
+                 "be (no burst told); %d stands after a set back" % (
+                     "" if vt["fight"] else " (off)", len(fights), bursts, looks, gone, taken, let_be,
+                     len(vt["stands after a set back"])))
     if vt["dodged"]:
         lines.append("    stepped aside from a vehicle that came: %d times (run second, how far away, its speed, the seconds "
                      "left, how far to its side; body and shield before and after are in the hits): %s" % (
                          vt["dodged"], "; ".join("%.0f s, %.1f, %.1f, %.1f, %.1f" % (
-                             d["run second"], d["away"], d["speed"], d["seconds"], abs(d["aside"])) for d in vt["dodges"][:16])))
+                             d["run second"], d["away"], d["speed"], d["seconds"], abs(d["aside"]))
+                         for d in vt["dodges"][:DODGES_SHOWN])))
     lines += arms_text(vt["arms"])
     lines += ["    a walk to the enemies a script waits for (a squad's end) from %.1f s at %s: %d pushes, %d that moved the unit "
-              "little, %d enemies let be; %s at %s" % (
-                  h["run second"], place(h["place"]), h["pushes"], h["blocked"], h["let be"], h["ended"] or "still going",
-                  shown(h["to"], "%.1f s")) for h in vt["hunts"][:20]]
-    lines += [fight_line(f) for f in fights[:30]]
-    lines += ["    retreat at %.1f s (shield %.2f, body %.2f, at %s): back %.1f%s, %d pushes, %d places passed over; %s at %s" % (
+              "little, %d enemies let be; %s" % (
+                  h["run second"], place(h["place"]), h["pushes"], h["blocked"], h["let be"], ending_text(h))
+              for h in vt["hunts"][:HUNTS_SHOWN]]
+    lines += [fight_line(f) for f in fights[:FIGHTS_SHOWN]]
+    lines += ["    retreat at %.1f s (shield %.2f, body %.2f, at %s): back %.1f%s, %d pushes, %d places passed over; %s" % (
         rt["run second"], rt["shield"] or 0.0, rt["body"] or 0.0, place(rt["place"]), rt["back"],
         "" if rt.get("cover") is None else " to a place out of sight", rt["pushes"], rt["passed over"],
-        rt["ended"] or "still going", shown(rt["to"], "%.1f s")) for rt in vt["retreats"][:10]]
+        ending_text(rt)) for rt in vt["retreats"][:RETREATS_SHOWN]]
     return lines
 
 
 def death_line(d):
-    last, way = d["read near the lowest body"], d.get("way place")
-    return "    death at %.1f s (game time %s to %s, %s%s): the last read at %.1f s, body %.2f, shield %.2f at %s; %d hits in " \
-        "the 30 s before; enemies within 5, 10, 20: %s; nearest: %s%s" % (
+    """Format one death and the readings that explain it.
+    player/vitals.py selects the latest reading within 0.01 of the lowest body vitality before the level resets."""
+    near_lowest, way = d["read near the lowest body"], d.get("way place")
+    return "    death at %.1f s (game time %s to %s, %s%s): the last reading near the lowest body vitality at %.1f s, " \
+        "body %.2f, shield %.2f at %s; %d hits in the 30 s before; enemies within %s: %s; nearest: %s%s" % (
             d["run second"], d["game time"][0], d["game time"][1],
             "answering volume %d" % d["answering"][1] if d["answering"] else "no wait answered",
             "" if not way else ", way %s place %d" % (
                 "to " + way_name(None, d.get("way aim")) if way[0] is None else way[0], way[1]),
-            last["second"], last["body"], last["shield"], place(last["place"]), d["hits in the last 30 s"],
-            listed(last["others within"]), nearest_words(last["nearest"]), strike_words(d.get("struck")))
+            near_lowest["second"], near_lowest["body"], near_lowest["shield"], place(near_lowest["place"]),
+            d["hits in the last 30 s"], listed(ENEMY_DISTANCES), listed(near_lowest["others within"]),
+            nearest_words(near_lowest["nearest"]), strike_words(d.get("struck")))
 
 
 def fight_line(f):
     def body_and_shield(values):
         return " ".join(shown(x, "%.2f") for x in values or [None])
     return "    fight at %.1f s at %s (%d enemies, the nearest %.2f; body and shield %s): %d bursts, %d look pushes, %d gone, " \
-        "%.2f taken, %d let be%s%s; %s at %s, body and shield %s" % (
+        "%.2f taken, %d let be%s%s; %s, body and shield %s" % (
             f["run second"], place(f["place"]), f["enemies"], f["nearest"],
             body_and_shield(f["before"]), f["bursts"], f["looks"],
             f["gone"], f["taken"], f["let be"],
             ", %d held for an ally" % f["ally in the line"] if f.get("ally in the line") else "",
             "".join(", %d %s" % (f[k], k) for k in ("blows", "swaps", "charges", "throws") if f.get(k)),
-            f["ended"] or "still going", shown(f["to"], "%.1f s"), body_and_shield(f["after"]))
+            ending_text(f), body_and_shield(f["after"]))
 
 
 def arms_text(arms):
@@ -125,7 +149,7 @@ def arms_text(arms):
     if arms["reads"]:
         held = "; ".join("%.0f s %s" % (second, ", ".join("%s%d+%d" % ("*" if k == slot else "", loaded, spare)
                                                        for k, (_, loaded, spare) in enumerate(weapons)) or "none")
-                         for second, slot, weapons in arms["reads"][:24])
+                         for second, slot, weapons in arms["reads"][:WEAPON_READS_SHOWN])
         lines.append("    the weapons held (a row as one changed, or the rounds went up or fell to none; loaded and not, the "
                      "one in hand marked): %s; %d changes of the weapon in hand, %d blows" % (held, arms["swaps"], arms["blows"]))
     if arms["loaded"]:
@@ -136,19 +160,19 @@ def arms_text(arms):
                      "%d" % (reads, seconds, on, fired))
     if arms["told"]:
         lines.append("    a second of fire (weapon, the enemy's distance: times, rounds used, vitality taken): %s" %
-                     "; ".join("%s, %s: %d, %d, %.2f" % tuple(row) for row in arms["told"][:16]))
+                     "; ".join("%s, %s: %d, %d, %.2f" % tuple(row) for row in arms["told"][:BURST_GROUPS_SHOWN]))
     barred = arms["weapons no player may take"]
     if barred:
         lines.append("    weapons with rounds that no player may take, left: %d (rounds: %s)" % (
-            len(barred), listed(barred[:20], "%d", " ")))
+            len(barred), listed(barred[:BARRED_WEAPONS_SHOWN], "%d", " ")))
     lines += ["    a weapon gone to at %.1f s, %.2f away with %d rounds: %d pushes, %d holds; %s" % (
         h["run second"], h["away"], h["rounds"], h["pushes"], h["holds"], shown(h["taken"], "taken at %.1f s", "not taken"))
-        for h in arms["weapons gone to"][:12]]
+        for h in arms["weapons gone to"][:WEAPON_TRIPS_SHOWN]]
     lines += ["    a weapon with %d rounds, %.2f away, fetched from %.1f s with %d left (a way of %.1f): %s%s%s" % (
         h["rounds"], h["away"], h["run second"], h["had"], h["length"] or 0.0, h["ended"] or "still gone for",
         shown(h["taken"], ", at %.1f s", ""), "".join("; the button held %.2f from it%s" % (
             q["away"], ", of a kind held" if q["slots of its kind"] else "") for q in h.get("presses") or []))
-        for h in arms["weapons fetched"][:20]]
+        for h in arms["weapons fetched"][:FETCHES_SHOWN]]
     return lines
 
 
@@ -159,9 +183,9 @@ def errands_text(v):
     lines = ["  On board of an object at run second %.0f, at %s of its frame, %d of its crew there: %d times at the post, %d calls "
              "down the slope (%d grenades or shots), %d times down, %d up again hurt, %d to the roof, %d behind the wall, %d "
              "places passed over; %s." % (
-                 (d["run second"], place(d["place"]), d["crew"]) + tuple(d[k] for k in (
-                     "posts", "calls", "throws", "downs", "ups", "roofs", "hides", "passed over")) + (
-                         "still there at the end" if d["to"] is None else "it ended at %.0f: %s" % (d["to"], d["ended"]),))
+                 d["run second"], place(d["place"]), d["crew"], d["posts"], d["calls"], d["throws"], d["downs"],
+                 d["ups"], d["roofs"], d["hides"], d["passed over"],
+                 "still there at the end" if d["to"] is None else "it ended at %.0f: %s" % (d["to"], d["ended"]))
              for d in v["on board"]]
     lines += vehicles_text(v["vehicles"])
     lines += ["  Object %d, struck at with a blade from %.0f s for volume %d: %d strokes, %s." % (
@@ -189,7 +213,7 @@ def vehicles_text(vehicles):
     free = sum(1 for q in vehicles if not (q["sit in it"] or q["wreck"] or q["closed"] or q["carried"]))
     lines = ["  Vehicles within %g of the unit: %d, of them %d that nobody sat in and the game lets the player into; each as "
              "first read:" % (VEHICLE_NEAR, len(vehicles), free)]
-    for q in vehicles[:60]:
+    for q in vehicles[:VEHICLES_SHOWN]:
         lines.append("    at %.0f s, %s volume %s: kind %d at %s, %.1f away and %+.1f in height, %s%s%s%s, up %.2f, speed %.1f" % (
             q["run second"], "before any" if q["after"] is None else "after", shown(q["after"], none=""), q["kind"],
             place(q["place"], "%.1f"), q["away"], q["height"], "%d in it" % q["sit in it"] if q["sit in it"] else "empty",
@@ -207,7 +231,7 @@ def doors_text(doors):
              "%d came near the unit." % (
                  len(doors), sum(1 for d in doors if d["flags"] & DOOR_NOT_ITSELF), len(sided),
                  "" if not sided else " (%s)" % "; ".join(
-                     "%s facing %.0f" % (place(d["place"], "%.1f"), d["faces"]) for d in sided[:12]),
+                     "%s facing %.0f" % (place(d["place"], "%.1f"), d["faces"]) for d in sided[:SIDED_DOORS_SHOWN]),
                  sum(1 for d in doors if d["rows"]))]
     words = ((DOOR_NOT_ITSELF, "does not open by itself"), (DOOR_STAYS, "stays open"),
              (DOOR_ONE_SIDE, "shut to units on its front side"),
@@ -219,7 +243,7 @@ def doors_text(doors):
                 d["object"], place(d["place"]), d["faces"], d["radius"], how, d["flags"], "; ".join(
                     "%.1f s %s, the unit %.2f away at its %s, %d %s in its radius" % (
                         second, state, away, side, n, plural(n, "other"))
-                    for second, state, _, away, side, n, *_ in d["rows"][:24])))
+                    for second, state, _, away, side, n, *_ in d["rows"][:DOOR_READS_SHOWN])))
     return lines
 
 
@@ -293,7 +317,7 @@ def structures_text(v):
     """The level's structure, and the changes of it gone for."""
     lines = ["The level's structure index read %d at %.0f s (waited on by script%s %s); its table of structure changes: %d rows "
               "(volume, from, to): %s." % (t["now"], t["run second"], plural(len(t["waiting"])), listed(t["waiting"]), t["rows"],
-                                           "; ".join("%d, %d, %d" % tuple(r) for r in t["table"][:24]) or "-")
+                                           "; ".join("%d, %d, %d" % tuple(r) for r in t["table"][:STRUCTURE_ROWS_SHOWN]) or "-")
               for t in v["structure tables"]]
     for c in v["structure changes"]:
         if c.get("done at") is not None:
@@ -315,7 +339,7 @@ def waits_text(v):
             h["script"], "structure change in" if h.get("structure") else "wait for", h["index"],
             listed(h["extents"], "%.2f", " by "), h["distance"], h["read at"],
             shown(h.get("view at"), "the player's own view at %.0f s", "the player's view never given"),
-            shown(h.get("inside at"), "inside at %.0f s", "never inside (%s)" % near.replace("%", "%%")),
+            shown(h.get("inside at"), "inside at %.0f s", "never inside (%s)" % near),
             shown(h.get("passed at"), "passed at %.0f s", "not passed")))
     if v["distances"]:
         lines.append("The waited volumes' middles from the player's unit (flat) when first read: %s." % ", ".join(

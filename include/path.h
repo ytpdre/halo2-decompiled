@@ -1,5 +1,8 @@
-/* How an actor searches for a route through sectors, saves links to avoid on a retry and turns
-   the route into steps it can follow. */
+/* Defines how an actor searches for a route through sectors (patches of navigable surface),
+   saves links to avoid on a retry and turns the route into steps it can follow.
+   A search without a goal lets the caller estimate distances to several targets.
+   See path_estimate_distance in actor_shared_records.h.
+   A search node records one way into a sector. Several nodes can lead into the same sector. */
 
 #ifndef PATH_H
 #define PATH_H
@@ -15,7 +18,7 @@ enum
 	k_path_search_maximum_nodes = 1024,
 	k_path_heap_root = 1,
 	k_path_saved_link_count = 3,
-	k_last_path_exclusion_mask = 32, /* beyond the bits of s_path_location, so it leaves out nothing */
+	k_last_path_exclusion_mask = 32, /* Bit 5 is above all saved link bits and the avoidance bit, so this mask excludes nothing. */
 	k_path_saved_link_size = 8
 };
 
@@ -28,7 +31,7 @@ struct s_path_settings
 	long flags; /* Allowed surface types, one bit per type. */
 	long marker_flags; /* Movement markers the character can use. */
 	long jump_type_mask; /* One bit per allowed jump height class. */
-	bool ignores_jump_mask;
+	bool skips_jump_mask_overlap_test; /* The trajectory test still uses jump_type_mask. */
 	byte unknown0d;
 	short max_ignore_priority;
 	short max_smash_priority;
@@ -46,12 +49,12 @@ struct s_path_source
 	real radius;
 	byte can_cross_broken_surfaces;
 	byte unknown05[3];
-	long object_index;
-	long ignored_object_index; /* Skip this object when collecting obstacles, or NONE. */
+	long object_index; /* Object the search starts from, or NONE. Obstacle collection skips it. */
+	long ignored_object_index; /* A second object to skip when collecting obstacles, or NONE. */
 	bool has_point; /* Set when the caller supplies an origin. */
 	byte unknown11[3];
 	s_path_node_position point;
-	long start_node_index; /* Sector containing point. */
+	long start_sector_index; /* Sector containing point. */
 	union
 	{
 		byte repeller_settings[0x44 - 0x28];
@@ -104,8 +107,9 @@ struct s_path_location
 #pragma pack(pop)
 CHECK_OFFSET(s_path_location, saved_links, 0x4);
 
-/* A node of the search, seen from its place in the heap on. The whole node (0x44 bytes) starts 0x40 bytes
-   earlier. */
+/* Gives access to the heap_index of each search node. The array starts at the first node's heap_index,
+   0x40 bytes into the node. Each entry spans 0x44 bytes, the size of a whole node, so the next entry
+   starts at the next node's heap_index. */
 struct s_path_node_heap_view
 {
 	short heap_index; /* NONE when the node is off the heap. */
@@ -120,8 +124,10 @@ struct path_heap_entry
 	short cost;
 };
 
-/* One sector search. The heap starts at entry 1. path.cpp reads the destination, closest
-   point and full nodes through s_path_destination_view, s_path_closest_view and s_path_lookup_view. */
+/* Holds one sector search. The heap starts at entry 1. Once the search starts, heap_count
+   names the next free entry, so an empty heap has heap_count 1.
+   path.cpp reads the destination, closest point and full nodes through s_path_destination_view,
+   s_path_closest_view and s_path_lookup_view. */
 struct s_path_search_state
 {
 	s_path_source source;
@@ -135,7 +141,7 @@ struct s_path_search_state
 	byte destination_storage[0x6c - 0x55];
 	real destination_radius;
 	s_path_location location;
-	void *pathfinding; /* Current structure's sector data, or NULL. */
+	struct s_pathfinding_data *pathfinding; /* Current structure's sector data, or NULL. */
 	short closest_node_index; /* NONE until a candidate is found. */
 	byte closest_storage[0xac - 0x92];
 	bool forces_obstacle_avoidance;
@@ -176,23 +182,25 @@ void path_search_initialize(s_path_search_state *state, s_path_location const *l
 
 /* Set the start point and the index of its sector. */
 void __fastcall path_source_assign_origin(
-	s_path_source *source, s_path_node_position const *point, long node_index);
+	s_path_source *source, s_path_node_position const *point, long sector_index);
 
-/* Sets the repeller, a point that routes keep away from. Inside its radius a segment costs up to 1 + weight
-   times its length. The last parameter also makes the repeller an obstacle to steer around. */
+/* Sets the repeller, a point that routes keep away from. Inside its radius the search multiplies
+   the segment length by up to 1 + weight before adding any link penalty.
+   Setting avoids_repeller also makes the repeller an obstacle to steer around. */
 void __fastcall path_source_configure_influence(
 	s_path_source *source, point3f const *point, real radius, long object_index, real weight,
 	bool avoids_repeller);
 
-/* True for an ordinary edge whose saved link is excluded on this attempt. */
+/* Returns true if this attempt excludes the saved link for the ordinary edge. */
 bool __fastcall path_location_has_blocked_edge(long edge_index, s_path_location const *location);
 
-/* Returns true if the search reached the target sector and supplies the earliest straight approach on its route.
-   Walks back through parents while the line to each is clear and in the same coordinate frame.
+/* Returns true if the search reached the target sector and supplies a point to approach the target from.
+   Starts at the sector's entry point and walks back through parents. It stops before the first parent
+   whose binding differs from the target's or whose horizontal line to the target is blocked.
    out receives the approach point. is_path_start tells whether that point is the start of the path.
    A sector the search has not reached gives false and leaves both outputs untouched. */
 bool __fastcall path_find_approach_point(
-	s_path_search_state *state, s_path_node_position const *point, long node_index, bool *is_path_start,
+	s_path_search_state *state, s_path_node_position const *point, long sector_index, bool *is_path_start,
 	s_path_node_position *out);
 
 /* Builds steps from a finished search and returns true for a usable route, even a partial one.
@@ -200,11 +208,12 @@ bool __fastcall path_find_approach_point(
 bool __fastcall path_finalize_actor_route(
 	long actor_index, s_path_search_state *state, s_path_result_view *result);
 
-/* Sets the goal of the search: the point, its sector (node_index) and the radius within which a point near it will do.
-   If the goal sector is unreachable, the search accepts a point at or inside the radius. path_finalize_actor_route
-   requires that fallback point to be strictly inside. */
+/* Sets the goal point, its sector (sector_index) and the radius for accepting a nearby point.
+   If the search misses the goal sector, it accepts a fallback at or inside the radius.
+   Only a positive radius lets a nearer entry replace the start as the fallback.
+   path_finalize_actor_route requires the fallback to be strictly inside the radius. */
 void __fastcall path_set_destination(
-	s_path_search_state *state, s_path_node_position const *point, long node_index, real radius);
+	s_path_search_state *state, s_path_node_position const *point, long sector_index, real radius);
 
 /* Returns true if the search reaches the goal's sector or radius, or if it can start without a goal.
    buffer holds an s_path_search_state. A successful search without a goal leaves costs for later queries.

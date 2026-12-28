@@ -1,4 +1,6 @@
 """Check how ways.py finds routes and lists objects on a made-up map."""
+import contextlib
+import io
 import math
 import os
 import re
@@ -9,19 +11,24 @@ from tests.common import check, dist3, scratch
 from tests.worlds import MadeUpMap
 
 
+def write_made_up_map(name):
+    """Write the test map and return its data folder, file path and original contents."""
+    folder = os.path.join(scratch(), name)
+    maps = os.path.join(folder, "maps")
+    os.makedirs(maps)
+    path = os.path.join(maps, "made-up")
+    data = MadeUpMap().data
+    with open(path, "wb") as f:
+        f.write(data)
+    return folder, path, data
+
+
 @check
 def ways_over_made_up_map():
     """Checks routes and object listings from ways.py on a made-up map. Only the machine's tilted arm bridges
     the gap between the floors, and the route must go around a wall to reach it. The listings omit map names
     and the map file stays unchanged."""
-    import contextlib
-    import io
-    folder = os.path.join(scratch(), "ways-data")
-    os.makedirs(os.path.join(folder, "maps"))
-    path = os.path.join(folder, "maps", "made-up")
-    data = MadeUpMap().data
-    with open(path, "wb") as f:
-        f.write(data)
+    folder, path, data = write_made_up_map("ways-data")
     with open(os.path.join(folder, "maps", "a-short-one"), "wb") as f:
         f.write(b"no map")
 
@@ -53,6 +60,17 @@ def ways_over_made_up_map():
     assert code == 0 and \
             "machine 0: type 0, script object 7, at (6.00, 0.00, 0.00), 5.0 across, not by itself" in text, text
     assert "volume 1: (1.00, 0.00, 0.00)" in text and "1.00 high" in text, text
+    code, text = told("--boxes", "2,1", "--machines", "0,0", "--", "0.5,-1.5,0", "11.5,0,1")
+    assert code == 0 and text.index("volume 2:") < text.index("volume 1:") and "the machines' 2 kept" in text, text
+    for option in ("--boxes", "--machines"):
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            try:
+                told(option, "0,,1")
+            except SystemExit as e:
+                assert e.code == 2 and option in errors.getvalue(), errors.getvalue()
+            else:
+                raise AssertionError(option + " accepted an empty number")
     # the weapons the level keeps, those in the region only
     code, text = told("--weapons")
     assert code == 0 and text == "weapon 0: type 1, script object -1, at (3.00, -1.00, 0.20)\n", text

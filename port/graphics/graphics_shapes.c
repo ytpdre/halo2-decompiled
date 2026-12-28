@@ -1,6 +1,10 @@
 /* port/graphics/graphics_shapes.c saves the shapes used by earlier runs so the Vulkan backend can
-   build pipelines before their first draw. Each record is a fixed-size block of bytes containing
-   the shader and pipeline keys (struct port_vk_shape_record in vulkan/shapes_ahead.h).
+   build pipelines before their first draw. A shape is the set of draw states that determines the
+   shaders and pipeline. Each fixed-size record contains their keys (struct port_vk_shape_record in vulkan/shapes_ahead.h).
+
+   Start with port_shapes_open to see how the list is read and repaired.
+   port_shapes_choose selects and orders the records to keep. port_shapes_add appends
+   records as this run uses them.
 
    HALO2_PORT_SHAPES names the file. Set it to 0 to disable the list. The default is shapes.bin
    in the port's own folder if that folder exists. The keys include the game's pixel program words. */
@@ -15,6 +19,10 @@
 #define PORT_SHAPES_NAME "halo2 port shapes\n"
 #define PORT_SHAPES_VERSION 2u           /* one more when a key's numbers change their meaning */
 #define PORT_SHAPES_BYTES 1024           /* a record's at most */
+
+/* Compact the list when its entry count exceeds this allowance for repeated records. */
+#define PORT_SHAPES_ENTRIES_PER_RECORD 2
+#define PORT_SHAPES_EXTRA_ENTRIES 64
 
 /* A file header precedes the entries. Each entry contains a hash, a run number and the record bytes.
    Append and flush each entry in one piece so concurrent runs can share the file and an interrupted
@@ -41,9 +49,11 @@ static size_t port_shapes_size;          /* a record's bytes */
 static int port_shapes_count;
 static uint32_t port_shapes_run;         /* this run's number */
 
+/* Mix the whole run number in one FNV-1a step, then hash the record byte by byte. */
 static uint32_t port_shapes_hash(uint32_t run, void const *record, size_t size)
 {
-	return port_hash32((PORT_HASH32 ^ run) * 16777619u, record, size);
+	uint32_t const fnv_prime = 16777619u;
+	return port_hash32((PORT_HASH32 ^ run) * fnv_prime, record, size);
 }
 
 int port_shapes_wanted(void)
@@ -52,7 +62,8 @@ int port_shapes_wanted(void)
 	return !(value && value[0] == '0' && !value[1]);
 }
 
-/* the file's name; 0 for no list */
+/* Set port_shapes_path and return 1 if the list is enabled and its path is available.
+   Return 0 if the list is disabled or the path cannot be set. */
 static int port_shapes_named(void)
 {
 	char const *value = getenv("HALO2_PORT_SHAPES");
@@ -79,7 +90,8 @@ static int port_shapes_order(void const *a, void const *b)
 	return x->at < y->at ? -1 : x->at > y->at;
 }
 
-/* an entry to the file; 0 where it is not written */
+/* Write one entry and flush the file. Return 1 if both operations succeed,
+   or 0 if the write is short or the flush fails. */
 static int port_shapes_put(FILE *file, uint32_t run, void const *record)
 {
 	unsigned char bytes[sizeof(struct port_shapes_entry) + PORT_SHAPES_BYTES];
@@ -145,7 +157,7 @@ struct port_shapes_list
 {
 	unsigned char *bytes;    /* its entries, one after another */
 	int entries;             /* how many whole ones */
-	int whole;               /* the list needs no rewrite */
+	int needs_rewrite;       /* replace the file with just the records kept */
 	int foreign;             /* the file belongs to something else */
 	int unread;              /* allocation failed, so allow appends but skip the rewrite */
 };
@@ -158,19 +170,18 @@ static void port_shapes_read(struct port_shapes_list *list, size_t step)
 	long end;
 	FILE *file = fopen(port_shapes_path, "rb");
 	memset(list, 0, sizeof(*list));
-	list->whole = !file;
 	if (!file)
 		return;
 	if (fread(&head, 1, sizeof(head), file) != sizeof(head) ||
 		memcmp(head.name, PORT_SHAPES_NAME, sizeof(PORT_SHAPES_NAME)))
-		/* an empty file is taken, and one that was begun; any other is not the list's */
+	{
 		list->foreign = !port_shapes_begun(file);
+		list->needs_rewrite = !list->foreign;
+	}
 	else if (head.version != PORT_SHAPES_VERSION || head.bytes != (uint32_t)port_shapes_size)
-		list->whole = 0;
-	else if (fseek(file, 0, SEEK_END) != 0 || (end = ftell(file)) <= (long)sizeof(head) ||
-		fseek(file, (long)sizeof(head), SEEK_SET) != 0)
-		list->whole = 1;
-	else
+		list->needs_rewrite = 1;
+	else if (fseek(file, 0, SEEK_END) == 0 && (end = ftell(file)) > (long)sizeof(head) &&
+		fseek(file, (long)sizeof(head), SEEK_SET) == 0)
 	{
 		size_t const length = (size_t)end - sizeof(head);
 		size_t good = 0;
@@ -179,7 +190,7 @@ static void port_shapes_read(struct port_shapes_list *list, size_t step)
 		if (list->bytes)
 			good = port_shapes_heads_out(list->bytes, fread(list->bytes, 1, length, file), step);
 		list->entries = (int)(good / step);
-		list->whole = good == length && good % step == 0;
+		list->needs_rewrite = good != length || good % step != 0;
 	}
 	fclose(file);
 }
@@ -197,7 +208,7 @@ static int port_shapes_choose(struct port_shapes_list *list, struct port_shapes_
 		memcpy(&entry, at, sizeof(entry));
 		if (entry.hash != port_shapes_hash(entry.run, at + sizeof(entry), size))
 		{
-			list->whole = 0;
+			list->needs_rewrite = 1;
 			continue;
 		}
 		if (entry.run >= port_shapes_run)
@@ -224,7 +235,7 @@ static void port_shapes_end_file(void)
 }
 
 /* the file as it is, open to add to; one that is not there yet is begun */
-static void port_shapes_go_on(void)
+static void port_shapes_open_for_append(void)
 {
 	port_shapes_file = fopen(port_shapes_path, "ab");
 	if (port_shapes_file && fseek(port_shapes_file, 0, SEEK_END) == 0 && ftell(port_shapes_file) == 0 &&
@@ -232,23 +243,26 @@ static void port_shapes_go_on(void)
 		port_shapes_end_file();
 }
 
-/* the file written again from the records kept: beside it, then put in its place, so that a run stopped here leaves the
-   one or the other. It is then open to add to */
+/* Rewrite the list from the records kept in memory. Write a separate file
+   beside the original and replace the original only when the new file is
+   complete. An interruption then leaves either the old list or the new one.
+   After replacement, try to reopen the list for appends. If the rewrite
+   or reopening fails, the records in memory remain available without appends. */
 static void port_shapes_write_again(struct port_shapes_place const *places)
 {
 	char beside[sizeof(port_shapes_path) + 8];
 	FILE *file;
-	int put, i;
+	int write_ok, i;
 	snprintf(beside, sizeof(beside), "%s.new", port_shapes_path);
 	file = fopen(beside, "wb");
-	put = file && port_shapes_put_head(file);
-	for (i = 0; i < port_shapes_count && put; i++)
-		put = port_shapes_put(file, places[i].run, port_shapes_records + (size_t)i * port_shapes_size);
+	write_ok = file && port_shapes_put_head(file);
+	for (i = 0; i < port_shapes_count && write_ok; i++)
+		write_ok = port_shapes_put(file, places[i].run, port_shapes_records + (size_t)i * port_shapes_size);
 	if (file && fclose(file) != 0)
-		put = 0;
-	if (put && port_file_replace(beside, port_shapes_path))
+		write_ok = 0;
+	if (write_ok && port_file_replace(beside, port_shapes_path))
 		port_shapes_file = fopen(port_shapes_path, "ab");
-	else if (file && !put)
+	else if (file && !write_ok)
 		remove(beside);
 }
 
@@ -281,11 +295,10 @@ int port_shapes_open(size_t size, int room)
 	if (port_shapes_count > room)
 	{
 		port_shapes_count = room;
-		list.whole = 0;
+		list.needs_rewrite = 1;
 	}
-	/* (far more entries than it needs) */
-	if (list.entries > 2 * port_shapes_count + 64)
-		list.whole = 0;
+	if (list.entries > PORT_SHAPES_ENTRIES_PER_RECORD * port_shapes_count + PORT_SHAPES_EXTRA_ENTRIES)
+		list.needs_rewrite = 1;
 	port_shapes_records = port_shapes_count ? malloc((size_t)port_shapes_count * size) : NULL;
 	if (port_shapes_count && !port_shapes_records)
 	{
@@ -295,10 +308,10 @@ int port_shapes_open(size_t size, int room)
 	for (i = 0; i < port_shapes_count; i++)
 		memcpy(port_shapes_records + (size_t)i * size,
 			list.bytes + (size_t)places[i].at * step + sizeof(struct port_shapes_entry), size);
-	if (list.whole || list.unread)
-		port_shapes_go_on();
-	else
+	if (list.needs_rewrite && !list.unread)
 		port_shapes_write_again(places);
+	else
+		port_shapes_open_for_append();
 	free(list.bytes);
 	free(places);
 	return port_shapes_count;

@@ -31,10 +31,13 @@ void port_shader_divider(int exact);
 /* few is 1 when the device cannot pass all the vertex shader's outputs.
    It passes the triangle record's index in place of its flat rows (graphics_shader_vertex.c). */
 void port_shader_few_parts(int few);
-/* One over a constant in two parts, a list of two floats, for a whole number k over the constant with no division
-   (port_over_constant): k times the first is exact, and k times the second added to it gives the nearest float to the
-   quotient. It holds for every k from 0 to the constant; over 127 and 32767 also for one more and for those below 0;
-   over 127.5 for the halves (host/fraction_test.c tries each) */
+/* Each pair of floats lets port_over_constant compute k divided by a constant without division.
+   Multiplying k by the first float gives an exact result. Adding k times the second gives the
+   nearest float to the quotient.
+   For 255, 63, 31, 15 and 65535, k is any integer from 0 through the divisor.
+   For 127, k runs from -128 through 128. For 32767, it runs from -32768 through 32768.
+   For 127.5, k runs from -127.5 through 127.5 in steps of 0.5.
+   host/fraction_test.c checks every value in these ranges. */
 #define PORT_OVER_255 0x1.0p-8f, 0x1.010102p-16f
 #define PORT_OVER_63 0x1.04p-6f, 0x1.041042p-18f
 #define PORT_OVER_31 0x1.08p-5f, 0x1.08421p-15f
@@ -85,10 +88,12 @@ struct port_shader_key
 	/* 1: the draw goes through a stipple pattern with a hole in it (port_stipple_rows), and the shader leaves out the
 	   pixels whose bit is 0 */
 	DWORD stipple;
-	/* what the draw settles of each stage's texel reads, in PORT_FIXED_ bits: filters, address modes, the image's kind,
-	   whether it has levels. The shader has them as constants, and the host device's compiler drops the ways the draw
-	   does not take. 0 for a stage that is not read; with HALO2_PORT_VULKAN_FIXED_STATE=0 the shader reads the
-	   uniform block's instead */
+	/* The PORT_FIXED_ bits give each stage's filters, address modes, image kind
+	   and level settings. The shader uses these constants so the device's compiler
+	   can drop the paths the draw does not take. An unread stage has zero here.
+	   With HALO2_PORT_VULKAN_FIXED_STATE=0, the exact shader takes these settings
+	   from the uniform block. The maximum number of reads along the slant
+	   stays in the key as PORT_FIXED_SPREAD. */
 	DWORD fixed[PORT_TEXTURE_STAGES];
 	/* One bit per stage with alpha kill enabled. Discard the pixel if that stage's texel alpha
 	   lies in [-PORT_ALPHA_KILLED, PORT_ALPHA_KILLED). */
@@ -97,10 +102,17 @@ struct port_shader_key
 	   ripples), four bits each: the shader takes those parts as signed numbers. A texture's own image has them so
 	   already */
 	DWORD signs;
-	/* 1: a shader of the lighter way (graphics_shader_light.c). Then depth is 1 where the depth buffer holds the other
-	   kind of depth and the shader writes it (port_vulkan_depth_over); fixed is the kind of the stage's image, or
-	   PORT_FIXED_SET and the rest for a read made by hand; blend, depth_read and first_lane are 0 */
+	/* 1 selects the lighter shader (graphics_shader_light.c).
+	   For a draw that uses depth, depth is 1 when the draw uses z and the buffer holds reciprocal w,
+	   or the draw uses w and the buffer holds z. The shader then writes the converted depth
+	   (port_vulkan_depth_over). Otherwise depth is 0.
+	   fixed gives the stage's image kind when the card samples it. When the shader reads the texels
+	   itself, fixed holds PORT_FIXED_SET and the other sampling settings.
+	   blend, depth_read and first_lane are 0. */
 	int light;
+	/* 1: the draw's blue goes to the image of the depth buffer's stencil bytes, which has one channel (the first:
+	   vulkan/stencil_bytes.h) */
+	int stencils;
 };
 /* the shape's part that the pixel state gives, all the rest 0 */
 void port_shader_key_of(struct port_pixel_state const *state, struct port_shader_key *key);
@@ -161,7 +173,7 @@ enum { PORT_LIGHT_FLAT, PORT_LIGHT_CUBE, PORT_LIGHT_VOLUME };
 #define PORT_PIXEL_TRIANGLE_FLOATS (PORT_PIXEL_RECORD + PORT_PIXEL_RECORD_FLOATS)
 #define PORT_PIXEL_RECORD_LODS 0        /* 4: its level of detail on each stage */
 #define PORT_PIXEL_RECORD_PLANE 4       /* 5: its depth plane or its plane of 1/w (port_triangle_depth_plane) */
-#define PORT_PIXEL_RECORD_FIRST 9       /* the number of its first float in the buffer */
+#define PORT_PIXEL_RECORD_FIRST 9       /* offset of the triangle's first corner from the buffer start, in floats */
 #define PORT_PIXEL_RECORD_THROUGH_W 10  /* 1: it is weighed through 1/w */
 #define PORT_PIXEL_RECORD_OVER_AREA 11  /* one over what its weighing divides by: through 1/w its area in steps, with the
                                            area's sign; else its planes' denominator (graphics_planes.c) */
@@ -223,7 +235,7 @@ uint32_t *port_shader_fill_fragment(size_t *count);
 #define PORT_SHADER_WORDS_GROUP 64    /* words a group of either works on */
 #define PORT_WORDS_FLOAT 1            /* the depths are floats, not whole numbers of 24 bits */
 #define PORT_WORDS_RAW 2              /* the result is the depth alone, as a float */
-#define PORT_WORDS_OVER 4             /* the floats are one over the word (port_vulkan_depth_over) */
+#define PORT_WORDS_OVER 4             /* reciprocal depth (port_vulkan_depth_over). Zero maps to 1 and PORT_DEPTH_MAX maps to 0. */
 uint32_t *port_shader_depth_words(size_t *count);
 #define PORT_SHADER_SIDE_BITS 12      /* of a swizzled target's side: 4,096 pixels at most */
 uint32_t *port_shader_pixel_order(size_t *count);

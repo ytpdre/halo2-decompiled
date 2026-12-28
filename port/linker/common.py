@@ -73,7 +73,7 @@ def expand_files(patterns):
     for pat in patterns:
         hits = sorted(glob.glob(pat if os.path.isabs(pat) else str(ROOT / pat)))
         for h in hits:
-            rel = os.path.relpath(h, ROOT)
+            rel = from_root(h)
             if rel not in files:
                 files.append(rel)
     return files
@@ -100,15 +100,25 @@ def gnu_ld():
     return shutil.which("ld.bfd") or (ld if ld and not os.path.realpath(ld).endswith("lld") else None)
 
 
+LLVM_NEWEST, LLVM_OLDEST = 30, 11
+
+
 def find_tool(name):
     """A tool by name, or its newest versioned LLVM name (name-18 and so on)."""
-    return shutil.which(name) or next(
-        (shutil.which("%s-%d" % (name, v)) for v in range(30, 10, -1)
-         if shutil.which("%s-%d" % (name, v))), None)
+    path = shutil.which(name)
+    if path:
+        return path
+    for version in range(LLVM_NEWEST, LLVM_OLDEST - 1, -1):
+        path = shutil.which("%s-%d" % (name, version))
+        if path:
+            return path
+    return None
 
 
-# Exit statuses and the options that allow a link to continue. When several failures apply, report.finish and
-# report.end_status give them this priority, highest first: 130 (Ctrl+C), 3, 4, 6, 7, 8.
+# These are the link's exit statuses and the options that allow it to continue after certain failures.
+# --allow-missing permits missing names. A mismatch in doubled.tsv still fails the link.
+# When several failures apply, report.finish and report.end_status give them the following priority,
+# highest first. Ctrl+C (130) comes first, followed by 3, 4, 6, 7 and 8.
 LEFT_OUT_STATUS, LEFT_OUT_FLAG = 3, "--allow-left-out"      # a port file does not compile, so the program would lack it
 MISSING_STATUS, MISSING_FLAG = 4, "--allow-missing"         # missing names or a mismatch in doubled.tsv
 APART_STATUS, APART_FLAG = 6, "--allow-apart"               # a global that lies in another's record could not be put there

@@ -9,6 +9,10 @@ from winplay.driver_rules.last_fight import LastFight
 from winplay.tests.arms_worlds import Actor
 from winplay.tests.support import check
 
+FIGHT_SAMPLE_TICKS = 12
+PURSUIT_PER_TICK = 0.05        # distance the opponent covers in one tick
+PUSH_STOP_DISTANCE = 0.05     # distance left to the target at the end of a push
+
 
 class Floor:
     """What the rule finds of the driver, and what it calls: a unit on a floor, moved by its pushes."""
@@ -25,17 +29,21 @@ class Floor:
             self.at[i] += k * (to[i] - self.at[i])
 
     def push(self, pos, fw, to, ticks, tick, why, **more):
-        if self.dropped:                        # Walk for at most one sample (12 ticks). Jumps use all their ticks.
-            self.step(to, 0.066 * (ticks if more.get("jump") else min(ticks, 12)), 0.05)
+        if self.dropped:                        # Walk for at most one sample. Jumps use all their ticks.
+            duration = ticks if more.get("jump") else min(ticks, FIGHT_SAMPLE_TICKS)
+            self.step(to, last_fight.RING_PER_TICK * duration, PUSH_STOP_DISTANCE)
 
     def send(self, lines):
         self.dropped = "+0 drop" in lines
+
+    def reset_walk(self):
+        self.s.pop("no_way_said", None)
 
     def later_walk(self, seconds, tick, reads, pos, fw, goal):
         self.lines.append("walk %s" % (goal,))
 
     def later_go(self, seconds, tick, reads, pos, fw, key, to):
-        self.step(to["point"], 0.066 * 4, to["near"])
+        self.step(to["point"], last_fight.RING_PER_TICK * 4, to["near"])
 
     def fight(self, seconds, tick, pos, fw, stand=False):
         return math.dist(self.s["actors"][0].place, pos) <= self.o["fight_near"]
@@ -83,11 +91,16 @@ def driven_crawl():
     the driver walks as it does."""
     d = floor((-4.4, 173.0, 22.5))
     pushes, tick = [], 0
-    d.push = lambda pos, fw, to, ticks, tick, why, jump=False, pace=1.0: pushes.append((jump, to)) or \
-        d.step(to, 0.046 * ticks, 0.05)
+
+    def push(pos, fw, to, ticks, tick, why, jump=False, pace=1.0):
+        """Record the push and move the unit at its crawling speed."""
+        pushes.append((jump, to))
+        d.step(to, last_fight.WALKWAY_PER_TICK * ticks, PUSH_STOP_DISTANCE)
+
+    d.push = push
     while tick < 400 and not (pushes and pushes[-1][0]):
         d.later_walk(0.0, tick, {}, tuple(d.at), (0.0, 1.0, 0.0), last_fight.GUARDS)
-        tick += 12
+        tick += FIGHT_SAMPLE_TICKS
     assert pushes[-1] == ("crouched", (-3.3, 176.2, 22.5)) and math.dist(d.at[:2], (-4.85, 176.2)) < 1.6, (pushes[-3:], d.at)
     before = len(pushes)
     d.later_walk(0.0, tick, {}, tuple(d.at), (0.0, 1.0, 0.0), last_fight.GUARDS)
@@ -124,7 +137,7 @@ def driven_last_fight():
     window the scripts count down, not at arm's length."""
     d, foe = floor((-19.5, 196.5, 21.0)), [-25.5, 197.0, 21.0]
     near, out, fired, should = [], [], [], []
-    for tick in range(0, 3000, 12):
+    for tick in range(0, 3000, FIGHT_SAMPLE_TICKS):
         # The second firing window closes early when the script signals enough damage.
         d.s["told"] = globals_of(40 if 1500 <= tick < 1560 or 2400 <= tick < 2460 else 0, int(tick >= 2436))
         if last_fight.window(d.s) and math.dist(foe[:2], d.at[:2]) >= last_fight.TOUCH:
@@ -133,15 +146,15 @@ def driven_last_fight():
             fired.append(tick)
         gap = math.dist(foe[:2], d.at[:2])
         for k in (0, 1):
-            foe[k] += (d.at[k] - foe[k]) / max(gap, 0.01) * min(gap, 0.05 * 12)
+            foe[k] += (d.at[k] - foe[k]) / max(gap, 0.01) * min(gap, PURSUIT_PER_TICK * FIGHT_SAMPLE_TICKS)
         if tick < 1500 or 1700 < tick < 2400:
             near.append(gap)
         out.append(last_fight.out_of(d.at))
     assert fired == should and len(fired) >= 3, (fired, should)
     assert min(near) > 2.5 and 8.4 < min(out) and max(out) < 11.0, (min(near), min(out), max(out))
     assert d.o is Floor.o, "the driver's own distances did not come back"
-    return "never nearer than %.1f to an opponent that ran after it, %.1f to %.1f from the middle; %d samples of fire" % (
-        min(near), min(out), max(out), len(fired))
+    return "never nearer than %.1f to an opponent that ran after it (sampled pursuit intervals), " \
+        "%.1f to %.1f from the middle; %d samples of fire" % (min(near), min(out), max(out), len(fired))
 
 
 @check
@@ -149,6 +162,7 @@ def ring_way_round():
     """Walk the ring in both directions, jumping just before each block.
     Keep moving in the same direction when the opponent crosses the unit's radial line. Reverse when
     the opponent is ahead. At the wall, move outwards first."""
+    first_block, block_spacing = 40.0, 90.0  # expected angles in degrees around the ring
     ring, round_to = last_fight.ring_place, last_fight.round_to
     for side in (1.0, -1.0):
         at, jumps = 0.0, []
@@ -156,14 +170,18 @@ def ring_way_round():
             to, way, over = round_to(ring(at), ring(at - side * 60.0), True, side)
             went = last_fight.turn((last_fight.angle_of(to) - at) * side)
             assert way == side and went > 0.0, (at, to, way)
-            jumps += [at % 90.0] if over else []
+            if over:
+                jumps.append(at % block_spacing)
             at += side * (went if over else min(went, 4.0))
-        assert abs(at) > 700.0 and len(jumps) >= 7 and all(3.0 < (40.0 - j) * side % 90.0 < 13.1 for j in jumps), (at, jumps)
+        assert abs(at) > 700.0 and len(jumps) >= 7, (at, jumps)
+        for jump in jumps:
+            ahead = (first_block - jump) * side % block_spacing
+            assert 3.0 < ahead < 13.1, (at, jumps, jump, ahead)
     ways, way = [], 0.0
-    for beside in (41, 39, 41, 39, 41, 39):         # (degrees round the floor: a little to either side of the unit's 40)
-        way = round_to(ring(40.0), ring(beside, 5.0), True, way)[1]
+    for offset in (1, -1) * 3:
+        way = round_to(ring(first_block), ring(first_block + offset, 5.0), True, way)[1]
         ways.append(way)
-    assert len(set(ways)) == 1 and round_to(ring(40.0), ring(70.0), True, 1.0)[1] == -1.0, ways
+    assert len(set(ways)) == 1 and round_to(ring(first_block), ring(70.0), True, 1.0)[1] == -1.0, ways
     foot = ring(0.0, 8.75)
     to = round_to(foot, ring(-30.0), True, 1.0)[0]
     assert to[0] - foot[0] > abs(to[1] - foot[1]), to
@@ -190,20 +208,60 @@ def walker(at):
     return d, pushes
 
 
+# The checkpoint's ledge at the door's goal
+LEDGE = -7.0, 196.0, 22.7
+# The unit at the opening waits for an opponent far off to move: the first look at it, the last at which it still waits, and
+# the first at which it has waited long enough
+SEEN, STILL_WAITS, WAITED = 5400, 5400 + last_fight.STILL - 1, 5401 + last_fight.STILL
+
+
+def waiting_at_the_opening():
+    """The unit at the opening, its log of pushes, and the place of an opponent far off that stands still."""
+    return (*walker(-59.0), (-35.0, 206.0, 21.0))
+
+
+@check
+def last_fight_wait_and_search():
+    """Check that waiting for the opponent to move leaves the search warning in place.
+    Resetting the walk clears the warning and restarts the wait."""
+    d, pushes, foe = waiting_at_the_opening()
+    d.s["no_way_said"] = True
+    look_on_floor(d, SEEN, foe)
+    assert d.s["no_way_said"] is True and not pushes
+    d.reset_walk()
+    look_on_floor(d, WAITED, foe)
+    assert "no_way_said" not in d.s and not pushes
+
+
+@check
+def last_fight_stop_reasons():
+    """A closed window takes priority over proximity. An open window with no opponent uses distance zero."""
+    d, _ = walker(0.0)
+    pos, ahead, reasons = tuple(d.at), (0.0, 1.0), []
+    d.fight_end = lambda tick, why: reasons.append(why)
+    d.s["actors"] = opponent(pos)
+    assert not d.fight(0.0, 1, pos, ahead)
+    d.s.update(told=globals_of(window=1), actors=[])
+    assert not d.fight(0.0, 2, pos, ahead)
+    d.s["goal"] = d.goals.index(last_fight.DOOR)
+    assert not d.fight(0.0, 3, LEDGE, ahead)
+    assert reasons == ["nothing hurts it now", "it is too near", "no place for one"], reasons
+
+
 @check
 def driven_last_fight_far():
     """Checks how the driver tries to draw out a distant opponent.
     It requests a jump over the block on the way to the opening, waits at the opening and requests a move
     closer if the opponent stays still."""
-    ring, foe = last_fight.ring_place, (-35.0, 206.0, 21.0)
+    waiting, waiting_pushes, foe = waiting_at_the_opening()
     d, pushes = walker(-46.0)
     look_on_floor(d, 5000, foe)
-    assert len(pushes) == 1 and pushes[0][0] and math.dist(pushes[0][1], ring(-63.0)) < 0.1, pushes
-    d, pushes = walker(-59.0)
-    look_on_floor(d, 5400, foe)
-    look_on_floor(d, 5400 + last_fight.STILL - 1, foe)
+    assert len(pushes) == 1 and pushes[0][0] and math.dist(pushes[0][1], last_fight.ring_place(-63.0)) < 0.1, pushes
+    d, pushes = waiting, waiting_pushes
+    look_on_floor(d, SEEN, foe)
+    look_on_floor(d, STILL_WAITS, foe)
     assert not pushes, pushes
-    look_on_floor(d, 5401 + last_fight.STILL, foe)
+    look_on_floor(d, WAITED, foe)
     assert len(pushes) == 1 and math.dist(pushes[0][1][:2], foe[:2]) < math.dist(d.at[:2], foe[:2]), pushes
 
 
@@ -211,7 +269,7 @@ def driven_last_fight_far():
 def driven_last_fight_held():
     """Held by something the mesh does not show, the unit jumps at it twice, then goes the other way round."""
     d, pushes = walker(-108.0)
-    for tick in range(6000, 6240, 12):
+    for tick in range(6000, 6240, FIGHT_SAMPLE_TICKS):
         look_on_floor(d, tick, last_fight.ring_place(-75.0, 6.0))
     ways = [(jump, math.copysign(1.0, last_fight.turn(last_fight.angle_of(to) + 108.0))) for jump, to in pushes]
     first = ways[:ways.index((False, 1.0))]
@@ -228,12 +286,12 @@ def driven_last_fight_left():
         d.s["actors"], d.s["told"], d.lines[:] = actors, globals_of(over=over), []
         d.later_walk(0.0, 3000, {}, tuple(d.at), (0.0, 1.0, 0.0), last_fight.HALL)
         assert d.lines == ["walk last15"], d.lines
-    d.s["actors"], d.s["told"], above, ledge = opponent(foe), globals_of(), (-11.0, 197.0, 22.7), (-7.0, 196.0, 22.7)
+    d.s["actors"], d.s["told"], above = opponent(foe), globals_of(), (-11.0, 197.0, 22.7)
     assert d.fight(0.0, 1, above, ahead) and d.shield(0.0, 1, above, ahead)
     d.s["restored"] = {"tick": 0, "n": 2}
-    assert d.restored(0.0, 1, ledge), "it stands at any other goal"
+    assert d.restored(0.0, 1, LEDGE), "it stands at any other goal"
     d.s["goal"] += 1
-    assert not d.restored(0.0, 1, ledge) and "restored" not in d.s, "it stood by the guards"
+    assert not d.restored(0.0, 1, LEDGE) and "restored" not in d.s, "it stood by the guards"
     d.s["actors"] = [Actor(0, 104, 7, (-9.0, 196.0, 22.7))]
-    assert not d.fight(0.0, 1, ledge, ahead) and not d.shield(0.0, 1, ledge, ahead)
+    assert not d.fight(0.0, 1, LEDGE, ahead) and not d.shield(0.0, 1, LEDGE, ahead)
     assert d.shield(0.0, 1, (-2.0, 196.0, 23.1), ahead), "past the ledge the driver is its own again"

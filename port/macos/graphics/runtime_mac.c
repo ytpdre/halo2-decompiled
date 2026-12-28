@@ -28,13 +28,20 @@ static void *port_mac_view(void *address, size_t *length)
 	return (void *)((uintptr_t)PORT_MACOS_BASE | (at & ~(page - 1)));
 }
 
-/* Map the same shared memory at both video addresses, even when second is NULL.
-   Keep the mappings only if both land at the requested addresses. */
+/* Map one shared block at both video addresses. Return 0 only if both mappings land
+   at the requested page boundaries. Otherwise remove any views we mapped and return
+   PORT_HOST_TWIN_TAKEN. Return -1 if we cannot create or size the shared block.
+
+   The runtime interface in host_memory.h lets the caller request one view with a NULL
+   second address. This test implementation still tries two mappings. With NULL,
+   port_mac_view requests the second mapping at PORT_MACOS_BASE. */
 int PORT_HOST_CALL port_host_map_twin(void *first, void *second, size_t length)
 {
 	char name[32];
-	size_t whole = length, other = length;
-	void *want_a = port_mac_view(first, &whole), *want_b = port_mac_view(second, &other), *a, *b;
+	size_t first_length = length, second_length = length;
+	void *want_a = port_mac_view(first, &first_length);
+	void *want_b = port_mac_view(second, &second_length);
+	void *a, *b;
 	int file;
 	snprintf(name, sizeof(name), "/halo2-twin-%d", (int)getpid());
 	shm_unlink(name);
@@ -42,62 +49,29 @@ int PORT_HOST_CALL port_host_map_twin(void *first, void *second, size_t length)
 	if (file < 0)
 		return -1;
 	shm_unlink(name);
-	if (ftruncate(file, (off_t)whole) != 0)
+	if (ftruncate(file, (off_t)first_length) != 0)
 	{
 		close(file);
 		return -1;
 	}
 
 	/* MAP_FIXED could overwrite an existing mapping. Check the returned addresses instead. */
-	a = mmap(want_a, whole, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0);
-	b = mmap(want_b, other, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0);
+	a = mmap(want_a, first_length, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0);
+	b = mmap(want_b, second_length, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0);
 	close(file);
 	if (a == want_a && b == want_b)
 		return 0;
 	if (a != MAP_FAILED)
-		munmap(a, whole);
+		munmap(a, first_length);
 	if (b != MAP_FAILED)
-		munmap(b, other);
+		munmap(b, second_length);
 	return PORT_HOST_TWIN_TAKEN;
-}
-
-int PORT_HOST_CALL port_host_unmap_twin(void *first, void *second, size_t length)
-{
-	size_t whole = length, other = length;
-	void *a = port_mac_view(first, &whole), *b = port_mac_view(second, &other);
-	return munmap(a, whole) | munmap(b, other);
 }
 
 /* The tests discard the callback for changes to physical memory. */
 void PORT_HOST_CALL port_host_physical_protect_call(port_host_physical_protected call)
 {
 	(void)call;
-}
-
-/* These runtime allocation calls are stubs. ARM64 vertex programs use
-   vertex_pages.h directly from graphics_program_code.c. */
-void *PORT_HOST_CALL port_host_code_memory(size_t length, const char *name)
-{
-	(void)length, (void)name;
-	return NULL;
-}
-
-void *PORT_HOST_CALL port_host_code_pages(size_t length, const char *name)
-{
-	(void)length, (void)name;
-	return NULL;
-}
-
-int PORT_HOST_CALL port_host_code_pages_run(void *at, size_t length, int run)
-{
-	(void)at, (void)length, (void)run;
-	return -1;
-}
-
-int PORT_HOST_CALL port_host_code_memory_free(void *address)
-{
-	(void)address;
-	return 0;
 }
 
 int PORT_HOST_CALL port_host_fault_stack(void)

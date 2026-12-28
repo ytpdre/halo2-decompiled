@@ -60,32 +60,51 @@ void PORT_HOST_CALL port_host_place_holder(const void *start, size_t length, cha
    port's graphics memory is one block that both addresses show: what is
    written at one is read back at the other.
 
-   On Linux the block is a file in memory, mapped twice; on Windows it is a
-   part of the page file's memory with two views. A view begins at a multiple
-   of 64 KB there. So the two addresses must lie at the same distance behind
-   such a multiple, and the block has that distance in front: for the graphics
-   memory the game's last 0x5000 bytes. It must then be mapped before the game
-   asks for its own memory, as a start-up function does. Any thread may make
-   the two calls. */
+   On Linux the block is a file in memory mapped twice. On Windows it is
+   part of the page file's memory with two views. Each view starts on a
+   mapping boundary, every 64 KB on Windows, 16 KB on phones and 4 KB
+   on other Linux builds. The two addresses must have the same offset
+   from the boundary below them. The block includes that many extra bytes
+   at the front. For graphics memory these are the game's last 0x5000
+   bytes on Windows and 0x1000 bytes on phones. When the two share memory,
+   a startup function must map the block before the game asks for its own
+   memory. Any thread may make the two calls. */
 
 /* what port_host_map_twin returns when an address it needs is in use */
 #define PORT_HOST_TWIN_TAKEN 1
 
-/* Maps one block of length bytes, zero-filled, readable and writable, at
-   first and at second (NULL: one view only). Both addresses are multiples of
-   4 KB, and the views must not overlap.
+/* On Linux and Windows, map one zero-filled block of length bytes for
+   reading and writing at first and second. Pass NULL for second to get
+   one view. Both addresses must be multiples of 4 KB. The views must
+   not overlap.
+
+   On the Mac, window.c sets up the two views at startup and leaves
+   them in place. Both mapping and unmapping return 0 without changing
+   the views.
+
+   On Linux and Windows the mapping results are
    - 0: the views are in place;
-   - PORT_HOST_TWIN_TAKEN: something sits in the range of one, or on Windows
-     between it and the multiple of 64 KB below. Nothing is mapped;
+   - PORT_HOST_TWIN_TAKEN means that something occupies part of a view.
+     This includes the bytes before the requested address back to the
+     mapping boundary, every 64 KB on Windows and 16 KB on phones.
+     Nothing is mapped.
    - -1 with errno set: EINVAL for the arguments, else the host's reason.
-   Where two views were asked for, the log has a line on why they are not
-   there: what of the host's sits in the way of either one, or the host's
-   reason. */
+   For two views, the runtime reports what occupies a missing fixed
+   address or why the host refuses the mapping. It reports the first
+   such failure and allows another report after a successful mapping
+   of two views. Invalid arguments and conflicts with the game's own
+   allocation can return without a message. */
 int PORT_HOST_CALL port_host_map_twin(void *first, void *second, size_t length);
 
-/* Takes the views away (the same arguments as the map), and the runtime holds
-   their places again. 0, or -1 with errno set: EBUSY, with nothing changed,
-   while the game has memory in the part of the block that is its own. */
+/* On Linux and Windows, remove the views and try to reserve their fixed
+   addresses again. Pass the same arguments as for the mapping.
+   Return 0 if the views come down or -1 with errno set on failure.
+   Another mapping can take an address before the runtime reserves it again.
+
+   EBUSY leaves everything unchanged while the game uses its part of
+   the block. EINVAL means first is NULL, length is zero or the two
+   addresses have different offsets from their mapping boundaries.
+   On the Mac this call returns 0 and leaves the views in place. */
 int PORT_HOST_CALL port_host_unmap_twin(void *first, void *second, size_t length);
 
 /* ---- a part of the game's memory has a new user ----

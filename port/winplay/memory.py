@@ -15,14 +15,25 @@ import struct
 
 from winplay.image import IMAGE_BASE, image_header, read_map, symbol_address
 
-WATCH_SPEC_RE = re.compile(r"^(\w+)((?:(?:->|[+@#%!])(?:0x[0-9a-fA-F]+|\d+))*)(?::(\w+))?$")
-WATCH_STEP_RE = re.compile(r"(->|[+@#%!])(0x[0-9a-fA-F]+|\d+)")
+WATCH_OPERATOR = r"->|[+@#%!]"
+WATCH_OFFSET = r"0x[0-9a-fA-F]+|\d+"
+WATCH_SPEC_RE = re.compile(rf"^(\w+)((?:(?:{WATCH_OPERATOR})(?:{WATCH_OFFSET}))*)(?::(\w+))?$")
+WATCH_STEP_RE = re.compile(rf"({WATCH_OPERATOR})({WATCH_OFFSET})")
 OBJECT_HEADERS = "g_object_headers"
+HEADER_FORMAT = "<hBBII"
+HEADER_SIZE = struct.calcsize(HEADER_FORMAT)
+HEADER_TYPE, HEADER_DATA = 3, 8  # offsets of the object type and data pointer
+UNIT_CENTRE = 0x30
+DEVICE_GROUP_SIZE = 12
+TAG_ENTRY_SIZE, TAG_DEFINITION = 16, 8  # bytes per tag and offset of its definition pointer
 # Each entry gives (global, uses pool, record size, pointer offset).
 # For a pool, follow its data pointer at POOL_DATA to find the table.
 # A pointer offset of None selects the record itself. Otherwise follow the pointer at that offset.
-WATCH_RECORDS = {"@": (OBJECT_HEADERS, True, 12, 8), "#": (OBJECT_HEADERS, True, 12, None),
-                 "%": ("g_device_groups", True, 12, None), "!": ("g_tag_instances", False, 16, 8)}
+TAG_RECORD = ("g_tag_instances", False, TAG_ENTRY_SIZE, TAG_DEFINITION)
+WATCH_RECORDS = {"@": (OBJECT_HEADERS, True, HEADER_SIZE, HEADER_DATA),
+                 "#": (OBJECT_HEADERS, True, HEADER_SIZE, None),
+                 "%": ("g_device_groups", True, DEVICE_GROUP_SIZE, None),
+                 "!": TAG_RECORD}
 # the kinds of value; "unit" is an object's handle, and its value that object's centre
 WATCH_KINDS = {"u8": "<B", "u16": "<H", "u32": "<I", "i32": "<i", "u64": "<Q", "i16": "<h", "f32": "<f", "f32x2": "<2f",
                "f32x3": "<3f", "f32x4": "<4f", "unit": "<i"}
@@ -38,9 +49,14 @@ OWN_NAMES = tuple(sorted(set(w[0] for w in WATCH_RECORDS.values()))) + (
     NAMED_OBJECTS, "g_globals_tag", "g_input_gamepad_globals", "g_player_control_globals")
 # Offsets in s_record_pool (include/data_array.h). No slot at or above the high-water index is in use.
 POOL_MAXIMUM, POOL_HIGH_WATER, POOL_DATA = 0x20, 0x38, 0x44
-HEADER_SIZE, HEADER_TYPE, UNIT_CENTRE = 12, 3, 0x30
 OBJECT_UNIT_TYPES = (0, 1)      # a biped and a vehicle
 OBJECT_MOST = 4096
+
+
+def record_offset(layout, handle):
+    """Use the low 16 bits of HANDLE to locate the record or its data pointer within the table."""
+    _, _, size, pointer = layout
+    return size * (handle & 0xffff) + (pointer or 0)
 
 
 def told_fault(e):
@@ -81,9 +97,11 @@ def session_processes(session):
         try:
             with open("/proc/%s/stat" % entry) as f:
                 stat = f.read()
-            if int(stat[stat.rindex(")") + 2:].split()[3]) == session:
+            # The process name can contain spaces and closing parentheses.
+            _state, _parent, _group, session_id = stat[stat.rindex(")") + 2:].split()[:4]
+            if int(session_id) == session:
                 got.append(int(entry))
-        except (OSError, ValueError, IndexError):
+        except (OSError, ValueError):
             continue
     return sorted(got, key=lambda p: (p != session, p))
 
@@ -100,6 +118,16 @@ def mapped_bases(pid, image):
     except (OSError, ValueError):
         pass
     return bases
+
+
+def read_exact(mem, address, size):
+    """Read SIZE bytes at ADDRESS from open process memory, or return None for a failed or short read."""
+    try:
+        mem.seek(address)
+        got = mem.read(size)
+        return got if len(got) == size else None
+    except (OSError, ValueError, OverflowError):
+        return None
 
 
 class Watcher:
@@ -176,14 +204,7 @@ class Watcher:
 
     # ---- the reads
 
-    @staticmethod
-    def _read(mem, address, size):
-        try:
-            mem.seek(address)
-            got = mem.read(size)
-            return got if len(got) == size else None
-        except (OSError, ValueError, OverflowError):
-            return None
+    _read = staticmethod(read_exact)  # Tests can supply a reader for simulated objects.
 
     def read_at(self, address, size):
         """SIZE bytes of the process at ADDRESS, or None."""
@@ -211,11 +232,13 @@ class Watcher:
 
     def record(self, step, handle):
         """Where a record step goes from a handle or an index (its low 16 bits), or None."""
-        table, pool, size, held = WATCH_RECORDS[step]
+        layout = WATCH_RECORDS[step]
+        table, pool, _, pointer = layout
         if handle is None or handle == -1:
             return None
-        at = self.chase(table, *([POOL_DATA] if pool else []) + [size * (handle & 0xffff)])
-        return at if at is None or held is None else self.pointer(at + held) or None
+        offset = record_offset(layout, handle)
+        at = self.chase(table, POOL_DATA, offset) if pool else self.chase(table, offset)
+        return at if at is None or pointer is None else self.pointer(at) or None
 
     def value(self, spec):
         """A watch's value now: a number or a list of numbers, or None."""
@@ -242,7 +265,9 @@ class Watcher:
     # ---- the objects
 
     def object_address(self, handle):
-        """The address of the object in the handle's slot, or None. The salt is not checked."""
+        """Return the address of the object in the handle's slot, or None.
+        The low 16 bits select the slot. The high 16 bits are its salt, which distinguishes uses of
+        the same slot. This lookup ignores the salt, so an old handle can give a different object."""
         return self.record("@", handle)
 
     def unit_centre(self, handle):
@@ -275,7 +300,7 @@ class Watcher:
         rows = self._read(self.mem, data, HEADER_SIZE * n) if n and data else None
         got = []
         for i in range(n if rows else 0):
-            ident, _, kind, _, obj = struct.unpack_from("<hBBII", rows, HEADER_SIZE * i)
+            ident, _, kind, _, obj = struct.unpack_from(HEADER_FORMAT, rows, HEADER_SIZE * i)
             if ident and obj and kind in types:
                 got.append((i, kind, obj))
         return got

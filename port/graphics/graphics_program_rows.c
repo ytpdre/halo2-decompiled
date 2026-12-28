@@ -1,12 +1,20 @@
-/* port/graphics/graphics_program_rows.c: a block of vertices through the selected vertex program, in rows.
+/* port/graphics/graphics_program_rows.c: runs a block of vertices through the selected vertex program in rows.
 
-   Each part of each register is a row (graphics_program_internal.h): a host register for each group of four vertices,
-   one vertex a lane, so that each step's operand fetch, test and switch are paid once for a block. Each step of the
-   program is planned once (port_program_plan_rows): the row each part of each operand reads, its sign, the parts of each
-   result that something takes, the rows each result goes to, and which rows need a value to start with. The plan is kept
-   until a program is loaded or another one selected. A block then runs by the program's own machine code, made from the
-   plan (graphics_program_code.c), or step by step by the loops here where the host takes no code, or where the code gives
-   a block back.
+   Start at port_program_run_rows. It calls port_rows_ready when the program needs preparation,
+   initializes the rows, fills the inputs, runs port_rows_steps and collects each group's
+   vertices with port_rows_results.
+
+   Each part of a register occupies one row (graphics_program_internal.h). Each group of four vertices uses
+   one host register in that row, with one vertex per lane. The loops fetch the operands, test the step
+   and choose the operation once per block.
+
+   port_program_plan_rows records which rows each operand reads, its sign, which parts of each result
+   are used and where they go. It also records which rows need initial values. The loops reuse this plan
+   until the game loads a program or selects another one.
+
+   graphics_program_code.c compiles the plan and caches the machine code and row layout. A cache hit
+   restores the layout without rebuilding the steps. The loops build the steps if they need them.
+   They run the block when machine code is unavailable or rejects the block.
 
    Each vertex comes out the same, bit for bit, as alone and from the words' interpreter (graphics_program.c): the
    operations are port_program_run_steps's, in the same order on each lane. The loops write the vector result, the
@@ -37,15 +45,18 @@ static DWORD port_rows_start;
    exponents alone, port_row_exponent) and lane by lane (the others), a count for each group */
 static unsigned long port_row_plans, port_row_wide_steps, port_row_lane_steps;
 
-/* the outputs that a vertex's result takes whole, and where each goes in it; the last two only for lighting on two sides.
-   A colour's parts are kept within 0 to 1 */
-static struct { int output, colour; size_t place; } const port_row_results[] =
+/* Outputs read by the plan and its check, in register parts. The four-part
+   results go straight to PLACE, with colours clamped to [0, 1]. The last
+   two colours are for two-sided lighting. Fog and point size use one part each. */
+static struct { int output, parts, colour; size_t place; } const port_row_results[] =
 {
-	{ 0, 0, offsetof(struct port_vertex_out, x) },
-	{ 3, 1, offsetof(struct port_vertex_out, color) }, { 4, 1, offsetof(struct port_vertex_out, specular) },
-	{ 9, 0, offsetof(struct port_vertex_out, texture[0]) }, { 10, 0, offsetof(struct port_vertex_out, texture[1]) },
-	{ 11, 0, offsetof(struct port_vertex_out, texture[2]) }, { 12, 0, offsetof(struct port_vertex_out, texture[3]) },
-	{ 7, 1, offsetof(struct port_vertex_out, back[0]) }, { 8, 1, offsetof(struct port_vertex_out, back[1]) }
+	{ 0, 4, 0, offsetof(struct port_vertex_out, x) },
+	{ 3, 4, 1, offsetof(struct port_vertex_out, color) }, { 4, 4, 1, offsetof(struct port_vertex_out, specular) },
+	{ 9, 4, 0, offsetof(struct port_vertex_out, texture[0]) }, { 10, 4, 0, offsetof(struct port_vertex_out, texture[1]) },
+	{ 11, 4, 0, offsetof(struct port_vertex_out, texture[2]) }, { 12, 4, 0, offsetof(struct port_vertex_out, texture[3]) },
+	{ 7, 4, 1, offsetof(struct port_vertex_out, back[0]) }, { 8, 4, 1, offsetof(struct port_vertex_out, back[1]) },
+	{ PORT_OUTPUT_FOG, 1, 0, offsetof(struct port_vertex_out, fog) },
+	{ PORT_OUTPUT_POINT_SIZE, 1, 0, offsetof(struct port_vertex_out, point_size) }
 };
 #define PORT_ROW_RESULTS (int)(sizeof(port_row_results) / sizeof(port_row_results[0]))
 /* (each four floats in a row) */
@@ -188,25 +199,21 @@ void port_program_plan_rows(void)
 	/* and what a vertex's result reads at the end */
 	for (k = 0; k < PORT_ROW_RESULTS; k++)
 		if (port_row_takes(k))
-			port_row_read(PORT_ROW_OUTPUT + 4 * port_row_results[k].output, 4);
-	if (port_row_writes(PORT_OUTPUT_FOG))
-		port_row_read(PORT_ROW_OUTPUT + 4 * PORT_OUTPUT_FOG, 1);
-	if (port_row_writes(PORT_OUTPUT_POINT_SIZE))
-		port_row_read(PORT_ROW_OUTPUT + 4 * PORT_OUTPUT_POINT_SIZE, 1);
+			port_row_read(PORT_ROW_OUTPUT + 4 * port_row_results[k].output, port_row_results[k].parts);
 	port_row_planned = 1;
 	port_row_plans++;
 }
 
 /* ---- the loops over the plan ---- */
 
-/* a product and a sum that keep the first operand where both are NaNs. On x86 the
-   multiply and add keep the NaN of the operand their result register held. The compiler
-   takes these operations as commutative and chooses that register itself, so the same C can keep
-   either NaN depending on the code around it. Written as the one instruction with the first operand
-   in the result register, the NaN kept is the one the source names first, which is the one the
-   words' interpreter keeps; the value is the same instruction's either way. A lane with a 0 among
-   its two operands is 0 whatever the other is, as in port_word_mul; only a product that is NaN
-   is looked at again */
+/* port_row_mul and port_row_add keep the first operand's NaN when both operands are NaNs.
+   On x86, multiply and add keep the NaN already in the result register. The compiler
+   treats both operations as commutative and can put either operand in that register.
+   The assembly puts the first operand there to match the interpreter in graphics_program.c.
+   The arithmetic instruction itself stays the same.
+
+   For multiplication alone, a zero operand gives zero even when the other operand is
+   infinite or NaN, as in port_word_mul. Only products that are NaNs need a second look. */
 static inline __m128 port_row_mul(__m128 a, __m128 b)
 {
 	__m128 product = a;
@@ -246,8 +253,8 @@ static inline __m128 port_row_add(__m128 a, __m128 b)
 #define PORT_ROWS_INLINE inline __attribute__((always_inline))
 
 /* four floats of each of four lanes into the four parts' registers of a group */
-static inline void port_rows_from_lanes(port_row *rows, int g, float const *lane0, float const *lane1, float const *lane2,
-	float const *lane3)
+static PORT_ROWS_INLINE void port_rows_from_lanes(port_row *rows, int g, float const *lane0, float const *lane1,
+	float const *lane2, float const *lane3)
 {
 	__m128 x = _mm_loadu_ps(lane0), y = _mm_loadu_ps(lane1), z = _mm_loadu_ps(lane2), w = _mm_loadu_ps(lane3);
 	_MM_TRANSPOSE4_PS(x, y, z, w);
@@ -279,9 +286,12 @@ static PORT_ROWS_INLINE void port_rows_constant(struct port_row_step const *s, p
 		}
 }
 
-/* the dot products. The NaN each sum keeps is the words' interpreter's: each product A's first, the first sum the
-   first product's, then the next product's (and for the fourth part the fourth product's) over the sum so far, the sum
-   so far over B's fourth part */
+/* Computes the dot product for each vertex and copies it to all four result parts.
+   When both operands are NaNs, the order matches the interpreter in graphics_program.c.
+   Each product keeps A's NaN. The first sum keeps the first product's NaN.
+   The third product takes precedence over that sum.
+   DOT4 gives the fourth product precedence over the sum so far.
+   DOT_POINT gives the sum so far precedence over B's fourth part. */
 static PORT_ROWS_INLINE void port_rows_dot(struct port_row_step const *s, port_row *rows, int groups, port_row vector[4])
 {
 	__m128 const sa = s->sign[0], sb = s->sign[1];
@@ -400,8 +410,7 @@ static PORT_ROWS_INLINE void port_rows_scalar(struct port_row_step const *s, por
 					lane[i] = parts[i][l];
 				port_program_scalar(s->scalar_op, lane, result[l]);
 			}
-			for (i = 0; i < 4; i++)
-				scalar[i][g] = _mm_setr_ps(result[0][i], result[1][i], result[2][i], result[3][i]);
+			port_rows_from_lanes(scalar, g, result[0], result[1], result[2], result[3]);
 			continue;
 		}
 		value = s->scalar_op == PORT_SCALAR_OVER ? _mm_div_ps(one, c) : s->scalar_op == PORT_SCALAR_OVER_HELD ? port_row_rcc(c) :
@@ -466,9 +475,9 @@ static void port_rows_ready(void)
 	port_rows_start = port_program_start;
 }
 
-/* the rows as a block starts: the address register, the parts that something reads before the program writes them, and
-   the zeros. Every group of a row, whatever the block's count: a fill of a count the compiler knows is four stores in
-   line, one of the block's count a call of the C library's */
+/* Initializes the address register, the parts read before their first write and the rows of zeros.
+   It fills whole rows even for a short block. With a fixed row size the compiler emits four
+   stores inline. With the block's actual group count it calls the C library. */
 static void port_rows_begin(port_row *rows)
 {
 	int i;
@@ -507,8 +516,9 @@ static int port_rows_differ(port_row *rows, port_row *others, int output, int pa
 	return different;
 }
 
-/* HALO2_PORT_VERTEX_CODE=check: the block by the program's code and by the loops, their result rows compared
-   where the code accepts the block */
+/* Runs the block both ways and compares the output rows for HALO2_PORT_VERTEX_CODE=check.
+   If the machine code rejects the block, the loops supply the results before the comparison.
+   That block therefore counts as a match. */
 static void port_rows_check(port_row *rows, int groups)
 {
 	static port_row again[PORT_ROWS];
@@ -519,11 +529,7 @@ static void port_rows_check(port_row *rows, int groups)
 		memcpy(rows, again, sizeof(again));
 	for (k = 0; k < PORT_ROW_RESULTS; k++)
 		if (port_row_takes(k))
-			different |= port_rows_differ(rows, again, port_row_results[k].output, 4, groups);
-	if (port_row_writes(PORT_OUTPUT_FOG))
-		different |= port_rows_differ(rows, again, PORT_OUTPUT_FOG, 1, groups);
-	if (port_row_writes(PORT_OUTPUT_POINT_SIZE))
-		different |= port_rows_differ(rows, again, PORT_OUTPUT_POINT_SIZE, 1, groups);
+			different |= port_rows_differ(rows, again, port_row_results[k].output, port_row_results[k].parts, groups);
 	port_row_code_compared(different);
 }
 
@@ -544,7 +550,8 @@ static void port_rows_steps(port_row *rows, int groups)
 	port_row_lane_steps += (unsigned long)(port_row_shape.lane_steps * groups);
 }
 
-/* a fog output that is no finite number brought to an end in each lane (port_fog_end) */
+/* Keeps finite fog values in each lane, as in port_fog_end.
+   Positive infinity becomes 1. Negative infinity and NaN become 0. */
 static inline __m128 port_fog_ends(__m128 fog)
 {
 	__m128 zero = _mm_setzero_ps(), finite = _mm_cmpeq_ps(_mm_sub_ps(fog, fog), zero);
@@ -559,18 +566,19 @@ static inline __m128 port_row_unit(__m128 v)
 	return _mm_andnot_ps(below, _mm_or_ps(_mm_and_ps(above, one), _mm_andnot_ps(above, v)));
 }
 
-/* four floats to the same place in each of the four vertices' results */
-static inline void port_rows_place(struct port_vertex_out *const lanes[4], size_t place, __m128 x, __m128 y, __m128 z,
-	__m128 w)
+/* After the transpose, each lane holds all four components for one vertex. */
+static inline void port_rows_place(struct port_vertex_out *const lanes[4], size_t place,
+	__m128 lane0, __m128 lane1, __m128 lane2, __m128 lane3)
 {
-	_mm_storeu_ps((float *)((char *)lanes[0] + place), x);
-	_mm_storeu_ps((float *)((char *)lanes[1] + place), y);
-	_mm_storeu_ps((float *)((char *)lanes[2] + place), z);
-	_mm_storeu_ps((float *)((char *)lanes[3] + place), w);
+	_mm_storeu_ps((float *)((char *)lanes[0] + place), lane0);
+	_mm_storeu_ps((float *)((char *)lanes[1] + place), lane1);
+	_mm_storeu_ps((float *)((char *)lanes[2] + place), lane2);
+	_mm_storeu_ps((float *)((char *)lanes[3] + place), lane3);
 }
 
-/* the results of a group's four vertices from the outputs' rows. Unwritten outputs are (0, 0, 0, 1),
-   fog and point size 1 */
+/* Copies the output rows into the results of four vertices.
+   Unwritten outputs default to (0, 0, 0, 1). Fog and point size default to 1.
+   When two-sided lighting is off, the two back colors stay untouched. */
 static void port_rows_results(port_row *rows, int g, struct port_vertex_out *const lanes[4])
 {
 	__m128 const none = _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f), one = _mm_set1_ps(1.0f);
@@ -582,7 +590,9 @@ static void port_rows_results(port_row *rows, int g, struct port_vertex_out *con
 	{
 		port_row const *part = (port_row const *)rows + PORT_ROW_OUTPUT + 4 * port_row_results[k].output;
 		__m128 x, y, z, w;
-		if (k == PORT_ROW_RESULTS - 2 && !port_two_sided())
+		if (port_row_results[k].parts == 1)
+			break;
+		if (port_row_results[k].place == offsetof(struct port_vertex_out, back) && !port_two_sided())
 			break;
 		if (!port_row_takes(k))
 		{

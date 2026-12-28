@@ -4,8 +4,16 @@ import math
 
 import menu_fight
 from person.body import Reading
+from rules.troubles import RATE
 
 FLOORS = ("g_loaded_level_section", "g_structure_collision_bsp")        # what menu_fight.py reads a map's floors from
+MAX_PLACES_TO_SEARCH = 400000
+WALK_TIMEOUT_FACTOR = 6         # Real seconds allowed per second of game time.
+MIN_PROGRESS = 0.3
+STUCK_GAME_SECONDS = 4
+SIDESTEP_SECONDS_PER_ATTEMPT = 0.6
+STEERING_TOLERANCE_DEGREES = 4
+FORWARD_TOLERANCE_DEGREES = 30
 
 
 def turn(off):
@@ -26,28 +34,32 @@ class Walking:
         Jump and sidestep if stuck. Stop within NEAR or when UNTIL() is true.
         Return whether the player has a body and finishes within NEAR + 0.5 horizontally."""
         def clock():
-            return (self.game.tick or 0) / 30
+            return (self.game.tick or 0) / RATE
 
         # Limit both game time and real time so a stalled game cannot keep the walk going.
-        end, last, best, since, walking, stuck = clock() + seconds, self.now + 6 * seconds, 1e9, clock(), False, 0
+        game_deadline = clock() + seconds
+        real_deadline = self.now + WALK_TIMEOUT_FACTOR * seconds
+        best, since, walking, stuck = 1e9, clock(), False, 0
         if slowly:
             self.say("+0 down lshift")
-        while clock() < end and self.now < last:
+        while clock() < game_deadline and self.now < real_deadline:
             at = Reading(self.game)
-            if not at.there or math.dist(place[:2], at.place[:2]) < near or until():
+            if not at.there:
                 break
             far = math.dist(place[:2], at.place[:2])
-            if far < best - 0.3:
+            if far < near or until():
+                break
+            if far < best - MIN_PROGRESS:
                 best, since = far, clock()
-            elif clock() > since + 4:
+            elif clock() > since + STUCK_GAME_SECONDS:
                 stuck += 1
-                aside = 0.6 * stuck
+                aside = SIDESTEP_SECONDS_PER_ATTEMPT * stuck
                 self.say("+0 tap space", "+0 press %s %.1f" % ("ad"[stuck % 2], aside))
                 yield from self.wait(aside)
                 best, since = 1e9, clock()
             off = off_to(place, at)
-            self.say("+0 mouse %d 0" % (0 if abs(off) < 4 else turn(off)))
-            if (abs(off) < 30) != walking:
+            self.say("+0 mouse %d 0" % (0 if abs(off) < STEERING_TOLERANCE_DEGREES else turn(off)))
+            if (abs(off) < FORWARD_TOLERANCE_DEGREES) != walking:
                 walking = not walking
                 self.say("+0 %s w" % ("down" if walking else "up"))
             yield from self.wait(0.35)
@@ -85,7 +97,8 @@ class Walking:
         for _ in range(4):
             if not (yield from self.until(lambda: Reading(self.game).there, 30)):
                 break
-            way = self.ways.way(self.ways.place(Reading(self.game).place), self.ways.place(place), 400000)
+            start = self.ways.place(Reading(self.game).place)
+            way = self.ways.way(start, self.ways.place(place), MAX_PLACES_TO_SEARCH)
             if way is None:
                 break
             self.note("a way of %d steps" % len(way))

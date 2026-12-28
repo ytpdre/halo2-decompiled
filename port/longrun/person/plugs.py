@@ -53,8 +53,8 @@ class Plugs:
         yield from self.close_the_window()
 
     def strange_gamepad(self, pad):
-        """Bring a gamepad with no player on it to the main menu. The menu is the first player's: no press of the other does
-        anything."""
+        """Check that a gamepad with no signed-in player cannot change the first player's main menu.
+        Leave input set to the gamepad. The caller must set at_keyboard to True to use the keyboard again."""
         self.at_keyboard = False
         yield from self.arrives(pad, "the menus")
         before = self.game.seen()
@@ -67,9 +67,9 @@ class Plugs:
     def pull(self, pad, place, asks, held=6, pauses=False):
         """Unplug PAD and check whether a dialog appears as ASKS predicts.
         Wait another HELD seconds, check for a pause if requested, then reconnect and answer the dialog."""
-        word = "pad %d " % pad if pad > 1 else ""
+        prefix = self.pad_prefix(pad)
         tick = self.game.tick
-        self.say("+0 %sunplug" % word)
+        self.say("+0 %sunplug" % prefix)
         came = yield from self.answered(lambda: pad in self.asked_for(), 10 if asks else held)
         yield from self.wait(held)
         self.note("PULLED pad %d %s: %s, ticks %s to %s" % (pad, place, self.state_words(), tick, self.game.tick))
@@ -81,7 +81,7 @@ class Plugs:
             yield from self.wait(3)
             if self.game.tick != held_at:
                 self.fault("the level goes on with its gamepad gone")
-        self.say("+0 %splug" % word)
+        self.say("+0 %splug" % prefix)
         if not (yield from self.answered(lambda: self.game.pads[pad - 1], 10)):
             self.fault("the game did not see gamepad %d come back" % pad)
         yield from self.wait(3)
@@ -104,8 +104,8 @@ class Plugs:
 
     def quick(self, pad, place):
         """Reconnect after four milliseconds to try to fit both events between gamepad reads."""
-        word = "pad %d " % pad if pad > 1 else ""
-        self.say("+0 %sunplug" % word, "+0.004 %splug" % word)
+        prefix = self.pad_prefix(pad)
+        self.say("+0 %sunplug" % prefix, "+0.004 %splug" % prefix)
         yield from self.wait(4)
         self.note("QUICK pad %d %s: %s" % (pad, place, self.state_words()))
         if self.asked_for():
@@ -153,9 +153,9 @@ class Plugs:
         yield from self.end_shared()
 
     def last_shares(self):
-        """Bring one more gamepad, which finds no port of its own and plays for the keyboard's player.
-        When it goes the game asks for it, a key answers, and the keys play on. From the lobby the first player goes back
-        only once nobody else is there."""
+        """Sign in one more gamepad. It has no port of its own and shares the keyboard's port.
+        Unplug it and check that the keyboard can answer the reconnect dialog and sign its player out.
+        The first player can leave the lobby only after the other players sign out."""
         yield from self.leave_lobby(SECOND)
         self.say("+0 pad %d plug" % LAST)
         yield from self.wait(5)

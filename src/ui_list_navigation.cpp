@@ -1,11 +1,14 @@
 // @flags /O1 /arch:SSE /Gr
 /* How a menu list sets up, updates and draws itself and answers the player's input, and how any widget passes
-   the focus to a child or a sibling. Moving the selection through a list's records is in
+   the focus to a child or a sibling. Widgets can also pass an animation down to all their children.
+   A list reuses its rows to show different records. Its skin supplies the scroll arrows.
+   Moving the selection through a list's records is in
    list_widget_navigation.cpp. Some functions there take the same list as a c_widget (ui_widget_base.h).
    Start at c_ui_item_list::handle_event. */
 
 #include "base_definitions.h"
 #include "globals.h"
+#include "bitmap_pixels.h"
 #include "ui_widget_base.h"
 #include "window_channels.h"
 #include "window_manager_events.h"
@@ -14,23 +17,20 @@
 #include "x87_round.h"
 #include "ui_widgets.h"
 #include "render_pass_states.h"
+#include "port_differences.h"
 
 enum
 {
 	_list_step_up = -1,
 	_list_step_down = 1,
-	k_arrow_alpha_shift = 24,
-	k_arrow_rgb_white = 0xffffff,
 	k_arrow_unclamped = 0
 };
 
 #define k_idle_arrow_opacity 0.5f
 #define k_arrow_alpha_scale 255.0f
 
-// On PC, globals.h reads the clock directly from the window manager.
-#if !GAME_BUILD
-dword g_window_manager_time_ms;
-#endif
+// In the PC version the clock is a field of the window manager (window_manager_variables.h).
+CONSOLE_ONLY(dword g_window_manager_time_ms;)
 
 /* Gives the list's items the user flags of the list and makes them its children. */
 // @retail 0x24bb60
@@ -50,8 +50,9 @@ void c_ui_item_list::attach_items()
 	}
 }
 
-/* Assigns widget IDs and fills the rows with the first records. Unless the list already contains
-   the focus, the first row takes it. The list's focus handlers are called only if that row has a record. */
+/* Assigns widget IDs and fills the rows with the first records. If focus is outside the list,
+   the list requests focus for its first row. It calls the list's focus handlers if that row has
+   a record, even if the window rejects the focus request. */
 // @retail 0x24bb9c
 void c_ui_item_list::initialize()
 {
@@ -105,14 +106,14 @@ void c_ui_item_list::update_tree()
 	c_ui_widget::update_tree();
 }
 
-/* Sets the same animation on the widget and everything in it. The event is an s_ui_transition_state. */
+/* Sets the same animation on the widget and everything in it. The caller passes an s_ui_transition_state as an event. */
 // @retail 0x22e930
-void c_ui_widget::set_subtree_animation(s_widget_event *event)
+void c_ui_widget::set_subtree_animation(s_widget_event *transition)
 {
-	set_animation((s_ui_transition_state *)event);
+	set_animation((s_ui_transition_state *)transition);
 	for (c_ui_widget *widget = child; widget; widget = widget->next)
 	{
-		widget->set_subtree_animation(event);
+		widget->set_subtree_animation(transition);
 	}
 }
 
@@ -124,7 +125,8 @@ long c_ui_item_list::get_intro_delay()
 	return animation_delay_time;
 }
 
-/* Gives the focus to a widget, then to its first child that can take it, and so on down the tree. */
+/* Requests focus for a widget, then for its first child whose type allows focus, and so on down the tree.
+   The search continues even if the window rejects a request. */
 // @retail 0x22eb8c
 void c_ui_widget::focus_first_child(c_ui_widget *widget)
 {
@@ -133,7 +135,7 @@ void c_ui_widget::focus_first_child(c_ui_widget *widget)
 		widget->set_focus(true);
 		for (c_ui_widget *item = widget->child; item; item = item->next)
 		{
-			if (item->has_valid_type())
+			if (item->type_can_take_focus())
 			{
 				widget->focus_first_child(item);
 				break;
@@ -142,14 +144,16 @@ void c_ui_widget::focus_first_child(c_ui_widget *widget)
 	}
 }
 
-/* Moves the focus to the next sibling that can take it, from the last one round to the first. */
+/* Requests focus for the next sibling whose type allows focus, wrapping from the last sibling to the first.
+   The search stops even if the window rejects the request.
+   This widget or one of its siblings must have a type that allows focus. Otherwise the search never ends. */
 // @retail 0x22ebc3
 void c_ui_widget::focus_next_sibling()
 {
 	c_ui_widget *widget = next_wrapped();
 	while (widget)
 	{
-		if (widget->has_valid_type())
+		if (widget->type_can_take_focus())
 		{
 			set_focus(false);
 			widget->set_focus(true);
@@ -159,14 +163,16 @@ void c_ui_widget::focus_next_sibling()
 	}
 }
 
-/* Moves the focus to the previous sibling that can take it, from the first one round to the last. */
+/* Requests focus for the previous sibling whose type allows focus, wrapping from the first sibling to the last.
+   The search stops even if the window rejects the request.
+   This widget or one of its siblings must have a type that allows focus. Otherwise the search never ends. */
 // @retail 0x22ec1b
 void c_ui_widget::focus_previous_sibling()
 {
 	c_ui_widget *widget = previous_wrapped();
 	while (widget)
 	{
-		if (widget->has_valid_type())
+		if (widget->type_can_take_focus())
 		{
 			set_focus(false);
 			widget->set_focus(true);
@@ -176,9 +182,11 @@ void c_ui_widget::focus_previous_sibling()
 	}
 }
 
-/* Checks whether a current or pending screen in front blocks list activation. Each kind of screen has a channel
-   (e_window_channel), with a window slot for each controller and one shared by all. Dialogs and submenus are
-   checked at the widget's window slot. A lookup of a shared-only channel succeeds only at the shared slot. */
+/* Returns true if a current or pending screen in front blocks list activation.
+   The widget must belong to a screen. Its channel (e_window_channel) determines which screens can block it.
+   Menus, submenus and dialogs have a window for each controller and a shared window.
+   Other channels have only a shared window. The function checks dialogs and submenus at the widget's
+   window slot. A lookup of a shared-only channel succeeds only at the shared slot. */
 // @retail 0x22ef1b
 bool c_widget::widget_has_overlying_window()
 {
@@ -256,7 +264,7 @@ bool c_ui_item_list::handle_event(s_widget_event *event)
 					/* key is volatile and set twice to match the original's code. Only the record's index is used. */
 					volatile long key = item_type;
 					key = record_index;
-					delegate_broadcast_widget_activation(&item_handlers, (s_widget_event **)&event, (long *)&key);
+					delegate_broadcast_widget_activation(&item_handlers, &event, (long *)&key);
 				}
 				handled = true;
 			}
@@ -287,7 +295,8 @@ long c_ui_widget::get_screen_window_slot()
 	return k_window_channel_shared_window;
 }
 
-/* Passes focus to the first row and notifies the focus handlers if that row has a record. */
+/* Requests focus for the first row. If that row has a record, the list notifies its focus handlers
+   even if the window rejects the request. */
 // @retail 0x24c09d
 void c_ui_item_list::on_focus()
 {
@@ -318,7 +327,7 @@ static __forceinline void ui_list_draw_scroll_indicator(s_sprite_element *elemen
 	ui_project_rectangle(&to, depth, screen);
 	opacity *= k_arrow_alpha_scale;
 	long alpha = real_to_long(opacity);
-	ui_draw_sprite(element, &from, &to, (alpha << k_arrow_alpha_shift) | k_arrow_rgb_white,
+	ui_draw_sprite(element, &from, &to, (alpha << k_ui_alpha_shift) | k_pixel32_rgb_mask,
 		k_arrow_unclamped, _blend_mode_alpha);
 }
 
@@ -344,7 +353,7 @@ void c_ui_item_list::render(long screen_rect_address)
 	}
 	long tag_index = placement->tag_index;
 	// The tag lookup precedes the check for NONE, as in the original.
-	s_sprite_tag *tag = (s_sprite_tag *)g_tag_instances[tag_index & k_tag_index_mask].bytes;
+	s_bitmap_tag *bitmap = g_tag_instances[tag_index & k_tag_index_mask].bitmap;
 	real depth = get_depth();
 	// The address of the first field preserves the stack layout to match the original's code.
 	get_bounds((s_widget_bounds *)&bounds.top);
@@ -353,7 +362,7 @@ void c_ui_item_list::render(long screen_rect_address)
 		return;
 	}
 
-	// The first sprite points up. The second points down.
+	// The first bitmap points up and the second points down. Drawing uses their sprite prefixes.
 	if (list_has_items_above((c_widget *)(void *)this))
 	{
 		real opacity = 1.0f;
@@ -361,8 +370,8 @@ void c_ui_item_list::render(long screen_rect_address)
 		{
 			opacity = k_idle_arrow_opacity;
 		}
-		s_sprite_element *element = &tag->sprite->main;
-		if (tag->sprite)
+		s_sprite_element *element = (s_sprite_element *)&bitmap->bitmaps[0];
+		if (bitmap->bitmaps)
 		{
 			ui_list_draw_scroll_indicator(element, placement->main_x + bounds.left, placement->main_y + bounds.bottom,
 				window_x, window_y, depth, opacity,
@@ -376,9 +385,9 @@ void c_ui_item_list::render(long screen_rect_address)
 		{
 			opacity = k_idle_arrow_opacity;
 		}
-		/* second lies 0x74 bytes into the image array. Testing its address here does not guard
-		   against a null tag->sprite, unlike the up-arrow test above. */
-		s_sprite_element *element = &tag->sprite->second;
+		/* The second element is one bitmap past the base. Its address can be nonzero
+		   even when the array pointer is null. */
+		s_sprite_element *element = (s_sprite_element *)&bitmap->bitmaps[1];
 		if (element)
 		{
 			ui_list_draw_scroll_indicator(element, placement->second_x + bounds.left,

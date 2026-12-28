@@ -1,5 +1,7 @@
-/* port/graphics/vulkan/draw_rings.h: the pixel stage's own rings: uniform slots, descriptor sets, texels
-   on their way to an image.
+/* port/graphics/vulkan/draw_rings.h: manages the pixel stage's uniform slots, descriptor sets
+   and staging space for texels on their way to an image. It also defines the texture table,
+   its storage limits and the keys and entries of the pipeline table.
+   Start at port_vk_pixel_draw_ready to see how the backend prepares these resources.
    Part of graphics_vulkan.c. */
 
 /* ---- the pixel stage's draws ----
@@ -26,6 +28,7 @@
    goes to the software path, counted by its reason. */
 
 #define PORT_VULKAN_TEXTURES 1024                /* the most kept (port_vk_texture_rooms) */
+#define PORT_VK_TEXTURE_MB_MASK ((1u << 12) - 1)  /* low twelve bits of the requested megabytes */
 #define PORT_VULKAN_TEXTURE_BYTES (768u << 20)   /* the limit used to make room for texture images */
 /* the same where the processor draws, whose memory is the program's own addresses: past this many
    bytes those textures go that no draw has read for ten seconds. What a view reads stays, up to the
@@ -127,7 +130,7 @@ static int port_vk_texture_rooms(void)
 		char const *v = getenv("HALO2_PORT_VULKAN_TEXTURE_ROOM");
 		char const *bytes = v ? strchr(v, ',') : NULL;
 		rooms = v && *v ? atoi(v) : PORT_VULKAN_TEXTURES;
-		port_vk_texture_megabytes = bytes ? strtoul(bytes + 1, NULL, 10) & 4095 : 0;
+		port_vk_texture_megabytes = bytes ? strtoul(bytes + 1, NULL, 10) & PORT_VK_TEXTURE_MB_MASK : 0;
 		rooms = rooms < 8 ? 8 : rooms > PORT_VULKAN_TEXTURES ? PORT_VULKAN_TEXTURES : rooms;
 	}
 	return rooms;
@@ -152,12 +155,14 @@ static unsigned long port_vk_compare_count[3];
 
 static VkSampler port_vk_the_sampler;    /* every stage's default (draw_states.h) */
 
+/* These pass numbers are part of the pipeline key saved with each shape. */
+enum { PORT_VK_PASS_COLOUR, PORT_VK_PASS_COLOUR_DEPTH, PORT_VK_PASS_DEPTH, PORT_VK_PASS_STENCIL_BYTES };
+
 /* a pipeline's shape and state */
 struct port_vulkan_pipeline_key
 {
 	int shader;                          /* its entry in port_vk_shaders */
-	int pass;                            /* 0 the colour pass, 1 the pass with the depth buffer, 2 the depth
-	                                        buffer's pass alone (no colour written) */
+	int pass;                            /* PORT_VK_PASS_* */
 	uint32_t write, blend, source, destination, operation;
 	uint32_t depth_test, depth_write, depth_compare;
 	uint32_t stencil, stencil_compare, stencil_fail, stencil_depth_fail, stencil_pass;
@@ -216,52 +221,48 @@ static void port_vk_pixel_flushed(void)
 static int port_vk_host_buffer(VkDeviceSize size, VkFlags usage, int use, VkBuffer *buffer, VkDeviceMemory *memory,
 	unsigned char **bytes)
 {
-	VkBufferCreateInfo info;
 	VkMemoryRequirements requirements;
 	void *mapped = NULL;
 	*memory = VK_NULL_HANDLE;
-	memset(&info, 0, sizeof(info));
-	info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-	info.size = size;
-	info.usage = usage;
-	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-	if (vkCreateBuffer(port_vk_device, &info, NULL, buffer) != VK_SUCCESS)
+	if (!port_vk_create_buffer(size, usage, buffer, &requirements))
 		return 0;
-	vkGetBufferMemoryRequirements(port_vk_device, *buffer, &requirements);
 	if (!(use != PORT_VK_FOR_CARD ? port_vk_allocate_read(&requirements, use == PORT_VK_FOR_PROCESSOR, memory) :
 		port_vk_allocate(&requirements, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, memory)) ||
-		vkBindBufferMemory(port_vk_device, *buffer, *memory, 0) != VK_SUCCESS ||
-		vkMapMemory(port_vk_device, *memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS || !mapped)
+		!port_vk_bind_and_map(*buffer, *memory, VK_WHOLE_SIZE, &mapped))
 	{
-		PORT_VK_GO(vkDestroyBuffer, *buffer);
-		PORT_VK_GO(vkFreeMemory, *memory);
+		PORT_VK_DESTROY_AND_CLEAR(vkDestroyBuffer, *buffer);
+		PORT_VK_DESTROY_AND_CLEAR(vkFreeMemory, *memory);
 		return 0;
 	}
 	*bytes = mapped;
 	return 1;
 }
 
-/* what the pixel stage's draws need besides the shapes: the pipelines'
-   table, the uniform buffer, the descriptor pools and the textures' staging
-   ring, the first time a draw or the making of shapes ahead needs them
-   (the lock held). Textures may need four floats a texel. A host device
-   that cannot read that format leaves the pixel stage to the software path. */
+/* Can a shader sample an image of this format in the card's own layout? */
+static int port_vk_can_sample(uint32_t format)
+{
+	VkFormatProperties properties = { 0 };
+	vkGetPhysicalDeviceFormatProperties(port_vk_physical, format, &properties);
+	return (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
+}
+
 static void port_vk_shapes_begin(void);
 
+/* port_vk_pixel_draw_ready prepares the pipeline table, uniform buffer, descriptor pools
+   and texture staging ring the first time a draw or advance preparation of shapes needs them.
+   The caller holds the lock. The function returns 1 when the pixel stage is ready.
+   Textures may need four floats per texel. A host device that cannot read that format
+   leaves the pixel stage to the software path. */
 static int port_vk_pixel_draw_ready(void)
 {
-	VkFormatProperties properties;
 	VkDescriptorPoolSize sizes[4];
 	VkDescriptorPoolCreateInfo pool_info;
-	VkFlags wanted = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
 	if (port_vk_pixel_drawing)
 		return port_vk_pixel_drawing > 0;
 	port_vk_pixel_drawing = -1;
 	if (!port_vk_pixel_start() || !port_vk_drawing_ready())
 		return 0;
-	memset(&properties, 0, sizeof(properties));
-	vkGetPhysicalDeviceFormatProperties(port_vk_physical, VK_FORMAT_R32G32B32A32_SFLOAT, &properties);
-	if ((properties.optimalTilingFeatures & wanted) != wanted)
+	if (!port_vk_can_sample(VK_FORMAT_R32G32B32A32_SFLOAT))
 	{
 		port_graphics_note("graphics: the host device cannot read textures of four floats a texel: the pixel stage "
 			"stays in the software path");
@@ -269,13 +270,9 @@ static int port_vk_pixel_draw_ready(void)
 	}
 	/* the images of bytes and of fours (port_vk_texture_divisors),
 	   each where the host device reads its format */
-	memset(&properties, 0, sizeof(properties));
-	vkGetPhysicalDeviceFormatProperties(port_vk_physical, VK_FORMAT_R8G8B8A8_UNORM, &properties);
-	if ((properties.optimalTilingFeatures & wanted) != wanted)
+	if (!port_vk_can_sample(VK_FORMAT_R8G8B8A8_UNORM))
 		port_vk_texture_bytes_mode = 0;
-	memset(&properties, 0, sizeof(properties));
-	vkGetPhysicalDeviceFormatProperties(port_vk_physical, VK_FORMAT_R32G32B32A32_SINT, &properties);
-	if ((properties.optimalTilingFeatures & wanted) != wanted)
+	if (!port_vk_can_sample(VK_FORMAT_R32G32B32A32_SINT))
 		port_vk_texture_fours_mode = 0;
 	port_vk_pipeline_table = calloc(PORT_VULKAN_PIPELINES, sizeof(*port_vk_pipeline_table));
 	if (!port_vk_pipeline_table ||

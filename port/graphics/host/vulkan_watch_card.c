@@ -1,7 +1,8 @@
-/* port/graphics/host/vulkan_watch_card.c: simulates Vulkan cards for the backend's tests.
-   WATCH_CARDS sets the list of devices the backend sees. WATCH_CARD sets
-   a card's limits, features, formats, memory kinds and queue families.
-   This file also handles instance and device creation and destruction. */
+/* port/graphics/host/vulkan_watch_card.c simulates Vulkan cards for the backend's tests.
+   Start with cards_read for the devices WATCH_CARDS lists. Start with made_cards for the card
+   WATCH_CARD selects and its limits, features, formats, memory types and queue families.
+   This file also creates and destroys instances and devices. See vkGetDeviceQueue for the point
+   where the watch starts tracking a device as the open one. */
 
 #include "vulkan_watch.h"
 
@@ -13,6 +14,7 @@ enum { OWN = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, SEEN = VK_MEMORY_PROPERTY_HOST
 	NEVER_KEPT = VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT, PROTECTED = VK_MEMORY_PROPERTY_PROTECTED_BIT };
 /* answers of the loader's and the drivers', kinds of device, formats, most unnamed in vulkan_api.h */
 enum { NOT_STARTED = -3, NO_EXTENSION = -7, NO_FEATURE = -8, NO_DRIVER = -9, NO_FORMAT = -11 };
+enum { VK_MEMORY_HEAP_DEVICE_LOCAL_BIT = 1 };
 enum { DEVICE_OTHER = 0, DEVICE_VIRTUAL = 3 };
 enum { FORMAT_DEPTH_24_ALONE = 125, FORMAT_DEPTH_16_STENCIL = 128 };
 
@@ -51,10 +53,9 @@ static void kind_add(VkFlags flags, uint32_t heap)
 		heap_count = heap + 1;
 }
 
-/* the kinds of memory played, each in the order its card lists them */
-void kinds_set(void)
+/* List the simulated memory types in the order the card advertises them. */
+static void list_memory_kinds(void)
 {
-	uint32_t k, stale = 0;
 	memory_kind_count = heap_count = 0;
 	if (card_played == GREEN)
 	{
@@ -112,31 +113,48 @@ void kinds_set(void)
 			heap_mb[2] = option_seen_mb;
 		}
 	}
-	if (option_not_coherent)
-	{
-		/* one more, before the first kind the processor sees */
-		while (stale < memory_kind_count && !(memory_kinds[stale].flags & SEEN))
-			stale++;
-		memmove(&memory_kinds[stale + 1], &memory_kinds[stale], (memory_kind_count - stale) * sizeof(memory_kinds[0]));
-		memory_kinds[stale].flags = SEEN | CACHED;
-		memory_kinds[stale].heap = heap_count > 1 ? 1 : 0;
-		memory_kind_count++;
-	}
+}
+
+/* Insert WATCH_STALE's noncoherent type before the first type visible to the processor. */
+static void insert_noncoherent_kind(void)
+{
+	uint32_t stale = 0;
+	while (stale < memory_kind_count && !(memory_kinds[stale].flags & SEEN))
+		stale++;
+	memmove(&memory_kinds[stale + 1], &memory_kinds[stale], (memory_kind_count - stale) * sizeof(memory_kinds[0]));
+	memory_kinds[stale].flags = SEEN | CACHED;
+	memory_kinds[stale].heap = heap_count > 1 ? 1 : 0;
+	memory_kind_count++;
+}
+
+/* Build the masks of memory types eligible for image and buffer bindings. */
+static void find_image_and_buffer_kinds(void)
+{
+	uint32_t k;
 	image_kinds = buffer_kinds = 0;
 	for (k = 0; k < memory_kind_count; k++)
 	{
-		int const own = memory_kinds[k].flags == OWN;
-		if (memory_kinds[k].flags & NEVER_KEPT)
+		VkFlags const flags = memory_kinds[k].flags;
+		if (flags & NEVER_KEPT)
 			continue;
 		buffer_kinds |= 1u << k;
-		/* an image lies in the card's own memory; on a phone in any but NEVER_KEPT; on the red
-		   and the blue card in any that is coherent too; and with WATCH_IMAGES_ANY
-		   and no made-up card in the processor's uncached memory too */
-		if (own || PHONE || ((card_played == RED || card_played == BLUE ||
-			(!card_played && getenv("WATCH_IMAGES_ANY") && memory_kinds[k].flags == (SEEN | COHERENT))) &&
-			(memory_kinds[k].flags & COHERENT)))
+		/* OWN alone always qualifies. Phones accept every remaining type.
+		   Red and blue also accept coherent memory. Without a simulated card,
+		   WATCH_IMAGES_ANY adds just the uncached coherent host type. */
+		if (flags == OWN || PHONE ||
+			((card_played == RED || card_played == BLUE) && (flags & COHERENT)) ||
+			(!card_played && getenv("WATCH_IMAGES_ANY") && flags == (SEEN | COHERENT)))
 			image_kinds |= 1u << k;
 	}
+}
+
+/* Set up the memory types and binding rules for the selected card and WATCH_ settings. */
+void kinds_set(void)
+{
+	list_memory_kinds();
+	if (option_not_coherent)
+		insert_noncoherent_kind();
+	find_image_and_buffer_kinds();
 }
 
 /* the properties of a kind of memory; all but NEVER_KEPT and PROTECTED where the host's own kinds are played */
@@ -193,7 +211,8 @@ EXPORT VkResult vkCreateInstance(const VkInstanceCreateInfo *i, const void *a, V
 {
 	VkResult r;
 	check_driver_data("vkCreateInstance");
-	/* (counted first, then the end asked for: where the two meet, this call or watch_ended sees the other) */
+	/* Count this call before checking whether the backend has shut down.
+	   If shutdown overlaps this call, either watch_ended sees the count or this call sees the shutdown flag. */
 	__atomic_add_fetch(&instances_making, 1, __ATOMIC_SEQ_CST);
 	if (__atomic_load_n(&backend_ended, __ATOMIC_SEQ_CST))
 		report("vkCreateInstance after the backend's end");
@@ -207,7 +226,7 @@ EXPORT VkResult vkCreateInstance(const VkInstanceCreateInfo *i, const void *a, V
 /* WATCH_CARDS: the devices an instance lists. The handle of each is its place here, and the host's first device is
    behind them all. Two instances may be there at once: the backend's, and the one that asks for a lost card */
 enum { CARDS_MOST = 8, CARD_LISTS = 4 };
-struct card { char name[24]; uint32_t type, device; struct cards *of; };
+struct card { char name[24]; uint32_t type, device; struct cards *list; };
 static struct cards
 {
 	VkInstance instance;
@@ -216,33 +235,36 @@ static struct cards
 	struct card cards[CARDS_MOST];
 } card_lists[CARD_LISTS];
 
-/* the devices that the settings name now: at the start, once one was lost, or some time after that */
-static void cards_read(struct cards *l)
+/* Fill the instance's device list from WATCH_CARDS. After the first device loss, use
+   WATCH_CARDS_LOST if set. WATCH_CARDS_BACK gives a delay in milliseconds from that loss,
+   followed by a colon and the list to use once the delay expires. */
+static void cards_read(struct cards *list)
 {
+	enum { DISCRETE_ID = 3, SECOND_DISCRETE_ID = 6 };
 	static struct { char const *name; uint32_t type, device; } const types[] = {
 		{ "other", DEVICE_OTHER, 1 },
 		{ "integrated", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, 2 },
-		{ "discrete", VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, 3 },
+		{ "discrete", VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, DISCRETE_ID },
 		{ "virtual", DEVICE_VIRTUAL, 4 },
 		{ "software", VK_PHYSICAL_DEVICE_TYPE_CPU, 5 },
-		{ "renamed", VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, 3 },
-		{ "second", VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, 6 } };
+		{ "renamed", VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, DISCRETE_ID },
+		{ "second", VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, SECOND_DISCRETE_ID } };
 	char const *v = getenv(first_loss_at && getenv("WATCH_CARDS_LOST") ? "WATCH_CARDS_LOST" : "WATCH_CARDS");
 	char const *back = getenv("WATCH_CARDS_BACK");
 	unsigned k;
 	if (first_loss_at && back && milliseconds() - first_loss_at >= atof(back) && strchr(back, ':'))
 		v = strchr(back, ':') + 1;
-	l->count = 0;
-	while (v && *v && l->count < CARDS_MOST)
+	list->count = 0;
+	while (v && *v && list->count < CARDS_MOST)
 	{
 		size_t n = strcspn(v, ",");
 		for (k = 0; k < sizeof(types) / sizeof(types[0]); k++)
 			if (n == strlen(types[k].name) && !strncmp(v, types[k].name, n))
 			{
-				struct card *c = &l->cards[l->count++];
+				struct card *c = &list->cards[list->count++];
 				c->type = types[k].type;
 				c->device = types[k].device;
-				c->of = l;
+				c->list = list;
 				snprintf(c->name, sizeof(c->name), "watch %s", types[k].name);
 			}
 		v += n + (v[n] == ',');
@@ -256,7 +278,7 @@ static struct card *card_of(VkPhysicalDevice d)
 }
 
 /* the host's own device behind a handle */
-#define REAL_CARD(d) (card_of(d) ? card_of(d)->of->behind : (d))
+#define REAL_CARD(d) (card_of(d) ? card_of(d)->list->behind : (d))
 
 static void cards_forget(VkInstance i)
 {
@@ -297,34 +319,34 @@ static void card_shown(VkPhysicalDevice d, port_vk_physical_device_properties *p
 
 EXPORT VkResult vkEnumeratePhysicalDevices(VkInstance i, uint32_t *n, VkPhysicalDevice *d)
 {
-	struct cards *l = NULL;
+	struct cards *list = NULL;
 	VkResult r;
 	uint32_t one = 1, k;
 	FAIL_IF_ASKED(vkEnumeratePhysicalDevices);
 	pthread_mutex_lock(&watch_lock);
-	for (k = 0; k < CARD_LISTS && !l; k++)
+	for (k = 0; k < CARD_LISTS && !list; k++)
 		if (card_lists[k].instance == i)
-			l = &card_lists[k];
-	for (k = 0; k < CARD_LISTS && !l; k++)
+			list = &card_lists[k];
+	for (k = 0; k < CARD_LISTS && !list; k++)
 		if (!card_lists[k].instance)
 		{
-			l = &card_lists[k];
-			l->instance = i;
-			l->count = -1;
+			list = &card_lists[k];
+			list->instance = i;
+			list->count = -1;
 		}
 	/* Cards come and go: the list is read anew at the first call and whenever only the count is asked for. The call for
 	   the devices themselves, which follows, finds the same list. */
-	if (l && (l->count < 0 || !d))
-		cards_read(l);
+	if (list && (list->count < 0 || !d))
+		cards_read(list);
 	pthread_mutex_unlock(&watch_lock);
-	if (!l || !l->count)
+	if (!list || !list->count)
 		return real_vkEnumeratePhysicalDevices(i, n, d);
-	r = real_vkEnumeratePhysicalDevices(i, &one, &l->behind);
+	r = real_vkEnumeratePhysicalDevices(i, &one, &list->behind);
 	if (r < 0 || !one)
 		return r;
-	for (k = 0; d && k < *n && k < (uint32_t)l->count; k++)
-		d[k] = (VkPhysicalDevice)&l->cards[k];
-	*n = d ? k : (uint32_t)l->count;
+	for (k = 0; d && k < *n && k < (uint32_t)list->count; k++)
+		d[k] = (VkPhysicalDevice)&list->cards[k];
+	*n = d ? k : (uint32_t)list->count;
 	return VK_SUCCESS;
 }
 
@@ -365,22 +387,32 @@ port_vk_limits_start own_limits;
 #define AT_MOST(name, n) if (l->name > (n)) l->name = (n)
 #define AT_LEAST(name, n) if (l->name < (n)) l->name = (n)
 
+/* Cap both dimensions of images, viewports and framebuffers at the card's limit. */
+static void limit_sides(port_vk_limits_start *l, uint32_t side)
+{
+	AT_MOST(maxImageDimension2D, side);
+	AT_MOST(maxViewportDimensions[0], side);
+	AT_MOST(maxViewportDimensions[1], side);
+	AT_MOST(maxFramebufferWidth, side);
+	AT_MOST(maxFramebufferHeight, side);
+}
+
 /* WATCH_LEAST: the limits the specification's table promises, for those the
    backend could come near */
 static void least_limits(port_vk_limits_start *l)
 {
 	int k;
-	AT_MOST(maxImageDimension2D, 4096);
+	limit_sides(l, LEAST_IMAGE_SIDE);
 	AT_MOST(maxImageDimension3D, 256);
 	AT_MOST(maxImageDimensionCube, 4096);
-	AT_MOST(maxImageArrayLayers, 256);
-	AT_MOST(maxUniformBufferRange, 16384);
-	AT_MOST(maxStorageBufferRange, 1u << 27);
-	AT_MOST(maxPushConstantsSize, 128);
-	AT_MOST(maxMemoryAllocationCount, 4096);
-	AT_MOST(maxSamplerAllocationCount, 4000);
+	AT_MOST(maxImageArrayLayers, LEAST_IMAGE_LAYERS);
+	AT_MOST(maxUniformBufferRange, LEAST_UNIFORM_BUFFER_BYTES);
+	AT_MOST(maxStorageBufferRange, LEAST_STORAGE_BUFFER_BYTES);
+	AT_MOST(maxPushConstantsSize, LEAST_PUSH_CONSTANT_BYTES);
+	AT_MOST(maxMemoryAllocationCount, LEAST_ALLOCATIONS);
+	AT_MOST(maxSamplerAllocationCount, LEAST_SAMPLERS);
 	AT_LEAST(bufferImageGranularity, 131072);
-	AT_MOST(maxBoundDescriptorSets, 4);
+	AT_MOST(maxBoundDescriptorSets, LEAST_BOUND_SETS);
 	AT_MOST(maxPerStageDescriptorSamplers, 16);
 	AT_MOST(maxPerStageDescriptorUniformBuffers, 12);
 	AT_MOST(maxPerStageDescriptorStorageBuffers, 4);
@@ -388,36 +420,34 @@ static void least_limits(port_vk_limits_start *l)
 	AT_MOST(maxPerStageDescriptorInputAttachments, 4);
 	AT_MOST(maxPerStageResources, 128);
 	AT_MOST(maxDescriptorSetInputAttachments, 4);
-	AT_MOST(maxVertexInputAttributes, 16);
-	AT_MOST(maxVertexInputBindings, 16);
-	AT_MOST(maxVertexInputAttributeOffset, 2047);
-	AT_MOST(maxVertexInputBindingStride, 2048);
-	AT_MOST(maxVertexOutputComponents, 64);
-	AT_MOST(maxFragmentInputComponents, 64);
+	AT_MOST(maxVertexInputAttributes, LEAST_VERTEX_ATTRIBUTES);
+	AT_MOST(maxVertexInputBindings, LEAST_VERTEX_BINDINGS);
+	AT_MOST(maxVertexInputAttributeOffset, LEAST_ATTRIBUTE_OFFSET);
+	AT_MOST(maxVertexInputBindingStride, LEAST_VERTEX_STRIDE);
+	AT_MOST(maxVertexOutputComponents, LEAST_STAGE_COMPONENTS);
+	AT_MOST(maxFragmentInputComponents, LEAST_STAGE_COMPONENTS);
 	AT_MOST(maxFragmentCombinedOutputResources, 4);
 	AT_MOST(maxComputeWorkGroupInvocations, 128);
 	AT_MOST(maxComputeWorkGroupSize[0], 128);
 	for (k = 0; k < 3; k++)
-		AT_MOST(maxComputeWorkGroupCount[k], 65535);
+		AT_MOST(maxComputeWorkGroupCount[k], LEAST_GROUPS_PER_DIMENSION);
 	AT_MOST(subPixelPrecisionBits, 4);
 	AT_MOST(maxSamplerLodBias, 2.0f);
 	AT_MOST(maxSamplerAnisotropy, 1.0f);
-	AT_MOST(maxViewportDimensions[0], 4096);
-	AT_MOST(maxViewportDimensions[1], 4096);
 	AT_LEAST(viewportBoundsRange[0], -8192.0f);
 	AT_MOST(viewportBoundsRange[1], 8191.0f);
-	AT_LEAST(minUniformBufferOffsetAlignment, 256);
-	AT_LEAST(minStorageBufferOffsetAlignment, 256);
-	AT_MOST(maxFramebufferWidth, 4096);
-	AT_MOST(maxFramebufferHeight, 4096);
+	AT_LEAST(minUniformBufferOffsetAlignment, SET_BUFFER_ALIGNMENT);
+	AT_LEAST(minStorageBufferOffsetAlignment, SET_BUFFER_ALIGNMENT);
 }
 
 /* WATCH_CARD: the limits of the made-up card */
 static void card_limits(port_vk_limits_start *l)
 {
+	uint32_t const side = card_played == GREEN ? 32768 : card_played == POWER ? 8192 : 16384;
+	limit_sides(l, side);
 	/* what they have in common */
 	AT_MOST(maxImageArrayLayers, 2048);
-	AT_MOST(maxMemoryAllocationCount, 4096);
+	AT_MOST(maxMemoryAllocationCount, LEAST_ALLOCATIONS);
 	AT_MOST(maxVertexOutputComponents, 128);
 	AT_MOST(subPixelPrecisionBits, 8);
 	AT_MOST(maxSamplerAnisotropy, 16.0f);
@@ -425,31 +455,18 @@ static void card_limits(port_vk_limits_start *l)
 	AT_MOST(maxComputeWorkGroupSize[0], 1024);
 	if (card_played == GREEN)
 	{
-		AT_MOST(maxImageDimension2D, 32768);
 		AT_MOST(maxUniformBufferRange, 65536);
 		AT_MOST(maxPushConstantsSize, 256);
-		AT_MOST(maxSamplerAllocationCount, 4000);
+		AT_MOST(maxSamplerAllocationCount, LEAST_SAMPLERS);
 		AT_LEAST(bufferImageGranularity, 1024);
 		AT_MOST(maxBoundDescriptorSets, 32);
 		AT_MOST(maxFragmentInputComponents, 128);
-		AT_MOST(maxViewportDimensions[0], 32768);
-		AT_MOST(maxViewportDimensions[1], 32768);
 		AT_LEAST(minUniformBufferOffsetAlignment, 64);
 		AT_LEAST(minStorageBufferOffsetAlignment, 16);
-		AT_MOST(maxFramebufferWidth, 32768);
-		AT_MOST(maxFramebufferHeight, 32768);
-	}
-	else
-	{
-		AT_MOST(maxImageDimension2D, 16384);
-		AT_MOST(maxViewportDimensions[0], 16384);
-		AT_MOST(maxViewportDimensions[1], 16384);
-		AT_MOST(maxFramebufferWidth, 16384);
-		AT_MOST(maxFramebufferHeight, 16384);
 	}
 	if (card_played == RED)
 	{
-		AT_MOST(maxPushConstantsSize, 128);
+		AT_MOST(maxPushConstantsSize, LEAST_PUSH_CONSTANT_BYTES);
 		AT_MOST(maxBoundDescriptorSets, 32);
 		AT_MOST(maxFragmentInputComponents, 128);
 		AT_LEAST(minUniformBufferOffsetAlignment, 16);
@@ -457,26 +474,20 @@ static void card_limits(port_vk_limits_start *l)
 	}
 	if (PHONE)
 	{
-		uint32_t const side = card_played == POWER ? 8192 : 16384;
-		AT_MOST(maxImageDimension2D, side);
-		AT_MOST(maxViewportDimensions[0], side);
-		AT_MOST(maxViewportDimensions[1], side);
-		AT_MOST(maxFramebufferWidth, side);
-		AT_MOST(maxFramebufferHeight, side);
-		AT_MOST(maxStorageBufferRange, 1u << 27);
+		AT_MOST(maxStorageBufferRange, LEAST_STORAGE_BUFFER_BYTES);
 		AT_MOST(maxUniformBufferRange, 65536);
-		AT_MOST(maxPushConstantsSize, card_played == POWER ? 256 : 128);
-		AT_MOST(maxBoundDescriptorSets, 4);
+		AT_MOST(maxPushConstantsSize, card_played == POWER ? 256 : LEAST_PUSH_CONSTANT_BYTES);
+		AT_MOST(maxBoundDescriptorSets, LEAST_BOUND_SETS);
 		AT_MOST(maxFragmentInputComponents, card_played == MALI ? 128 : 124);
 		AT_MOST(maxComputeWorkGroupInvocations, card_played == MALI ? 384 : 512);
-		AT_MOST(maxSamplerAllocationCount, 4000);
+		AT_MOST(maxSamplerAllocationCount, LEAST_SAMPLERS);
 		AT_LEAST(minUniformBufferOffsetAlignment, 64);
 		AT_LEAST(minStorageBufferOffsetAlignment, 64);
 	}
 	if (card_played == BLUE)
 	{
 		AT_MOST(maxPushConstantsSize, 256);
-		AT_MOST(maxSamplerAllocationCount, 4000);
+		AT_MOST(maxSamplerAllocationCount, LEAST_SAMPLERS);
 		AT_MOST(maxBoundDescriptorSets, 8);
 		AT_MOST(maxFragmentInputComponents, 116);
 		AT_LEAST(minUniformBufferOffsetAlignment, 64);
@@ -505,16 +516,16 @@ EXPORT void vkGetPhysicalDeviceProperties(VkPhysicalDevice d, port_vk_physical_d
 EXPORT void vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice d, uint32_t *n, VkQueueFamilyProperties *p)
 {
 	char const *v = families_played;
-	VkQueueFamilyProperties own[16];
+	VkQueueFamilyProperties own[FAMILY_LIMIT];
 	uint32_t room = *n, k = 0;
 	if (!v)
 	{
 		real_vkGetPhysicalDeviceQueueFamilyProperties(REAL_CARD(d), n, p);
 		return;
 	}
-	*n = 16;
+	*n = FAMILY_LIMIT;
 	real_vkGetPhysicalDeviceQueueFamilyProperties(REAL_CARD(d), n, own);
-	for (; v && k < 16; v = strchr(v, ',') ? strchr(v, ',') + 1 : NULL, k++)
+	for (; v && k < FAMILY_LIMIT; v = strchr(v, ',') ? strchr(v, ',') + 1 : NULL, k++)
 	{
 		int const computes = !strncmp(v, "computes", 8), copies = !strncmp(v, "copies", 6);
 		family_computes[k] = computes || !strncmp(v, "both", 4);
@@ -541,7 +552,7 @@ EXPORT void vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice d, VkPhysicalDe
 		{
 			/* (the driver has none without its card: 8 GB of the card's own) */
 			heap.size = (VkDeviceSize)8 << 30;
-			heap.flags = 1;
+			heap.flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
 		}
 		p->memoryTypeCount = memory_kind_count;
 		for (k = 0; k < memory_kind_count; k++)
@@ -577,8 +588,9 @@ EXPORT void vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice d, uint32_t f, 
 		memset(p, 0, sizeof(*p));
 }
 
-/* what the open device's card can use a format for, in an image laid out in rows (linear) or in its own order; all of
-   it before the first device */
+/* Return the format features for images laid out in rows (linear) or in the card's own order.
+   Use the card whose queue the backend uses. Until the backend requests a queue, use the last
+   card passed to the driver's vkCreateDevice. If neither is known, allow every use. */
 VkFlags format_uses(uint32_t format, int linear)
 {
 	VkFormatProperties p;
@@ -618,7 +630,7 @@ EXPORT void vkGetPhysicalDeviceFeatures2(VkPhysicalDevice d, port_vk_physical_de
 EXPORT VkResult vkGetPhysicalDeviceImageFormatProperties(VkPhysicalDevice d, uint32_t f, uint32_t type, uint32_t tiling,
 	VkFlags usage, VkFlags flags, VkImageFormatProperties *most)
 {
-	VkResult const r = real_image_most(REAL_CARD(d), f, type, tiling, usage, flags, most);
+	VkResult const r = real_vkGetPhysicalDeviceImageFormatProperties(REAL_CARD(d), f, type, tiling, usage, flags, most);
 	port_vk_physical_device_properties p;
 	VkFormatProperties uses;
 	if (r != VK_SUCCESS)
@@ -655,7 +667,8 @@ EXPORT VkResult vkCreateDevice(VkPhysicalDevice p, const VkDeviceCreateInfo *i, 
 			queue.queueFamilyIndex = 0;
 			info.pQueueCreateInfos = &queue;
 		}
-		/* the least card has the first feature alone, which every card has, and no extension */
+		/* Under WATCH_LEAST, report any request for an extension or for a feature
+		   beyond the first one. Every card has that first feature. */
 		if (option_least && i->pEnabledFeatures)
 		{
 			VkBool32 const *asked = i->pEnabledFeatures;
@@ -696,8 +709,9 @@ EXPORT VkResult vkCreateDevice(VkPhysicalDevice p, const VkDeviceCreateInfo *i, 
 	return r;
 }
 
-/* nothing is remembered of the open device, which was destroyed or left as it is: the next one's objects may have the
-   same names, and all of its room is its own */
+/* Drop the tracked objects, reset live resource counts and mark earlier submissions as finished.
+   The backend either destroys the device or leaves it behind. The next device can reuse its handles
+   and has its full memory budget. */
 static void objects_forget(void)
 {
 	struct object *o;
@@ -706,7 +720,7 @@ static void objects_forget(void)
 	allocations_live = samplers_live = 0;
 	megabytes_live = 0;
 	memset(heap_live, 0, sizeof(heap_live));
-	for (i = 0; i < 65536; i++)
+	for (i = 0; i < OBJECT_BUCKETS; i++)
 		while ((o = object_table[i]) != NULL)
 		{
 			o->used = 0;
@@ -733,7 +747,7 @@ EXPORT void vkDestroyDevice(VkDevice d, const void *a)
 	if (__atomic_load_n(&threads_allocating, __ATOMIC_SEQ_CST))
 		report("the device goes while a thread asks it for memory");
 	open_device = NULL;
-	for (i = 0; i < 65536; i++)
+	for (i = 0; i < OBJECT_BUCKETS; i++)
 		for (o = object_table[i]; o; o = o->next)
 			left[o->kind]++;
 	/* (the sets go with their pool, the command buffers with theirs) */

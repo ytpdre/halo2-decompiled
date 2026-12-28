@@ -1,10 +1,14 @@
-/* port/window/window_system_input.c: the keys and the mouse of the window on
-   Windows (window_system.h), on their way to window_player.c.
+/* port/window/window_system_input.c: turns Windows keyboard and mouse
+   messages into input for window_player.c. Start at port_system_input_came
+   for individual messages. port_system_focus_came handles changes of focus
+   and the Windows accessibility shortcuts. port_system_input_turn checks
+   for missed Shift releases and restores the pointer's hold when it can.
+   window_system.h declares the calls shared with the other Windows files.
 
    A key comes by its scan code, its place on the keyboard, and is given on as
-   the USB HID usage that a map uses. The mouse's motion is the system's raw
-   input, which the pointer's speed settings do not touch. While the game has
-   the mouse, the pointer is hidden and held inside the window.
+   a USB key number (HID usage) in the gamepad map. The mouse's motion is
+   the system's raw input, which the pointer's speed settings do not touch.
+   While the game has the mouse, the pointer is hidden and held inside the window.
 
    What Windows does beside that, and what is done about it here: docs/desktops.md,
    "What a real Windows PC does". */
@@ -30,6 +34,7 @@
 #define PORT_SYSTEM_EXTENDED (1 << 24)
 #define PORT_SYSTEM_WAS_DOWN (1 << 30)
 #define PORT_SYSTEM_SCAN_OF_KEY 4u /* for map_key: a virtual key to its scan code, 0xe0 above an extended one */
+#define PORT_SYSTEM_ABSOLUTE_MAX 65535 /* last position along either axis in an absolute mouse report */
 #define PORT_SYSTEM_WHEEL_NOTCH 120
 #define PORT_SYSTEM_HOLD_MS 250u   /* the pointer's hold is looked at this often */
 
@@ -138,12 +143,12 @@ static unsigned port_system_extended_key(unsigned code)
 	switch (code)
 	{
 	case 0x1c: return 88;  /* keypad enter */
-	case 0x1d: return 228; /* right control */
+	case PORT_SYSTEM_CONTROL_SCAN: return PORT_SYSTEM_KEY_RIGHT_CONTROL;
 	case 0x35: return 84;  /* keypad divide */
-	case 0x36: return 229; /* right shift, as some layouts send it */
+	case 0x36: return PORT_SYSTEM_KEY_RIGHT_SHIFT; /* on some layouts */
 	case 0x37: return 70;  /* print screen */
 	case 0x38: return 230; /* right alt */
-	case 0x45: return 83;  /* num lock (its plain code is pause's) */
+	case PORT_SYSTEM_PAUSE_SCAN: return 83;  /* num lock (its plain code is pause's) */
 	case 0x46: return 72;  /* pause with control */
 	case 0x47: return 74;  /* home */
 	case 0x48: return 82;  /* up */
@@ -182,21 +187,22 @@ static unsigned port_system_far_key(unsigned code)
 	}
 }
 
-/* whether a key is down, by the keys the system has given this window's
-   thread: it says so also of a shift key for whose release it sends no
-   message (0 without the system's call, which only a test takes away) */
+/* Return 1 if Windows reports the key down on this window's thread.
+   Windows can report a Shift key up without sending a release message.
+   Return 0 if the call is unavailable. Only a test removes it. */
 static int port_system_is_down(int key)
 {
 	return port_system.key_now && (port_system.key_now(key) & 0x8000) != 0;
 }
 
-/* Detects the synthetic left Ctrl that Windows sends before right Alt on some layouts.
-   A right Alt message with the same timestamp as the next keyboard message identifies the Ctrl
-   message to leave out so it cannot trigger a game action. */
+/* Detects the extra left Ctrl that Windows sends before right Alt on some
+   keyboard layouts. Return 1 if the next keyboard message is for right Alt
+   and has the same timestamp as the current Ctrl message. The caller skips
+   that Ctrl message so it cannot trigger a game action. */
 static int port_system_made_up_control(void)
 {
 	struct port_system_message next;
-	return port_system.peek(&next, NULL, PORT_SYSTEM_KEYS_FIRST, PORT_SYSTEM_KEYS_LAST, 0) &&
+	return port_system.peek(&next, NULL, PORT_SYSTEM_KEYS_FIRST, PORT_SYSTEM_KEYS_LAST, PORT_SYSTEM_LEAVE) &&
 		(next.message == PORT_SYSTEM_KEY_DOWN || next.message == PORT_SYSTEM_KEY_UP ||
 			next.message == PORT_SYSTEM_ALT_KEY_DOWN || next.message == PORT_SYSTEM_ALT_KEY_UP) &&
 		next.wparam == PORT_SYSTEM_ALT && (next.lparam & PORT_SYSTEM_EXTENDED) && next.time == port_system_input.message_time;
@@ -220,17 +226,20 @@ static void port_system_check_shifts(void)
 	port_window_on_key(left ? PORT_SYSTEM_KEY_RIGHT_SHIFT : PORT_SYSTEM_KEY_LEFT_SHIFT, 0);
 }
 
-/* the shift keys that are down as the window gets the keys (the focus
-   gained, the system's loop over): the game has neither until its next
-   press, but the system says nothing of the first of two let go, whichever
-   of them the window saw pressed */
+/* Record which Shift keys Windows reports as down without sending
+   presses to the game. Do this when the window gains focus or a Windows
+   loop ends. The game waits for a new press. We need to track both keys
+   because Windows can omit the first release when both are down, even
+   if the window saw only one press. */
 static void port_system_shifts_now(void)
 {
 	port_system_input.shifts[0] = port_system_is_down(PORT_SYSTEM_LEFT_SHIFT);
 	port_system_input.shifts[1] = port_system_is_down(PORT_SYSTEM_RIGHT_SHIFT);
 }
 
-/* a key's message: LPARAM has the scan code, the extended bit, and whether it was down before */
+/* Translate a Windows key press or release to the key number the gamepad
+   map uses and pass it to window_player.c. Keep track of Shift and Ctrl.
+   LPARAM holds the scan code, the extended bit and the previous key state. */
 static void port_system_key(uintptr_t virtual_key, intptr_t lparam, int down)
 {
 	unsigned code = (unsigned)(lparam >> 16) & 0xff, key;
@@ -276,24 +285,31 @@ static void port_system_key(uintptr_t virtual_key, intptr_t lparam, int down)
 static const struct
 {
 	uint32_t get, set, size;
-} port_system_help_kinds[3] = {{0x3a, 0x3b, 8}, {0x34, 0x35, 8}, {0x32, 0x33, 24}};
-static struct port_system_help port_system_help_before[3];
-static int port_system_help_changed[3];
+} port_system_help_kinds[] = {
+	{0x3a, 0x3b, offsetof(struct port_system_help, times)}, /* sticky keys */
+	{0x34, 0x35, offsetof(struct port_system_help, times)}, /* toggle keys */
+	{0x32, 0x33, sizeof(struct port_system_help)}           /* filter keys */
+};
+enum { PORT_SYSTEM_HELP_COUNT = sizeof(port_system_help_kinds) / sizeof(port_system_help_kinds[0]) };
+static struct port_system_help port_system_help_before[PORT_SYSTEM_HELP_COUNT];
+static int port_system_help_changed[PORT_SYSTEM_HELP_COUNT];
 
-static void port_system_put_helps_back(void)
+/* Restore each saved setting once, even if focus loss and exit coincide. */
+static void port_system_restore_shortcuts(void)
 {
 	int i;
-	for (i = 0; i < 3; i++)
+	for (i = 0; i < PORT_SYSTEM_HELP_COUNT; i++)
 		if (__atomic_exchange_n(&port_system_help_changed[i], 0, __ATOMIC_ACQ_REL))
 			port_system.parameter(port_system_help_kinds[i].set, port_system_help_kinds[i].size,
 				&port_system_help_before[i], 0);
 }
 
-static void port_system_put_helps_away(void)
+/* Save and disable active shortcuts only for features the player has turned off. */
+static void port_system_disable_unused_shortcuts(void)
 {
 	static int at_exit;
 	int i;
-	for (i = 0; i < 3; i++)
+	for (i = 0; i < PORT_SYSTEM_HELP_COUNT; i++)
 	{
 		struct port_system_help help;
 		memset(&help, 0, sizeof(help));
@@ -307,7 +323,7 @@ static void port_system_put_helps_away(void)
 			__atomic_store_n(&port_system_help_changed[i], 1, __ATOMIC_RELEASE);
 	}
 	if (!at_exit)
-		at_exit = atexit(port_system_put_helps_back) == 0;
+		at_exit = atexit(port_system_restore_shortcuts) == 0;
 }
 
 /* Infers from focus loss with Ctrl held whether Windows took Escape for its Start menu.
@@ -323,6 +339,16 @@ static int port_system_start_kept(void)
 
 /* ---- the mouse ---- */
 
+/* Count and pass on one event only when the mouse moved. */
+static void port_system_report_motion(int dx, int dy)
+{
+	if (dx || dy)
+	{
+		port_window_on_event();
+		port_window_on_motion(dx, dy);
+	}
+}
+
 /* A mouse whose reports are places (a remote desktop, a virtual machine, a
    tablet): the motion is the way from the last place to this one, in the
    pixels of the displays they go across; what is less than a pixel waits
@@ -337,10 +363,10 @@ static void port_system_absolute(const struct port_system_raw_input *input)
 		return;
 	if (port_system_input.place_known && desktop == port_system_input.place_desktop)
 	{
-		dx = (int)((x - port_system_input.place_x) / 65535);
-		dy = (int)((y - port_system_input.place_y) / 65535);
-		port_system_input.place_x += (int64_t)dx * 65535;
-		port_system_input.place_y += (int64_t)dy * 65535;
+		dx = (int)((x - port_system_input.place_x) / PORT_SYSTEM_ABSOLUTE_MAX);
+		dy = (int)((y - port_system_input.place_y) / PORT_SYSTEM_ABSOLUTE_MAX);
+		port_system_input.place_x += (int64_t)dx * PORT_SYSTEM_ABSOLUTE_MAX;
+		port_system_input.place_y += (int64_t)dy * PORT_SYSTEM_ABSOLUTE_MAX;
 	}
 	else
 	{
@@ -349,11 +375,7 @@ static void port_system_absolute(const struct port_system_raw_input *input)
 		port_system_input.place_known = 1;
 		port_system_input.place_desktop = desktop;
 	}
-	if (dx || dy)
-	{
-		port_window_on_event();
-		port_window_on_motion(dx, dy);
-	}
+	port_system_report_motion(dx, dy);
 }
 
 /* the mouse's motion as raw input */
@@ -367,12 +389,18 @@ static void port_system_motion_came(void *handle)
 		return;
 	if (input.flags & PORT_SYSTEM_ABSOLUTE)
 		port_system_absolute(&input);
-	else if (input.dx || input.dy)
-	{
-		port_window_on_event();
-		port_window_on_motion(input.dx, input.dy);
-	}
+	else
+		port_system_report_motion(input.dx, input.dy);
 }
+
+/* Windows numbers the side buttons separately. The gamepad map numbers
+   all mouse buttons together, as in window_backend.h. */
+#define PORT_SYSTEM_SECOND_SIDE_BUTTON 2
+enum
+{
+	PORT_SYSTEM_MAP_LEFT = 1, PORT_SYSTEM_MAP_MIDDLE, PORT_SYSTEM_MAP_RIGHT,
+	PORT_SYSTEM_MAP_FIRST_SIDE, PORT_SYSTEM_MAP_SECOND_SIDE
+};
 
 /* A button of the mouse: while any is held the mouse's messages stay the
    window's wherever the pointer goes, so a release outside it is not lost
@@ -435,8 +463,9 @@ static int port_system_inside(struct port_system_rect *rect)
 	return 1;
 }
 
-/* a window with no inside gives the pointer the whole desktop: held in no
-   room at all it could not reach the window's frame to make it larger */
+/* Confine the pointer to the inside of the window.
+   If there is no room inside, let the pointer move across the desktop
+   so the player can reach the frame and enlarge the window. */
 static void port_system_clip_to_window(void)
 {
 	struct port_system_rect rect;
@@ -473,18 +502,17 @@ int port_system_hold(int on)
 	return 1;
 }
 
-/* The pointer has one room for all programs: another one's call, or the
-   system's own when a window of its own came up, takes the window's hold
-   off without a word. Looked at a few times a second, and put back. */
+/* Check the pointer's bounds a few times a second and restore them if
+   they change while the game holds the pointer. All programs share
+   these bounds. Another program or a window that Windows opens can
+   change them without telling the game. */
 static void port_system_keep_hold(uint32_t now)
 {
 	struct port_system_rect held, wanted;
 	if (!port_system_input.hidden || !port_system.clip_now || now - port_system_input.hold_seen < PORT_SYSTEM_HOLD_MS)
 		return;
 	port_system_input.hold_seen = now;
-	if (port_system_inside(&wanted) && port_system.clip_now(&held) &&
-		(held.left != wanted.left || held.top != wanted.top || held.right != wanted.right ||
-			held.bottom != wanted.bottom))
+	if (port_system_inside(&wanted) && port_system.clip_now(&held) && !port_system_same(&held, &wanted))
 		port_system.clip(&wanted);
 }
 
@@ -493,7 +521,7 @@ static void port_system_keep_hold(uint32_t now)
    meanwhile. */
 static void port_system_end_frame_press(void)
 {
-	if ((!port_system_input.frame_press && !port_system_input.hold_waits) || port_system_input.looping ||
+	if (!port_system_hold_waits() || port_system_input.looping ||
 		port_system_is_down(PORT_SYSTEM_MOUSE_LEFT) || port_system_is_down(PORT_SYSTEM_MOUSE_RIGHT))
 		return;
 	port_system_input.frame_press = 0;
@@ -503,15 +531,21 @@ static void port_system_end_frame_press(void)
 
 /* ---- what the window tells ---- */
 
+/* Forget held buttons, Shift keys, partial wheel turns and the last absolute mouse position. */
+static void port_system_clear_input(void)
+{
+	port_system_input.buttons = 0;
+	port_system_input.shifts[0] = port_system_input.shifts[1] = 0;
+	port_system_input.wheel_part = 0;
+	port_system_input.place_known = 0;
+}
+
 /* the focus gone: what was under way with it is over */
 static void port_system_let_input_go(void)
 {
 	if (port_system_input.buttons && port_system.leave_mouse)
 		port_system.leave_mouse();
-	port_system_input.buttons = 0;
-	port_system_input.shifts[0] = port_system_input.shifts[1] = 0;
-	port_system_input.wheel_part = 0;
-	port_system_input.place_known = 0;
+	port_system_clear_input();
 	port_system_input.frame_press = 0;
 }
 
@@ -523,12 +557,12 @@ void port_system_focus_came(int gained)
 	if (gained)
 	{
 		port_system_shifts_now();
-		port_system_put_helps_away();
+		port_system_disable_unused_shortcuts();
 	}
 	else
 	{
 		port_system_let_input_go();
-		port_system_put_helps_back();
+		port_system_restore_shortcuts();
 	}
 	port_window_on_focus(gained);
 	port_system_input.controls[0] = port_system_input.controls[1] = 0;
@@ -552,10 +586,7 @@ void port_system_loop(int on)
 		port_system_input.hold_waits = 1;
 	}
 	port_system_input.looping = on;
-	port_system_input.buttons = 0;
-	port_system_input.shifts[0] = port_system_input.shifts[1] = 0;
-	port_system_input.wheel_part = 0;
-	port_system_input.place_known = 0;
+	port_system_clear_input();
 	if (!on)
 		port_system_shifts_now();
 	port_window_on_loop(on);
@@ -584,19 +615,20 @@ int port_system_input_came(uint32_t message, uintptr_t wparam, intptr_t lparam, 
 		return 0;
 	case PORT_SYSTEM_LEFT_DOWN:
 	case PORT_SYSTEM_LEFT_UP:
-		port_system_button(1, message == PORT_SYSTEM_LEFT_DOWN);
+		port_system_button(PORT_SYSTEM_MAP_LEFT, message == PORT_SYSTEM_LEFT_DOWN);
 		return 1;
 	case PORT_SYSTEM_MIDDLE_DOWN:
 	case PORT_SYSTEM_MIDDLE_UP:
-		port_system_button(2, message == PORT_SYSTEM_MIDDLE_DOWN);
+		port_system_button(PORT_SYSTEM_MAP_MIDDLE, message == PORT_SYSTEM_MIDDLE_DOWN);
 		return 1;
 	case PORT_SYSTEM_RIGHT_DOWN:
 	case PORT_SYSTEM_RIGHT_UP:
-		port_system_button(3, message == PORT_SYSTEM_RIGHT_DOWN);
+		port_system_button(PORT_SYSTEM_MAP_RIGHT, message == PORT_SYSTEM_RIGHT_DOWN);
 		return 1;
 	case PORT_SYSTEM_SIDE_DOWN:
 	case PORT_SYSTEM_SIDE_UP:
-		port_system_button(((wparam >> 16) & 0xffff) == 2 ? 5 : 4, message == PORT_SYSTEM_SIDE_DOWN);
+		port_system_button(((wparam >> 16) & 0xffff) == PORT_SYSTEM_SECOND_SIDE_BUTTON ?
+			PORT_SYSTEM_MAP_SECOND_SIDE : PORT_SYSTEM_MAP_FIRST_SIDE, message == PORT_SYSTEM_SIDE_DOWN);
 		*answer = 1; /* (what the system asks for these two) */
 		return 1;
 	case PORT_SYSTEM_WHEEL:

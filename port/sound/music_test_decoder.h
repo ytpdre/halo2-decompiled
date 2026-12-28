@@ -3,11 +3,13 @@
    finds in the system's decoding library, music_test_windows.c the one call
    that music_windows.c finds and the two objects behind it.
 
-   They decode nothing. A block's first four bytes are its number N, and it
-   stands for 2,048 pairs, pair K holding (2048 N + K) % 30000 + 1 on the left
-   and the same below zero on the right. As a real decoder does, they give a
-   block's sound only when the next one comes, or at the end. A block whose
-   fifth byte is 255 is refused.
+   They generate known samples without decoding the music. A block's first
+   four bytes give its number N. Each block has 2,048 frames. In frame K
+   the first channel holds (2048 N + K) % 30000 + 1. A second channel holds
+   its negative. For mono the port repeats the first channel on both sides.
+   As a real decoder does, each stand-in holds a block until it accepts
+   the next one or reaches the end. It refuses a block whose fifth byte
+   is 255 and keeps the block it already holds.
 
    The settings, in the environment:
 
@@ -15,10 +17,12 @@
        was told, and one for each closed
    MUSIC_STAND_IN_REFUSE=1      no decoder takes the music
    and on Linux:
-   MUSIC_STAND_IN_ONLY=END      only the copy of the stand-in whose path ends so
-       has a decoder for the music. Some distributions build theirs without
-   MUSIC_STAND_IN_KIND=N        the samples it gives: 1 and 3 are 16-bit and float
-       with the channels together, 6 and 8 (as without it) with them apart
+   MUSIC_STAND_IN_ONLY=END      only a copy whose path ends in END offers
+       the decoder. Some distributions build the library without this decoder.
+   MUSIC_STAND_IN_KIND=N        selects the sample format. With both channels
+       in one array, 1 gives 16-bit integers and 3 gives floats. With a
+       separate array for each channel, 6 gives 16-bit integers and 8 gives
+       floats. The default is 8.
    MUSIC_STAND_IN_OLDER=1       it takes the number of channels, as the library's
        older versions do, and not their layout */
 #ifndef PORT_SOUND_MUSIC_TEST_DECODER_H

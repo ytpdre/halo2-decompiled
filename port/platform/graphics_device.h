@@ -3,11 +3,16 @@
    stencil, cull, address, filter and fill values, colours, the resource
    headers (resources, pixel containers, textures, surfaces, palettes),
    the pixel shader definition and the device calls the game makes most.
-   Part of the platform layer's xtl.h (and of d3d8.h, which a few game
-   files include); the calls are made in port/graphics.
+   This header is part of the platform layer's xtl.h and d3d8.h.
+   A few game files include d3d8.h directly.
 
-   Every value and field offset below was read from the game's own
-   compiled code (the matched function named beside it). The device's
+   Start at "the calls" for the C functions that port/graphics implements.
+   The D3DDevice class below them shows how the game's C++ member calls
+   reach those functions. The preceding sections give the state numbers,
+   values and resource layouts that the calls use.
+
+   The values and field offsets below come from the game's own compiled
+   code. Many have the matched function named beside them. The device's
    state calls are inline in the game's build (they store into the state
    tables and the push buffer directly), so the state numbers are the
    indices the game's code stores at; the port implements them as calls.
@@ -106,6 +111,8 @@ typedef enum port_d3dtexturestagestatetype
 	D3DTSS_BUMPENVMAT01 = 0x17,
 	D3DTSS_BUMPENVMAT11 = 0x18,
 	D3DTSS_BUMPENVMAT10 = 0x19,
+	D3DTSS_BUMPENVLSCALE = 0x1a,            /* scale and offset of the brightness */
+	D3DTSS_BUMPENVLOFFSET = 0x1b,
 	D3DTSS_TEXCOORDINDEX = 0x1c,
 	D3DTSS_BORDERCOLOR = 0x1d,
 	D3DTSS_COLORKEYCOLOR = 0x1e
@@ -170,11 +177,10 @@ typedef enum port_d3dprimitivetype
 /* a resource: the common word +0, the data address +4 (the game reads a
    palette's +4 as its colours, lightmap_palette_select) and the lock word +8; a
    palette is a bare resource, 0xc bytes (the palette array's stride) */
+#define PORT_D3DRESOURCE_WORDS DWORD Common; DWORD Data; DWORD Lock;
 struct D3DResource
 {
-	DWORD Common;
-	DWORD Data;
-	DWORD Lock;
+	PORT_D3DRESOURCE_WORDS
 
 #ifdef __cplusplus
 	/* the game also asks a resource itself (resource->IsBusy() > 0).
@@ -229,17 +235,18 @@ struct D3DPalette : D3DResource
 
 /* C (the port's own device code, port/graphics): the same headers with
    the base's words spelled out, at the same offsets */
-#define PORT_D3DPIXELCONTAINER_WORDS DWORD Common; DWORD Data; DWORD Lock; DWORD Format; DWORD Size;
+#define PORT_D3DPIXELCONTAINER_WORDS PORT_D3DRESOURCE_WORDS DWORD Format; DWORD Size;
 struct D3DPixelContainer { PORT_D3DPIXELCONTAINER_WORDS };
 struct D3DBaseTexture { PORT_D3DPIXELCONTAINER_WORDS };
 struct D3DTexture { PORT_D3DPIXELCONTAINER_WORDS };
 struct D3DCubeTexture { PORT_D3DPIXELCONTAINER_WORDS };
 struct D3DVolumeTexture { PORT_D3DPIXELCONTAINER_WORDS };
 struct D3DSurface { PORT_D3DPIXELCONTAINER_WORDS PORT_ADDRESS(void *) Parent; };
-struct D3DPalette { DWORD Common; DWORD Data; DWORD Lock; };
+struct D3DPalette { PORT_D3DRESOURCE_WORDS };
 #undef PORT_D3DPIXELCONTAINER_WORDS
 
 #endif
+#undef PORT_D3DRESOURCE_WORDS
 
 /* the game passes D3DPalette and D3DBaseTexture where these are taken */
 typedef struct D3DPalette IDirect3DPalette8;

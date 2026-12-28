@@ -1,4 +1,8 @@
-"""The port's own files: which of them a link takes, their objects, and the ones it leaves out."""
+"""Choose and compile the port's source files and report which ones the link leaves out.
+
+Start with port_link_files for the Linux source list and build_port_sources for the compile commands
+and results. scratch_sources checks replacements requested with --source. left_out_line summarizes
+the omissions for either link."""
 
 import collections
 import glob
@@ -8,7 +12,7 @@ from pathlib import Path
 from .commands import (
     ONLINE_NATIVE_DEFINE, PORT_C_FLAGS, folder_c_command, linux_name_defines, with_host_fp, with_no_pic, with_port_opt
 )
-from .common import LEFT_OUT_FLAG, ROOT, delete, file_size, from_root, run
+from .common import LEFT_OUT_FLAG, ROOT, delete, file_size, from_root, run, stem_of as port_object_stem, write_table
 from .compiler_errors import first_error
 from .compiles import kept_or_built
 from .objects import STRONG_TYPES
@@ -25,22 +29,18 @@ def is_port_test(rel):
     return "_test." in base or "_test_" in base
 
 
+def port_source_paths(root):
+    """Yield relative paths in pattern order, including tests, sorted within each pattern."""
+    for pattern in PORT_SOURCE_GLOBS:
+        for path in sorted(glob.glob(str(root / pattern))):
+            yield os.path.relpath(path, root)
+
+
 def port_link_files(root=None):
     """Return the Linux link's port sources relative to root, which defaults to the repository root.
     The C files come first, then the C++ files, each group sorted by path."""
     root = Path(root) if root is not None else ROOT
-    files = []
-    for pat in PORT_SOURCE_GLOBS:
-        for h in sorted(glob.glob(str(root / pat))):
-            rel = os.path.relpath(h, root)
-            if not is_port_test(rel) and rel not in files:
-                files.append(rel)
-    return files
-
-
-def port_object_stem(src):
-    """the name of a port file's objects, without their ending"""
-    return src.replace("/", "__").rsplit(".", 1)[0]
+    return [rel for rel in port_source_paths(root) if not is_port_test(rel)]
 
 
 def one_object_twice(files):
@@ -109,8 +109,9 @@ def source_built(port_file, scratch):
 
 
 def port_command(args, compile_cmd, src):
-    """The command that builds one port file, without the file: a C file's folder's own (folder_c_command) with what the
-    options change in it, a C++ file's as a game file's."""
+    """Return the compiler command for one port source, without the source or output paths.
+    For C, use the folder's command if available. Otherwise use the selected compiler and PORT_C_FLAGS.
+    For C++, start with the game's compile_cmd. Apply the options and name definitions for this source."""
     if src.endswith(".c"):
         cmd = folder_c_command(os.path.dirname(src)) or \
             (["gcc", "-m32"] if args.compiler == "gcc" else ["clang", "--target=i686-linux-gnu"]) + PORT_C_FLAGS
@@ -189,9 +190,7 @@ def port_files_by_rule(used=(), root=None):
     """Return (file, reason) pairs for tests and sources outside port/<folder>/.
     Skip files in used, which this link includes explicitly."""
     root = Path(root) if root is not None else ROOT
-    inside = set()
-    for pat in PORT_SOURCE_GLOBS:
-        inside.update(os.path.relpath(h, root) for h in glob.glob(str(root / pat)))
+    inside = set(port_source_paths(root))
     rows = []
     for h in sorted(glob.glob(str(root / "port" / "**" / "*.c"), recursive=True) +
                     glob.glob(str(root / "port" / "**" / "*.cpp"), recursive=True)):
@@ -246,7 +245,6 @@ def left_out_line(rows, link, allowed):
 
 def write_left_out(path, rows):
     """port-left-out.tsv: every port file a link of this run leaves out, the failing ones first."""
-    with open(path, "w") as f:
-        f.write("\t".join(LEFT_OUT_COLUMNS) + "\n")
-        for r in sorted(rows, key=lambda r: (r[3] != "yes", r[0], r[1])):
-            f.write("\t".join(str(x).replace("\t", " ").replace("\n", " ") for x in r) + "\n")
+    ordered = sorted(rows, key=lambda row: (row[3] != "yes", row[0], row[1]))
+    write_table(path, LEFT_OUT_COLUMNS, (
+        [str(cell).replace("\t", " ").replace("\n", " ") for cell in row] for row in ordered))

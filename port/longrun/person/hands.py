@@ -2,6 +2,7 @@
 
 from person import screens
 from person.reading import CAMPAIGN, MENU, SHARED
+from rules.troubles import RATE
 
 
 class GaveUp(Exception):
@@ -28,14 +29,23 @@ class Hands:
                 f.write("".join(line + "\n" for line in lines))
         self.note("does " + ", ".join(lines))
 
+    @staticmethod
+    def pad_prefix(pad):
+        """Select a gamepad in a script line. The first gamepad is the default."""
+        return "pad %d " % pad if pad > 1 else ""
+
     def tap(self, button, pad=1):
         self.presses += 1
-        self.say("+0 %stap %s" % ("pad %d " % pad if pad > 1 else "", button))
+        self.say("+0 %stap %s" % (self.pad_prefix(pad), button))
 
     def wait(self, seconds):
         end = self.now + seconds
         while self.now < end:
             yield
+
+    def tick_wait_over(self, start, advance):
+        """Stop waiting when the game pauses, its tick goes backwards or it advances by enough ticks."""
+        return self.game.paused or not start <= (self.game.tick or 0) < start + advance
 
     def settle(self, seconds=1.5):
         """Wait SECONDS by the clock and as many of the game's own time, for up to 15 seconds more.
@@ -43,7 +53,7 @@ class Hands:
         Behind the pause screen the game's time stands, and the clock alone counts."""
         tick = self.game.tick or 0
         yield from self.wait(seconds)
-        yield from self.until(lambda: self.game.paused or not tick <= (self.game.tick or 0) < tick + 30 * seconds, 15)
+        yield from self.until(lambda: self.tick_wait_over(tick, RATE * seconds), 15)
 
     def until(self, true, seconds):
         end = self.now + seconds
@@ -54,11 +64,13 @@ class Hands:
         return True
 
     def answered(self, true, seconds):
-        """Wait up to SECONDS after a press for TRUE and return whether it came. A slow machine can take longer than
-        that for one picture, so the game gets two seconds of its own time in any case, in at most a minute more."""
+        """Wait for TRUE after a press and return whether it holds at the end.
+        A slow machine can take longer than SECONDS to draw one picture. If the first wait times out,
+        allow up to one more minute for TRUE or for two seconds of game time since the press.
+        A pause or a tick below the starting tick also ends the extra wait."""
         tick = self.game.tick or 0
         if not (yield from self.until(true, seconds)):
-            yield from self.until(lambda: true() or self.game.paused or not tick <= (self.game.tick or 0) < tick + 60, 60)
+            yield from self.until(lambda: true() or self.tick_wait_over(tick, 2 * RATE), 60)
         return true()
 
     def asked_for(self):
@@ -73,9 +85,10 @@ class Hands:
         return self.game.rows.get(self.game.top()[0])
 
     def press(self, button, ids, pad=1, seconds=12, tries=3, gone=None):
-        """Try the button up to tries times, waiting seconds each time for a screen in ids to appear
-        and the screen named by gone to disappear. Count a timed-out press as lost only if the display
-        is unchanged. Raise GaveUp if no attempt succeeds."""
+        """Try the button up to tries times until a screen in ids appears and the screen named by gone disappears.
+        Each attempt waits up to seconds at first. On timeout, answered allows up to one more minute.
+        The extra wait ends on success, a pause, a tick below the starting tick or two seconds of game time since the press.
+        Count a timed-out press as lost only if the display is unchanged. Raise GaveUp if no attempt succeeds."""
         ids = ids if isinstance(ids, tuple) else (ids,)
         for turn in range(tries):
             before = self.game.seen()
@@ -88,11 +101,16 @@ class Hands:
                 self.note("LOST press %d of %s on pad %d" % (turn + 1, button, pad))
         raise GaveUp("screen %s did not come after %s" % ("/".join("0x%x" % i for i in ids), button))
 
-    def row(self, target, pad=1, window=None, most=14):
-        """Move to target in the given window or the frontmost list. Check again after 0.8 seconds
+    def start_profile_save(self):
+        """Back out to the profile editor, then press B again to start saving without waiting for completion."""
+        yield from self.press("b-button", screens.EDIT)
+        self.tap("b-button")
+
+    def row(self, target, pad=1, most=14):
+        """Move to target with pad, using the frontmost list on each attempt. Check again after 0.8 seconds
         because a slow frame can turn one tap into two moves. Raise GaveUp after most attempts."""
         for _ in range(most):
-            where = window or self.game.top()[0]
+            where = self.game.top()[0]
             row = self.game.rows.get(where)
             if row == target:
                 yield from self.wait(0.8)

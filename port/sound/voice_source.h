@@ -27,10 +27,13 @@ enum { sound_voice_talkers = 20, sound_voice_mail = 16, sound_voice_rate = 8000 
 struct port_dsmixbins;
 struct sound_mix;
 
-/* The talker's bins on the speakers, as the game gives them for the
-   engine's port 4 (copied as a game voice's are: at most 8 pairs). NULL:
-   bins 0 and 1, front left and right, at full volume (the start). While
-   the talker plays, its levels glide to the new list's. */
+/* Sets the talker's speaker bins for the engine's port 4.
+   Copies up to 8 pairs, as for a game voice. NULL restores the initial
+   setting of bins 0 and 1, front left and right, at full volume.
+   When replacing one nonempty list with another, the mixer keeps
+   existing bins in their slots so their levels can glide during playback.
+   If the new list repeats a bin or the combined list exceeds 8 pairs,
+   it uses the supplied list directly. */
 void SOUND_VOICE_CALL sound_voice_route(unsigned talker, const struct port_dsmixbins *bins);
 
 /* Port 4's playback priority, passed as a flag: 1 (priority 0) plays the talker,
@@ -39,24 +42,26 @@ void SOUND_VOICE_CALL sound_voice_route(unsigned talker, const struct port_dsmix
    voice mail to the speakers by a flag of its own and never by priority. */
 void SOUND_VOICE_CALL sound_voice_enable(unsigned talker, int on);
 
-/* Adds decoded samples to the talker's queue (1 s at most: the oldest
-   give way). A talker starts when it holds its lead (initially 120 ms),
-   or when its first sample has waited that long. A mid-word break fades
-   over 10 ms and adds to the next talk's lead. Speech arriving within half
-   a second resumes with a 60 ms lead. A game's talker that has held more
-   than it needs for six seconds trims the excess from its pauses
-   (voice_source.c). Samples fed at a moment play after the sound the device
-   has rendered up to that moment. */
+/* Adds decoded samples to the talker's queue. It holds at most one second
+   and drops the oldest samples first. Playback starts when the queue holds
+   its lead (initially 120 ms) or the first sample has waited that long.
+   A mid-word break fades over 10 ms and adds to the next talk's lead.
+   Speech arriving within half a second resumes with a 60 ms lead.
+   Every six seconds a live talker checks for excess sound to trim from
+   later pauses. With more than 600 ms queued it can skip a block even
+   during speech (voice_source.c). Voice mail skips both cuts.
+   New samples play after the sound the device has rendered so far. */
 void SOUND_VOICE_CALL sound_voice_feed(unsigned talker, const int16_t *samples, unsigned count);
 
 /* The samples the talker holds and has not played. */
 unsigned SOUND_VOICE_CALL sound_voice_held(unsigned talker);
 
-/* The milliseconds until the talker has played all that it holds, its wait
-   before a talk counted. A recent mid-word break gives 0 even with new
-   samples waiting. No talk gives -1. An engine that holds later
-   pieces back for a missing one gives the missing one up when this gets
-   low. */
+/* Returns the milliseconds of sound left to play, including the wait
+   before playback starts. For half a second after a mid-word break,
+   it returns 0 until playback resumes, even if new samples arrive.
+   Otherwise an empty queue gives -1. A disabled or invalid talker
+   also gives -1. An engine that holds later pieces for a missing one
+   gives up on the missing piece when this value gets low. */
 int SOUND_VOICE_CALL sound_voice_left(unsigned talker);
 
 /* The mixer's call, under the device's lock, once for every block it

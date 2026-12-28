@@ -8,9 +8,10 @@
 A picture here is one pass through main_loop_run_frame. An update is one call to game_loop_tick.
 update_rate_test_count.c counts calls between successive starts of the main loop.
 
-Compare mean calls per picture for pictures with 0, 1 and 2 updates. A steady count suggests
-a function runs per picture. A count proportional to the number of updates suggests it runs
-per update. Check these classifications against ROWS, taken from port/compat/docs/picture_and_clock.md.
+Start at report to see how the test checks the counts against ROWS from port/compat/docs/picture_and_clock.md.
+For each function, means gives the average calls per picture for pictures with 0, 1 and 2 updates.
+classify uses these averages to distinguish the two rates. A steady count suggests the function runs per picture.
+A count proportional to the number of updates suggests it runs per update.
 
 The program is one of port/link.py's for Linux, with a call at the start of each of the game's functions:
 
@@ -43,6 +44,9 @@ COUNTER = Path(__file__).with_name("update_rate_test_count.c")
 GUIDES = [Path(__file__).parent / "docs" / name for name in ("picture_size.md", "picture_and_clock.md")]
 KINDS = ("no game", "campaign", "several players", "menus")
 LEAST = 40  # pictures of a sort that make its mean worth reading
+# Without an end-of-code symbol the upper bound can be a function's start.
+# Leave room for that function and nearby code in the counter's address range.
+EXTRA_CODE_BYTES = 4096
 
 SMALL = r"""
 int options[4] = {0, 0, 1, 0}, *game = options, turn, changed;
@@ -113,14 +117,18 @@ def symbols(program):
 
 
 def plain(name):
-    """A function's name as the source has it. The compiler writes ?name@@... or _name@8, and the link one of its
-    LINK_NAME_CHARS (port/linker/link_copies.py) for each @, "~" as a rule."""
+    """Extract the function name from a compiler or linker symbol.
+    The compiler writes names such as ?name@@... and _name@8. The linker can replace each @
+    with a character from LINK_NAME_CHARS in port/linker/link_copies.py.
+    For names starting with ?, recognize @, a period, ~ or # as the separator.
+    For other names, strip leading underscores and split at @, ~ or #."""
     found = re.match(r"\?+(\w+)[@.~#]", name)
     return found.group(1) if found else re.split("[@~#]", name.lstrip("_"))[0]
 
 
 def plain_names():
-    """Check plain() with "@" and with each sign that the link can write in its place."""
+    """Check C++ names with "@" and every character the linker can use in its place.
+    Also check _step@8, _step~8 and the plain name step."""
     names = [name.replace("@", sign) for sign in "@" + LINK_NAME_CHARS for name in ("?step@@YAXXZ", "?step@c_thing@@UAEXXZ")]
     wrong = [name for name in names + ["_step@8", "_step~8", "step"] if plain(name) != "step"]
     print("a function's name with each sign that the link writes for @: %s" % ("FAIL: " + ", ".join(wrong) if wrong else "ok"))
@@ -136,10 +144,11 @@ def counting(folder, places, names, counts):
     at = {key: place_of(places, name) for key, name in names.items()}
     if not all(at.values()):
         raise SystemExit("the program has no " + ", ".join(names[k] for k, v in at.items() if not v))
+    bottom = min(v for k, v in places.items() if plain(k) in ("start", "executable_start"))
     top = max(v for k, v in places.items() if plain(k) in ("etext", "_fini", "main", names["PASS"]))
     env = {"HALO2_RATE_" + key: hex(value) for key, value in at.items()}
     env.update(LD_PRELOAD=str(build_counter(folder)), HALO2_RATE_FILE=str(counts),
-               HALO2_RATE_TEXT="%#x %#x" % (min(places[k] for k in places if plain(k) in ("start", "executable_start")), top + 4096))
+               HALO2_RATE_TEXT="%#x %#x" % (bottom, top + EXTRA_CODE_BYTES))
     return env
 
 
@@ -161,7 +170,7 @@ def means(pictures, calls, kind):
             for u in range(3)]
 
 
-def sort(mean):
+def classify(mean):
     """Classify a function from its mean call counts. Return None if fewer than two means are known.
     The slope estimates extra calls per update. The intercept estimates calls per picture.
     """
@@ -179,8 +188,13 @@ def sort(mean):
         baseline = known[0][1]
 
     # Estimate the fraction of calls independent of updates in a picture with one update.
-    share = baseline / (baseline + max(slope, 0)) if baseline + max(slope, 0) else 0
-    return "picture" if share > 0.8 else "update" if share < 0.2 else "both"
+    estimated_calls = baseline + max(slope, 0)
+    share = baseline / estimated_calls if estimated_calls else 0
+    if share > 0.8:
+        return "picture"
+    if share < 0.2:
+        return "update"
+    return "both"
 
 
 def small_program(folder):
@@ -191,7 +205,10 @@ def small_program(folder):
     env = counting(folder, places, {"PASS": "pass", "TICK": "tick", "GAME": "game", "CLOCK": "rate"}, counts)
     changed = subprocess.run([program], env={**os.environ, **env}).returncode == 0
     pictures, calls = read_counts(counts)
-    found = {plain(functions[at]): (sort(means(pictures, c, 1)), means(pictures, c, 1)) for at, c in calls.items()}
+    found = {}
+    for at, counts_by_group in calls.items():
+        mean = means(pictures, counts_by_group, 1)
+        found[plain(functions[at])] = classify(mean), mean
     wanted = {"by_update": ("update", [0, 2, 4]), "by_picture": ("picture", [1, 1, 1]), "by_both": ("both", [1, 2, 3]),
               "tick": ("update", [0, 1, 2]), "pass": ("picture", [1, 1, 1])}
     good = changed and found == wanted
@@ -201,7 +218,7 @@ def small_program(folder):
 
 
 def run_game(args, program, folder, counts):
-    functions, places = symbols(program)
+    _, places = symbols(program)
     env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
     env.update(counting(folder, places, {"PASS": "main_loop_run_frame", "TICK": "game_loop_tick", "GAME": "g_current_game",
                                          "CLOCK": "g_video_refresh_rate"}, counts))
@@ -234,23 +251,24 @@ def report(program, counts, list_file):
         if any(pictures[kind, u] for u in range(4)):
             print("%s: pictures with 0, 1, 2 updates: %s" % (name, ", ".join(str(pictures[kind, u]) for u in range(3))))
     lines, found = [], collections.defaultdict(set)
-    for at, c in calls.items():
+    for at, counts_by_group in calls.items():
         for kind in range(1, 4):
-            mean = means(pictures, c, kind)
-            what = sort(mean)
-            if what:
+            mean = means(pictures, counts_by_group, kind)
+            classification = classify(mean)
+            if classification:
                 name = plain(functions.get(at, hex(at)))
-                found[name] |= {what} if kind in GAMES and what != "seldom" else set()
-                lines.append("%s\t%#x\t%s\t%s\t%s" % (name, at, KINDS[kind], what,
-                                                    "\t".join("-" if m is None else "%.3f" % m for m in mean)))
+                if kind in GAMES and classification != "seldom":
+                    found[name].add(classification)
+                averages = "\t".join("-" if m is None else "%.3f" % m for m in mean)
+                lines.append("%s\t%#x\t%s\t%s\t%s" % (name, at, KINDS[kind], classification, averages))
     if list_file:
         Path(list_file).write_text("function\tplace\tgame\tby\tcalls with 0\t1\t2 updates\n" + "\n".join(sorted(lines)) + "\n")
-    met = [name for name in ROWS if found[name]]
+    met = [name for name in ROWS if name in found]
     wrong = [name for name in met if found[name] != {ROWS[name]}]
     for name in wrong:
         print("%s: %s, not %s" % (name, " and ".join(sorted(found[name])), ROWS[name]))
     print("%d functions called; of the table's %d, %d were met in a game, %d of them on another side" % (
-        len(found), len(ROWS), len(met), len(wrong)))
+        len(calls), len(ROWS), len(met), len(wrong)))
     if len(met) < len(ROWS):
         print("not met: " + " ".join(name for name in ROWS if name not in met))
     return bool(met) and not wrong

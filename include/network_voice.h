@@ -36,7 +36,7 @@ enum e_voice_port_mode
 class c_voice_xhv : public ITitleXHV
 {
 public:
-	/* A nonempty packet marks the local player as speaking and passes the bytes to chat. */
+	/* Marks the local player as speaking and passes the bytes to chat. Ignores empty packets. */
 	STDMETHOD(LocalChatDataReady)(DWORD port, DWORD size, VOID *data);
 
 	/* Tracks headset insertion and removal. */
@@ -69,7 +69,8 @@ public:
 };
 
 /* The sound driver saves the four corner speakers' settings when it loads the effects image.
-   It restores an effect when a frame passes without any sound using it. */
+   At the end of each frame it restores the settings of each speaker effect that sounds
+   used last frame and leave unused this frame. */
 struct s_voice_effects
 {
 	LPDSEFFECTIMAGEDESC description;
@@ -131,20 +132,23 @@ void __fastcall voice_apply_player_voice_mask(long voice_mask, long controller_i
 
 /* Returns true if the controller's user can talk.
    Voice must be available, a headset must be present and voice output must be enabled.
-   A signed-in online user also needs permission to use voice. */
+   A signed-in online user also needs permission to use voice unless the game uses system link. */
 bool __fastcall voice_port_can_talk(long port);
 
-/* Checks only for more than 16 bytes and the 'RIFF', 'WAVE' and 'fmt ' tags in the first 16. */
+/* Returns true if the buffer has more than 16 bytes and the first 16 contain the 'RIFF',
+   'WAVE' and 'fmt ' tags in their expected positions. Checks nothing else. */
 bool __fastcall voice_data_is_wave(const long *wave_file, long size);
 
 /* Plays a WAVE message of size bytes in voice mail mode unless output is off. Selecting speakers
    or being unable to talk bypasses the headset requirement. */
 void __fastcall voice_play_voice_mail(long port, const long *wave_file, long size);
 
-/* Starts recording a voice mail message into the caller's buffer.
+/* Requests a voice mail recording in the caller's buffer.
    When voice is available, it clears buffer_size bytes and zeroes both outputs before trying to record.
-   Recording needs voice mail mode and a headset. Keep the buffer and outputs alive until the callback
-   writes size in bytes and duration in milliseconds. maximum_time is also in milliseconds. */
+   Recording needs voice mail mode and a headset. Both output pointers must be valid.
+   The call returns no success flag. Check g_voice_xhv.voice_mail_active[port] for activity.
+   If recording starts, keep the buffer and outputs alive until the callback writes size in bytes
+   and duration in milliseconds. maximum_time is also in milliseconds. */
 void __fastcall voice_record_voice_mail(
 	long port, DWORD maximum_time, DWORD buffer_size, BYTE *buffer, DWORD *size, DWORD *duration);
 
@@ -162,7 +166,8 @@ void __fastcall voice_mail_stop_if_present(long port);
    Returns NULL when chat is disabled or the session has no current roster. */
 void *__fastcall voice_get_membership(void);
 
-/* One bit per session player on this machine, zero without a roster. */
+/* Returns a mask with one bit set for each session player on this machine.
+   Returns zero without a roster. */
 dword __fastcall voice_get_local_player_mask(void);
 
 /* Finds the session player using this controller, or NONE. */
@@ -173,10 +178,12 @@ long __fastcall voice_find_player(long controller_index);
    Returns zero if the controller has no player. */
 dword __fastcall voice_get_controller_voice_state(long controller_index);
 
-/* Tests the listener's mute mask for the talker's session player index. */
+/* Returns true if the listener has muted the talker's session player index.
+   Returns false when voice is unavailable. */
 bool __fastcall voice_player_is_muted(long listener_player, long talker_player);
 
-/* Tests the player's voice-off flag. Returns false without the engine or a player in this slot. */
+/* Returns true if the player has turned voice off.
+   Returns false without the engine or a player in this slot. */
 bool __fastcall voice_player_has_disabled_voice(long player_index);
 
 /* Returns true if the session player's can-talk flag is set and voice output is enabled. */
@@ -184,7 +191,7 @@ bool __fastcall voice_player_can_talk(long player_index);
 
 /* Returns true if the player's port supplies speech this frame or the engine reports
    that the remote player is talking. */
-bool __fastcall voice_player_is_speaking(long player);
+bool __fastcall voice_player_is_speaking(long player_slot);
 
 /* Returns true if voice is available and the running simulation has a confirmed record for this player. */
 bool __fastcall voice_player_is_in_world(long player_index);
@@ -192,8 +199,9 @@ bool __fastcall voice_player_is_in_world(long player_index);
 /* Returns that player's s_player_datum, or NULL if voice_player_is_in_world fails. */
 byte *__fastcall voice_get_world_player(long player_index);
 
-/* A player in the world counts as alive with a unit or no previous unit. After death, the previous
-   unit keeps the player in live chat for up to one second. */
+/* Returns true if a player in the world counts as alive for voice chat.
+   A player with a unit or no previous unit counts as alive.
+   After death, the previous unit keeps the player in live chat for up to one second. */
 bool __fastcall voice_player_is_alive(long player_index);
 
 /* Returns true if the first player is local, the second is remote and voice treats them as allies.
@@ -202,19 +210,23 @@ bool __fastcall voice_player_is_alive(long player_index);
 bool __fastcall voice_players_on_same_side(long local_player, long remote_player);
 
 /* Returns true if this machine treats the member as a direct destination for voice.
-   The relay targets every member. Other machines check the direct routes of their local talkers. */
+   A member is one machine, possibly with several players. The relay forwards speech to other
+   machines and treats every member as a target. Other machines check the direct routes of
+   their local talkers. */
 bool __fastcall voice_member_is_route_target(long member);
 
 /* True when chat is enabled and at least one channel has speech queued for the member with this index. */
 bool __fastcall voice_member_has_channel(long member_index);
 
-/* Bytes needed for all queued speech for this member, including headers and any relay masks.
+/* Returns the byte count for all speech queued for this member, including headers and any relay masks.
    Returns zero with chat disabled or nothing queued. */
 long __fastcall voice_member_get_bandwidth(long member_index);
 
 /* Packs as many whole entries as fit in capacity bytes, removing this member from their destinations.
    Returns the byte count, or zero if chat is disabled or no entry could be sent.
-   One entry needs 15 bytes, or 17 for the relay. A short relay packet can change the header and return zero. */
+   The packet and each channel have a 2-byte header. Each entry takes 11 bytes, or 13 for the relay.
+   A packet with one entry needs 15 bytes, or 17 for the relay.
+   A short relay packet can change the header and return zero. */
 long __stdcall voice_write_packet(long member_index, byte *output, long capacity);
 
 #endif

@@ -15,15 +15,20 @@
    target that is drawn in every frame is whole at the next one, but one the game
    drew once and only reads after that has what its memory held before the draw.
 
-   Which card, and when. A driver that is not there yet is asked for again after 1,
-   2, 4, 8 and then every 15 seconds, for as long as the game runs.
+   Which card, and when. If the driver is unavailable, the backend keeps
+   trying for as long as the game runs. The usual delays are 1, 2, 4 and
+   8 seconds, then 15 seconds between tries. Repeated failures to reopen
+   the device on the game thread increase the delay to as much as five
+   minutes (port_vk_answers_wrong).
 
    - For the first ten seconds only the card that was lost is taken, so that one
      whose driver is just being replaced does not lose its place to a slower one.
-   - After that another card may draw. The first one is still asked for, every 15
-     seconds and after five minutes once a minute. Once it can be opened the images
-     go to the memory and it draws again. Where it is lost again within a minute,
-     or does not open after all, the other one keeps its place.
+   - After that another card may draw. The backend checks the first card
+     every 15 seconds and after five minutes once a minute. If the check
+     succeeds, the backend saves the replacement's images to memory and
+     closes it before opening the first card. If the first card fails to
+     open or is lost again within a minute, the backend tries another
+     card first. Once that card opens, it keeps its place.
    - A software device never takes a lost card's place.
    - The first try is made on the game's thread. Later tries ask on a thread
      of their own where one can be started (port_vk_ask_main): an instance,
@@ -32,16 +37,19 @@
    Short of memory. That is not the end either, as another program may have filled
    the card for a moment. What the images hold goes to the memory where it can,
    everything on the card goes, and it is opened again two seconds later. Where the
-   processor draws, a second shortage within a minute is told to the window's watch
-   over the addresses (port_window_room_refused): with everything let go in between,
-   it is no level left behind that fills them.
+   processor draws, a shortage within a minute of reopening after a loss
+   alerts the window's watch over the addresses (port_window_room_refused).
+   The backend releases everything between the two failures, so a previous
+   level cannot still be taking up those addresses.
 
-   Hangs. A device that does not answer (port_vk_wait_fences) is taken for a lost
-   one, but nothing of it is waited for or let go (port_vk_leave_all), and the
-   asking thread tries it before the game's does, as a driver that hangs may do so
-   in any call. The second one that hangs in a run is the last. So is the first
-   where the processor draws, as what it had stays taken and would be taken once
-   more.
+   Hangs. The backend treats a device that stops answering (port_vk_wait_fences)
+   as lost. During recovery it skips further waits and leaves the device's
+   resources allocated (port_vk_leave_all). A separate thread tries the device
+   before the game thread does because any driver call can hang.
+   The backend gives up after the second hang in a run. If the processor draws,
+   it gives up after the first hang because reopening would allocate the same
+   resources again. At shutdown port_vulkan_stop still waits a limited time
+   for that processor device's pending work.
 
    Given up. After PORT_VK_LOSSES losses in a row, each after the first within
    a minute of reopening, no device is opened again.
@@ -71,9 +79,7 @@ static int port_vk_software_said;        /* the log has said that no card can be
 
 static long long port_vk_milliseconds(void)
 {
-	struct timespec now;
-	PORT_VK_CLOCK(CLOCK_MONOTONIC, &now);
-	return now.tv_sec * 1000LL + now.tv_nsec / 1000000;
+	return (long long)(port_vk_nanoseconds() / 1000000u);
 }
 
 /* A call failed: WHAT says which, RESULT how. The log is told, and the backend is
@@ -154,7 +160,7 @@ static int port_vk_broke(VkResult result, char const *what)
    A visibility test still awaiting a count takes the software count or a guess (graphics_visibility.c). */
 static void port_vk_release_commands(void)
 {
-	PORT_VK_GO(vkDestroyCommandPool, port_vk_pool);
+	PORT_VK_DESTROY_AND_CLEAR(vkDestroyCommandPool, port_vk_pool);
 	memset(port_vk_command_buffers, 0, sizeof(port_vk_command_buffers));
 	memset(port_vk_ahead_buffers, 0, sizeof(port_vk_ahead_buffers));
 	port_vk_commands = NULL;
@@ -187,56 +193,56 @@ static void port_vk_release_images(void)
 	port_vk_block_refused = 0;
 	port_vk_texture_top = 0;
 	memset(port_vk_texture_hints, 0, sizeof(port_vk_texture_hints));
-	for (i = 0; i < PORT_VULKAN_IMAGES; i++)
-		port_vk_image_destroy(&port_vulkan_images[i]);
+	port_vk_destroy_target_images();
 }
 
 /* the shaders, pipelines and sets that draws use, and the rings they are
    written to */
 static void port_vk_release_drawing(void)
 {
+	enum { channel_mask_count = sizeof(port_vk_pipelines) / sizeof(port_vk_pipelines[0]) };
 	int i;
-	for (i = 0; i < 16; i++)
-		PORT_VK_GO(vkDestroyPipeline, port_vk_pipelines[i]);
-	PORT_VK_GO(vkDestroyPipelineLayout, port_vk_pipeline_layout);
-	PORT_VK_GO(vkDestroyShaderModule, port_vk_vertex_shader);
-	PORT_VK_GO(vkDestroyShaderModule, port_vk_fragment_shader);
-	PORT_VK_GO(vkDestroyBuffer, port_vk_vertex_buffer);
-	PORT_VK_GO(vkFreeMemory, port_vk_vertex_memory);
+	for (i = 0; i < channel_mask_count; i++)
+		PORT_VK_DESTROY_AND_CLEAR(vkDestroyPipeline, port_vk_pipelines[i]);
+	PORT_VK_DESTROY_AND_CLEAR(vkDestroyPipelineLayout, port_vk_pipeline_layout);
+	PORT_VK_DESTROY_AND_CLEAR(vkDestroyShaderModule, port_vk_vertex_shader);
+	PORT_VK_DESTROY_AND_CLEAR(vkDestroyShaderModule, port_vk_fragment_shader);
+	PORT_VK_DESTROY_AND_CLEAR(vkDestroyBuffer, port_vk_vertex_buffer);
+	PORT_VK_DESTROY_AND_CLEAR(vkFreeMemory, port_vk_vertex_memory);
 	port_vk_vertex_floats = NULL;
 	port_vk_vertex_used = 0;
 	port_vk_drawing = 0;
 	for (i = 0; i < port_vk_shader_count; i++)
-		PORT_VK_GO(vkDestroyShaderModule, port_vk_shaders[i].module);
+		PORT_VK_DESTROY_AND_CLEAR(vkDestroyShaderModule, port_vk_shaders[i].module);
 	free(port_vk_shaders);
 	port_vk_shaders = NULL;
 	port_vk_shader_count = 0;
 	port_vk_shaders_gone = 0;
 	for (i = 0; i < port_vk_pipeline_count; i++)
 		if (port_vk_pipeline_table[i].made)
-			PORT_VK_GO(vkDestroyPipeline, port_vk_pipeline_table[i].pipeline);
+			PORT_VK_DESTROY_AND_CLEAR(vkDestroyPipeline, port_vk_pipeline_table[i].pipeline);
 	free(port_vk_pipeline_table);
 	port_vk_pipeline_table = NULL;
 	port_vk_pipeline_count = 0;
-	PORT_VK_GO(vkDestroySampler, port_vk_the_sampler);
+	PORT_VK_DESTROY_AND_CLEAR(vkDestroySampler, port_vk_the_sampler);
 	for (i = 0; i < port_vk_sampler_count; i++)
-		PORT_VK_GO(vkDestroySampler, port_vk_samplers[i].sampler);
+		PORT_VK_DESTROY_AND_CLEAR(vkDestroySampler, port_vk_samplers[i].sampler);
 	port_vk_sampler_count = 0;
 	/* (the kept sets go with their pools) */
 	for (i = 0; i < PORT_VULKAN_SUBMITS; i++)
-		PORT_VK_GO(vkDestroyDescriptorPool, port_vk_descriptor_pools[i]);
+		PORT_VK_DESTROY_AND_CLEAR(vkDestroyDescriptorPool, port_vk_descriptor_pools[i]);
 	memset(port_vk_slot_sets, 0, sizeof(port_vk_slot_sets));
-	PORT_VK_GO(vkDestroyBuffer, port_vk_uniform_buffer);
-	PORT_VK_GO(vkFreeMemory, port_vk_uniform_memory);
+	PORT_VK_DESTROY_AND_CLEAR(vkDestroyBuffer, port_vk_uniform_buffer);
+	PORT_VK_DESTROY_AND_CLEAR(vkFreeMemory, port_vk_uniform_memory);
 	port_vk_uniform_bytes = NULL;
 	port_vk_uniform_used = 0;
-	PORT_VK_GO(vkDestroyBuffer, port_vk_texture_staging);
-	PORT_VK_GO(vkFreeMemory, port_vk_texture_staging_memory);
+	PORT_VK_DESTROY_AND_CLEAR(vkDestroyBuffer, port_vk_texture_staging);
+	PORT_VK_DESTROY_AND_CLEAR(vkFreeMemory, port_vk_texture_staging_memory);
 	port_vk_texture_staging_bytes = NULL;
 	port_vk_texture_staging_used = 0;
-	PORT_VK_GO(vkDestroyPipelineLayout, port_vk_pixel_layout);
-	PORT_VK_GO(vkDestroyDescriptorSetLayout, port_vk_pixel_set_layout);
-	PORT_VK_GO(vkDestroyShaderModule, port_vk_pixel_vertex);
+	PORT_VK_DESTROY_AND_CLEAR(vkDestroyPipelineLayout, port_vk_pixel_layout);
+	PORT_VK_DESTROY_AND_CLEAR(vkDestroyDescriptorSetLayout, port_vk_pixel_set_layout);
+	PORT_VK_DESTROY_AND_CLEAR(vkDestroyShaderModule, port_vk_pixel_vertex);
 	port_vk_pixel_ready = 0;
 	port_vk_pixel_drawing = 0;
 	/* (how the next device reads its texels is settled again) */
@@ -250,32 +256,32 @@ static void port_vk_release_drawing(void)
 static void port_vk_release_buffers(void)
 {
 	int i;
-	PORT_VK_GO(vkDestroyQueryPool, port_vk_query_pool);
-	PORT_VK_GO(vkDestroyBuffer, port_vk_query_buffer);
-	PORT_VK_GO(vkFreeMemory, port_vk_query_memory);
+	PORT_VK_DESTROY_AND_CLEAR(vkDestroyQueryPool, port_vk_query_pool);
+	PORT_VK_DESTROY_AND_CLEAR(vkDestroyBuffer, port_vk_query_buffer);
+	PORT_VK_DESTROY_AND_CLEAR(vkFreeMemory, port_vk_query_memory);
 	port_vk_query_bytes = NULL;
 	port_vk_query_state = 0;
-	PORT_VK_GO(vkDestroyPipeline, port_vk_order_pipeline);
-	PORT_VK_GO(vkDestroyShaderModule, port_vk_order_module);
+	PORT_VK_DESTROY_AND_CLEAR(vkDestroyPipeline, port_vk_order_pipeline);
+	PORT_VK_DESTROY_AND_CLEAR(vkDestroyShaderModule, port_vk_order_module);
 	port_vk_order_state = 0;
-	PORT_VK_GO(vkDestroyPipeline, port_vk_words_pipeline);
-	PORT_VK_GO(vkDestroyPipelineLayout, port_vk_words_layout);
-	PORT_VK_GO(vkDestroyDescriptorPool, port_vk_words_pool);
+	PORT_VK_DESTROY_AND_CLEAR(vkDestroyPipeline, port_vk_words_pipeline);
+	PORT_VK_DESTROY_AND_CLEAR(vkDestroyPipelineLayout, port_vk_words_layout);
+	PORT_VK_DESTROY_AND_CLEAR(vkDestroyDescriptorPool, port_vk_words_pool);
 	port_vk_words_set = VK_NULL_HANDLE;
-	PORT_VK_GO(vkDestroyDescriptorSetLayout, port_vk_words_set_layout);
-	PORT_VK_GO(vkDestroyShaderModule, port_vk_words_module);
-	PORT_VK_GO(vkDestroyBuffer, port_vk_words_buffer);
-	PORT_VK_GO(vkFreeMemory, port_vk_words_memory);
+	PORT_VK_DESTROY_AND_CLEAR(vkDestroyDescriptorSetLayout, port_vk_words_set_layout);
+	PORT_VK_DESTROY_AND_CLEAR(vkDestroyShaderModule, port_vk_words_module);
+	PORT_VK_DESTROY_AND_CLEAR(vkDestroyBuffer, port_vk_words_buffer);
+	PORT_VK_DESTROY_AND_CLEAR(vkFreeMemory, port_vk_words_memory);
 	port_vk_words_size = 0;
 	port_vk_words_state = 0;
-	PORT_VK_GO(vkDestroyBuffer, port_vk_carry);
-	PORT_VK_GO(vkFreeMemory, port_vk_carry_memory);
+	PORT_VK_DESTROY_AND_CLEAR(vkDestroyBuffer, port_vk_carry);
+	PORT_VK_DESTROY_AND_CLEAR(vkFreeMemory, port_vk_carry_memory);
 	port_vk_carry_bytes = NULL;
 	port_vk_carry_state = 0;
 	for (i = 0; i < PORT_VULKAN_WINDOW_COPIES; i++)
 	{
-		PORT_VK_GO(vkDestroyBuffer, port_vk_window_copies[i].buffer);
-		PORT_VK_GO(vkFreeMemory, port_vk_window_copies[i].memory);
+		PORT_VK_DESTROY_AND_CLEAR(vkDestroyBuffer, port_vk_window_copies[i].buffer);
+		PORT_VK_DESTROY_AND_CLEAR(vkFreeMemory, port_vk_window_copies[i].memory);
 		memset(&port_vk_window_copies[i], 0, sizeof(port_vk_window_copies[i]));
 	}
 }
@@ -285,13 +291,14 @@ static void port_vk_release_device(void)
 {
 	int i;
 	for (i = 0; i < PORT_VK_STARTS * PORT_VK_STARTS; i++)
-		PORT_VK_GO(vkDestroyRenderPass, port_vk_passes[i / PORT_VK_STARTS][i % PORT_VK_STARTS]);
+		PORT_VK_DESTROY_AND_CLEAR(vkDestroyRenderPass, port_vk_passes[i / PORT_VK_STARTS][i % PORT_VK_STARTS]);
+	PORT_VK_DESTROY_AND_CLEAR(vkDestroyRenderPass, port_vk_stencil_pass);
 	port_vk_depth_format = 0;
 	port_vk_depth_float = 0;
 	port_vk_told_by_hand = 0;
 	for (i = 0; i < PORT_VULKAN_SUBMITS; i++)
-		PORT_VK_GO(vkDestroyFence, port_vk_fences[i]);
-	PORT_VK_GO(vkDestroyFence, port_vk_idle_fence);
+		PORT_VK_DESTROY_AND_CLEAR(vkDestroyFence, port_vk_fences[i]);
+	PORT_VK_DESTROY_AND_CLEAR(vkDestroyFence, port_vk_idle_fence);
 	port_vk_idle_out = 0;
 #ifdef PORT_VK_ROOM_WATCH
 	port_window_room_driver(NULL);
@@ -299,7 +306,7 @@ static void port_vk_release_device(void)
 	/* (the program may end while the game's thread has the window's question
 	   with the driver: port_vulkan_room) */
 	pthread_mutex_lock(&port_vk_room_lock);
-	PORT_VK_GO(vkFreeMemory, port_vk_room_held);
+	PORT_VK_DESTROY_AND_CLEAR(vkFreeMemory, port_vk_room_held);
 	if (!port_vk_hung)
 		vkDestroyDevice(port_vk_device, NULL);
 	port_vk_device = NULL;
@@ -367,17 +374,16 @@ void port_vulkan_loss_counts(unsigned long counts[3])
    the cards the question allows can be opened (0 none, PORT_VK_TAKE_OTHER,
    PORT_VK_TAKE_FIRST). An instance of its own is asked, as the loader reads
    its drivers when one is made; the backend's own things are not touched. */
+enum { PORT_VK_ASK_IDLE, PORT_VK_ASK_RUNNING, PORT_VK_ASK_ANSWERED };
 static struct
 {
 	pthread_t thread;
-	int state;                           /* 0 none, 1 under way, 2 answered */
+	int state;
 	int order[2];                        /* what is asked for, in this order (0: nothing more) */
 	struct port_vk_card first;
 	int answer;
 	char const *why;                     /* of the first asked for */
-	double milliseconds;
 } port_vk_ask;
-static unsigned long port_vk_ask_count;
 /* The program may end on a thread that is not the game's (the window's close,
    the time limit's), and the game goes on drawing meanwhile: from the end's
    beginning on no question is put and no device opened, and of the two
@@ -386,33 +392,26 @@ static unsigned long port_vk_ask_count;
 static pthread_mutex_t port_vk_ask_lock = PTHREAD_MUTEX_INITIALIZER;
 static int port_vk_ending;
 
-/* whether a card opens: with a queue that draws, let go at once */
+/* Return 1 if the card opens with any graphics queue, then close it.
+   Only startup (port_vulkan_pick) needs to prefer a queue that also runs compute shaders. */
 static int port_vk_ask_card(VkPhysicalDevice physical)
 {
-	static float const priority = 1.0f;
 	VkQueueFamilyProperties families[16];
+	uint32_t const family_room = sizeof(families) / sizeof(families[0]);
 	VkDeviceQueueCreateInfo queue_info;
 	VkDeviceCreateInfo device_info;
 	VkDevice device = NULL;
 	uint32_t count = 0, family;
 	vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, NULL);
-	if (count > 16)
-		count = 16;
+	if (count > family_room)
+		count = family_room;
 	vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, families);
-	for (family = 0; family < count &&
-		!((families[family].queueFlags & VK_QUEUE_GRAPHICS_BIT) && families[family].queueCount);)
-		family++;
+	for (family = 0; family < count; family++)
+		if ((families[family].queueFlags & VK_QUEUE_GRAPHICS_BIT) && families[family].queueCount)
+			break;
 	if (family == count)
 		return 0;
-	memset(&queue_info, 0, sizeof(queue_info));
-	queue_info.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-	queue_info.queueFamilyIndex = family;
-	queue_info.queueCount = 1;
-	queue_info.pQueuePriorities = &priority;
-	memset(&device_info, 0, sizeof(device_info));
-	device_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-	device_info.queueCreateInfoCount = 1;
-	device_info.pQueueCreateInfos = &queue_info;
+	port_vk_request_queue(family, &queue_info, &device_info);
 	if (vkCreateDevice(physical, &device_info, NULL, &device) != VK_SUCCESS)
 		return 0;
 	vkDestroyDevice(device, NULL);
@@ -443,7 +442,6 @@ static int port_vk_ask_open(VkInstance instance, int take, char const **why)
 
 static void *port_vk_ask_main(void *unused)
 {
-	uint64_t const from = port_vk_nanoseconds();
 	VkInstance instance = NULL;
 	int i, version_11;
 	(void)unused;
@@ -461,8 +459,7 @@ static void *port_vk_ask_main(void *unused)
 		}
 		vkDestroyInstance(instance, NULL);
 	}
-	port_vk_ask.milliseconds = (double)(port_vk_nanoseconds() - from) / 1e6;
-	__atomic_store_n(&port_vk_ask.state, 2, __ATOMIC_RELEASE);
+	__atomic_store_n(&port_vk_ask.state, PORT_VK_ASK_ANSWERED, __ATOMIC_RELEASE);
 	return NULL;
 }
 
@@ -483,28 +480,29 @@ static int port_vk_ask_begin(void)
 	port_vk_ask.first = port_vk_card_first;
 	port_vk_ask.order[0] = port_vk_lost && port_vk_first_card_bad ? PORT_VK_TAKE_OTHER : PORT_VK_TAKE_FIRST;
 	port_vk_ask.order[1] = !port_vk_lost || !others ? 0 : port_vk_first_card_bad ? PORT_VK_TAKE_FIRST : PORT_VK_TAKE_OTHER;
-	port_vk_ask.state = 1;
-	port_vk_ask_count++;
+	port_vk_ask.state = PORT_VK_ASK_RUNNING;
 	if (pthread_create(&port_vk_ask.thread, NULL, port_vk_ask_main, NULL) != 0)
-		port_vk_ask.state = begun = 0;
+	{
+		port_vk_ask.state = PORT_VK_ASK_IDLE;
+		begun = 0;
+	}
 	pthread_mutex_unlock(&port_vk_ask_lock);
 	return begun;
 }
 
-/* its answer taken, and its thread, which has ended or is about to: 1 when
-   there was one */
-static int port_vk_ask_taken(void)
+/* Join the probe thread and clear its state if it has answered. Return 1 if the caller can read the answer. */
+static int port_vk_join_if_answered(void)
 {
-	int there;
+	int answered;
 	pthread_mutex_lock(&port_vk_ask_lock);
-	there = __atomic_load_n(&port_vk_ask.state, __ATOMIC_ACQUIRE) == 2;
-	if (there)
+	answered = __atomic_load_n(&port_vk_ask.state, __ATOMIC_ACQUIRE) == PORT_VK_ASK_ANSWERED;
+	if (answered)
 	{
 		pthread_join(port_vk_ask.thread, NULL);
-		port_vk_ask.state = 0;
+		port_vk_ask.state = PORT_VK_ASK_IDLE;
 	}
 	pthread_mutex_unlock(&port_vk_ask_lock);
-	return there;
+	return answered;
 }
 
 /* at the program's end: a question under way is waited for, but not longer
@@ -515,14 +513,11 @@ static void port_vk_ask_end(void)
 	pthread_mutex_lock(&port_vk_ask_lock);
 	__atomic_store_n(&port_vk_ending, 1, __ATOMIC_RELEASE);
 	pthread_mutex_unlock(&port_vk_ask_lock);
-	for (i = 0; __atomic_load_n(&port_vk_ask.state, __ATOMIC_ACQUIRE) == 1 && i < 400; i++)
-	{
-		struct timespec const rest = { 0, 5000000 };
-		nanosleep(&rest, NULL);
-	}
+	for (i = 0; __atomic_load_n(&port_vk_ask.state, __ATOMIC_ACQUIRE) == PORT_VK_ASK_RUNNING && i < PORT_VK_STOP_POLLS; i++)
+		nanosleep(&port_vk_stop_interval, NULL);
 	/* (one that is still in the driver is left there: nothing joins it, and
 	   its answer is nobody's) */
-	port_vk_ask_taken();
+	port_vk_join_if_answered();
 }
 
 int port_vulkan_on_other_card(void)
@@ -530,9 +525,11 @@ int port_vulkan_on_other_card(void)
 	return port_vk_on_other_card;
 }
 
-/* a card that answered the question and could not be used all the same: how
-   often in a row. The try is made on the game's thread and stops the picture,
-   so its rest doubles, to five minutes at most */
+/* Counts failed attempts to reopen a device on the game thread since the
+   last successful opening. The first attempt after a loss and an attempt
+   to switch back from a working replacement do not count.
+   Each attempt stops the picture, so repeated failures double the delay
+   up to five minutes. */
 static int port_vk_answers_wrong;
 
 /* when to ask next after a try that failed, and what the log says of it */
@@ -558,13 +555,76 @@ static void port_vk_again_later(long long now, char const *why)
 	}
 }
 
+/* From a card that still draws, before the first one is opened again: its commands end, its counts are read, and what
+   only its images have goes to the memory */
+static void port_vk_leave_other_card(void)
+{
+	port_vk_flush(PORT_DRAIN_END);
+	if (port_vulkan_state > 0)
+		port_vk_images_to_memory(0, 0xffffffffu, PORT_DOWNLOAD_RETIRED, 0, NULL);
+	if (port_vulkan_state > 0)
+		port_vk_carry_access(0, 0xffffffffu);
+	port_vk_lost = 1;
+	port_vk_tries = 0;
+	port_vk_software_said = 0;
+	port_vk_lost_at = port_vk_milliseconds();
+}
+
+/* Restores Vulkan drawing after a successful opening and records the recovery.
+   TAKE identifies the first card or a replacement. BACK means a replacement
+   was drawing until now. If a replacement draws, the backend checks the
+   first card again after PORT_VK_AGAIN_REST unless port_vk_first_card_bad
+   tells it to keep the replacement. */
+static void port_vk_opened_again(int take, int back, long long now)
+{
+	port_vk_was_on_other_card = port_vk_on_other_card;
+	port_vk_on_other_card = take == PORT_VK_TAKE_OTHER;
+	port_vk_lost = 0;
+	port_vk_answers_wrong = 0;
+	port_vk_opened_at = now;
+	port_vk_again_at = now + PORT_VK_AGAIN_REST;
+	port_vk_loss_count[1]++;
+	/* every texture is new, and is compared with the memory
+	   (graphics_target.h's port_memory_changes) */
+	port_memory_changes();
+	port_vulkan_state = 1;
+	if (port_vk_on_other_card)
+		fprintf(stderr, "graphics: another graphics card draws (%s) after %.1f s, at try %d%s\n", port_vulkan_name,
+			(double)(now - port_vk_lost_at) / 1000.0, port_vk_tries, port_vk_first_card_bad ? "" :
+			": the first one is asked for every 15 seconds and draws again once it is there");
+	else if (back)
+		fprintf(stderr, "graphics: the first graphics card is there again and draws (%s), after %.1f s\n", port_vulkan_name,
+			(double)(now - port_vk_first_lost_at) / 1000.0);
+	else
+		fprintf(stderr, "graphics: %s is open again (%s) after %.1f s, at try %d\n",
+			port_vk_card_called(&port_vk_card_open), port_vulkan_name, (double)(now - port_vk_lost_at) / 1000.0, port_vk_tries);
+}
+
+/* The device could not be opened: when it is tried again, and with which card. It could be opened a moment ago, or
+   answered the question, and is no good all the same: another card first, where there is one */
+static void port_vk_not_opened(int take, int back, long long now)
+{
+	port_vk_release();
+	if (back)
+	{
+		port_vk_first_card_bad = 1;
+		port_vk_on_other_card = 0;
+	}
+	else if (take == PORT_VK_TAKE_FIRST && port_vk_tries > 1 && now - port_vk_first_lost_at >= PORT_VK_SAME_DEVICE)
+		port_vk_first_card_bad = 1;
+	/* (the first try, in the frame of the loss, had no answer before it) */
+	port_vk_answers_wrong += !back && port_vk_tries > 1;
+	port_vk_again_later(now, port_vk_why);
+	if (back)
+		port_vk_again_at = now;
+}
+
 /* The device made again, on the game's thread between two frames: the card the
    game began with, or another one (TAKE). Also when that first card is back while
    another one draws: then what the other one holds is saved first */
 static void port_vk_open_again(int take)
 {
-	long long now;
-	int opened, back = !port_vk_lost;    /* switching back from a working replacement card */
+	int const back = !port_vk_lost;      /* switching back from a working replacement card */
 	/* (opening a device takes a while: the blanks of a stop) */
 	port_stop_begin();
 	/* what the software path was given meanwhile is in the memory before
@@ -572,73 +632,18 @@ static void port_vk_open_again(int take)
 	port_raster_wait(PORT_STEP_BACKEND);
 	pthread_mutex_lock(&port_vulkan_lock);
 	/* (the program's end had the lock before: what it let go stays so) */
-	if (__atomic_load_n(&port_vk_ending, __ATOMIC_ACQUIRE))
+	if (!__atomic_load_n(&port_vk_ending, __ATOMIC_ACQUIRE))
 	{
-		pthread_mutex_unlock(&port_vulkan_lock);
-		port_stop_end();
-		return;
-	}
-	if (back)
-	{
-		/* from a card that still draws: its commands end, its counts are
-		   read, and what only its images have goes to the memory */
-		port_vk_flush(PORT_DRAIN_END);
-		if (port_vulkan_state > 0)
-			port_vk_images_to_memory(0, 0xffffffffu, PORT_DOWNLOAD_RETIRED, 0, NULL);
-		if (port_vulkan_state > 0)
-			port_vk_carry_access(0, 0xffffffffu);
-		port_vk_lost = 1;
-		port_vk_tries = 0;
-		port_vk_software_said = 0;
-		port_vk_lost_at = port_vk_milliseconds();
-	}
-	/* the old device goes, the new one is opened */
-	port_vk_tries++;
-	port_vk_release();
-	port_vk_take = take;
-	opened = !port_vk_hung && port_vulkan_start();
-	now = port_vk_milliseconds();
-	if (opened)
-	{
-		port_vk_was_on_other_card = port_vk_on_other_card;
-		port_vk_on_other_card = take == PORT_VK_TAKE_OTHER;
-		port_vk_lost = 0;
-		port_vk_answers_wrong = 0;
-		port_vk_opened_at = now;
-		port_vk_again_at = now + PORT_VK_AGAIN_REST;
-		port_vk_loss_count[1]++;
-		/* every texture is new, and is compared with the memory
-		   (graphics_target.h's port_memory_changes) */
-		port_memory_changes();
-		port_vulkan_state = 1;
-		if (port_vk_on_other_card)
-			fprintf(stderr, "graphics: another graphics card draws (%s) after %.1f s, at try %d%s\n", port_vulkan_name,
-				(double)(now - port_vk_lost_at) / 1000.0, port_vk_tries, port_vk_first_card_bad ? "" :
-				": the first one is asked for every 15 seconds and draws again once it is there");
-		else if (back)
-			fprintf(stderr, "graphics: the first graphics card is there again and draws (%s), after %.1f s\n", port_vulkan_name,
-				(double)(now - port_vk_first_lost_at) / 1000.0);
-		else
-			fprintf(stderr, "graphics: %s is open again (%s) after %.1f s, at try %d\n",
-				port_vk_card_called(&port_vk_card_open), port_vulkan_name, (double)(now - port_vk_lost_at) / 1000.0, port_vk_tries);
-	}
-	else
-	{
+		if (back)
+			port_vk_leave_other_card();
+		/* the old device goes, the new one is opened */
+		port_vk_tries++;
 		port_vk_release();
-		/* it could be opened a moment ago, or answered the question, and is no
-		   good all the same: another card first, where there is one */
-		if (back)
-		{
-			port_vk_first_card_bad = 1;
-			port_vk_on_other_card = 0;
-		}
-		else if (take == PORT_VK_TAKE_FIRST && port_vk_tries > 1 && now - port_vk_first_lost_at >= PORT_VK_SAME_DEVICE)
-			port_vk_first_card_bad = 1;
-		/* (the first try, in the frame of the loss, had no answer before it) */
-		port_vk_answers_wrong += !back && port_vk_tries > 1;
-		port_vk_again_later(now, port_vk_why);
-		if (back)
-			port_vk_again_at = now;
+		port_vk_take = take;
+		if (!port_vk_hung && port_vulkan_start())
+			port_vk_opened_again(take, back, port_vk_milliseconds());
+		else
+			port_vk_not_opened(take, back, port_vk_milliseconds());
 	}
 	pthread_mutex_unlock(&port_vulkan_lock);
 	port_stop_end();
@@ -684,9 +689,9 @@ void port_vulkan_again(void)
 		return;
 	}
 	state = __atomic_load_n(&port_vk_ask.state, __ATOMIC_ACQUIRE);
-	if (!state && now >= port_vk_again_at && !port_vk_ask_begin() && port_vk_lost)
+	if (state == PORT_VK_ASK_IDLE && now >= port_vk_again_at && !port_vk_ask_begin() && port_vk_lost)
 		port_vk_open_again(port_vk_ask.order[0]);        /* (no thread to ask on) */
-	if (state != 2 || !port_vk_ask_taken())
+	if (state != PORT_VK_ASK_ANSWERED || !port_vk_join_if_answered())
 		return;
 	answer = port_vk_ask.answer;
 	if (!port_vk_lost)
@@ -737,7 +742,7 @@ static void port_vulkan_stop(void)
 		return;
 	}
 	while (port_vk_left_at_work.count && vkWaitForFences(port_vk_left_at_work.device, port_vk_left_at_work.count,
-		port_vk_left_at_work.fences, 1, 100000000u) == VK_TIMEOUT)
+		port_vk_left_at_work.fences, 1, PORT_VK_WAIT_PIECE) == VK_TIMEOUT)
 	{
 		clock_gettime(CLOCK_MONOTONIC, &now);
 		if (now.tv_sec > until.tv_sec || (now.tv_sec == until.tv_sec && now.tv_nsec >= until.tv_nsec))

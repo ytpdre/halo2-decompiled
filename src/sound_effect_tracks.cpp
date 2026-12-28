@@ -1,6 +1,9 @@
 // @flags /O2 /arch:SSE /Gr
 /* One track plays the sound effect for damage to a local player, the other an effect that a script starts.
-   Each track can start an impulse and change the sound processor settings for the whole mix.
+   A hit selects a screen response by the player's shield state. That response pairs the flash and
+   controller rumble with a sound label, duration and scale curve.
+   Each track can start an impulse, a short repeating curve, and change the sound processor settings
+   for the whole mix. A playback label selects settings from the scenario or the game globals.
    sound_effect_start_damage_track and sound_effect_start_script_track start them. sound_effect_tracks_update,
    at the end of the file, runs both each frame and decides which one sets the processor. */
 
@@ -15,6 +18,7 @@
 #include "tag_function.h"
 #include "tag_function_data.h"
 #include "damage_screen_response.h"
+#include "damage.h"
 #include "sound_playback.h"
 #include "sound_transmission_and_effects.h"
 #include "sound_driver_channels.h"
@@ -29,8 +33,9 @@ enum e_sound_effect_track
 	k_sound_effect_track_count
 };
 
-// What a track plays. Damage selects a screen response from a tag. A script selects a playback label and a fixed
-// scale.
+// A track controls the sound processor and can also play companion sounds.
+// The track stays active even if it has no companion effect. In that case effect_index is NONE.
+// Damage selects a screen response from a tag. A script selects a playback label and a fixed scale.
 struct s_sound_track
 {
 	bool active;
@@ -71,17 +76,21 @@ void sound_effect_tracks_reset(void)
 	memset(g_sound_effect_tracks, 0, sizeof(*g_sound_effect_tracks));
 }
 
+// A tag block holds a count and a pointer to an array, here an array of screen responses.
 struct s_tag_block_view
 {
 	long count;
 	void *address;
 };
 
-/* the damage effect tag; camera_effects.cpp reads the rest of it */
+/* Reads the screen responses of a damage effect tag. In damage.h the count is
+   s_damage_definition::response_count. Both calls to tag_block_entry_address below read
+   the address of definition->responses[entry_index] from an s_damage_definition.
+   camera_effects.cpp reads the rest of the tag. */
 struct s_sound_track_definition
 {
-	byte unknown00[0x6c];
-	s_tag_block_view entries;
+	byte damage_fields_before_responses[offsetof(s_damage_definition, response_count)];
+	s_tag_block_view screen_responses;
 };
 
 // Returns the address of an element of a tag block. Its offset is computed in bytes to match the original's code.
@@ -97,8 +106,9 @@ static inline s_damage_screen_response *sound_track_definition_entry(s_sound_tra
 
 	if (track->active)
 	{
+		// This gives &definition->responses[track->entry_index] for the damage tag.
 		entry = (s_damage_screen_response *)tag_block_entry_address(
-			&((s_sound_track_definition *)g_tag_instances[track->damage_tag_index & k_tag_index_mask].bytes)->entries,
+			&((s_sound_track_definition *)g_tag_instances[track->damage_tag_index & k_tag_index_mask].bytes)->screen_responses,
 			track->entry_index, sizeof(s_damage_screen_response));
 	}
 	return entry;
@@ -179,13 +189,14 @@ static inline real sound_track_function_evaluate(s_function_data const *function
 	return scale;
 }
 
-/* Starts the damage track with a screen response of a damage effect, in place of what it plays. Does nothing if the
-   effect's name is not found. */
+/* Replaces the damage track with the screen response at entry_index in the damage effect tag.
+   If the response's playback label is unknown, the current track continues unchanged. */
 // @retail 0x225df0
 void sound_effect_start_damage_track(long tag_index, long entry_index)
 {
+	// This gives &definition->responses[entry_index] for the damage tag.
 	s_damage_screen_response *entry = (s_damage_screen_response *)tag_block_entry_address(
-		&((s_sound_track_definition *)g_tag_instances[tag_index & k_tag_index_mask].bytes)->entries,
+		&((s_sound_track_definition *)g_tag_instances[tag_index & k_tag_index_mask].bytes)->screen_responses,
 		entry_index, sizeof(s_damage_screen_response));
 	long handle = sound_platform_playback_from_label(entry->label);
 
@@ -209,7 +220,7 @@ void sound_effect_start_damage_track(long tag_index, long entry_index)
 }
 
 // Replaces the script track at full scale. hs_sound_effect_set_scale can change it later by label.
-// The track has no duration of its own.
+// The track has no duration of its own. An unknown label leaves the current track alone.
 // @retail 0x225ef0
 void sound_effect_start_script_track(long label)
 {

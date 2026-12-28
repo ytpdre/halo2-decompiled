@@ -7,7 +7,7 @@
 #include "base_definitions.h"
 #include "layout_checks.h"
 #include "languages.h"
-#include "saved_game_variant_types.h"
+#include "game_variant_validation.h"
 
 enum
 {
@@ -25,7 +25,11 @@ struct s_matchmaking_hopper_map_entry
 	long map_id;
 	char names[k_language_count][k_hopper_map_name_length * sizeof(wchar_t)];
 	long weight;
-	byte settings[k_game_variant_size];
+	union
+	{
+		byte settings[k_game_variant_size];  /* copied as a whole when the host draws this map */
+		s_game_variant variant;
+	};
 };
 CHECK_SIZE(s_matchmaking_hopper_map_entry, 0x37c);
 
@@ -62,8 +66,8 @@ long __fastcall matchmaking_hopper_get_maximum_imbalance(s_matchmaking_hopper *h
 /* Returns the number of teams, or NONE for games without teams. */
 long __fastcall matchmaking_hopper_get_team_count(s_matchmaking_hopper *hopper);
 
-/* True when the rules restrict the size of a party: in solo games, games with party limits and games where a party
-   forms a team. */
+/* Returns true when the rules restrict party size. Players must join alone, obey explicit party limits
+   or bring a party that forms a team of its own. */
 bool __fastcall matchmaking_hopper_is_party_limited(s_matchmaking_hopper *hopper);
 
 /* True when a party of any size can join, up to one that fills the entire game. */
@@ -75,16 +79,18 @@ bool __fastcall matchmaking_hopper_has_teams(s_matchmaking_hopper *hopper);
 /* True when the rules let a party form a team of its own. */
 bool __fastcall matchmaking_hopper_has_party_teams(s_matchmaking_hopper *hopper);
 
-/* Returns the lowest level that can still play with this one, which runs from 0 to 127. The search walks down from
-   it and stops at the first lower level whose upper limit excludes it. */
+/* Returns the bottom of the continuous range of levels that can play with the given level.
+   The given level runs from 0 to 127. The search walks down from it and stops at the first lower
+   level whose upper limit excludes it. */
 long __fastcall matchmaking_hopper_lowest_matched_level(long level, s_matchmaking_hopper *hopper);
 
-/* Milliseconds to wait for more players since the roster last reached a new high. A full game has zero
-   delay. Counts outside the player limits give k_matchmaking_hopper_no_start. */
+/* Returns the full start delay in milliseconds for the current player count. The host measures the delay
+   from the last time the player count reached a new high. A full game has zero delay.
+   Counts outside the player limits give k_matchmaking_hopper_no_start. */
 long __fastcall matchmaking_hopper_get_start_delay(s_matchmaking_hopper *hopper, long player_count);
 
-/* Largest party allowed to join. Solo games allow one player, unrestricted games allow a full match and other
-   hoppers use the party or team limit. */
+/* Returns the largest party allowed to join. The limit is one when players must join alone.
+   Unrestricted games allow a party that fills the match. Other hoppers use the party or team limit. */
 long __fastcall matchmaking_hopper_maximum_party_size(s_matchmaking_hopper *hopper);
 
 /* Tells whether the slot has a usable hopper: an index from 0 to 15, an available list and valid rules. Any other
@@ -108,12 +114,13 @@ bool __fastcall matchmaking_hopper_is_always_listed(long index);
 /* Reads one hopper's maps and variants from disk and returns true if the read succeeds and the build
    accepts the map count. Only the hopper rules and text stay in memory. The slot must be from 0 to 15.
    Returns false if the list is unavailable, the hopper is invalid or the file cannot be opened,
-   positioned or read. The whole-game build also rejects counts above k_hopper_map_limit.
+   positioned or read. The PC version also rejects counts above k_hopper_map_limit.
    The original accepts any count. */
 bool __fastcall matchmaking_hopper_read_map_block(long index, s_matchmaking_hopper_map_block *block);
 
-/* Copy the name or the description of a hopper in the current language. The UTF-16 buffers hold 16 and 128 code
-   units respectively. Both functions return false and leave the buffer alone for an invalid slot. */
+/* Both functions copy the hopper's text in the current language and return true for a valid slot.
+   The UTF-16 buffers hold 16 code units for the name and 128 for the description.
+   Both functions return false and leave the buffer alone for an invalid slot. */
 bool __fastcall matchmaking_hopper_get_name(long index, word *name);
 
 bool __fastcall matchmaking_hopper_get_description(long index, word *description);
@@ -123,9 +130,10 @@ bool __fastcall matchmaking_hopper_get_description(long index, word *description
    _hopper_map_status_invalid_hopper. */
 long __fastcall matchmaking_hopper_get_map_status(long index);
 
-/* Draws a map and the variant to play on it for a match. The slot must be from 0 to 15, and settings needs room
-   for k_game_variant_size bytes. The draw gives missing maps zero weight and limits each available map's weight
-   to 1 through 1000. A failed read or draw returns false and leaves both outputs unchanged. */
+/* Draws a map and its game variant for a match and returns true if it fills both outputs.
+   The slot must be from 0 to 15, and settings needs room for k_game_variant_size bytes.
+   The draw gives missing maps zero weight and limits each available map's weight to 1 through 1000.
+   A failed read or draw returns false and leaves both outputs unchanged. */
 bool __fastcall matchmaking_hopper_choose_map(long index, long *map_id, byte *settings);
 
 #endif

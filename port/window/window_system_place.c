@@ -1,11 +1,16 @@
 /* port/window/window_system_place.c: sizes and positions the Windows window.
-   Requested sizes describe the inside of the window in display pixels.
+   Start at port_system_make_window for the initial size and position.
+   port_system_resize_here requests a new inside size in display pixels.
    Under Wine, display readings can briefly fail and the window can come
    out too small. We keep the requested size for a retry.
 
+   port_system_fullscreen_here switches between the two window styles.
    Full screen removes the frame and covers the current display without
    changing its mode. On leaving full screen, restore the window's frame,
-   size and position on an available display. */
+   size and position on an available display.
+
+   After the messages, port_system_place_turn retries a size request or
+   fits the full-screen window to a change in its display. */
 
 #ifdef _WIN32
 
@@ -116,7 +121,7 @@ static int port_system_display(struct port_system_rect *whole)
 	return 1;
 }
 
-static int port_system_same(const struct port_system_rect *a, const struct port_system_rect *b)
+int port_system_same(const struct port_system_rect *a, const struct port_system_rect *b)
 {
 	return a->left == b->left && a->top == b->top && a->right == b->right && a->bottom == b->bottom;
 }
@@ -171,9 +176,10 @@ static void port_system_ask(unsigned width, unsigned height)
 	port_system_sizes.tries = 0;
 }
 
-/* Our own resizes are checked by the caller after placement.
-   Treat other size changes as the player's choice while the main display
-   can be measured. Otherwise keep the previous size and check for a retry. */
+/* Remember a change in the window's inside size as the player's choice
+   when we can measure the main display. Otherwise keep the previous size
+   and check for a retry. Ignore changes while minimized or in full screen.
+   The caller checks our own size requests after placing the window. */
 void port_system_size_came(uintptr_t kind)
 {
 	struct port_system_rect inside, display;
@@ -239,6 +245,13 @@ void port_system_size(unsigned *width, unsigned *height)
 	}
 }
 
+/* Centre one dimension, keeping the left or top edge in reach if the window is too large. */
+static int32_t port_system_centred(int32_t start, int32_t end, int32_t size)
+{
+	const int32_t spare = end - start - size;
+	return spare > 0 ? start + spare / 2 : start;
+}
+
 /* Creates and shows the window at its initial size, centered in the main display's work area when it fits. */
 int port_system_make_window(void)
 {
@@ -260,10 +273,8 @@ int port_system_make_window(void)
 	   so the title bar stays in reach. Let Windows choose if the area is unknown. */
 	if (work.right > work.left && work.bottom > work.top)
 	{
-		x = work.left + ((work.right - work.left) - (outer.right - outer.left)) / 2;
-		y = work.top + ((work.bottom - work.top) - (outer.bottom - outer.top)) / 2;
-		x = x < work.left ? work.left : x;
-		y = y < work.top ? work.top : y;
+		x = port_system_centred(work.left, work.right, outer.right - outer.left);
+		y = port_system_centred(work.top, work.bottom, outer.bottom - outer.top);
 	}
 	port_system_ask(width, height);
 	port_system_sizes.asking = 1;
@@ -340,8 +351,10 @@ static void port_system_keep_full(void)
 	port_window_on_refit();
 }
 
-/* the inside the window has now, or, maximised, the one its restore button
-   gives */
+/* Save the inside size to use when leaving full screen.
+   For a maximized window, subtract the frame from the rectangle that
+   the restore button gives. Otherwise use the current inside size.
+   Leave both dimensions zero if we cannot get a usable size. */
 static void port_system_inside_kept(void)
 {
 	struct port_system_rect inside, frame, *normal = &port_system_full.placement.normal;
@@ -361,10 +374,12 @@ static void port_system_inside_kept(void)
 	port_system_full.inside[1] = (unsigned)(inside.bottom - inside.top);
 }
 
-/* the window back from full screen on a display of another density than
-   the one it had before (that one unplugged meanwhile, or another plugged
-   in where it stood): the same size to the eye, as the system suggests it
-   for a window that is moved there */
+/* Scale the saved inside size by the change in display density when
+   leaving full screen. For a maximized window, change the size the
+   restore button gives. Otherwise resize the window itself.
+   The original display may be unplugged or replaced. The aim is to
+   keep the same apparent size, as Windows suggests when a window
+   moves between displays. */
 static void port_system_back_density(void)
 {
 	const uint32_t before = port_system_full.density, now = port_system_density();
@@ -393,10 +408,8 @@ static int port_system_bring_in(struct port_system_rect *at, const struct port_s
 	const int32_t width = at->right - at->left, height = at->bottom - at->top;
 	if (at->left >= work->left && at->top >= work->top && at->right <= work->right && at->bottom <= work->bottom)
 		return 0;
-	at->left = work->left + (work->right - work->left - width) / 2;
-	at->top = work->top + (work->bottom - work->top - height) / 2;
-	at->left = at->left < work->left ? work->left : at->left;
-	at->top = at->top < work->top ? work->top : at->top;
+	at->left = port_system_centred(work->left, work->right, width);
+	at->top = port_system_centred(work->top, work->bottom, height);
 	at->right = at->left + width;
 	at->bottom = at->top + height;
 	return 1;
@@ -417,11 +430,10 @@ static void port_system_find_place(void)
 		return; /* the display it had: the place is the player's */
 	/* the restore button's place is counted from the corner of the work area, which a task
 	   bar at the left or at the top moves, and not from the display's */
-	room = monitor.work;
-	room.left -= monitor.work.left - monitor.whole.left;
-	room.right -= monitor.work.left - monitor.whole.left;
-	room.top -= monitor.work.top - monitor.whole.top;
-	room.bottom -= monitor.work.top - monitor.whole.top;
+	room.left = monitor.whole.left;
+	room.top = monitor.whole.top;
+	room.right = room.left + (monitor.work.right - monitor.work.left);
+	room.bottom = room.top + (monitor.work.bottom - monitor.work.top);
 	if (port_system_full.was_maximised && port_system_bring_in(&port_system_full.placement.normal, &room))
 		port_system.set_placement(port_system_window, &port_system_full.placement);
 	if (!(seen && port_system_full.was_maximised) && port_system_bring_in(&at, &monitor.work))
@@ -429,7 +441,10 @@ static void port_system_find_place(void)
 			PORT_SYSTEM_KEEP_ORDER | PORT_SYSTEM_NO_ACTIVATE);
 }
 
-/* the window without its frame over the whole of the display it is on: 1, or 0 where that cannot be read */
+/* Save the window's position and size and ask Windows to cover the
+   display without a frame. Return 0 if we cannot get the window's
+   outer bounds or the display's bounds. Otherwise return 1 without
+   checking whether Windows accepts the changes. */
 static int port_system_full_on(void)
 {
 	struct port_system_rect whole;
@@ -458,13 +473,17 @@ static int port_system_full_on(void)
 static void port_system_full_off(void)
 {
 	const struct port_system_rect *outside = &port_system_full.outside;
+	const int width = outside->right - outside->left, height = outside->bottom - outside->top;
 	port_system_full.on = 0;
 	port_system_sizes.tries = 0;
 	port_system_sizes.asking = 1;
+	/* its size before its frame: under Wine, GNOME maximizes a window that gets a frame while it covers the display, and
+	   the window stays that large */
+	port_system.place(port_system_window, NULL, outside->left, outside->top, width, height, PORT_SYSTEM_KEEP_ORDER);
 	port_system.set_long(port_system_window, PORT_SYSTEM_STYLE_INDEX,
 		(int32_t)(PORT_SYSTEM_STYLE | PORT_SYSTEM_VISIBLE));
-	port_system.place(port_system_window, NULL, outside->left, outside->top, outside->right - outside->left,
-		outside->bottom - outside->top, PORT_SYSTEM_FRAME_CHANGED | PORT_SYSTEM_KEEP_ORDER);
+	port_system.place(port_system_window, NULL, outside->left, outside->top, width, height,
+		PORT_SYSTEM_FRAME_CHANGED | PORT_SYSTEM_KEEP_ORDER);
 	/* a maximised one is maximised again, and keeps the size and place
 	   it had before that for its restore button; either way it must
 	   be on a display that is still there */

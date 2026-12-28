@@ -31,7 +31,10 @@ extern s_scenery_type_definition g_object_type_scenery;
 
 /* Return the pathfinding policy the live scenery object uses after applying the placement override.
    Placement policy zero inherits the tag policy. Overrides 1, 2 and 3 respectively keep the obstacle,
-   skip it or use the BSP's pathfinding owner. The corresponding tag policies are 2, 0 and 1.
+   skip it or use the pathfinding data that the current level section (BSP) keeps for the object.
+   The pathfinding owner index selects the object's entry in that BSP's owner table.
+   The entry lists the object's sector ranges and can link them to moving parts of the object.
+   The corresponding tag policies are 2, 0 and 1.
    A definition index of NONE or an unrecognized override gives the default policy (3). */
 short __fastcall scenery_get_pathfinding_policy(long definition_index, s_scenery_placement *placement);
 
@@ -43,17 +46,25 @@ short __fastcall scenery_get_lightmap_policy(long scenery_index);
    or two frames or fewer left. */
 long __fastcall scenery_get_animation_frames_left(long object_index);
 
-/* Clear the default animation flag and set it again only if the idle loop starts on the current graph.
+/* Try to start the scenery's idle loop on the current animation graph.
+   Clear the default animation flag and set it again only if the loop starts.
    Scenery creation clears the flag again even if the loop started. */
 void __fastcall scenery_play_default_animation(long scenery_index);
 
-/* Remove the surface mapping once, waking nearby bodies first if the BSP shape collection is present. */
+/* Remove the surface mapping once, waking nearby bodies first if the BSP shape collection is present.
+   Havok tree agents search a collision tree for child shapes that overlap another shape's search box.
+   Every call stops all tree agents from reusing their last search results, even if the mapping
+   is already gone. */
 void __stdcall scenery_unregister(long scenery_index);
 
-/* Return true if the scenery contributes surfaces to the level's collision shape.
-   This requires a cluster and either bound physics transforms or at least one mapped region with
-   permutations. In the latter case every permutation in every mapped region must map to a collision
-   permutation with exactly one BSP tree. */
+/* Return true if the scenery qualifies to supply surfaces to the level's collision shape.
+   The scenery must be in a cluster, a section of the level. If its model has a physics model,
+   the game can bind that model to the object's current pose and the test succeeds.
+   The caller still checks which physics bodies qualify, and there may be none.
+   Without a physics model, the test checks model parts (regions) and their versions (permutations).
+   At least one region mapped to the collision model must have permutations.
+   Every permutation in every mapped region must map to a collision permutation
+   with exactly one collision tree (BSP). */
 bool __fastcall scenery_has_collision_surfaces(long object_index);
 
 #endif

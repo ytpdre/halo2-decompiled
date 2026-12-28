@@ -1,5 +1,7 @@
 // @flags /O2 /Ob1 /arch:SSE /Gr
 /* Keeps sounds on their objects or around the listener, places looping sounds and tracks clusters within earshot.
+   A cluster is a region of a level section (structure BSP). Portals join neighboring clusters, and doors can block them.
+   A marker fixes a sound's position and direction relative to a moving part of its object.
    Start at sound_source_update_object and sound_source_update_directional for the source callbacks.
    Their tables are in sound_source_callbacks.cpp. For loops, start at object_looping_sound_get_location.
    For the animation of a unit making a sound, start at sound_source_on_voice_update or
@@ -8,6 +10,7 @@
 #include "looping_sound_tag_lookup.h"
 #include "base_definitions.h"
 #include "object_kinds.h"
+#include "string_handles.h"
 #include "object_markers.h"
 #include "object_queries.h"
 #include "animation_graph_lookups.h"
@@ -22,6 +25,7 @@
 #include "matrix_products.h"
 #include "sound_animation_data.h"
 #include "x87_round.h"
+#include <limits.h>
 #include <math.h>
 #include <string.h>
 
@@ -44,6 +48,7 @@
 #include "sound_playback.h"
 #include "sound_permutation_timing.h"
 #include "structure_geometry.h"
+#include "bit_vector.h"
 
 enum
 {
@@ -70,7 +75,8 @@ struct s_sound_object_view
 };
 CHECK_OFFSET(s_sound_object_view, first_portal_reference, 0x1da);
 
-/* an entry of g_object_headers */
+/* The sound code reads the type and object pointer of s_object_header_datum.
+   The skipped bytes hold the identifier and flags, then the cluster index and allocation size. */
 struct s_sound_object_header
 {
 	byte unknown00[3];
@@ -97,8 +103,8 @@ static inline vector3f *transform4x3f_apply_normal(transform4x3f const *matrix, 
 	return out;
 }
 
-// The cross product of axis and direction. The first two products have a different operand order from cross3f in
-// vector_products.h.
+// Writes the cross product of axis and direction to result and returns result.
+// The first two products have a different operand order from cross3f in vector_products.h.
 static inline vector3f *cross3f(vector3f const *axis, vector3f const *direction, vector3f *result)
 {
 	result->i = direction->k * axis->j - axis->k * direction->j;
@@ -210,6 +216,7 @@ bool __stdcall sound_source_update_object(long object_index, long tag_index, s_s
 									{
 										// The first two fields of a portal are read as an array here. Side 0 is
 										// back_cluster_index and side 1 is front_cluster_index.
+										// Selecting a field by side changes the generated code.
 										object_location.cluster_index = ((short const *)bsp->portals)[
 											door_side + (long)k_portal_stride_in_shorts *
 											bsp->portal_references->portal_indices[(word)machine->first_portal_reference]];
@@ -231,7 +238,8 @@ bool __stdcall sound_source_update_object(long object_index, long tag_index, s_s
 }
 
 // Moves the unit's default overlay weight toward the sound's target by at most 0.3 per call.
-// unit_animation_control.cpp uses this overlay when the periodic animation is absent.
+// The periodic animation supplies lip poses selected by the sound. When that animation is absent,
+// unit_animation_control.cpp uses this overlay instead.
 // @retail 0x18c9b0
 void unit_animation_smooth_sound_weight(long object_index, real target)
 {
@@ -299,7 +307,9 @@ void __stdcall sound_source_on_voice_start(long object_index, long tag_index, lo
 	}
 }
 
-// Applies this permutation's animation curves to the unit at the given playback time in seconds.
+// Applies the animation curves for one variation of the sound, called a permutation, to the unit
+// at the given playback time in seconds. The caller must supply a permutation with a valid
+// animation entry and have the sound's animation data available.
 // @retail 0x18ca20
 void __stdcall sound_permutation_apply_unit_curves(long object_index, long tag_index,
 	s_sound_permutation const *permutation, real playback_time)
@@ -318,6 +328,7 @@ void __stdcall sound_permutation_apply_unit_curves(long object_index, long tag_i
 
 		curves.data = animation->samples + entry->data_offset;
 		curves.count = count;
+		// The animation code sees the same byte count and buffer as a set of curves.
 		unit_animation_apply_sound_curves(object_index, tag_index, (s_sound_animation_curve_set *)&curves, playback_time);
 	}
 }
@@ -406,7 +417,8 @@ void sound_impulse_update_unit_animations(void)
 /* a bit for each cluster within earshot of a listener, 32 to a dword */
 dword g_sound_audible_clusters[k_game_cluster_mask_words];
 
-// Marks the clusters from which sound reaches an active listener.
+// Marks each cluster whose travel distance to at least one active listener is below the
+// out-of-reach distance. This test leaves blockage between clusters out of the calculation.
 // @retail 0x18cb10
 void sound_audible_clusters_update(void)
 {
@@ -414,7 +426,8 @@ void sound_audible_clusters_update(void)
 	s_local_camera *listener;
 	long listener_index;
 
-	memset(g_sound_audible_clusters, 0, ((bsp->cluster_count + 31) >> 5) * sizeof(dword));
+	memset(g_sound_audible_clusters, 0,
+		((bsp->cluster_count + k_bit_vector_dword_mask) >> k_bit_vector_dword_shift) * sizeof(dword));
 	for (listener_index = 0, listener = ((s_local_cameras *)g_sound_system_globals)->cameras;
 		listener_index < k_sound_listener_count; listener_index++, listener++)
 	{
@@ -424,7 +437,8 @@ void sound_audible_clusters_update(void)
 			{
 				if (sound_cluster_pair_distance(bsp, cluster_index, listener->cluster_index) < k_sound_out_of_reach_distance)
 				{
-					g_sound_audible_clusters[cluster_index >> 5] |= 1 << (cluster_index & 31);
+					g_sound_audible_clusters[cluster_index >> k_bit_vector_dword_shift] |=
+						1 << (cluster_index & k_bit_vector_dword_mask);
 				}
 			}
 		}
@@ -445,7 +459,7 @@ struct s_loop_location_object
 	real outer_cone_gain;
 };
 
-/* The object that a loop plays on, or NONE for a loop with another kind of source. */
+/* Returns the index of the object that the loop plays on, or NONE for any other kind of source. */
 PRIVATE inline long loop_location_object_index(s_looping_sound_datum const *sound)
 {
 	return sound->type == _object_looping_sound_on_object ? sound->source_index : NONE;
@@ -461,13 +475,17 @@ PRIVATE __forceinline void loop_location_clear(s_sound_source_location *location
 	location->spatial.compressed_forward = vector3d_compress(g_real_math_up3d);
 }
 
-// Gets a loop's position, scale, gain and spatialization mode from its source. The references to copies of locals are
-// written this way to match the original's code.
+// Gets a loop's position, scale, gain and spatialization mode from its source.
+// For object and ambient loops, explicit control selects the scale stored in the loop.
+// Otherwise the code looks up a named function on the object to get the scale.
+// The caller must set explicit control and the scale for an ambient loop before its first update.
+// Impacts and effects supply their own scale.
+// The references to copies of locals are written this way to match the original's code.
 // @retail 0x18cbc0
 void object_looping_sound_get_location(long looping_sound_index, s_sound_source_location *location)
 {
 	s_looping_sound_datum *sound = &((s_looping_sound_datum *)g_object_looping_sounds->data)[looping_sound_index & k_record_pool_index_mask];
-	byte *definition = g_tag_instances[sound->tag_index & k_tag_index_mask].bytes;
+	byte *definition_flags_low_byte = g_tag_instances[sound->tag_index & k_tag_index_mask].bytes;
 	location->flags = 0;
 	long gain_bits = *(sound->type == _object_looping_sound_ambient ? &sound->ambient_gain_bits : &g_sound_source_default_gain);
 	long const &kept_gain_bits = gain_bits;
@@ -486,8 +504,9 @@ void object_looping_sound_get_location(long looping_sound_index, s_sound_source_
 			location->spatial.location.cluster_index = cluster;
 			location->spatial.location.leaf_index = NONE;
 			long bsp_index = sound->type == _object_looping_sound_ambient ? sound->bsp_index : NONE;
-			// Doors dampen the sound. Set only the high byte of the location flags.
-			((byte *)&location->flags)[1] |= (long)(1 << (_sound_location_attenuates_across_portals_bit - 8));
+			// Set location->attenuates_across_portals so doors can dampen the sound.
+			// Only the high byte is written. Assigning the word bit field changes the generated code.
+			((byte *)&location->flags)[1] |= (long)(1 << (_sound_location_attenuates_across_portals_bit - CHAR_BIT));
 			location->spatial.location.bsp_index = bsp_index;
 		}
 		break;
@@ -562,9 +581,11 @@ void object_looping_sound_get_location(long looping_sound_index, s_sound_source_
 		location->scale = sound->scale;
 
 	// Attach to the selected marker and decide whether the local player needs a world position.
+	// A marker name of zero requests the default marker. If no marker matches, object_find_markers
+	// still writes the object's first node transform into the first result.
 	if (sound->type == _object_looping_sound_on_object)
 	{
-		long marker_name = 0;
+		long marker_name = _string_id_none;
 		if (sound->attachment_index != NONE)
 			marker_name = object_definition_attachment_marker(sound->source_index, sound->attachment_index);
 		s_object_marker marker;
@@ -581,7 +602,7 @@ void object_looping_sound_get_location(long looping_sound_index, s_sound_source_
 		location->spatialization = spatialization;
 		/* The definition can ask for a position on the local unit and objects above or below it as well. Only the low
 		   byte of s_looping_sound_tag::flags is read, to match the original's code. */
-		if ((*definition & _looping_sound_stays_positioned_flag) && !location->spatialization)
+		if ((*definition_flags_low_byte & _looping_sound_stays_positioned_flag) && !location->spatialization)
 		{
 			location->spatialization = _sound_spatialization_in_world;
 			location->flags |= (long)_sound_location_ambient_flag;

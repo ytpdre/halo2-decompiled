@@ -1,4 +1,5 @@
-/* The gateway and connection streams use a shared table to check message sizes and select codecs.
+/* The gateway and connection streams use a shared table to check message sizes and select the functions that
+   write and read each message.
    Session settings, player actions and results can also travel as parts of larger messages. */
 
 #ifndef NETWORK_MESSAGE_TYPES_H
@@ -79,8 +80,11 @@ struct s_message_type
 	long maximum_size;
 	t_message_encode encode;
 	t_message_decode decode;
-	/* Synchronous updates and actions copy close values from the first message into the second.
-	   Time synchronization clears all four timestamps in the second message to NONE. */
+	/* Return true for synchronous updates and actions if the masks match and every selected
+	   action passes player_action_copy_if_close. Different masks leave the second message
+	   unchanged. With matching masks, copy close values from the first message into the
+	   second. Stop at the first mismatch and keep earlier copies. Time synchronization
+	   clears all four timestamps in the second message to NONE and always returns true. */
 	t_message_compare compare;
 };
 
@@ -113,7 +117,7 @@ public:
 
 void network_message_types_register_discovery(c_network_message_type_table *collection);
 void network_message_types_register_connection(c_network_message_type_table *collection);
-void network_message_join_and_host_messages(c_network_message_type_table *collection);
+void network_message_types_register_join_and_host(c_network_message_type_table *collection);
 void network_message_types_register_session_membership(c_network_message_type_table *collection);
 void network_message_types_register_session_parameters(c_network_message_type_table *collection);
 void network_message_types_register_view_establishment(c_network_message_type_table *collection);
@@ -121,9 +125,10 @@ void network_message_types_register_synchronous(c_network_message_type_table *co
 void network_message_types_register_game_results(c_network_message_type_table *collection);
 void network_message_types_register_test(c_network_message_type_table *collection);
 
-/* Pack the connection details for the session the party is to join.
-   The decoder reads the local address flag, session ID, key, host address and network mode.
-   It returns true if the flag and mode are in range. The caller checks for stream overflow. */
+/* Pack the next session's connection details or read them back, returning true on
+   decode if the local address flag and network mode are in range. The party uses
+   these details to join the session. They include the session ID, key and host
+   address. The caller checks for stream overflow. */
 void session_destination_encode(s_session_join_destination *destination, s_bitstream *stream);
 bool session_destination_decode(s_bitstream *stream, s_session_join_destination *destination);
 
@@ -131,21 +136,23 @@ bool session_destination_decode(s_bitstream *stream, s_session_join_destination 
    Return zero if the session or its clock offset is unavailable. */
 long network_session_time_since_start(const s_session_id *session_id);
 
-/* Pack the matchmaking roster of parties and players. The decoder returns true if the counts,
-   each player's party index, levels and ratings are valid. */
+/* Pack the matchmaking roster or read it back, returning true on decode if the party
+   and player counts and each player's party index, level and rating are valid.
+   The caller checks for stream overflow. */
 void __stdcall session_summary_encode(s_session_summary *summary, s_bitstream *stream);
 byte session_summary_decode(s_bitstream *stream, s_session_summary *summary);
 
-/* Pack the game rules or read them back. The decoder returns true for an inactive variant
-   or a recognized game type whose rules pass validation. An inactive variant sends only the
-   engine type and decodes to an empty variant. For active variants, the caller must clear
-   the destination first. The decoder validates the received rules on a copy.
-   The caller checks for stream overflow. */
+/* Pack the game rules or read them back, returning true on decode for an inactive
+   variant or a recognized game type whose rules pass validation. An inactive variant
+   sends only the engine type and decodes to an empty variant. For active variants,
+   the caller must clear the destination first. The decoder validates the received
+   rules on a copy. The caller checks for stream overflow. */
 void __stdcall game_variant_encode(s_bitstream *stream, void *variant_data);
 bool game_variant_decode(s_bitstream *stream, void *variant_data);
 
-/* Pack one tick of input. For the player being aimed at, send only the slot. The receiver supplies
-   that slot's local player identifier and returns whether the decoded input is valid. */
+/* Pack one tick of input or read it back, returning true on decode if the input values
+   are valid. For the player being aimed at, send only the slot. The receiver supplies
+   that slot's local player identifier. The caller checks for stream overflow. */
 void player_action_encode(s_bitstream *stream, s_player_action *action);
 byte player_action_decode(s_bitstream *stream, s_player_action *action);
 
@@ -159,7 +166,8 @@ bool player_action_copy_if_close(s_player_action *new_action, s_player_action *a
    Stop at the first action that fails and keep earlier copies in destination. */
 bool simulation_update_actions_are_close(void *source, void *destination);
 
-/* Pack the selected standings and counters. Decoding checks counter ranges and stream overflow. */
+/* Pack the selected standings and counters or read them back, returning true on
+   decode if every counter is in range and the stream has enough data. */
 void game_results_update_encode(s_bitstream *stream, void *results);
 byte game_results_update_decode(s_bitstream *stream, void *results);
 

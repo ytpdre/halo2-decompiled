@@ -37,14 +37,19 @@ struct s_havok_rigid_constraint_description : s_havok_constraint_description
 	s_havok_rigid_constraint_description();
 };
 
+/* Each solver row handles one direction of force or torque. A contact normal starts a new
+   operation or joins the preceding normal in a two-row operation. */
+#define k_havok_contact_row_starts_operation 0
+#define k_havok_contact_row_pairs_with_previous 1
+
 /* Each row of a joint has a result that starts at zero. The stride is in bytes. */
 #define k_havok_solver_result_stride 8
 
 struct s_havok_solver_result
 {
 	float impulse;
-	float internal;
-	s_havok_solver_result() : impulse(0.0f), internal(0.0f) {}
+	float error; // Friction rows multiply this by the solver's error scale
+	s_havok_solver_result() : impulse(0.0f), error(0.0f) {}
 };
 
 class hkEntity;
@@ -60,7 +65,7 @@ struct s_havok_constraint_interface
 
 typedef c_havok_named_reference c_havok_constraint_reference;
 
-/* Returns a partially constructed constraint to the allocator using its stored size. */
+/* Frees the storage of a partially constructed constraint using its stored size. */
 void __cdecl havok_constraint_free_storage(void *object);
 
 /* For joints, get_type_descriptor returns the type record and runtime points to the solver results. Contacts return
@@ -72,24 +77,8 @@ public:
 	void *body_b;
 	void *owner;
 	long priority;
-	enum allocation_category { block_category = 0x27 };
-	/* Allocates storage for the constraint and saves its size in size_and_flags for operator delete. */
-	static void *operator new(unsigned int size, allocation_category category = block_category)
-	{
-		c_havok_constraint *object = (c_havok_constraint *)g_havok_block_allocator->allocate_block(size,
-			category);
-		object->size_and_flags = (unsigned short)size;
-		return object;
-	}
-	static void __cdecl operator delete(void *object, allocation_category)
-	{
-		havok_constraint_free_storage(object);
-	}
-	static void __cdecl operator delete(void *object)
-	{
-		g_havok_block_allocator->release_block(object,
-			((c_havok_constraint *)object)->size_and_flags, block_category);
-	}
+	enum { block_category = 0x27 };
+	HAVOK_REFERENCED_NEW(block_category)
 
 	/* Exports both bodies and priority. Import changes only priority. */
 	void export_base(s_havok_constraint_description *description) const;
@@ -104,6 +93,7 @@ public:
 	/* Returns the Havok kind. The physics model uses a separate numbering for constraint_type. */
 	virtual long kind() const = 0;
 	/* Asks the owning island to remove this constraint when either body leaves the world.
+	   An island groups bodies that the solver handles together and owns their constraints.
 	   Does nothing without an owner. Contacts override this handler to ignore the event. */
 	virtual void on_entity_removed(hkEntity *entity);
 	virtual void build(s_havok_solver_input const *input, s_havok_solver_output *output) = 0;
@@ -125,7 +115,10 @@ public:
 		: c_havok_constraint(description) {}
 };
 
-/* The ragdoll builder specifies the swing and twist axes in each body's local frame. */
+/* The ragdoll builder specifies a plane axis and a twist axis in each body's local frame.
+   The angle between the twist axes measures swing. B's plane axis is normal to the plane
+   that limits A's swing. The turn between the plane axes about the bisector of the twist
+   axes measures twist. */
 struct s_havok_ragdoll_description : s_havok_rigid_constraint_description
 {
 	__m128 pivot_a;
@@ -200,19 +193,21 @@ public:
 	virtual void build(s_havok_solver_input const *input, s_havok_solver_output *output);
 	void export_description(s_havok_ragdoll_description *description) const;
 	/* Sets friction and reports the change in solver space to the owner. */
-	void set_strength(float strength);
+	void set_friction(float friction_strength);
 	/* Copies pivots, axes, limits and friction. import_description also copies priority. */
 	void import_fields(s_havok_ragdoll_description const *description);
 	/* Builds solver rows for the cone and plane limits on the joint's swing.
-	   In world space, twist is A's twist axis, cone is B's twist axis and plane is B's plane axis.
+	   The three axes are in world space.
 	   Skips limits whose axes are too close to parallel to give a stable rotation axis. */
-	void build_swing_limits(__m128 const &twist, __m128 const &cone, __m128 const &plane,
+	void build_swing_limits(__m128 const &world_twist_axis_a, __m128 const &world_twist_axis_b,
+		__m128 const &world_plane_axis_b,
 		s_havok_solver_input const *input, s_havok_solver_output *output) const;
 	void import_description(s_havok_ragdoll_description const *description);
 	virtual s_havok_solver_result *runtime();
 	virtual long result_count() const { return k_result_count; }
 
-	/* Checks four unit axes, a cone cosine in [-1, 1] and ordered plane and twist limits. */
+	/* Returns true if both bodies have unit plane and twist axes, the cone cosine is in
+	   [-1, 1] and neither the plane limits nor the twist limits are reversed. */
 	virtual s_havok_bool_result valid() const;
 	virtual long kind() const { return _havok_constraint_kind_ragdoll; }
 
@@ -281,7 +276,8 @@ public:
 	virtual s_havok_solver_result *runtime();
 	virtual long result_count() const { return k_result_count; }
 
-	/* Checks three unit axes and perpendicular directions on body A. */
+	/* Returns true if the two directions on A are perpendicular and both directions
+	   and the axle on B have unit length. */
 	virtual s_havok_bool_result valid() const;
 	virtual long kind() const { return _havok_constraint_kind_hinge; }
 	void import_description(s_havok_hinge_description const *description);

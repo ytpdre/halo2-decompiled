@@ -1,5 +1,6 @@
 // @flags /O2 /arch:SSE /Gr
 /* Applies the damage, breakable surface, melee and pickup events that a machine receives in a network game.
+   The pickup handler also tells a local player when a teleporter is blocked.
    Start with c_damage_aftermath_event_definition::apply to see how a client rebuilds the host's damage
    report. c_unit_melee_damage_event_definition::apply handles a hit that a client reports.
    The other event methods are in simulation_unit_events.cpp. The dispatcher ignores the return value
@@ -35,6 +36,7 @@
 #include "sound_play_requests.h"
 #include "player_lifecycle.h"
 #include "teleporters.h"
+#include "port_differences.h"
 
 enum
 {
@@ -53,9 +55,10 @@ static __forceinline long long_clamp_to_range(long value, long minimum, long max
 	return result;
 }
 
-// Returns true if it passes the host's request to destroy a stage of an object's damage region or play
-// its delay effect to the damage system. Ignores stages already destroyed here and delay notifications
-// with no effect to play.
+// Returns true if it passes the host's request for destruction or a warning effect to the damage system.
+// Each permutation is one stage of damage to a region of the object. The warning effect plays during
+// the delay before destruction. Ignores stages already destroyed here and delay notifications with
+// no effect to play.
 // @retail 0x9c910
 bool c_damage_section_response_event_definition::apply(long entity_count, long const *entities, long data_size, void const *event_data)
 {
@@ -76,7 +79,7 @@ bool c_damage_section_response_event_definition::apply(long entity_count, long c
 				s_model_tag_view *model = (s_model_tag_view *)g_tag_instances[model_index & k_tag_index_mask].bytes;
 				if (model->damage_info_count > 0)
 				{
-					s_damage_info_region *region = &((s_damage_info_region *)model->damage_info->regions)[region_index];
+					s_damage_info_region *region = &model->damage_info->regions[region_index];
 					/* From here on event_data holds the permutation index, to match the original's code. */
 					long permutation_index = event->response_index;
 					event_data = (void const *)permutation_index;
@@ -141,10 +144,10 @@ bool c_breakable_surface_damage_event_definition::apply(long entity_count, long 
 		damage.material_index = NONE;
 		damage.definition_index = event->damage_definition_index;
 		damage.direction = event->direction;
-#if GAME_BUILD /* The surface has to be there, as for a melee hit below. */
-		if (!breakable_surface_matches_index(event->instance_index, event->collision_surface_index, event->breakable_index))
-			return false;
-#endif
+		// The PC version checks that the surface still matches the event.
+		// Both versions make this check for a melee hit below.
+		PORT_RETURN_IF(!breakable_surface_matches_index(event->instance_index, event->collision_surface_index,
+			event->breakable_index), false);
 		if (*g_breakable_surface_state && damage.definition_index != NONE)
 			breakable_surface_play_effects(event->instance_index, event->breakable_index,
 				(s_surface_shatter_event const *)&damage, event->collision_surface_index);
@@ -280,7 +283,7 @@ bool c_damage_aftermath_event_definition::apply(long entity_count, long const *e
 }
 
 // Shows the pickup or blocked teleporter message to the local user who controls the unit and always returns false.
-// Only that user gets the pickup's sound or flash.
+// The flash goes to the controlling player. Pickup sounds play without a particular user as the listener.
 // @retail 0x9ffa0
 bool c_unit_pickup_event_definition::apply(long entity_count, long const *entities, long data_size, void const *event_data)
 {

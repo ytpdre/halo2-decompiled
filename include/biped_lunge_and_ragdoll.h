@@ -14,7 +14,9 @@ struct s_biped_physics_move;
 
 /* A fallen biped keeps this state in the space used for a lunge. Contact updates track the ground
    and any platform ride. Movement updates track speed and choose the collision sphere.
-   s_fallen_biped extends the biped only through the contact counters. ground_normal.i lies in its base. */
+   In biped_death_physics.cpp, s_fallen_biped exposes only the start of this state. Its base,
+   s_biped_record, ends with ground_normal.i. The extension holds the other two components
+   and the grounded_ticks and contact_ticks counters. */
 struct s_biped_ragdoll_state
 {
 	vector3f ground_normal;
@@ -22,8 +24,9 @@ struct s_biped_ragdoll_state
 	byte contact_ticks; /* Contact can continue across a change of support. */
 	byte slow_ticks;
 	byte fast_ticks;
-	byte settled_ticks; /* Excess speed pauses this count. It resets if there are no contacts, a contact with
-	                       another moving body besides the carrier, or no main body. */
+	byte settled_ticks; /* Excess speed pauses this count. It resets if there are no contacts, if a contact
+	                       involves a physics component on an object other than the carrier, or if the
+	                       biped has no main body. */
 	bool is_on_static_ground;
 	bool has_surface_velocity;
 	byte sphere_shape_index; /* Zero for the small shape. Expansion selects the last clear sphere. */
@@ -48,14 +51,16 @@ CHECK_OFFSET(s_biped_ragdoll_state, hit_direction, 0x68);
 CHECK_SIZE(s_biped_ragdoll_state, 0x74);
 
 /* Clears the state of a biped that enters lunge mode, including the distance limit and the fast setting.
-   bipeds.cpp sets those two afterward. */
+   bipeds.cpp sets the fast setting when the lunge starts. It sets a distance limit if the lunge
+   starts without a target. */
 void __fastcall biped_lunge_reset(s_biped_lunge_state *state);
 
 /* Rotates vector in place about a unit axis by the angle given as sine and cosine. */
 void __fastcall rotate_direction(vector3f *vector, const vector3f *axis, real sine, real cosine);
 
 /* Rotates both axes to align up with the support normal. Nearly aligned or exactly opposite vectors leave
-   the outputs unchanged. The keep-axes flag bypasses alignment and copies the input axes. */
+   the outputs unchanged. If k_movement_input_rotation_unlocked_flag is set, the function copies the input
+   axes without rotating them. */
 void __fastcall biped_ragdoll_align_to_ground(
 	vector3f *forward, vector3f *up, s_biped_movement_input *input);
 
@@ -81,7 +86,8 @@ real __fastcall biped_ragdoll_get_settle_fraction(void *ragdoll);
 real __fastcall biped_ragdoll_node_offset_weight(void *ragdoll);
 
 /* Tells whether the fallen biped lies still enough for its ragdoll to start. That takes static ground with no
-   surface velocity. The biped must be grounded and slow or have settled for more than 0.2 seconds. */
+   surface velocity. The biped must be grounded and slow, or its settling counter must exceed 0.2 seconds.
+   Excess speed pauses the counter. */
 bool __fastcall biped_ragdoll_can_start(void *ragdoll);
 
 /* Tells whether the fatal hit came within the last 0.1 seconds. Only then writes its direction and the node
@@ -96,7 +102,10 @@ void __stdcall biped_ragdoll_detach_platform(void *ragdoll, long object_index);
    Updates the airborne flag in the s_biped_physics_result at output. */
 void __fastcall biped_ragdoll_update_support(s_biped_ragdoll_state *state, dword *output, byte const *input);
 
-/* Converts s_biped_movement_input into the fallen biped's velocity in s_biped_physics_move. */
+/* Computes the fallen biped's velocity from s_biped_movement_input and writes it to s_biped_physics_move.
+   Updates the speed and settling counters. If keeps_small_shape is set, selects the first sphere even
+   when can_expand_shape is set. Otherwise, if expansion is allowed and a later sphere fits, switches
+   to the last one that fits and rebuilds the physics component. */
 void __fastcall biped_ragdoll_update_motion(byte const *input, s_biped_ragdoll_state *state, byte *output);
 
 #endif

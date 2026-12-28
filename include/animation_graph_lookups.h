@@ -28,8 +28,9 @@ enum e_animation_event_type
 	_animation_event_second_transition = 6,
 	_animation_event_third_transition = 7,
 	_animation_event_fourth_transition = 8,
-	/* other footsteps */
-	_animation_event_other_step_9 = 9,
+	/* Both events play a fixed effect at the movement contact point.
+	   The pivot plays effect 3 and event 10 plays effect 7. */
+	_animation_event_pivot = 9,
 	_animation_event_other_step_10 = 10,
 };
 
@@ -339,7 +340,7 @@ struct s_graph_suspension_iterator
 	short unknown28;
 	short last_index; /* last suspension visited, NONE before the first */
 
-	/* a new iterator, before the block's first element */
+	/* Positions the iterator before the first suspension animation. */
 	s_graph_suspension_iterator() : marker_name(NONE), ray_offset(0.0f),
 		extension_depth(0.0f), compression_depth(0.0f), index(NONE),
 		unknown28(NONE), last_index(NONE)
@@ -388,7 +389,8 @@ struct s_graph_tag
 	/* Search locally, then in inheritance order until the first match or missing graph. */
 	c_animation_in_graph animation_by_name(long name);
 
-	/* Search sets with the same name fallbacks. Both indices must be in range. */
+	/* Find a clip by its item index and animation index in the named set. Try "any" for
+	   the mode, weapon class and weapon type as needed. Both indices must be in range. */
 	c_animation_in_graph animation_find(long mode, long weapon_class, long weapon_type, long set, long item_index,
 		long animation_index, long *found_mode, long *found_weapon_class, long *found_weapon_type);
 
@@ -518,7 +520,8 @@ inline s_animation *graph_animation_get(s_graph_tag *graph, long index)
 	return animation;
 }
 
-/* The graph at an index of the inheritance list, or null. The index must not be NONE, which is not caught.
+/* Return the inherited graph at the given index, or NULL past the list or for a missing tag.
+   The caller must supply a nonnegative index. The lookup does not catch NONE.
    animation_graph_lookup_parent calls this helper. The resource walks assume every inherited
    graph is present and pass the result on unchecked, as in the original. */
 inline s_graph_tag *graph_inherited_get(s_graph_tag *graph, long graph_index)
@@ -537,8 +540,8 @@ inline s_graph_tag *graph_inherited_get(s_graph_tag *graph, long graph_index)
 	return result;
 }
 
-/* The frame of an animation's first event of a type, or NONE. animation_find_event_frame does the same
-   search out of line. */
+/* Return the frame of the first event of the given type, or NONE.
+   animation_find_event_frame does the same search out of line. */
 inline short animation_event_frame_get(s_animation const *animation, long type)
 {
 	long i;
@@ -563,7 +566,7 @@ void *__stdcall sorted_array_find_by_key(s_sorted_array *array, long key, long e
 s_graph_weapon_type *graph_weapon_type_iterate(s_graph_weapon_type_iterator *iterator, long *found_mode,
 	long *found_weapon_class, long *found_weapon_type);
 
-/* The animations of exactly this mode, weapon class and weapon type, or null.
+/* Return the weapon type entry that matches the mode, weapon class and weapon type exactly, or NULL.
    animation_graph_find_weapon_type calls this helper. */
 inline void *graph_weapon_type_get(s_graph_tag *graph, long mode, long weapon_class, long weapon_type)
 {
@@ -610,7 +613,8 @@ void animation_graph_request_variants(s_graph_tag *graph, c_animation_in_graph a
 /* Return the first frame of this event type or NONE. */
 short animation_find_event_frame(s_animation const *animation, long type);
 
-/* Return the first matching event strictly after frame, or NONE. Pass NONE to start before frame zero. */
+/* Return the frame number of the first matching event strictly after frame, or NONE.
+   Pass NONE to start before frame zero. */
 short animation_find_next_event_frame(s_animation const *animation, long type, long frame);
 
 /* Return the first primary and secondary event frames respectively, or NONE for a missing event.
@@ -627,19 +631,21 @@ real *animation_graph_get_aiming_screen(s_graph_tag *graph, c_animation_in_graph
 /* Returns the weapon type entry or NULL. The mode, weapon class and weapon type must all match exactly. */
 void *animation_graph_find_weapon_type(s_graph_tag *graph, long mode, long weapon_class, long weapon_type);
 
-/* Return the first node with all requested flags, or NONE. */
+/* Return the index of the first node with all requested flags, or NONE. */
 long animation_graph_find_flagged_node(s_graph_tag *graph, long flags);
 
-/* Write the render model's node count and the graph index of each node by name.
-   Mark missing nodes NONE and return false if any are missing. */
+/* Map the render model's nodes to graph nodes by name and return true if every node has a match.
+   Write the model's node count and each matching graph index. Mark missing nodes NONE
+   and return false if any are missing. */
 bool animation_graph_map_model_nodes(long render_model_tag_index, s_graph_tag *graph, long *node_count, long *node_map);
 
 /* Write the first variant or the original ID if unlinked. Return output. */
 c_animation_in_graph *animation_graph_get_variant_root(
 	s_graph_tag *graph, c_animation_in_graph animation_id, c_animation_in_graph *output);
 
-/* Choose the first weight at least as large as one random draw, falling back to the last clip.
-   A root weight of one or more skips the draw. Return result with the chosen ID. */
+/* Choose a clip variant, write its ID to result and return result.
+   Pick the first variant whose weight reaches a single random draw, or the last clip if none does.
+   A root weight of one or more skips the draw. */
 c_animation_in_graph *animation_graph_choose_variant(
 	s_graph_tag *graph, c_animation_in_graph *result,
 	c_animation_in_graph animation_id, bool use_deterministic_seed);
@@ -651,10 +657,12 @@ byte *animation_graph_get_clip_bytes(s_graph_tag *graph, c_animation_in_graph an
 void animation_graph_resolve_clip(
 	s_graph_tag *graph, c_animation_in_graph animation_id, s_graph_tag **clip_graph, s_animation **animation);
 
-/* Predict reads for this graph's streamed resources only. */
+/* Request advance reads for every streamed resource in this graph only.
+   The cache handles urgent requests before these predicted reads. */
 void animation_graph_request_local_resources(s_graph_tag *graph);
 
-/* Include each inherited graph in the predicted reads. */
+/* Request advance reads at predicted priority for every streamed resource in this graph
+   and each graph in its inheritance list. */
 void animation_graph_request_all_resources(s_graph_tag *graph);
 
 /* Fill the clip layout and wait for its data if necessary. An empty ID leaves codec_input alone. */
@@ -667,8 +675,9 @@ void animation_graph_request_weapon_resources(
 	s_graph_tag *graph, long mode, long weapon_class, long weapon_type,
 	bool urgent, bool predicted);
 
-/* Write the saved first-frame root transform and return true if it exists. Otherwise write the
-   identity and return false. The output needs 16-byte alignment. */
+/* Write the clip's saved first-frame root transform and return true if it exists.
+   The caller must supply a valid clip. If the clip has no saved transform, write the identity
+   and return false. The output needs 16-byte alignment. */
 bool animation_graph_get_initial_transform(
 	s_graph_tag *graph, c_animation_in_graph animation_id, real_quaternion_transform *transform);
 
@@ -686,8 +695,9 @@ bool animation_graph_next_weapon_pair(s_graph_tag *graph, s_graph_pair_iterator 
    the weapon class afterwards. */
 void __fastcall animation_marker_pair_iterator_reset(long *iterator);
 
-/* Sum one consecutive real per frame through the primary event and through the end. This can mix
-   axes and turns. Without a primary event the event sum is zero. Either output may be NULL. */
+/* Sum one consecutive real per frame through the primary event and through the end.
+   The caller must supply a valid clip. The sums can mix axes and turns.
+   Without a primary event the event sum is zero. Either output may be NULL. */
 void __fastcall animation_measure_travel_distances(
 	s_graph_tag *graph, c_animation_in_graph animation_id, real *event_distance, real *distance);
 

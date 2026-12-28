@@ -1,8 +1,13 @@
-"""port/runtime/player_checks.py: player_test.cpp started in each way a Linux desktop starts a program: with a standard
-error that nobody reads, that has a reader, or that is the system's log; with each program that can show a message; and
-ending in several kinds of crash. test.py runs it."""
+"""Check how a Linux desktop launch affects the game's log and messages.
+
+Start at checks, which test.py calls. Each method in Ways tests a way to
+run player_test.cpp. PlayerRun sets up the run and collects its output.
+Standard error can have a reader, go unread or go to the system log.
+The tests try each message program and several kinds of crash.
+"""
 
 import concurrent.futures
+import copy
 import os
 import re
 import shutil
@@ -26,11 +31,14 @@ PLAY_LINES = ["a line before the game"] + ["a line in the middle of a save"] * 8
 SAVES = {name: b"0123456789abcdef" * 8 for name in ("one", "two", "three", "four")}
 LOGS = ("log.txt", "log-before.txt", "log-second.txt")
 # how each crash is said: the words, the signal it ends by
+BAD_READ = (r"a bad address \(signal 11\), a read of 0x00000008, at 0x[0-9a-f]{8}; callers.*", 11)
 CRASHES = {
-    "crash": (r"a bad address \(signal 11\), a read of 0x00000008, at 0x[0-9a-f]{8}; callers.*", 11),
-    "crash-thread": (r"a bad address \(signal 11\), a read of 0x00000008, at 0x[0-9a-f]{8}; callers.*", 11),
+    "crash": BAD_READ,
+    "crash-thread": BAD_READ,
     "crash-library": (r"a bad address \(signal 11\), a read of 0x00000000, at (?P<at>0x[0-9a-f]{8}) in libc\.so\.6 \+ "
                       r"(?P<past>0x[0-9a-f]{8}), called from (?P<caller>0x[0-9a-f]{8}); callers.*", 11),
+    "crash-driver": (r"a bad address \(signal 11\), a read of 0x00000000, at 0x[0-9a-f]{8} in libc\.so\.6 \+ "
+                     r"0x[0-9a-f]{8}, called from (?P<caller>0x[0-9a-f]{8}); callers(?: 0x[0-9a-f]{8}){2,}", 11),
     "crash-nowhere": (r"a bad address \(signal 11\), a call to 0x00000000, where there is no code, called from "
                       r"(?P<caller>0x[0-9a-f]{8}); callers.*", 11),
     "divide": (r"an arithmetic fault \(signal 8\), at 0x[0-9a-f]{8}; callers.*", 8),
@@ -111,6 +119,10 @@ class PlayerRun:
         self.output = output.decode(errors="replace")
         return self
 
+    def full_log(self):
+        """Return the current log including runtime lines, or an empty string if no log was written."""
+        return (self.root / "log.txt").read_text() if self.logs() else ""
+
     def lines(self, name="log.txt"):
         """the program's own lines of a log, or None where there is none"""
         path = self.root / name
@@ -149,7 +161,9 @@ def lines_of_play(word="a run"):
 
 
 def said(call, what, good, run):
-    """(the check, the run it is of), with some of what the run left where it is not as it should be"""
+    """Return the check and its run so checks can collect the program's output.
+    The check gives PASS or FAIL, the call and what it should do.
+    On failure it also includes the status, logs and message details."""
     return ("PASS" if good else "FAIL", call, what + ("" if good else " (status %s, logs %s, %s; %r; %r)" % (
         run.status, run.logs(), run.lines(), run.written[-300:], run.message(0)))), run
 
@@ -189,6 +203,15 @@ class Ways:
         run.start("play", word="fourth").end()
         yield said("port_player_keep", "logs marked against writing, as from a backup, make way like any other",
                    run.lines() == lines_of_play("fourth") and run.lines("log-before.txt") == lines_of_play("third"), run)
+
+    def log_back(self):
+        """The log's disk is away for one line: the lines after it go on in the same log, and nowhere else."""
+        run = self.new("log-back").start("log-back").end()
+        yield said("port_player_log_back", "a log whose disk was away gets the lines from its return on, behind those before",
+                   run.status == 0 and run.lines() == ["a run: " + line for line in (
+                       "a line before the game", "before the log's disk went", "once it was back")], run)
+        run = self.new("log-back-read").start("log-back", "pipe").end()
+        yield said("port_player_log_back", "where somebody reads the lines there is none, and none is made", run.logs() == [], run)
 
     def closed(self):
         run = self.new("closed").start("play", "closed").end()
@@ -288,7 +311,7 @@ class Ways:
             # the copies of the maps on a disk with little room
             small = tools.small_folder()
             run = self.new("little-room", desktop=["zenity"]).start("note", HALO2_PORT_DRIVE_Z=small).end()
-            text = (run.root / "log.txt").read_text() if run.logs() else ""
+            text = run.full_log()
             yield said("port_host_player_note", "a disk with little room for the maps is a note", run.status == 0 and
                        " free, and the game may take " in text and run.message(QUIET) is None, run)
             shutil.rmtree(small)
@@ -297,7 +320,7 @@ class Ways:
         words = "the game's window could not be opened, so the game has ended. The reason: no display: the test has none. " \
                 "check-pc.sh, beside the game, says what the game lacks on this PC."
         run = self.new("no-window", desktop=["zenity"]).start("window").end()
-        log = (run.root / "log.txt").read_text() if run.logs() else ""
+        log = run.full_log()
         yield said("port_host_player_no_window", "with nobody to read its lines the program says why in a message and ends with "
                    "status 4", run.status == 4 and "port runtime: " + words + "\n" in log and run.last() == "a run: a line before the "
                    "game" and "--text=" + words[0].upper() + words[1:] in (run.message() or ""), run)
@@ -341,8 +364,7 @@ class Ways:
     def two_copies(self):
         first = self.new("two", desktop=["zenity"]).start("hold", word="first")
         first.process.stdout.readline()
-        second = PlayerRun.__new__(PlayerRun)
-        second.__dict__.update(first.__dict__)
+        second = copy.copy(first)
         second.start("play", word="second").end()
         text = second.message() or ""
         yield said("port_player_keep", "a second copy says that it is one, in a message and in a log of its own",
@@ -357,7 +379,7 @@ class Ways:
         words, number = CRASHES[mode]
         want = re.compile(r"^port runtime: the game crashed: " + words + r"$", re.M)
         run = self.new("log-" + mode, desktop=["zenity"]).start(mode).end()
-        text = (run.root / "log.txt").read_text() if run.logs() else ""
+        text = run.full_log()
         shown = run.message() or ""
         yield said("port_player_crashed", "%s: its line is in the log and a message says so, and it ends by the signal" % mode,
                    run.status == -number and len(want.findall(text)) == 1 and text.count("the game crashed") == 1 and
@@ -373,18 +395,22 @@ class Ways:
         made = re.search(r"^called in (0x[0-9a-f]{8})$", run.output, re.M)
         if made:
             yield said("port_player_crashed", "%s: the place named is in the function that made the call" % mode, bool(at) and
-                       0 < int(at.group("caller"), 16) - int(made.group(1), 16) < 0x100, run)
+                       0 < int(at.group("caller"), 16) - int(made.group(1), 16) < output_checks.CALLER_LIMIT_BYTES, run)
         yield said("port_player_crashed", "%s: a reader has its line, and no message comes" % mode, run.status == -number and
                    len(want.findall(run.written.decode())) == 1 and run.logs() == [] and run.message(QUIET) is None, run)
+
+    def with_report_maker(self, name, **desktop):
+        """a run of a copy of the program with make-report.sh beside it"""
+        run = self.new(name, **desktop)
+        run.exe = run.folder / "a game"
+        shutil.copy(str(self.exe), str(run.exe))
+        (run.folder / "make-report.sh").write_text("#!/bin/sh\n")
+        return run
 
     def named(self):
         # make-report.sh beside the program: the crash's line and the message name the file it makes
         for mode in ("crash", "abort"):
-            run = self.new("named-" + mode, desktop=["zenity"])
-            run.exe = run.folder / "a game"
-            shutil.copy(str(self.exe), str(run.exe))
-            (run.folder / "make-report.sh").write_text("#!/bin/sh\n")
-            run.start(mode).end()
+            run = self.with_report_maker("named-" + mode, desktop=["zenity"]).start(mode).end()
             log = (run.root / "log.txt").read_text(errors="replace") if run.logs() else ""
             crash = [line for line in log.splitlines() if line.startswith("port runtime: the game crashed: ")]
             shown = " ".join((run.message() or "").split())
@@ -393,19 +419,28 @@ class Ways:
                        "start make-report.sh, beside the game's program, before you play twice more" in shown and "report.txt" in shown, run)
 
     def reported(self):
+        # with a report of the program's own, which can be long: the runtime's words are the first and the last line
+        own = "port test: a run: the program's own report"
+        to_send = ". For help send report.txt, which make-report.sh beside the program makes"
+        last = 'port runtime: the game has ended at a fault. The line further up that begins "port runtime: the game crashed" says at which'
         for mode in ("crash", "crash-library"):
             run = self.new("reported-" + mode).start(mode, "pipe", PORT_TEST_HANDLER="1").end()
-            text = run.written.decode()
-            yield said("port_player_crashed", "%s with a report of the program's own: the runtime's line in words comes first" % mode,
-                       run.status == 99 and text.count("the game crashed") == 1 and
-                       text.endswith("port test: a run: the program's own report\n"), run)
+            lines = run.written.decode().splitlines()
+            yield said("port_fault_last_words", "%s: the crash in words, the program's own report, and the last line" % mode,
+                       run.status == 99 and lines[-3].startswith("port runtime: the game crashed: ") and lines[-2:] == [own, last], run)
+        run = self.with_report_maker("reported-help").start("crash", "pipe", PORT_TEST_HANDLER="1").end()
+        yield said("port_fault_last_words", "the last line names the file to send", run.status == 99 and
+                   run.written.decode().endswith("\n" + last + to_send + "\n"), run)
+        run = self.new("reported-alone").start("crash", "pipe", PORT_TEST_HANDLER="1", HALO2_PORT_SSE_FIXUP="0").end()
+        yield said("port_fault_last_words", "where the runtime reports no crash it has no last line either", run.status == 99 and
+                   run.written.decode().endswith("\n" + own + "\n"), run)
 
     def stopped(self):
         run = self.new("stopped", desktop=["zenity"]).start("hold")
         run.process.stdout.readline()
         run.process.send_signal(signal.SIGSEGV)
         run.end()
-        text = (run.root / "log.txt").read_text() if run.logs() else ""
+        text = run.full_log()
         yield said("port_player_crashed", "another program's signal ends it at once and is no crash", run.status == -signal.SIGSEGV and
                    "crashed" not in text and run.message(QUIET) is None, run)
 
@@ -413,7 +448,7 @@ class Ways:
 def checks(exe, data, env):
     """player_test.cpp started in each of the Ways, eight at a time: (the checks, the runs' outputs)"""
     ways = Ways(exe, data, env)
-    calls = [ways.root, ways.null_device, ways.closed, ways.early, ways.journal, ways.desktop_file,
+    calls = [ways.root, ways.null_device, ways.log_back, ways.closed, ways.early, ways.journal, ways.desktop_file,
              ways.readers, ways.broken_pipe, ways.again, ways.programs, ways.quiet, ways.notes,
              ways.no_window, ways.turned_off, ways.no_place, ways.no_older_log, ways.two_copies, ways.named, ways.reported,
              ways.stopped]

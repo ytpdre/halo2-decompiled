@@ -16,7 +16,7 @@ struct s_saved_game_read_location : s_saved_game_file_location
 {
 	/* The local copies used to read, create and delete saves all have four bytes after the location, to match
 	   the original's code. */
-	byte unknown40[4];
+	byte unused_after_location[4];
 };
 
 bool saved_game_file_read_async(long file_index, void *buffer, long data_size_bytes, s_saved_game_file_task *task);
@@ -58,9 +58,13 @@ bool saved_game_file_read_blocking(long file_index, void *buffer, long data_size
 	return succeeded;
 }
 
-// Copies a built-in save from the cache or queues a read from the disk, and returns true if it did either.
-// The copy finishes at once. A queued read sets task->done at its end and reports its result in
-// task->succeeded. It requires a recognized language in the cached or retained location.
+// Returns true if it copies a built-in save from the cache or queues a disk read.
+// The copy finishes at once. A queued read can still fail. It sets task->done when it finishes
+// and reports its result in task->succeeded. A disk read requires a location with a recognized language.
+// The directory scan gets the language from the save name's type prefix. If no prefix matches,
+// the scan still lists the save but leaves its language at NONE, so the read cannot start.
+// Without the cache, even a built-in index goes through the location lookup. The game keeps the
+// locations of signed-in disk profiles for later reads. For built-ins it keeps only the index.
 // @retail 0x2162b0
 bool saved_game_file_read_async(long file_index, void *buffer, long data_size_bytes, s_saved_game_file_task *task)
 {
@@ -87,12 +91,12 @@ bool saved_game_file_read_async(long file_index, void *buffer, long data_size_by
 	{
 		s_saved_game_read_location location;
 		s_saved_game_file_path path;
-		location.name[0] = 0;
+		location.directory[0] = 0;
 		location.display_name[0] = 0;
 		path.text[0] = 0;
 		if (saved_game_file_get_location(file_index, &location) && location.language != NONE)
 		{
-			path.build(location.name, location.type);
+			path.build(location.directory, location.type);
 			result = saved_game_file_read_begin(buffer, data_size_bytes, false, task, path.text);
 		}
 	}

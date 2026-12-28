@@ -14,7 +14,8 @@ struct s_sound_driver_voice_parameters;
 /* Reserves the fades of all sound classes in the game state and clears them. */
 void sound_class_fades_initialize(void);
 
-/* Starts a new map with every class at full volume, which is zero decibels, and no fade running. */
+/* Activate the class fades for a new map and reset every class to full volume, or zero decibels.
+   No fade is running. Each class keeps its setting for whether a cutscene can lower its volume. */
 void sound_class_fades_begin_map(void);
 
 /* Mark the fades inactive without clearing their levels. */
@@ -34,18 +35,25 @@ void __stdcall sound_classes_fade_by_name(char const *name, long target_bits, re
    An empty string matches every named class. */
 void __fastcall sound_classes_set_ducking(char const *name, bool enable_ducking);
 
-/* Route a standard voice through a 3D buffer to speaker bins 6 through 9 and reverb bin 10.
-   Disable device rolloff and Doppler. Return false if the device cannot create the buffer. */
+/* Create a standard voice's 3D buffer and return true if the device creates it.
+   Route the buffer to speaker bins 6 through 9 and reverb bin 10.
+   The game computes how distance lowers volume and motion changes pitch.
+   Disable both device effects, called rolloff and Doppler. Return false if creation fails. */
 bool __fastcall sound_driver_voice_create_buffer(long voice_index);
 
 /* Store the game's volume and filter settings and mark each voice for a full update.
    Clamp all four linear gains to [0, 1]. Only the first three affect the mix.
-   Copy the filter cutoff in hertz and gain in decibels. Update the sends at frame end. */
+   Copy the filter cutoff in hertz and gain in decibels. At frame end, update the left,
+   right and reverb sends. Each send routes a copy of the sound to a mixing bus. */
 void __fastcall sound_driver_set_volumes(s_sound_driver_volumes const *volumes);
 
-/* Send position changes of at least 0.05 world units on any axis. A change of at least 0.001 in
-   either obstruction or occlusion updates both, each at its own rate. A reverb gain change alone does nothing.
-   A forced update or a change in the listener's submerged flag bypasses both rate limits. */
+/* Update a voice's position and how much its surroundings muffle it.
+   Normally a move of at least 0.05 world units on any axis updates the position.
+   Obstruction measures blockage along the sound path, such as walls. Occlusion measures loss through doors.
+   A change of at least 0.001 in either updates both. Each positive rate limits how far its level
+   can move in one update. A zero or negative rate takes the new level immediately.
+   A reverb gain change alone does nothing. A forced update or a change in the listener's submerged
+   flag bypasses both rate limits. The flag tells whether the listener is inside its cluster's fog zone. */
 void __fastcall sound_driver_voice_update(long voice_index, s_sound_driver_voice_parameters const *parameters);
 
 #endif

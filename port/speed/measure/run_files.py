@@ -9,6 +9,7 @@ from measure import folders, symbols
 
 MAGIC = 0x31505053
 HEADER_WORDS = 16
+HEADER = struct.Struct("<%dI" % HEADER_WORDS)
 SAMPLE = struct.Struct("<4I")           # milliseconds, thread id, address, sequence (zero on disk)
 SAMPLES, LOG = "samples.bin", "run.out"
 
@@ -16,12 +17,14 @@ SAMPLES, LOG = "samples.bin", "run.out"
 # ---- the sampler's files
 
 def read_samples(path):
-    """(header, [(milliseconds, thread, address)])."""
+    """Return the sampler header and a list of (milliseconds, thread, address) records in file order.
+    The header's "taken" counts all ticks, including the "dropped" ticks that found the ring full.
+    Ignore an incomplete final record and records with both thread and address zero."""
     with open(path, "rb") as f:
-        head = f.read(HEADER_WORDS * 4)
-        if len(head) < HEADER_WORDS * 4:
+        head = f.read(HEADER.size)
+        if len(head) < HEADER.size:
             raise ValueError("short header")
-        words = struct.unpack("<%dI" % HEADER_WORDS, head)
+        words = HEADER.unpack(head)
         if words[0] != MAGIC:
             raise ValueError("not a sampler file")
         body = f.read()
@@ -108,7 +111,8 @@ def log_lines(path):
 
 
 def slices(end, every):
-    """The run cut into windows of EVERY seconds, [(label, start, end)], the last one possibly shorter. None for 0."""
+    """Return (label, start, end) windows of EVERY seconds from zero to END.
+    The last window can be shorter. Return an empty list if EVERY is zero or negative."""
     out, a = [], 0.0
     while every > 0 and a < end:
         b = min(a + every, end)

@@ -18,7 +18,7 @@ char const swaps_at[offsetof(__typeof__(port_graphics), swaps) + 1] = { 0 };
 
 
 def read_file(path, mode="r"):
-    """A file's contents, or None where it is not there or gone."""
+    """Return the file's contents, or None if the operating system reports an error opening or reading it."""
     try:
         with open(path, mode, errors=None if "b" in mode else "replace") as f:
             return f.read()
@@ -76,8 +76,9 @@ def memory_of(pid):
 
 
 def swaps_offset():
-    """The place of the count of frames in the device's structure: the size of an array compiled with the port's
-    header, less one."""
+    """Return the byte offset of the frame counter in the graphics device's structure.
+    The compiler uses the port's header to make swaps_at one byte longer than that offset.
+    Read the array size with nm and subtract one."""
     os.makedirs(OUT, exist_ok=True)
     folder = tempfile.mkdtemp(prefix="offset-", dir=OUT)
     source, built = os.path.join(folder, "at.c"), os.path.join(folder, "at.o")

@@ -1,4 +1,7 @@
-/* port/graphics/vulkan/window_frames.h: the present, and the frame for the window.
+/* port/graphics/vulkan/window_frames.h submits each frame and supplies its pixels to the window.
+   Start at port_vulkan_present, which can record a copy for the window.
+   port_vulkan_window_frame returns 1 when it supplies a frame. The pixels stay valid
+   until the caller calls port_vulkan_window_shown, which must follow each success.
    Part of graphics_vulkan.c. */
 
 /* ---- the window's frame without a wait ----
@@ -169,9 +172,12 @@ int port_vulkan_present(struct port_target const *target, int copy_frame, unsign
 	return settled;
 }
 
-/* the present of a frame left out: what the frame drew all the same (graphics_target.c's
-   port_target_passed) goes to the card now, without a wait. Kept until a frame is drawn, the work
-   of hundreds of frames would be waited for at once. 1 when there was something to give */
+/* Submits the commands recorded for a skipped frame without waiting for the card.
+   A skipped frame can still draw (port_target_passed in graphics_target.c).
+   Holding that work until the next drawn frame could make the program wait
+   for hundreds of frames at once.
+   Returns 1 if it submits commands successfully. Returns 0 if there is
+   nothing to submit, the backend is inactive or submission fails. */
 static unsigned long port_vk_given_left_out;
 
 int port_vulkan_give(void)

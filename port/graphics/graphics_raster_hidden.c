@@ -1,6 +1,11 @@
 /* port/graphics/graphics_raster_hidden.c: skip parts of a triangle that
    lie entirely behind pixels already drawn.
 
+   Start with port_raster_coarse_box. It trims one triangle's box for
+   one band. Before the first triangle, port_raster_coarse_serves checks
+   whether the draw allows this shortcut and port_raster_coarse_begin
+   starts the band's depth cache for the draw.
+
    Test the depth buffer in 8 by 8 blocks. If the farthest stored depth
    is nearer than the nearest point on the triangle's plane in a block,
    no pixel there can pass. Trim hidden columns of blocks from both sides
@@ -78,7 +83,7 @@ int port_raster_coarse_serves(struct port_pixel_state const *pixel)
 	int mode = port_raster_coarse_value >= 0 ? port_raster_coarse_value : port_raster_coarse_read();
 	/* (not with the depth offset on: a pixel's word is then not its w,
 	   which is what a block's test reads) */
-	if (!mode || pixel->depth != 2 || pixel->depth_function < 0x201 || pixel->depth_function > D3DCMP_LESSEQUAL ||
+	if (!mode || pixel->depth != D3DZB_USEW || pixel->depth_function < 0x201 || pixel->depth_function > D3DCMP_LESSEQUAL ||
 		!(pixel->depth_near_test > 0.0f) || pixel->depth_width > 8 * PORT_COARSE_COLUMNS ||
 		pixel->depth_height > 8 * PORT_COARSE_ROWS || pixel->depth_offset)
 		return 0;
@@ -95,6 +100,13 @@ void port_raster_coarse_begin(unsigned band)
 		memset(coarse, 0, sizeof(*coarse));
 		coarse->walk = 1;
 	}
+}
+
+/* Keep the larger signed 32-bit integer in each lane using SSE2 operations. */
+static inline __attribute__((always_inline)) __m128i port_signed_maximum(__m128i a, __m128i b)
+{
+	__m128i take_a = _mm_cmpgt_epi32(a, b);
+	return _mm_or_si128(_mm_and_si128(take_a, a), _mm_andnot_si128(take_a, b));
 }
 
 /* Return the largest 24-bit depth in block (ACROSS, DOWN), ignoring
@@ -116,14 +128,10 @@ static __attribute__((noinline)) DWORD port_raster_block_far(struct port_pixel_s
 		{
 			__m128i a = _mm_xor_si128(_mm_loadu_si128((__m128i const *)(void const *)at), turn);
 			__m128i b = _mm_xor_si128(_mm_loadu_si128((__m128i const *)(void const *)(at + 16)), turn);
-			__m128i over = _mm_cmpgt_epi32(a, most), past = _mm_cmpgt_epi32(b, other);
-			most = _mm_or_si128(_mm_and_si128(over, a), _mm_andnot_si128(over, most));
-			other = _mm_or_si128(_mm_and_si128(past, b), _mm_andnot_si128(past, other));
+			most = port_signed_maximum(a, most);
+			other = port_signed_maximum(b, other);
 		}
-		{
-			__m128i over = _mm_cmpgt_epi32(most, other);
-			most = _mm_or_si128(_mm_and_si128(over, most), _mm_andnot_si128(over, other));
-		}
+		most = port_signed_maximum(most, other);
 		_mm_store_si128((__m128i *)(void *)out, _mm_xor_si128(most, turn));
 		for (column = 0; column < 4; column++)
 			far = out[column] > far ? out[column] : far;
@@ -145,7 +153,7 @@ static inline __attribute__((always_inline)) int port_raster_block_hidden(struct
 		coarse->block[down][across].far = port_raster_block_far(pixel, across, down);
 		coarse->block[down][across].walk = coarse->walk;
 	}
-	return coarse->block[down][across].far < 16777215 &&
+	return coarse->block[down][across].far < PORT_DEPTH_MAX &&
 		most * ((float)(int)coarse->block[down][across].far + 2.0f) < 0.999999f;
 }
 
@@ -170,7 +178,7 @@ static __attribute__((noinline)) void port_raster_coarse_check(struct port_pixel
 			pixels++;
 			w = d > 0.0f ? 1.0f / d : 0.0f;
 			wrong += w >= pixel->depth_near_test && w <= pixel->depth_far &&
-				(w < 16777215.0f ? (DWORD)(w + 0.5f) : 16777215) <= word;
+				(w < (float)PORT_DEPTH_MAX ? (DWORD)(w + 0.5f) : PORT_DEPTH_MAX) <= word;
 		}
 	}
 	__atomic_add_fetch(&port_raster_coarse_counts[0], 1, __ATOMIC_RELAXED);

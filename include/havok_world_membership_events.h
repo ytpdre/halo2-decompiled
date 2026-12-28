@@ -7,7 +7,9 @@
 struct s_havok_event_listener_groups;
 
 /* Notify the world's listeners that an action has joined the world.
-   The action's island merges may still be pending. */
+   An action runs on a list of bodies at each simulation step.
+   An island is a group of bodies simulated together. If the action works on bodies
+   in different movable islands, the world may still have to merge those islands. */
 void __cdecl havok_world_notify_action_inserted(s_havok_event_listener_groups *world, void *action);
 
 /* Notify the world's listeners that an entity has joined the world.
@@ -15,8 +17,9 @@ void __cdecl havok_world_notify_action_inserted(s_havok_event_listener_groups *w
 void __cdecl havok_world_notify_entity_inserted(s_havok_event_listener_groups *world, void *entity);
 
 /* Notify the world's listeners that an entity is leaving the world.
-   The entity has left the broad phase but still belongs to its island. World listeners run
-   before the entity's own listeners, constraints and actions. */
+   The broad phase no longer tracks overlaps with the entity's bounding box.
+   The entity still belongs to its island. World listeners run before the entity's own
+   listeners, constraints and actions. */
 void __cdecl havok_world_notify_entity_removed(s_havok_event_listener_groups *world, void *entity);
 
 /* Notify the world's listeners that a query volume has joined the world.

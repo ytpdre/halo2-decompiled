@@ -1,7 +1,8 @@
 """port/play/driver/state.py: what the driver keeps of its run, the dictionary s of drive.py's Driver.
 
-new_state() makes it, empty: a key is there from its first use on. KEYS lists every key by subject, with the parts of the
-driver that write it and what it holds. tests/driver_state.py compares the list with the code.
+new_state() makes an empty dictionary. The driver adds keys as it needs them and removes some when it resets.
+KEYS lists every key by subject, the parts of the driver that write it and what it holds.
+tests/driver_state.py compares the list with the code.
 
 A tick is one of the game's, a second one of the run's, and a key that ends in _at holds the tick at which the thing was
 last done, unless the list says otherwise. A place is (x, y, z) in the world. Of the last level only level_changes.KEPT
@@ -100,17 +101,23 @@ KEYS = {
     "fight": ("fight",
         "the fight's own state, a dictionary (fight.py, begin_fight); \"on\" while one goes on, \"ended\" the "
         "tick of its end"),
-    "moving_fire": ("shooting", "the same of the fire on the move, outside a fight"),
-    "moving_at": ("shooting", "the tick of the last such fire"),
-    "trigger": ("drive, driving, saves, shooting", "True while the trigger is held"),
+    "moving_fire": ("shooting",
+        "fire while walking, outside a fight. since and last are the first and latest ticks, target is the actor "
+        "record, n counts samples and harm totals the damage seen. More than ten ticks after the last sample, "
+        "only the aim slowdown estimate is kept, if available"),
+    "moving_at": ("shooting", "the last tick the driver tracked a passing target, even if it did not fire"),
+    "trigger": ("driving, saves, shooting", "True while the trigger is held"),
     "trigger_line_at": ("drive", "the tick a trigger line was last sent"),
     "threw": ("shooting", "the tick of the last grenade"),
     "aligning": ("view", "the tick the view was last turned toward a place the walk or a control needs"),
     "lag": ("aim", "the seconds from a sample until its push is made, smoothed: the aim counts on them"),
     # ---- weapons
-    "rounds": ("weapons", "(rounds in the weapon in hand, in the other one), None where not read"),
+    "rounds": ("weapons", "(rounds in both hands together, in the weapon carried besides), None where not read"),
     "weapon": ("weapons", "the handle of the weapon in hand"),
     "in_hand": ("weapons", "what kind of weapon it is (objects.py, Make), None where not read"),
+    "left": ("both_hands", "what kind of weapon the left hand holds (Make), None for none"),
+    "left_trigger": ("both_hands", "True while the left trigger may be held too"),
+    "beside": ("both_hands, weapons", "[(place, tick)] of the weapons on the ground that fit the left hand"),
     "weapon_said": ("weapons", "the weapon that the log was last told of"),
     "energy": ("weapons", "True where it fires from a charge"),
     "blades": ("weapons", "the handles of the blades among the weapons carried"),
@@ -118,12 +125,14 @@ KEYS = {
     "bursting": ("weapons", "the handle of the weapon whose rounds burst, -1 for none; from the fifth level on"),
     "fires_on": ("weapons", "the samples in a row in which rounds went with the trigger up"),
     "swapped": ("shooting, weapons", "the tick the weapon was last changed"),
-    "fresh": ("weapons", "the weapon taken last: it is not empty until it has fired"),
-    "fresh_bursts": ("fight, shooting, weapons", "full bursts from it that did no harm"),
+    "loads_at": ("weapons", "the tick the weapon in hand was last loaded in a lull"),
+    "fresh": ("weapons", "the last weapon picked up, treated as loaded while held until its rounds can be read or "
+              "ten full bursts do no damage"),
+    "fresh_bursts": ("fight, shooting, weapons", "full bursts since pickup or the last damage to a target"),
     "take": ("weapons", "{t0, place, walks, tries, held, ...}: the trip to a weapon that is on"),
     "looked_at": ("weapons", "the tick weapons on the ground were last looked for"),
     "weapons_lying": ("weapons", "[(place, tick)] of the weapons seen on the ground"),
-    "weapons_tried": ("weapons", "[(place, tick)] of those gone to"),
+    "weapons_tried": ("both_hands, weapons", "[(place, tick)] of those gone to"),
     "arms": ("weapons", "{the place of a weapon that the level keeps: the tick it was gone to}"),
     "arms_last": ("weapons", "the last such place"),
     "arms_back": ("weapons", "the way back from it"),
@@ -136,17 +145,19 @@ KEYS = {
     "rested": ("view", "True while the view is on the floor, in a stand or a quiet walk"),
     "rose": ("view", "the tick the view was last raised from there"),
     # ---- the walk
-    "pending": ("levels.level5_platform, search, walk", "{t0, n, from, target, why, ...}: the push of the stick under way"),
+    "pending": ("levels.level5_platform, levels.level7, search, walk",
+                "{t0, n, from, target, why, ...}: the push of the stick under way"),
     "climb": ("walk", "the direction of a push that changed the height toward the goal's: the same way again"),
     "straight_fail": ("walk", "the straight walks at the volume in a row that gained too little"),
-    "moved_once": ("later_play, level_changes, levels.level2, walk", "True once a walk has moved the unit in this level"),
+    "moved_once": ("later_play, level_changes, levels.level2, walk",
+        "True when failed straight pushes count even at the starting point"),
     "needs_room": ("later_play, walk", "the tick other players were last asked to keep off"),
     # ---- the known way (levels.WAYS)
     "known_line": ("walk", "which of the way's lines is walked"),
     "known_point": ("walk", "the index of its next place"),
     "known_fails": ("walk", "the pushes in a row that hardly moved the unit"),
     "known_gain": ("walk", "{at: (goal, place), nearest, pushes}: how near the unit came to it, and the pushes since"),
-    "known_skips": ("walk", "{goal: places skipped because four pushes gained nothing}"),
+    "known_skips": ("walk", "{goal: number of skips after four poor pushes}, each past one or more waypoints"),
     "known_restarts": ("walk", "how often it was begun again after coming off its floor"),
     "known_over": ("walk", "True once the way is walked to its end or given up"),
     "known_shut": ("walk", "the place it was given up at, None at its end"),
@@ -158,13 +169,14 @@ KEYS = {
     "ups": ("walk", "the jumps up to a landing that fell short"),
     "foot": ("walk", "how often it was begun again from beside a stair"),
     "drops": ("walk", "the slow pushes over the edge of a drop"),
+    "falls": ("walk", "(since what tick, how high) the unit is at the same height below that edge"),
     # ---- the search over floor cells
     "search": ("search", "the search under way, a dictionary (search.py)"),
     "search_kept": ("walk", "one put aside while the known way is walked again"),
     # (winplay's driver_rules/last_fight.py keeps something else under this one: since when its opponent stands, and where)
     "no_way_said": ("search", "True once the log was told that every way is shut"),
     # ---- the retreat and the way forward again
-    "trail": ("levels.level7, retreat", "the places walked, 0.5 apart"),
+    "trail": ("levels.level7, retreat", "consecutive recorded positions are at least 0.5 world units apart horizontally"),
     "trail_healed": ("levels.level7, retreat", "for each of them, whether the shield was full there"),
     "retreat": ("retreat", "the tick the retreat began; there while it goes on"),
     "retreat_i": ("retreat", "the index in the trail of the place gone back to"),
@@ -185,7 +197,7 @@ KEYS = {
     "run_on": ("retreat", "the tick a stand under fire was given up for the way on: no retreat for a while"),
     "shelter": ("retreat", "{goal, tick, i, n}: the walk to a place out of the fire while a goal waits"),
     # ---- runs through fire
-    "rush": ("goals, runs", "the tick the run began; there while it goes on"),
+    "rush": ("goals, runs, set_backs", "the tick from which the current run's time limit counts"),
     "rush_for": ("runs", "the ticks this one may last where that is not the usual number"),
     "rushed": ("runs", "the tick the last run ended"),
     "low_at": ("runs", "the tick since when the unit stands on the third level's platform at its lower end"),
@@ -197,7 +209,7 @@ KEYS = {
     "save_due": ("saves", "(goal, its index): a save put off since the checkpoint was old"),
     "save_from": ("saves", "(goal, tick) since when the way to a goal to save before is open"),
     "save_fails": ("saves", "the saves that did not leave the level"),
-    "save_wait": ("saves", "the second before which none is tried again"),
+    "save_wait": ("saves", "the earliest second to retry the timed save. Requests by file or goal can still proceed"),
     "save_set_backs": ("set_backs", "{a save's tick: the set backs to it}"),
     "restored": ("set_backs", "{tick, n, ...}: the stand after a set back, the n-th to this save"),
     "quick": ("set_backs", "the short lives in a row"),
@@ -208,7 +220,7 @@ KEYS = {
     "seat": ("drive", "{handle, seat, place, forward, ...} of the seat the unit is in, None on foot"),
     "unseat": ("boarding", "{t0, handle, asked}: the way out of a seat not to be driven"),
     "board": ("boarding", "{t0, handle, kind, walks, tries, ...}: the way into a vehicle"),
-    "board_look": ("boarding", "the tick a vehicle was last looked for"),
+    "board_look": ("boarding", "the tick the search interval counts from, set earlier while a vehicle rolls"),
     "board_tick": ("boarding", "the tick of the last choice: one below it tells of a level begun again"),
     "board_bad": ("boarding, driving", "{handle: the tick from which it is left alone for a while}"),
     "board_free": ("boarding", "the vehicles the log was last told of"),
@@ -272,7 +284,7 @@ KEYS = {
     # ---- the seventh level
     "wait7": ("levels.level7", "the last tick the first room's script ran"),
     "mouth7": ("levels.level7", "the last tick somebody stood on the shaft's lift"),
-    "back7": ("levels.level7", "the tick from which a step back onto that lift may be made again"),
+    "back7": ("levels.level7", "the tick of the last step back to that lift's middle"),
     "plate7": ("levels.level7", "whether the unit is on it"),
     "floor7": ("levels.level7", "whether it is on the hall's floor under the ledge"),
     "south7": ("levels.level7", "the tick the hall's south door was first seen free"),

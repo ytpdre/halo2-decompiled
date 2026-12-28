@@ -1,10 +1,17 @@
-"""The fifth level's last fight: on the great platform that walks along the street."""
+"""Guide the unit onto the walking platform for the fifth level's last fight.
+
+Start with Platform.aboard for the crossing and Platform.on_board for the fight.
+Platform.platform tracks the moving body. Platform.deck records when the unit gets on or off.
+Routes on the platform use the body's coordinates."""
 import math
 import struct
 
 from driver import watches
-from driver.geometry import SPEED, Box, axes_of, flat
+from driver.geometry import SPEED, Box, axes_of, flat, off_line
 from driver.levels.level5 import LEDGE
+from driver.objects import PLACE
+
+MACHINE = 7                 # object type in the pool
 
 # In the platform's frame, DECK gives opposite corners of the upper landing area.
 # DECK_DOWN follows the central slope to volume 85 on the lower floor. LOWER_FLOOR gives its corner and extent.
@@ -14,6 +21,9 @@ DECK_DOWN = [(4.0, 0.0, 2.96), (2.0, 0.0, 2.96), (-0.6, 0.0, 2.96), (-1.2, 0.0, 
              (-4.0, 0.0, 1.2)]
 LOWER_FLOOR = ((-4.91, -1.74, 1.18), (1.98, 3.41, 1.84))
 ACROSS = 4.7
+# How far west of LEDGE the unit may jump from, in the order in which the places are tried. A friend stands in the way of a
+# jump if it is at most BLOCKER_RADIUS from the place and MAX_PATH_OFFSET beside the line to the platform.
+BESIDE_LEDGE, BLOCKER_RADIUS, MAX_PATH_OFFSET = (0.0, -0.9, -1.8, -2.7), 1.5, 0.5
 # The passage from the slope to the front is 0.8 wide, so enemies come one at a time.
 # QUIET is the wait in ticks at the front after arrival, a fight or a hit. The rim has a separate wait.
 DECK_FRONT = [(0.8, 1.6, 2.96), (3.4, 1.5, 2.96), (3.7, 0.6, 2.96), (4.0, 0.0, 2.96)]
@@ -23,6 +33,8 @@ QUIET = 900
 # nobody came after before the unit goes down
 SLOPE_HEAD = [(4.0, 0.0, 2.96), (2.0, 0.0, 2.96), (0.4, 0.0, 2.96), (-0.5, 0.0, 2.96)]
 SLOPE_FOOT, CALL_QUIET, CALLS = (-4.3, 0.0, 1.2), 300, 3
+# Ticks between attempts, from arrival to the deadline, and from the last attempt to the return to the front.
+CALL_INTERVAL, CALL_DEADLINE, RETURN_DELAY = 75, 400, 45
 # the roof over the slope, which few see, for a hurt unit: by one of the two lanes beside it to its back end and up;
 # and from it off its front
 ROOF = [(3.4, 1.5, 2.96), (0.8, 1.6, 2.96), (-3.8, 1.4, 3.56), (-4.2, 0.6, 3.56), (-3.6, 0.0, 3.72), (-2.4, -0.1, 4.3)]
@@ -54,16 +66,20 @@ class Platform:
                     math.dist(body.place, pos)))
 
     def find_platform(self, reads):
-        """(its place, its body or None), or None where it is not in the pool."""
-        pool, types = reads.get(watches.POOL), reads.get(watches.MACHINE_TYPES)
-        heads = self.memory(pool, 12 * watches.POOL_SIZE) if isinstance(pool, int) and isinstance(types, int) else None
-        kind = self.memory(types + 4, 4) if heads else None
-        for i in range(watches.POOL_SIZE if kind else 0):
-            _, flags, sort, _, at = struct.unpack_from("<HBBII", heads, 12 * i)
-            raw = self.memory(at, 0x118) if flags & 1 and sort == 7 and at else None
+        """Return the platform's position and body axes, or None if no active machine matches.
+        The platform uses the level's first machine definition. Its axes are None if the node read fails."""
+        types = reads.get(watches.MACHINE_TYPES)
+        pool = self.pool(reads) if isinstance(types, int) else ()
+        kind = self.memory(types + 4, 4) if pool else None
+        if not kind:
+            return None
+        for _, active, sort, address in pool:
+            if not active or sort != MACHINE or not address:
+                continue
+            raw = self.memory(address, watches.OBJECT_PREFIX_SIZE)
             if raw and raw[:4] == kind:
-                node = self.memory(at + struct.unpack_from("<h", raw, 0x116)[0], 0x34)
-                return struct.unpack_from("<3f", raw, 0x64), axes_of(node) if node else None
+                node = self.memory(watches.node_address(address, raw), watches.NODE_SIZE)
+                return struct.unpack_from("<3f", raw, PLACE), axes_of(node) if node else None
         return None
 
     def body_frame(self, pos):
@@ -90,8 +106,9 @@ class Platform:
         return None if x < 1072.0 else 1072.5 <= x <= 1077.45 and (637.9 if reach > 0.6 else 637.4) <= y <= 643.0
 
     def crew(self, low, high):
-        """Those alive on the platform between two heights of its body's frame, as (record, squad, body
-        and shield, place there)."""
+        """Return enemies on the platform at heights from low inclusive to high exclusive in the body's frame.
+        Include enemies whose combined body and shield strength is positive or unknown.
+        Each entry gives the record, squad, combined strength or None, and position in the body's frame."""
         got = []
         for a in self.foes():
             q = self.body_frame(a.place) if a.left is None or a.left > 0.0 else None
@@ -119,8 +136,9 @@ class Platform:
     # ---- onto it
 
     def aboard(self, seconds, tick, pos, fw):
-        """The platform at its last place: from the ledge's rim onto its upper floor, and the fight there. False while
-        the walk to the ledge goes on."""
+        """Guide the unit from the ledge onto the stopped platform and fight its crew.
+        Return True while handling the rim, the crossing or the fight on board.
+        Return False to let the caller approach the ledge, including when the body cannot be read."""
         if self.body_frame(pos) is None:
             return False
         if self.s.get("on_deck") is not None:
@@ -141,7 +159,11 @@ class Platform:
 
     def at_rim(self, seconds, tick, pos, fw):
         """Move to the rim, fight from there if needed, then cross to the upper floor.
-        Return False while the platform is out of reach or has stood still for fewer than 120 ticks."""
+        Return True while handling these steps. The platform must stand still for at least 120 ticks.
+        The landing must be no more than 0.8 above the unit or 5.0 below it.
+        The unit must be within ACROSS of the landing or within 1.6 of the rim point
+        chosen by free_rim. Both distances are horizontal.
+        Return False if any of these requirements fails."""
         s, at = self.s, self.body_frame(pos)
         if not 0 <= tick - s.get("crew_said", -10 ** 6) < 150:
             s["crew_said"] = tick
@@ -150,7 +172,8 @@ class Platform:
                 tuple(q)) for n, squad, left, q in self.crew(0.4, 5.6)) or "nobody"))
         low, high = DECK
         to = self.on_platform([min(max(at[k], low[k] + 0.6), high[k] - 0.6) for k in (0, 1)] + [3.2])
-        far, back = flat(to, pos), flat(self.frame(pos), LEDGE)
+        rim = self.free_rim(pos, to)
+        far, back = flat(to, pos), flat(self.frame(pos), rim)
         if tick - s["platform"]["still"] < 120 or not -0.8 <= pos[2] - to[2] <= 5.0 or far > ACROSS and back > 1.6:
             return False
         pend = s.get("pending")
@@ -158,7 +181,7 @@ class Platform:
             return True
         s.pop("pending", None)
         if back > 0.35 and abs(self.frame(pos)[2] - LEDGE[2]) <= 0.5:       # (a jump from farther back falls short)
-            self.to_rim(tick, pos, fw)
+            self.to_rim(tick, pos, fw, rim)
         elif not self.fights_from_rim(seconds, tick, pos, fw, to):
             s["crossings"] = s.get("crossings", 0) + 1
             self.log("%.1f s t%d: across to the platform, %.1f away and %.1f below, from %s (%d)" % (
@@ -167,10 +190,28 @@ class Platform:
             s["pending"]["jump"] = far > 1.5            # (allowed to end before a fight, as every jump that has begun)
         return True
 
-    def to_rim(self, tick, pos, fw):
-        """Slowly to the place at the ledge's rim, by the lane beside the crates."""
+    def free_rim(self, pos, to):
+        """Choose a starting point for the jump to the platform.
+        A unit that hits a friend falls short, and the game may save a checkpoint there.
+        If the unit is already at the rim west of LEDGE and within jumping distance,
+        try its current position first. Then try LEDGE and the remaining offsets in
+        BESIDE_LEDGE in order. Return the first clear point, or LEDGE if all are blocked."""
+        friends = [self.frame(a.place) for a in self.s.get("actors") or () if not self.enemy(a.team) and
+                   math.dist(a.place, pos) <= 6.0]
         here = self.frame(pos)
-        lane = LEDGE if abs(here[0] - LEDGE[0]) <= 0.15 or here[1] < 638.0 else (LEDGE[0], 638.5)
+        west = here[0] - LEDGE[0]
+        stands = BESIDE_LEDGE[-1] <= west < -0.35 and here[1] - LEDGE[1] <= 0.35 and flat(to, pos) <= ACROSS
+        for west in ((west,) if stands else ()) + BESIDE_LEDGE:
+            rim = (LEDGE[0] + west, *LEDGE[1:])
+            if not any(flat(rim, f) <= BLOCKER_RADIUS and f[1] < rim[1] + 0.3 and
+                       off_line(rim, self.frame(to), f).beside <= MAX_PATH_OFFSET for f in friends):
+                return rim
+        return LEDGE
+
+    def to_rim(self, tick, pos, fw, rim):
+        """Slowly to a place at the ledge's rim, by the lane beside the crates."""
+        here = self.frame(pos)
+        lane = rim if abs(here[0] - rim[0]) <= 0.15 or here[1] < 638.0 else (rim[0], 638.5)
         self.push(pos, fw, self.unframe(lane) + (pos[2],), max(4, int(flat(here, lane) / (0.5 * SPEED))), tick,
                   "rim", pace=0.5)
 
@@ -201,9 +242,13 @@ class Platform:
             self.send(["+0 stick left 0 0"])
         return True
 
+    def last_fight_or_hit(self):
+        """Return the latest recorded fight end or hit, which can be ahead of the clock after a setback."""
+        return max((self.s.get("fight") or {}).get("ended", 0), self.s.get("hit_at", 0))
+
     def fought(self, tick):
         """The last tick of a fight or a hit, 0 where that is of a later game time."""
-        last = max((self.s.get("fight") or {}).get("ended", 0), self.s.get("hit_at", 0))
+        last = self.last_fight_or_hit()
         return last if last <= tick else 0
 
     # ---- on board
@@ -223,13 +268,13 @@ class Platform:
     def on_board(self, seconds, tick, pos, fw):
         """Recover on the roof if needed, then hold the front and draw enemies up the slope.
         After QUIET ticks, visit volume 85, return to the front and wait again before hunting survivors.
-        "fronts" counts completed visits to the front. "due" is the number required."""
+        "fronts" counts completed visits to the front. "fronts_due" is the number required."""
         s, high = self.s, self.body_frame(pos)[2]
         if self.burster(tick):
             self.change_weapon(tick)
         if self.on_roof(seconds, tick, pos, fw):
             return
-        below, fought = self.crew(0.4, 2.5), max((s.get("fight") or {}).get("ended", 0), s.get("hit_at", 0))
+        below, fought = self.crew(0.4, 2.5), self.last_fight_or_hit()
         quiet = tick - max(s["on_deck"], s.get("front_at") or 0, self.fought(tick))
         if s.get("call") and s["call"]["tick"] < fought <= tick:
             # (met on the way)
@@ -270,13 +315,15 @@ class Platform:
         self.walk_on_board("front5", DECK_FRONT[-1], way, pos, fw, tick, seconds)
 
     def call_up(self, seconds, tick, pos, fw):
-        """Those on the lower floor called up to the stand at the front: from the slope's head a grenade down to its
-        foot, two the first time, or a shot with none held; then back to the front (due). A call that brought nobody up
-        counts (calls), one that did does not."""
+        """Draw enemies up from the lower floor and send the unit back to the front.
+        From the head of the slope, aim at its foot. Try up to two grenades on the first call
+        and one on later calls. Fire a shot if the unit has no grenades.
+        Each completed call adds one to "calls" and requests another visit to the front.
+        A fight or hit during a call cancels it. A fight or hit after the last call resets the count
+        when the next call begins."""
         s, c = self.s, self.s.get("call")
         if c is None:
-            if s.get("last_call_at") is not None and max((s.get("fight") or {}).get("ended", 0),
-                                                    s.get("hit_at", 0)) > s["last_call_at"]:
+            if s.get("last_call_at") is not None and self.last_fight_or_hit() > s["last_call_at"]:
                 s["calls"] = 0
             if not self.walk_on_board("call5", SLOPE_HEAD[-1], SLOPE_HEAD, pos, fw, tick, seconds, 0.7):
                 return
@@ -285,20 +332,22 @@ class Platform:
             self.log("%.1f s t%d: at the slope's head, %s: %d on the lower floor, grenades %s" % (
                 seconds, tick, self.where(pos), len(self.crew(0.4, 2.5)), s.get("grenades")))
         held = sum(s.get("grenades") or (0, 0))
-        most = min(c["call_tries"] + 1, 1) if not held else 1 if s.get("last_call_at") else 2
-        if tick - c["at"] >= 75 and c["call_tries"] < most and tick - c["tick"] < 400:
+        most = 1 if not held or s.get("last_call_at") else 2
+        if tick - c["at"] >= CALL_INTERVAL and c["call_tries"] < most and tick - c["tick"] < CALL_DEADLINE:
             if self.look_to(self.on_platform(SLOPE_FOOT), pos, fw, tick):
                 return
             c["call_tries"], c["at"] = c["call_tries"] + 1, tick
             self.send(["+0 stick left 0 0", "+0 press %s 4t" % ("left-trigger" if held else "right-trigger")])
             self.log("t%d %s down the slope from %s" % (tick, "a grenade" if held else "a shot", self.where(pos)))
-        elif tick - c["at"] >= 45:
+        elif tick - c["at"] >= RETURN_DELAY:
             s["call"], s["last_call_at"], s["calls"], s["fronts_due"] = None, tick, s.get("calls", 0) + 1, s.get("fronts", 0) + 1
             self.reset_walk()
 
     def refuge(self, seconds, tick, pos):
-        """On the upper floor with the shield under 0.45 and just hit: to the roof with no fight, for 500 ticks at most,
-        by the side with the fewer enemies. True while the unit is on its way there."""
+        """Start and track a retreat to the roof without fighting.
+        A recent hit on the upper floor can trigger a retreat when the shield is below 0.45.
+        Choose the side with fewer enemies. Return True while the unit is on its way there,
+        for up to 500 ticks. on_roof handles the walk and recovery."""
         s, at, r = self.s, self.body_frame(pos), self.s.get("roof5")
         if s.get("on_deck") is None or at is None:
             s["roof5"] = None
@@ -311,8 +360,9 @@ class Platform:
             near = [q for q in (self.body_frame(a.place) for a in self.foes()) if abs(q[0]) <= 7.0 and
                     0.8 <= abs(q[1]) <= 3.0 and q[2] >= 2.4]
             left = sum(1 for q in near if q[1] > 0)
-            r = s["roof5"] = {"tick": tick, "side": 1 if left < len(near) - left or 2 * left == len(near) and
-                              at[1] >= 0 else -1}
+            right = len(near) - left
+            take_left = left < right or (left == right and at[1] >= 0)
+            r = s["roof5"] = {"tick": tick, "side": 1 if take_left else -1}
             s["call"], s["lured"], s["roofed"] = None, None, tick
             self.fight_end(tick, "to the roof")
             s.pop("pending", None)

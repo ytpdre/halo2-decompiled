@@ -1,4 +1,5 @@
-"""One path of a pass: its script's run on the Linux or the Windows program, and its table."""
+"""Run one menu script through the Linux or Windows harness and write its table.
+Start with PathRun.run for a new run or PathRun.table_again to reuse the last run's readings."""
 import os
 import shlex
 import shutil
@@ -28,11 +29,14 @@ def path_name(path):
 
 
 class PathRun:
-    """PATH's script with its STEPS and the settings OWN of its settings line, as the options ARGS play it. READY is
-    (the clock of its game's copies, {line: second}) with --ready, else None. SAY prints a text whole."""
+    """Run one menu script and write its table. Use run() to play the script or table_again() to rebuild
+    the table from the last run.
+    PATH names the script. STEPS are its steps, OWN holds its settings and ARGS holds the runner's options.
+    With --ready, READY pairs the clock shared by the game copies with a map from line numbers to seconds.
+    Otherwise READY is None. SAY prints a whole block of text at once."""
 
     def __init__(self, args, play, path, steps, own, ready, say):
-        self.args, self.play, self.path, self.steps, self.own, self.say = args, play, path, steps, own, say
+        self.args, self.play, self.steps, self.own, self.say = args, play, steps, own, say
         self.name = path_name(path)
         self.run_dir = os.path.join(args.winplay_out if args.windows else args.out or PLAY_OUT, "menus-" + self.name)
         self.driver, script = None, os.path.abspath(path)
@@ -65,10 +69,10 @@ class PathRun:
             settings["draw frames"] = args.draw_frames
 
     def command_words(self):
-        return " ".join(shlex.quote(word) for word in self.command)
+        return shlex.join(self.command)
 
     def run(self, names):
-        """Plays the path and writes its table; the table's data. NAMES are the screens' names."""
+        """Play the path, write its table and return the table data. NAMES gives the screen names."""
         self.say("menus/run.py: %s: %s" % (self.name, self.command_words()))
         since, saves = time.time(), self.settings["saves"]
         if saves:
@@ -128,8 +132,8 @@ class PathRun:
                 held.close()
 
     def table_again(self, names):
-        """Writes the last run's table again (--table-only). Deletes its frames unless --look is set.
-        Returns its data, or None where there is no run."""
+        """Writes the last run's table again (--table-only) and leaves its frames alone.
+        Returns the table's data, or None if there is no run."""
         table = kept_table(os.path.join(self.args.menus_out, self.name + ".json"))
         watched, ran = kept_readings(table), table.get("settings") or {}
         self.settings.update((key, ran[key]) for key in RUNS_OWN_SETTINGS if key in ran)
@@ -141,7 +145,7 @@ class PathRun:
         return self.write_table(names, None, watched)
 
     def write_table(self, names, since, watched):
-        """Writes the table and deletes the frames unless --look is set."""
+        """Writes the table, prints its text and returns its data."""
         data, text = write_table(self.name, self.run_dir, self.args.menus_out, self.steps, self.settings, names, since,
                                  watched)
         self.say(text)

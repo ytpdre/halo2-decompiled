@@ -4,7 +4,9 @@
    unit_animation_advance_channels near the end. The base animation moves the whole unit. An overlay
    adds an action, a flinch or an aiming pose on top of it. The animation graph looks up both by mode
    (a stance or a seat), weapon class, weapon type and set (what the unit does, such as idle or open).
-   A request can keep any of the current four with _string_id_current. */
+   A request can keep any of the current four with _string_id_current.
+   For speech, unit_dialogue_spoken_line_advance starts a pending sound and notifies listeners
+   after a delay or when the line ends. */
 
 #include "unit_animation_control.h"
 #include "object_script_values.h"
@@ -16,6 +18,8 @@
 #include "bitstream_vectors.h"
 #include "string_handles.h"
 #include "unit_dialogue_state.h"
+#include "ai_dialogue_requests.h"
+#include "layout_checks.h"
 #include "base_definitions.h"
 #include "units.h"
 #include "unit_record.h"
@@ -77,7 +81,7 @@ enum
 {
 	_damage_category_single_incident_outside_combat = 3,
 	_damage_category_triple_incident_outside_combat = 4,
-	_damage_category_surprise_death_cry = 6, /* a cry of its own if the victim was neither alert nor hurt */
+	_damage_category_surprise_death_cry = 6, /* a separate cry for a low alert state, or little prior body damage without an actor */
 	_damage_category_special_death_cry = 7, /* the same cry as _special_death_cry_bit in the damage tag */
 	_damage_category_driver_credit = 9
 };
@@ -217,14 +221,7 @@ struct s_unit_animation_object
 	char first_eye_node_index;
 	char second_eye_node_index;
 	byte unknown1f8[0x33e - 0x1f8];
-	short control_offset;
-};
-
-/* Entry in g_object_headers for a unit. */
-struct s_unit_animation_object_header
-{
-	byte unknown00[8];
-	s_unit_animation_object *object;
+	short animation_control_offset;
 };
 
 /* This view of s_unit_animation_control in unit_animation_access.h stores the delay as an unsigned byte and the
@@ -238,7 +235,7 @@ struct s_unit_animation_object_header
    that, and the type of the second one.
    action_channel plays the overlays of the unit's actions, secondary_action_channel those of the weapon in
    its other hand, and flinch_channel flinches or else the default overlay. raised_aim_animation is the first
-   aiming pose. */
+   aiming pose. The fade slots double as s_blend_counter records, whose tick counts are signed. */
 #define s_unit_animation_control_state_view s_unit_animation_control
 struct s_unit_animation_control_state_view
 {
@@ -314,9 +311,11 @@ CHECK_SIZE(s_animation_node_orientation, 1 << k_orientation_size_shift);
 CHECK_OFFSET(s_unit_record, death_delay_ticks, 0x1f4);
 CHECK_OFFSET(s_unit_record, eye_target_point, 0x1a4);
 
-#define UNIT_ANIMATION_OBJECT(index) (((s_unit_animation_object_header *)g_object_headers->data)[(index) & k_object_pool_index_mask].object)
+// The animation view separates the eye tracking byte from the rest of the unit flags.
+#define UNIT_ANIMATION_OBJECT(index) ((s_unit_animation_object *)OBJECT_DATUM_AT(index))
 #define UNIT_ANIMATION_STATE(unit) ((s_animation_state *)((byte *)(unit) + (unit)->animation_state_offset))
-#define UNIT_ANIMATION_CONTROL(unit) ((s_unit_animation_control *)((byte *)(unit) + (unit)->control_offset))
+#define UNIT_ANIMATION_CONTROL(unit) ((s_unit_animation_control *)((byte *)(unit) + (unit)->animation_control_offset))
+#define UNIT_DIALOGUE_STATE(unit) ((s_unit_dialogue_state *)((byte *)(unit) + (unit)->dialogue_offset))
 #define TAG_BYTES(index) (g_tag_instances[(index) & k_tag_index_mask].bytes)
 #define GRAPH_GET(index) ((s_graph_tag *)TAG_BYTES(index))
 
@@ -400,7 +399,7 @@ bool unit_animation_state_can_repeat(long unit_index)
 	return result;
 }
 
-/* The number of ticks nearest to a time in seconds. */
+/* Converts seconds to game ticks, rounding to the nearest tick. */
 PRIVATE __forceinline short dialogue_seconds_to_ticks(real seconds)
 {
 	long ticks;
@@ -425,8 +424,9 @@ short dialogue_sound_get_duration_ticks(long definition_index, s_sound_permutati
 	return dialogue_seconds_to_ticks(k_silent_line_seconds);
 }
 
-// Tells whether an animated unit has an eye node and is told to look at a point of its own
-// (bit 15 of its input) or to follow the local player.
+// Returns true if eye tracking is enabled and the unit can turn at least one eye toward a target.
+// The unit needs a base clip and must allow control updates. Input bit 15 supplies an explicit
+// target. Otherwise the unit must be set to follow the local player.
 // @retail 0x113260
 bool unit_eyes_can_look(long unit_index)
 {
@@ -442,7 +442,8 @@ bool unit_eyes_can_look(long unit_index)
 	return result;
 }
 
-// Moves the root of a unit into the frame of the object that its scripted animation is attached to, if any.
+// Places the unit's root relative to the object its scripted animation follows.
+// Applies that object's first node transform if the object still exists.
 // @retail 0x112dc0
 void __stdcall unit_adjust_root_matrix(long unit_index, transform4x3f *matrix)
 {
@@ -486,7 +487,7 @@ PRIVATE inline point3f *transform_point_to_local_space(transform4x3f const *matr
 	return out;
 }
 
-/* degrees as radians, for the limits of the eyes */
+/* Converts an eye movement limit from degrees to radians. */
 PRIVATE __forceinline real eye_limit_degrees_to_radians(real degrees)
 {
 	return degrees * k_eye_radians_per_degree;
@@ -502,9 +503,10 @@ void node_matrix_turn_toward_point(transform4x3f *matrix, point3f const *target,
 	transform4x3f frame;
 	matrix4x3_from_position_and_axes(&frame, &matrix->position, &orientation->forward, &orientation->up);
 	vector3f direction;
-	transform_point_to_local_space(&frame, target, (point3f *)&direction);
+	transform_point_to_local_space(&frame, target, &direction.xyz);
 	particle_direction_normalize(&direction);
 	s_view_angles angles;
+	// Yaw and pitch occupy the two components in that order.
 	vector3f_get_yaw_and_pitch((vector2f *)&angles, &direction);
 	if (0.0f - yaw_limit > angles.yaw)
 		angles.yaw = 0.0f - yaw_limit;
@@ -592,22 +594,23 @@ bool unit_animation_allows_layer(long unit_index, long bit)
 	{
 		s_graph_tag *graph = GRAPH_GET(state->channels[_animation_channel_base].graph_tag_index);
 		s_animation *animation = animation_graph_resolve_and_request(graph, state->channels[_animation_channel_base].animation_id);
-		if (animation && ((1 << bit) & *(word *)((byte *)animation + (long)offsetof(s_animation, playback_flags))))
+		if (animation && ((1 << bit) & *(word *)&animation->playback_flags))
 			result = false;
 	}
 	if (control->action_channel.animation_id.index != NONE)
 	{
 		s_graph_tag *graph = GRAPH_GET(control->action_channel.graph_tag_index);
 		s_animation *animation = animation_graph_resolve_and_request(graph, control->action_channel.animation_id);
-		if (animation && ((1 << bit) & *(word *)((byte *)animation + (long)offsetof(s_animation, playback_flags))))
+		if (animation && ((1 << bit) & *(word *)&animation->playback_flags))
 			return false;
 	}
 	return result;
 }
 
 // Bends the unit's limbs so that its markers meet the paired markers of another object, by a weight from 0
-// to 1. The pairs come from the animation graph, for the unit's mode and weapon class with uses_weapon_class,
-// else for the mode alone. Only the first pair whose two markers both exist counts for each node.
+// to 1. A marker is a named point and orientation on a model. The pairs come from the animation graph,
+// for the unit's mode and weapon class with uses_weapon_class, else for the mode alone.
+// Only the first pair whose two markers both exist counts for each node.
 // @retail 0x113980
 void __stdcall unit_animation_pull_limbs_to_object(long object_index, long target_index, bool uses_weapon_class, real weight,
 	s_animation_state *state, s_graph_pair_iterator *iterator, long node_count, transform4x3f *nodes)
@@ -664,7 +667,7 @@ void __stdcall unit_animation_pull_limbs_to_object(long object_index, long targe
 }
 
 bool unit_animation_state_finished(s_animation_state *state);
-long unit_animation_get_event_phase(long object_index, bool first);
+long unit_animation_get_event_phase(long unit_index, bool primary);
 
 // Tells whether the unit has an unfrozen base animation whose transition, if any, is still running.
 // Without a transition, tests the base animation itself.
@@ -678,7 +681,8 @@ bool unit_animation_base_is_unfinished(long unit_index)
 			!unit_animation_state_finished(state);
 }
 
-// Tells whether an action overlay or the base animation of the unit has the given name.
+// Returns true if the name matches either action overlay's set or the requested base set.
+// Only a match on the base set requires a base clip. The graph can supply a different set.
 // @retail 0x114040
 bool unit_animation_is_playing_name(long unit_index, long name)
 {
@@ -701,9 +705,10 @@ bool unit_animation_is_playing_name(long unit_index, long name)
 	return result;
 }
 
-// Tells whether a unit's base animation leaves control to its gunner. While an unfinished opening
-// animation plays that is only before its primary event, and while an unfinished closing animation
-// plays, from that event on.
+// Returns true if the unit's base animation allows gunner control. Opening allows control only
+// before the primary event. Closing allows it from that event on. Without the event both deny
+// control. These restrictions end when the clip is about to finish or has finished.
+// A unit index of NONE allows control.
 // @retail 0x1143d0
 bool unit_animation_allows_gunner(long unit_index)
 {
@@ -732,12 +737,13 @@ bool unit_animation_allows_gunner(long unit_index)
 	return result;
 }
 
-// Advances the five layer fades by one tick. Returns true while any of them runs, its last tick included.
+// Advances the five layer fades one tick and returns true if any advances, including on its last tick.
 // @retail 0x113910
 bool unit_animation_layer_weights_advance(long unit_index)
 {
 	s_unit_animation_object *unit = UNIT_ANIMATION_OBJECT(unit_index);
 	s_unit_animation_control *control = UNIT_ANIMATION_CONTROL(unit);
+	// The blend functions read the slot ticks and curve as signed bytes.
 	bool result = animation_blend_counter_advance((s_blend_counter *)&control->slots[_fade_weapon_grip]);
 	result |= animation_blend_counter_advance((s_blend_counter *)&control->slots[_fade_parent_hold]);
 	result |= animation_blend_counter_advance((s_blend_counter *)&control->slots[_fade_weapon_lowering]);
@@ -802,7 +808,7 @@ long unit_animation_is_weapon_lowered(long unit_index)
 	return 0;
 }
 
-/* the set that mirrors the given one, or NONE */
+/* Returns the movement set that mirrors the given set, or NONE if it has no mirror. */
 static __forceinline long mirrored_name_get(long name)
 {
 	for (long i = 0; i < (long)NUMBEROF(g_unit_animation_mirror_table); i++)
@@ -813,15 +819,16 @@ static __forceinline long mirrored_name_get(long name)
 	return NONE;
 }
 
-/* whether the set is one of the four directions of movement in the mirror table */
+/* Returns true if the set is one of the four movement directions in the mirror table. */
 static inline bool name_is_mirrored(long name)
 {
 	return name == _animation_move_forward || name == _animation_move_back || name == _animation_move_left ||
 		name == _animation_move_right;
 }
 
-/* Switches a channel to the clip for other weapon names. Returns false if the channel was empty, no clip fits or
-   the unit has no graph. */
+/* Looks up the channel's clip for the new weapon names and returns true if it keeps the same clip
+   or starts a replacement. Returns false if the channel is empty, no clip fits, the replacement
+   fails to start or the unit has no graph. */
 static inline bool channel_refresh_if_valid(s_animation_state *state, c_animation_channel *channel, long weapon_class,
 	long weapon_type)
 {
@@ -1076,10 +1083,11 @@ void unit_animation_restore_model_graph(long unit_index)
 	}
 }
 
-// Requests a base animation and returns true if the request succeeds. The flags can allow the names
-// alone to count as success. A new mode or set updates the overlays. Without a transition, the same
-// set keeps its progress and a mirrored set starts at one minus that fraction.
-// Passing _string_id_current for both mode and set succeeds without starting a clip or changing weapons.
+// Requests a base animation and returns true if a clip starts, the names alone count as success,
+// or both mode and set are _string_id_current. In the last case the unit skips the lookup and
+// keeps its weapons. Otherwise k_animation_set_accepts_names_flag allows success even on a failed
+// lookup. A new mode or set updates the overlays. Without a transition, the same set keeps its
+// progress and a mirrored set starts at one minus that fraction.
 // @retail 0x10f430
 bool __stdcall unit_animation_base_change(long unit_index, long mode, long weapon_class, long weapon_type, long set, real blend,
 	bool force, long flags)
@@ -1130,8 +1138,9 @@ bool __stdcall unit_animation_base_change(long unit_index, long mode, long weapo
 	return result;
 }
 
-// Stops the first matching action overlay or requests the default set if the base animation matches.
-// Returns whether a name matched, even if the change to the default set fails.
+// Returns true if the name matches an action overlay or the requested set of a base clip.
+// The graph can supply a different set. Stops the first matching overlay.
+// If only the base matches, requests the default set. A failed request still counts as a match.
 // @retail 0x1140b0
 bool unit_animation_stop_name(long unit_index, long name)
 {
@@ -1163,29 +1172,34 @@ bool unit_animation_stop_name(long unit_index, long name)
 	return result;
 }
 
-/* Written this way to match the original's code. */
+/* Returns true if the named overlay starts, the current base request already has that name,
+   or the base change succeeds. Written this way to match the original's code. */
 __declspec(noinline) bool __stdcall unit_animation_play_name(long unit_index, long name, real blend,
-	c_animation_channel **output, long mode);
+	c_animation_channel **output, long overlay_weapon_choice);
 
-// Plays a set by its name. Tries an overlay first, then keeps or starts the named base animation. On success,
-// output can receive the channel. For an overlay, mode chooses the weapon whose clip plays: 0 the current one,
-// 2 the first of two, and 1 and 3 the other one. Only mode 3 uses the second overlay channel.
+// Returns true if the named overlay starts, the current base request already has that name,
+// or the base change succeeds. Tries the overlay first. A matching base request needs a clip,
+// but the graph can supply a different set. On success, output can receive the channel.
+// For an overlay, overlay_weapon_choice selects the current weapon (0), the primary of a pair (2)
+// or the offhand (1 or 3). Only 3 uses the second overlay channel.
 // @retail 0x113e90
-bool __stdcall unit_animation_play_name(long unit_index, long name, real blend, c_animation_channel **output, long mode)
+bool __stdcall unit_animation_play_name(long unit_index, long name, real blend,
+	c_animation_channel **output, long overlay_weapon_choice)
 {
 	s_unit_animation_object *unit = UNIT_ANIMATION_OBJECT(unit_index);
 	s_unit_animation_control *control = UNIT_ANIMATION_CONTROL(unit);
 	s_animation_state *state = UNIT_ANIMATION_STATE(unit);
-	c_animation_channel *channel = mode == _action_channel_secondary ? &control->secondary_action_channel : &control->action_channel;
+	c_animation_channel *channel = overlay_weapon_choice == _action_channel_secondary ?
+		&control->secondary_action_channel : &control->action_channel;
 	long weapon_type;
 	long weapon_class = _string_id_current;
 	weapon_type = _string_id_current;
-	if (mode == _action_use_offhand_weapon || mode == _action_channel_secondary)
+	if (overlay_weapon_choice == _action_use_offhand_weapon || overlay_weapon_choice == _action_channel_secondary)
 	{
 		weapon_class = _animation_dual_weapon_class;
 		weapon_type = control->weapon_type;
 	}
-	else if (mode == _action_use_primary_weapon && state->current_weapon_class == _animation_dual_weapon_class)
+	else if (overlay_weapon_choice == _action_use_primary_weapon && state->current_weapon_class == _animation_dual_weapon_class)
 	{
 		weapon_class = control->weapon_class;
 		weapon_type = _string_id_current;
@@ -1243,9 +1257,11 @@ long unit_animation_get_name(long unit_index)
 	return result;
 }
 
-// Changes the animation for the primary weapon or adds or drops the offhand weapon's animation.
-// Switching to two weapons saves the original class but returns false. Dropping the offhand weapon
-// restores it. A dead unit reports success without changing weapons.
+// Requests animations for the new weapon and normally returns true if the base animation accepts
+// the weapon names. The request changes the primary weapon or adds or drops the offhand weapon.
+// Switching to two weapons saves the original class and clears the offhand channel. Refreshing
+// that empty channel makes the function return false. Dropping the offhand weapon restores the
+// original class. A dead unit returns true without changing weapons.
 // @retail 0x10fd40
 bool unit_animation_set_weapon(long unit_index, long weapon_type, long weapon_class, bool primary)
 {
@@ -1260,6 +1276,7 @@ bool unit_animation_set_weapon(long unit_index, long weapon_type, long weapon_cl
 	if (TEST_FIELD_BIT(unit->body_depleted))
 		return true;
 
+	// A second weapon changes the class while the first weapon keeps its type.
 	long type = weapon_type;
 	if (take_other)
 	{
@@ -1424,9 +1441,9 @@ void unit_animation_hold_parent(long unit_index, long target_index, long node_co
 // @retail 0x111490
 bool unit_animation_can_hold_parent(long unit_index)
 {
-	s_unit_animation_object *unit = UNIT_ANIMATION_OBJECT(unit_index);
+	s_unit_record *unit = UNIT_RECORD_AT(unit_index);
 	bool result = false;
-	if (unit->parent_index != NONE && ((s_unit_record *)unit)->parent_seat_index != NONE)
+	if (unit->parent_index != NONE && unit->parent_seat_index != NONE)
 	{
 		result = true;
 		if (unit_animation_is_seat_entry(unit_index))
@@ -1540,7 +1557,8 @@ bool unit_animation_can_hold_weapon(long unit_index)
 
 // Returns true if a new action must wait. A change of seat blocks it initially. Otherwise the base
 // set decides. A listed action overlay can override either decision. Only a player can interrupt a
-// listed set early. The first group in each switch allows it at event 4 of the base animation.
+// listed set early. The first group in each switch allows it when the base animation reaches
+// its interrupt event (type 4). The clip determines which frame carries the event.
 // The second requires a primary weapon in hand and no time left on either weapon's state timer.
 // @retail 0x110ab0
 bool __stdcall unit_animation_blocks_new_action(long unit_index)
@@ -1558,13 +1576,13 @@ bool __stdcall unit_animation_blocks_new_action(long unit_index)
 	if (player_index != NONE)
 	{
 		// The two reads of g_object_headers match the original's code.
-		s_record_pool *first_objects = g_object_headers;
-		long first = unit_action_pool_hand_weapon_get(first_objects, unit_index, _unit_hand_primary);
-		if (first != NONE)
-			weapons_ready = ((s_weapon_firing_view *)UNIT_ANIMATION_OBJECT(first))->state_ticks <= 0;
-		s_record_pool *second_objects = g_object_headers;
-		long second = unit_action_pool_hand_weapon_get(second_objects, unit_index, _unit_hand_offhand);
-		if (second != NONE && ((s_weapon_firing_view *)UNIT_ANIMATION_OBJECT(second))->state_ticks > 0)
+		s_record_pool *primary_objects = g_object_headers;
+		long primary_weapon_index = unit_action_pool_hand_weapon_get(primary_objects, unit_index, _unit_hand_primary);
+		if (primary_weapon_index != NONE)
+			weapons_ready = ((s_weapon_firing_view *)OBJECT_DATUM_AT(primary_weapon_index))->state_ticks <= 0;
+		s_record_pool *offhand_objects = g_object_headers;
+		long offhand_weapon_index = unit_action_pool_hand_weapon_get(offhand_objects, unit_index, _unit_hand_offhand);
+		if (offhand_weapon_index != NONE && ((s_weapon_firing_view *)OBJECT_DATUM_AT(offhand_weapon_index))->state_ticks > 0)
 			weapons_ready = false;
 		if (state->channels[_animation_channel_base].triggered_events & k_animation_interrupt_event)
 			interruptible = true;
@@ -1669,16 +1687,16 @@ bool __stdcall unit_animation_blocks_new_action(long unit_index)
 	return result;
 }
 
-// Tells whether the base animation can change to the requested set now. The set that plays decides first, then
-// a listed action overlay can override the result. Players can interrupt on the relevant channel's event 4 or
-// when weapon timers expire, depending on the set. For some sets the caller decides whether the unit may
-// return to idle.
+// Returns true if the base animation can change to the requested set now. The current base request
+// decides first, even if the graph supplies a different clip. A listed action overlay can override
+// the result. Players can interrupt on the relevant channel's interrupt event (type 4) or when weapon timers expire,
+// depending on the set. For some sets the caller decides whether the unit may return to idle.
 // @retail 0x1103a0
 bool __stdcall unit_animation_can_change_to(long unit_index, long requested, bool allow_idle)
 {
 	// The two reads of g_object_headers and the cleared byte match the original's code.
-	s_record_pool *first_objects = g_object_headers;
-	s_record_pool *second_objects = g_object_headers;
+	s_record_pool *primary_objects = g_object_headers;
+	s_record_pool *offhand_objects = g_object_headers;
 	s_unit_animation_object *unit = UNIT_ANIMATION_OBJECT(unit_index);
 	s_unit_animation_control *control = UNIT_ANIMATION_CONTROL(unit);
 	s_animation_state *state = UNIT_ANIMATION_STATE(unit);
@@ -1689,11 +1707,11 @@ bool __stdcall unit_animation_can_change_to(long unit_index, long requested, boo
 	// A busy offhand weapon can delay a player's next action.
 	if (unit->player_index != NONE)
 	{
-		long first = unit_action_pool_hand_weapon_get(first_objects, unit_index, _unit_hand_primary);
-		if (first != NONE)
-			weapons_ready = ((s_weapon_firing_view *)UNIT_ANIMATION_OBJECT(first))->state_ticks <= 0;
-		long second = unit_action_pool_hand_weapon_get(second_objects, unit_index, _unit_hand_offhand);
-		if (second != NONE && ((s_weapon_firing_view *)UNIT_ANIMATION_OBJECT(second))->state_ticks > 0)
+		long primary_weapon_index = unit_action_pool_hand_weapon_get(primary_objects, unit_index, _unit_hand_primary);
+		if (primary_weapon_index != NONE)
+			weapons_ready = ((s_weapon_firing_view *)OBJECT_DATUM_AT(primary_weapon_index))->state_ticks <= 0;
+		long offhand_weapon_index = unit_action_pool_hand_weapon_get(offhand_objects, unit_index, _unit_hand_offhand);
+		if (offhand_weapon_index != NONE && ((s_weapon_firing_view *)OBJECT_DATUM_AT(offhand_weapon_index))->state_ticks > 0)
 			weapons_ready = false;
 		if (state->channels[_animation_channel_base].triggered_events & k_animation_interrupt_event)
 			interruptible = true;
@@ -1882,10 +1900,11 @@ bool __stdcall unit_animation_can_change_to(long unit_index, long requested, boo
 
 bool unit_is_playing_hit_reaction(long object_index);
 
+// Returns true if the channel has a clip, whether or not it is playing.
 // Declared here so that the compiler inlines the test, which matches the original's code.
 PRIVATE __forceinline bool unit_channel_has_animation(c_animation_channel const *channel);
 
-/* whether an angle or another small number counts as 0 */
+/* Returns true if the absolute value is below k_real_epsilon and counts as zero. */
 PRIVATE __forceinline bool aim_angle_is_near_zero(real value)
 {
 	return fabs(value) < k_real_epsilon;
@@ -1904,7 +1923,8 @@ PRIVATE __forceinline bool aim_pose_has_effect(real weight, bool centered)
 	return weight < k_full_aim_weight || !centered;
 }
 
-/* the angles that an aiming screen reaches to the right, to the left, down and up, in radians */
+/* Writes the aiming screen's right, left, down and up limits to bounds in radians.
+   Right and down are negative. */
 PRIVATE __forceinline void aim_overlay_get_angle_limits(s_aiming_screen const *screen, real *bounds)
 {
 	bounds[_aim_limit_right] = 0.0f - screen->right_frame_count * screen->right_yaw_per_frame;
@@ -1927,14 +1947,16 @@ PRIVATE __forceinline void vector_to_unit_space(transform4x3f const *matrix, vec
 	result->k += x * matrix->up.i;
 }
 
-// Adds both action channels, a flinch or default overlay, dual weapon poses, sound, ride acceleration,
-// aim, look and grips to the base pose, in that order. A positive seat weight scales flinches.
-// The look angles are relative to the aim angles.
+// Adds the unit's overlays to the base pose. Both action channels come first, followed by a flinch
+// or default overlay, dual weapon poses, a fallback overlay driven by sound, ride acceleration,
+// aim, look and grips. The periodic animation supplies lip poses selected by the sound.
+// The sound fallback applies only when that animation is absent.
+// A positive seat weight scales flinches. The look angles are relative to the aim angles.
 // @retail 0x112070
 void __stdcall unit_adjust_node_orientations(long unit_index, dword const *node_mask, long node_count,
 	real_quaternion_transform *transforms)
 {
-	s_unit_animation_object *unit = UNIT_ANIMATION_OBJECT(unit_index);
+	s_unit_record *unit = UNIT_RECORD_AT(unit_index);
 	s_unit_definition *definition = (s_unit_definition *)TAG_BYTES(unit->definition_index);
 	s_animation_state *state = UNIT_ANIMATION_STATE(unit);
 	s_graph_tag *graph = state->graph_get();
@@ -1967,12 +1989,13 @@ void __stdcall unit_adjust_node_orientations(long unit_index, dword const *node_
 	{
 		flags = 0;
 		// The sound weight drives a fallback overlay when the periodic animation is absent.
-		if (((s_unit_record *)unit)->default_overlay_weight > 0.0f &&
+		// The test looks up the unit's animation control again to read periodic_animation.
+		if (unit->default_overlay_weight > 0.0f &&
 			!UNIT_ANIMATION_CONTROL(UNIT_ANIMATION_OBJECT(unit_index))->periodic_animation.valid())
 		{
 			c_animation_in_graph id = state->overlay_default_get();
 			if (id.valid() && state->channel_play(&channel, id, flags))
-				channel.sample(render_model, ((s_unit_record *)unit)->default_overlay_weight, node_mask, node_count, transforms, 0, unit_index);
+				channel.sample(render_model, unit->default_overlay_weight, node_mask, node_count, transforms, 0, unit_index);
 		}
 		if (state->current_set != _animation_scripted)
 		{
@@ -1984,7 +2007,7 @@ void __stdcall unit_adjust_node_orientations(long unit_index, dword const *node_
 					if (id.valid())
 					{
 						// Acceleration from -1 to 1 selects the overlay position.
-						real ratio = ((s_unit_record *)unit)->smoothed_ride_acceleration.n[i] * k_ride_overlay_midpoint;
+						real ratio = unit->smoothed_ride_acceleration.n[i] * k_ride_overlay_midpoint;
 						ratio += k_ride_overlay_midpoint;
 						if (ratio < 0.0f)
 							ratio = 0.0f;
@@ -2017,8 +2040,8 @@ void __stdcall unit_adjust_node_orientations(long unit_index, dword const *node_
 						lowered_screen = (s_aiming_screen const *)animation_graph_get_aiming_screen(graph, lowered);
 					if (raised_screen || lowered_screen)
 					{
-						// Here and below, the unit's aim and look directions are reached by byte offset to
-						// match the original's code.
+						// These two byte offsets give &unit->aim_direction here and &unit->look_vector
+						// below. The offsets match the original's code.
 						vector_to_unit_space(&matrix, (vector3f *)((byte *)unit + (long)offsetof(s_unit_record, aim_direction)), &projected);
 						vector3f_get_yaw_and_pitch(&angles, &projected);
 						word_flags_set(&control->flags, _aim_limits_bit, true);
@@ -2051,10 +2074,10 @@ void __stdcall unit_adjust_node_orientations(long unit_index, dword const *node_
 									else
 									{
 										if (k_real_epsilon > lowered_weight)
-									{
-										raised_weight = 1.0f;
-										lowered_weight = 0.0f;
-									}
+										{
+											raised_weight = 1.0f;
+											lowered_weight = 0.0f;
+										}
 										if (raised_weight > k_real_epsilon && aim_pose_has_effect(raised_weight, angles_centered))
 											raised_channel.sample_aiming(angles.i, angles.j, raised_weight, node_mask, node_count, transforms);
 									}
@@ -2075,7 +2098,7 @@ void __stdcall unit_adjust_node_orientations(long unit_index, dword const *node_
 				unit_aim_fade_set_active(&control->slots[_fade_aim], active);
 				active = false;
 				// Only armed units and players can add a separate look pose.
-				if (((s_unit_record *)unit)->current_weapon_index != NONE || unit->player_index != NONE)
+				if (unit->current_weapon_index != NONE || unit->controlling_player != NONE)
 				{
 					c_animation_in_graph id = control->look_animation;
 					if (id.valid())
@@ -2131,16 +2154,17 @@ void __stdcall unit_adjust_node_orientations(long unit_index, dword const *node_
 	}
 }
 
-// Fades the hold of the unit's limbs on its vehicle and its weapon in over 0.267 seconds or out over a
-// quarter of that, and pulls the limbs to both. A unit with two weapons does not reach for one with its
-// other hand.
+// Pulls the unit's limbs toward its vehicle and weapon as each hold fades in or out.
+// Each hold fades in over 0.267 seconds and out over a quarter of that.
+// With two weapons, the reach toward the primary weapon fades out. The remaining weight
+// still pulls the limbs toward it during the fade.
 // @retail 0x1130f0
 void __stdcall unit_adjust_node_matrices(long unit_index, long node_count, transform4x3f *nodes)
 {
 	// Written this way to match the original's code.
 	long const *unit_reference = &unit_index;
 	unit_index = *unit_reference;
-	s_unit_animation_object *unit = UNIT_ANIMATION_OBJECT(unit_index);
+	s_unit_record *unit = UNIT_RECORD_AT(unit_index);
 	s_unit_animation_control *control = UNIT_ANIMATION_CONTROL(unit);
 	s_unit_animation_definition *definition = (s_unit_animation_definition *)TAG_BYTES(unit->definition_index);
 	s_animation_state *state = UNIT_ANIMATION_STATE(unit);
@@ -2156,10 +2180,11 @@ void __stdcall unit_adjust_node_matrices(long unit_index, long node_count, trans
 		animation_blend_counter_set((s_blend_counter *)&control->slots[_fade_weapon_grip], weapon,
 			weapon ? k_action_blend_seconds : k_weapon_blend_seconds);
 		unit_animation_hold_parent(unit_index, unit->parent_index, node_count, nodes);
-		if (((s_unit_record *)unit)->current_weapon_index != NONE && state->current_weapon_class != NONE &&
+		if (unit->current_weapon_index != NONE && state->current_weapon_class != NONE &&
 			state->current_weapon_type != NONE)
 		{
-			long held = unit_inventory_weapon_index(unit_index, ((s_unit_record *)UNIT_ANIMATION_OBJECT(unit_index))->current_weapon_index);
+			// The inventory lookup reads the unit again after the parent grip is applied.
+			long held = unit_inventory_weapon_index(unit_index, UNIT_RECORD_AT(unit_index)->current_weapon_index);
 			unit_animation_hold_weapon(unit_index, held, node_count, nodes);
 			control->playing_impulse = false;
 		}
@@ -2169,9 +2194,10 @@ void __stdcall unit_adjust_node_matrices(long unit_index, long node_count, trans
 __declspec(noinline) bool unit_dialogue_submit_fallback_then_entry(short fallback_index, short entry_index,
 	long unit_index, long priority, void const *context);
 
-/* Makes the unit say an entry of its dialogue, or the fallback one if entry_index is NONE. context, which may
-   be null, says what the line is about (an s_vocalization_context). Returns false if the unit has no
-   such line or may not say it now. */
+/* Requests a spoken line and returns true if the unit accepts it for playback.
+   Uses the fallback entry only if entry_index is NONE. context can point to an
+   s_vocalization_context that describes the line's subject or be null.
+   Returns false if the unit has no such line or may not say it now. */
 // @retail 0x114b60
 bool unit_dialogue_submit_fallback_then_entry(short fallback_index, short entry_index, long unit_index, long priority,
 	void const *context)
@@ -2181,14 +2207,14 @@ bool unit_dialogue_submit_fallback_then_entry(short fallback_index, short entry_
 		entry_index = unit_dialogue_get_fallback_entry(fallback_index);
 	if (entry_index != NONE)
 	{
-		long definition_index = NONE;
-		if (unit_dialogue_can_start(unit_index, entry_index, (short)priority, NULL, &definition_index))
+		long sound_tag_index = NONE;
+		if (unit_dialogue_can_start(unit_index, entry_index, (short)priority, NULL, &sound_tag_index))
 		{
 			s_unit_dialogue_request request;
 			memset(&request, 0, sizeof(request));
 			request.priority = (short)priority;
 			request.entry_index = entry_index;
-			request.sound_tag_index = definition_index;
+			request.sound_tag_index = sound_tag_index;
 			request.post_playback_delay_ticks = dialogue_seconds_to_ticks(k_dialogue_pause_seconds);
 			request.record_index = NONE;
 			if (context)
@@ -2199,7 +2225,7 @@ bool unit_dialogue_submit_fallback_then_entry(short fallback_index, short entry_
 			{
 				request.context.rule_group_index = NONE;
 				request.context.target_index = NONE;
-				request.context.listener_event.message_type = 0;
+				request.context.listener_event.message_type = _ai_message_none;
 			}
 			unit_dialogue_start(unit_index, &request);
 			result = true;
@@ -2208,8 +2234,9 @@ bool unit_dialogue_submit_fallback_then_entry(short fallback_index, short entry_
 	return result;
 }
 
-// Makes the unit say an entry of its dialogue, or the fallback one if entry_index is NONE. Returns whether it
-// may say it now. The same as unit_dialogue_submit_fallback_then_entry with the first two arguments exchanged.
+// Requests a spoken line and returns true if the unit accepts it for playback.
+// Uses the fallback entry only if entry_index is NONE. This exchanges the first two arguments
+// of unit_dialogue_submit_fallback_then_entry.
 bool unit_dialogue_request_entry(short entry_index, short fallback_index, long unit_index, long priority,
 	void const *context)
 {
@@ -2227,15 +2254,15 @@ bool unit_dialogue_react_to_damage(long unit_index, bool killed_outright, real r
 	char is_severe_flinch = 0;
 	short priority;
 	short entry;
-	long tag_index;
+	long sound_tag_index;
 	bool was_killed = was_lethal;
 	// This byte holds the kill result on death and the body damage test on injury.
-	bool has_body_damage = killed_outright;
+	bool killed_outright_or_has_body_damage = killed_outright;
 	// Written this way to match the original's code.
 	long const *unit_reference = &unit_index;
 	unit_index = *unit_reference;
-	s_unit_animation_object *unit = UNIT_ANIMATION_OBJECT(unit_index);
-	s_unit_dialogue_state *state = (s_unit_dialogue_state *)((byte *)unit + ((s_unit_record *)unit)->dialogue_offset);
+	s_unit_record *unit = UNIT_RECORD_AT(unit_index);
+	s_unit_dialogue_state *state = UNIT_DIALOGUE_STATE(unit);
 	short category = 0;
 	bool use_special_death_cry = false;
 	if (definition_index != NONE)
@@ -2245,14 +2272,15 @@ bool unit_dialogue_react_to_damage(long unit_index, bool killed_outright, real r
 		use_special_death_cry = (definition->hit_rules >> _special_death_cry_bit) & 1;
 	}
 	short selection;
-	// Death uses actor alertness when available and lingering damage otherwise.
+	// The surprise death cry requires an actor below the alert threshold. Without an actor,
+	// it requires lingering body damage no greater than the recent body damage plus the margin.
 	if (was_killed)
 	{
-		long actor_index = ((s_unit_record *)unit)->actor_index;
+		long actor_index = unit->actor_index;
 		bool was_alert_or_damaged = false;
 		if (actor_index != NONE)
 			was_alert_or_damaged = ((s_actor_view *)g_actors->data)[actor_index & k_record_pool_index_mask].alert_state >= k_death_cry_alert_threshold;
-		else if (((s_object_common_datum *)unit)->lingering_body_damage > recent_body_damage + k_death_cry_damage_margin)
+		else if (unit->lingering_body_damage > recent_body_damage + k_death_cry_damage_margin)
 			was_alert_or_damaged = true;
 		if (category == _damage_category_special_death_cry || use_special_death_cry)
 			selection = _cry_special_death;
@@ -2265,14 +2293,14 @@ bool unit_dialogue_react_to_damage(long unit_index, bool killed_outright, real r
 		else if (!was_alert_or_damaged && category == _damage_category_surprise_death_cry)
 			selection = _cry_surprise_death;
 		else
-			selection = has_body_damage ? _cry_killed_outright : _cry_default_death;
+			selection = killed_outright_or_has_body_damage ? _cry_killed_outright : _cry_default_death;
 	}
 	else
 	{
 		// Only an injury can be suppressed by a recent cry.
 		if (state->severe_cry_ticks)
 			goto finish;
-		has_body_damage = ((s_object_common_datum *)unit)->lingering_body_damage > 0.0f;
+		killed_outright_or_has_body_damage = unit->lingering_body_damage > 0.0f;
 		long severity;
 		unit_get_flinch_severity(unit_index, &severity, recent_shield_damage, recent_body_damage);
 		is_severe_flinch = severity == _unit_reaction_hard;
@@ -2280,7 +2308,7 @@ bool unit_dialogue_react_to_damage(long unit_index, bool killed_outright, real r
 			selection = _cry_ignore_difficulty_injury;
 		else if (is_severe_flinch)
 		{
-			if (has_body_damage)
+			if (killed_outright_or_has_body_damage)
 				selection = random_draw_fraction(&g_random_seeds->deterministic_seed) < k_first_severe_cry_chance ?
 					_cry_severe_body_first : _cry_severe_body_second;
 			else
@@ -2293,25 +2321,25 @@ bool unit_dialogue_react_to_damage(long unit_index, bool killed_outright, real r
 				goto finish;
 			if (state->request.priority && !(random_draw_fraction(&g_random_seeds->deterministic_seed) < k_cry_during_speech_chance))
 				goto finish;
-			selection = has_body_damage ? _cry_body : _cry_shield;
+			selection = killed_outright_or_has_body_damage ? _cry_body : _cry_shield;
 		}
 	}
-	tag_index = NONE;
+	sound_tag_index = NONE;
 	// Resolve the fallback before reserving the speaker.
 	priority = was_killed ? k_death_cry_priority : k_injury_cry_priority;
 	entry = unit_dialogue_get_fallback_entry(selection);
-	if (entry != NONE && unit_dialogue_can_start(unit_index, entry, priority, NULL, &tag_index))
+	if (entry != NONE && unit_dialogue_can_start(unit_index, entry, priority, NULL, &sound_tag_index))
 	{
 		s_unit_dialogue_request request;
 		memset(&request, 0, sizeof(request));
 		request.priority = priority;
 		request.entry_index = entry;
-		request.sound_tag_index = tag_index;
+		request.sound_tag_index = sound_tag_index;
 		request.post_playback_delay_ticks = dialogue_seconds_to_ticks(k_dialogue_pause_seconds);
 		request.record_index = NONE;
 		request.context.rule_group_index = NONE;
 		request.context.target_index = NONE;
-		request.context.listener_event.message_type = 0;
+		request.context.listener_event.message_type = _ai_message_none;
 		unit_dialogue_start(unit_index, &request);
 		result = true;
 		// Start the cooldown only if the line was accepted.
@@ -2334,8 +2362,8 @@ finish:
 // @retail 0x114710
 void __stdcall unit_dialogue_adopt_sound(long unit_index, long sound_tag_index, long playing_sound_index)
 {
-	s_unit_animation_object *unit = UNIT_ANIMATION_OBJECT(unit_index);
-	s_unit_dialogue_state *dialogue_state = (s_unit_dialogue_state *)((byte *)unit + ((s_unit_record *)unit)->dialogue_offset);
+	s_unit_record *unit = UNIT_RECORD_AT(unit_index);
+	s_unit_dialogue_state *dialogue_state = UNIT_DIALOGUE_STATE(unit);
 	s_unit_dialogue_request request;
 	memset(&request, 0, sizeof(request));
 	request.priority = k_adopted_sound_priority;
@@ -2345,21 +2373,21 @@ void __stdcall unit_dialogue_adopt_sound(long unit_index, long sound_tag_index, 
 	request.record_index = NONE;
 	request.context.rule_group_index = NONE;
 	request.context.target_index = NONE;
-	request.context.listener_event.message_type = 0;
+	request.context.listener_event.message_type = _ai_message_none;
 	unit_dialogue_start(unit_index, &request);
 	if (dialogue_state->request.sound_tag_index == sound_tag_index)
 	{
 		dialogue_state->playing_sound_index = playing_sound_index;
 		dialogue_state->started = 1;
-		vocalization_on_playback_start(NONE, unit_index, NONE, (long const *)&dialogue_state->request.context);
+		vocalization_on_playback_start(NONE, unit_index, NONE, &dialogue_state->request.context);
 	}
 }
 
 __declspec(noinline) s_camera_observer_view *camera_observer_player_get_view_state(long local_player_index);
 
-// Turns the unit's two eye nodes toward the point it was told to look at, or toward the camera of the first
-// local player if the unit's eyes follow the player. node_mask, which may be null, holds a bit for each node
-// to compute.
+// Turns each available eye toward the requested point or, if the unit follows the player,
+// toward the first active local player's camera. An explicit point takes precedence.
+// node_mask, which may be null, holds a bit for each node to compute.
 // @retail 0x1132f0
 void unit_eyes_look_at_target(long unit_index, dword const *node_mask, long node_count, transform4x3f *nodes)
 {
@@ -2369,6 +2397,7 @@ void unit_eyes_look_at_target(long unit_index, dword const *node_mask, long node
 	(void)&nodes;
 	if (unit_eyes_can_look(unit_index))
 	{
+		// The animation view reads the tracking flag as a byte. The full unit supplies the target point.
 		s_unit_animation_object *unit = UNIT_ANIMATION_OBJECT(unit_index);
 		point3f const *target_point;
 		union
@@ -2378,16 +2407,16 @@ void unit_eyes_look_at_target(long unit_index, dword const *node_mask, long node
 		} input;
 		input.input_bits = unit->input_bits;
 		if ((input.unit_input_flags[1] & (char)k_unit_eye_target_high) != 0)
-			target_point = (point3f const *)&((s_unit_record *)unit)->eye_target_point;
+			target_point = &((s_unit_record *)unit)->eye_target_point.xyz;
 		else
 		{
 			if (!(unit->eye_tracking_flags & k_unit_watch_player))
 				return;
-			long local_player_index = players_first_active_local_player();
+			long local_player_index = first_user_with_a_player();
 			if (local_player_index == NONE)
 				return;
-			// The view is NULL without a loaded structure. The position is its first field, so the test below
-			// still works.
+			// The view is NULL without a loaded structure. Its first field is position, so the original
+			// machine code leaves target_point null in that case. C++ does not guarantee this behavior.
 			target_point = &camera_observer_player_get_view_state(local_player_index)->position;
 		}
 		if (target_point)
@@ -2412,8 +2441,8 @@ void unit_eyes_look_at_target(long unit_index, dword const *node_mask, long node
 // @retail 0x114c60
 void unit_dialogue_spoken_line_advance(long unit_index)
 {
-	s_unit_animation_object *unit = UNIT_ANIMATION_OBJECT(unit_index);
-	s_unit_dialogue_state *dialogue_state = (s_unit_dialogue_state *)((byte *)unit + ((s_unit_record *)unit)->dialogue_offset);
+	s_unit_record *unit = UNIT_RECORD_AT(unit_index);
+	s_unit_dialogue_state *dialogue_state = UNIT_DIALOGUE_STATE(unit);
 	// Forget one recent cry each time the memory timer expires.
 	short cry_memory_ticks = dialogue_state->cry_memory_ticks;
 	if ((short)cry_memory_ticks > 0)
@@ -2438,7 +2467,8 @@ void unit_dialogue_spoken_line_advance(long unit_index)
 		dialogue_state->cry_pause_ticks = (short)(cry_pause_ticks - 1);
 	if (dialogue_state->request.priority > 0)
 	{
-		// Start a queued sound once. A recorded request already has its permutation.
+		// Start the sound once. A request from the vocalization queue already specifies which
+		// recording to play. Choose one here for other requests.
 		if (!dialogue_state->started)
 		{
 			long sound_tag_index = dialogue_state->request.sound_tag_index;
@@ -2451,11 +2481,12 @@ void unit_dialogue_spoken_line_advance(long unit_index)
 				sound.tag_index = dialogue_state->request.sound_tag_index;
 				sound.scale = 1.0f;
 				sound.label = playback_label;
+				// The sound request takes two bytes, the pitch range and the recording within it.
 				sound.variant = (char const *)&dialogue_state->request.permutation;
 				dialogue_state->playing_sound_index = sound_play_on_marker(unit_index, _marker_head, &sound);
 			}
 			vocalization_on_playback_start(dialogue_state->request.record_index, unit_index, dialogue_state->request.entry_word,
-				(long const *)&dialogue_state->request.context);
+				&dialogue_state->request.context);
 			dialogue_state->started = true;
 		}
 		// Count down notification and playback together. The pause begins after playback.
@@ -2480,6 +2511,7 @@ void unit_dialogue_spoken_line_advance(long unit_index)
 		}
 	}
 	// Notify once, even if the line ends before the notification delay expires.
+	// The listener reads the target and any message from the bytes of the line's context.
 	if (dialogue_state->request.priority > 0 && !dialogue_state->notification_ticks && !dialogue_state->listeners_notified)
 	{
 		vocalization_notify_listeners(dialogue_state->request.entry_index, dialogue_state->request.record_index, unit_index,
@@ -2498,36 +2530,40 @@ void unit_dialogue_spoken_line_advance(long unit_index)
 			vocalization_queue_remove_record(unit_index, dialogue_state->request.record_index);
 		dialogue_state->request.priority = 0;
 	}
-	real weight_change = 0.0f - ((s_unit_record *)unit)->default_overlay_weight;
+	real weight_change = 0.0f - unit->default_overlay_weight;
 	if (-k_sound_overlay_step > weight_change)
 		weight_change = -k_sound_overlay_step;
 	else if (weight_change > k_sound_overlay_step)
 		weight_change = k_sound_overlay_step;
-	((s_unit_record *)unit)->default_overlay_weight += weight_change;
+	unit->default_overlay_weight += weight_change;
 }
 
 long unit_animation_mode_from_stance(long unit_index, bool crouched, bool no_request);
 long g_unit_animation_request_counter;
 
-/* whether the channel has a clip, playing or not */
+/* Returns true if the channel has a clip, whether or not it is playing. */
 PRIVATE __forceinline bool unit_channel_has_animation(c_animation_channel const *channel)
 {
 	return channel->graph_tag_index != NONE && channel->animation_id.index != NONE;
 }
 
-/* whether the state's animations stay where they are */
+/* Returns true if the animation state has its frozen flag set. */
 static inline bool animation_state_frozen(s_animation_state const *state)
 {
 	return (bool)(state->flags & k_animation_state_is_frozen_flag);
 }
 
-/* whether the channel's animation is running: started, and neither paused nor at its end */
+/* Returns true if the channel has started and is neither paused nor ended.
+   A clip that reaches its end on the next step still counts as running. */
 static inline bool animation_channel_running(c_animation_channel const *channel)
 {
 	return (channel->flags & k_channel_plays_flag) && !(channel->status_flags & (k_channel_is_paused_flag | k_channel_has_ended_flag));
 }
 
-// Advances the unit's animations one tick and returns true if a channel, fade or layer reports activity.
+// Advances the unit's animations one tick and returns true for an advancing fade, a running
+// multi-frame base clip, an unfinished base after a change attempt, a running overlay or activity
+// in the sound layer or channel blend. The sound layer moves the lips. The channel blend fades
+// between 13 named poses. Fades and these two layers can count even when the animation state is frozen.
 // Advances the fades and reads the request, then advances the base animation and handles its events.
 // The action that ends can choose what plays next. After trying the change, advances the overlays,
 // sound layer and channel blend. The header describes animation_request at k_animation_request_words.
@@ -2535,19 +2571,20 @@ static inline bool animation_channel_running(c_animation_channel const *channel)
 // @retail 0x111650
 bool __stdcall unit_animation_advance_channels(long unit_index, long *animation_request)
 {
-	s_unit_animation_object_header *header = &((s_unit_animation_object_header *)g_object_headers->data)[unit_index & k_object_pool_index_mask];
-	s_unit_animation_object *unit_data = header->object;
+	s_unit_header *header = &((s_unit_header *)g_object_headers->data)[unit_index & k_object_pool_index_mask];
+	s_unit_record *unit_data = header->unit;
 	s_unit_animation_control *control = UNIT_ANIMATION_CONTROL(unit_data);
 	s_animation_state *state = UNIT_ANIMATION_STATE(unit_data);
 	s_unit_animation_definition *definition = (s_unit_animation_definition *)TAG_BYTES(unit_data->definition_index);
 	long next_mode = _string_id_current;
 	long next_set = _string_id_current;
-	bool must_replace = false;
-	bool skips_check = false;
+	bool must_replace_base = false;
+	bool skip_interrupt_check = false;
 	bool allow_idle = false;
 	long change_flags = 0;
 	bool is_running = unit_animation_layer_weights_advance(unit_index);
-	// Only an explicit set supplies permission to return to idle during a turn, opening, closing or squad spawn.
+	// Read permission to return to idle during a turn, opening, closing or squad spawn
+// when the set is neither zero nor NONE. This includes _string_id_current.
 	if (animation_request[0] != NONE && animation_request[0])
 		next_mode = animation_request[0];
 	if (animation_request[1] != NONE && animation_request[1])
@@ -2564,14 +2601,14 @@ bool __stdcall unit_animation_advance_channels(long unit_index, long *animation_
 			next_mode = _animation_mode_default;
 		else
 		{
-			s_unit_record *acting_unit = (s_unit_record *)UNIT_ANIMATION_OBJECT(unit_index);
-			if (((s_unit_actions *)((byte *)acting_unit + acting_unit->actions_offset))->pose_mode)
+			s_unit_record *acting_unit = UNIT_RECORD_AT(unit_index);
+			if (UNIT_ACTIONS_GET(acting_unit)->pose_mode)
 				next_set = _string_id_current;
 			else
 			{
 				if (next_mode == _string_id_current)
 					next_mode = unit_animation_mode_from_stance(unit_index, ((bool *)animation_request)[k_animation_crouched_byte], false);
-				if (((s_unit_record *)unit_data)->death_delay_ticks > 0)
+				if (unit_data->death_delay_ticks > 0)
 					next_mode = _unit_mode_skip_idle_turn;
 				if (control->next_mode != NONE)
 					next_mode = control->next_mode;
@@ -2581,7 +2618,7 @@ bool __stdcall unit_animation_advance_channels(long unit_index, long *animation_
 	if (unit_channel_has_animation(&state->channels[_animation_channel_base]))
 	{
 		// Deliver base events before deciding whether this set can repeat.
-		s_object_common_datum *posed_unit = (s_object_common_datum *)UNIT_ANIMATION_OBJECT(unit_index);
+		s_object_common_datum *posed_unit = UNIT_RECORD_AT(unit_index);
 		state->update(object_play_animation_event, unit_index,
 			(unsigned long)(long)posed_unit->orientations_size >> k_orientation_size_shift,
 			(s_blend_orientation *)((byte *)posed_unit + posed_unit->previous_orientations_offset),
@@ -2600,11 +2637,11 @@ bool __stdcall unit_animation_advance_channels(long unit_index, long *animation_
 				// Looping scripts keep running. A script that holds its last pose freezes the state.
 				long channel_flags = state->channels[_animation_channel_base].flags;
 				if ((channel_flags & k_channel_scripted) && (channel_flags & k_channel_loops_flag))
-					must_replace = false;
+					must_replace_base = false;
 				else if ((channel_flags & k_channel_scripted) && !(control->flags & k_animation_release_script))
 				{
 					state->flags |= (long)k_animation_state_is_frozen_flag;
-					must_replace = false;
+					must_replace_base = false;
 				}
 				else
 				{
@@ -2616,14 +2653,14 @@ bool __stdcall unit_animation_advance_channels(long unit_index, long *animation_
 					{
 						next_mode = following_mode;
 						next_set = following_set;
-						skips_check = true;
+						skip_interrupt_check = true;
 					}
 					switch (playing_set)
 					{
 					case _animation_move_up:
 					case _animation_move_down:
 						// Carry the pelvis displacement since frame zero into the biped's position.
-						if (((s_object_common_datum *)unit_data)->object_type == _object_kind_biped &&
+						if (unit_data->object_type == _object_kind_biped &&
 							!object_is_settling_after_creation(unit_index))
 						{
 							long pelvis_node = ((s_biped_definition *)TAG_BYTES(UNIT_ANIMATION_OBJECT(unit_index)->definition_index))->biped.pelvis_node_index;
@@ -2649,7 +2686,7 @@ bool __stdcall unit_animation_advance_channels(long unit_index, long *animation_
 								else
 									offset = *g_real_math_zero_vector3d;
 								biped_apply_animation_offset(unit_index, &offset, next_set != playing_set || next_mode != playing_mode);
-								must_replace = next_set != playing_set;
+								must_replace_base = next_set != playing_set;
 							}
 						}
 						break;
@@ -2669,27 +2706,27 @@ bool __stdcall unit_animation_advance_channels(long unit_index, long *animation_
 					case _animation_landing_0:
 					case _animation_landing_1:
 					case _animation_landing_attack:
-						if (((s_object_common_datum *)unit_data)->object_type == _object_kind_biped)
+						if (unit_data->object_type == _object_kind_biped)
 						{
 							biped_clear_landing(unit_index);
-							must_replace = true;
+							must_replace_base = true;
 						}
 						break;
 					case _animation_scripted:
 						unit_end_scripted_animation(unit_index, next_mode);
-						skips_check = true;
+						skip_interrupt_check = true;
 						break;
 					case _animation_death_airborne:
-						must_replace = false;
+						must_replace_base = false;
 						break;
 					case _animation_death_grounded:
 						{
 							// Never remove a replicated client copy. Keep the last death pose if the body stays.
 							bool should_destroy = false;
-							if ((bool)((definition->flags >> _unit_destroy_without_death_animation_bit) & 1))
+							if ((bool)((definition->flags >> _unit_destroy_on_death_bit) & 1))
 							{
 								if (unit_animation_get_name(unit_index) != _animation_death_airborne ||
-									(((s_object_common_datum *)unit_data)->motion_state_flags & k_motion_at_rest))
+									(unit_data->motion_state_flags & k_motion_at_rest))
 									should_destroy = true;
 							}
 							if (!simulation_object_is_client_copy(unit_index) && should_destroy)
@@ -2704,7 +2741,7 @@ bool __stdcall unit_animation_advance_channels(long unit_index, long *animation_
 					}
 					if (!unit_animation_state_can_repeat(unit_index))
 					{
-						must_replace = true;
+						must_replace_base = true;
 						if (next_set == _string_id_current)
 							next_set = _animation_idle;
 					}
@@ -2714,7 +2751,7 @@ bool __stdcall unit_animation_advance_channels(long unit_index, long *animation_
 					{
 						s_unit_definition *ridden_definition = (s_unit_definition *)TAG_BYTES(UNIT_ANIMATION_OBJECT(ridden_index)->definition_index);
 						s_unit_seat_definition *seat = (s_unit_seat_definition *)ridden_definition->unit.seats.address +
-							((s_unit_record *)unit_data)->parent_seat_index;
+							unit_data->parent_seat_index;
 						if ((bool)((seat->flag_bits >> _seat_boarding_bit) & 1) && seat->boarding_target_seat != NONE)
 						{
 							change_flags = k_animation_set_accepts_names_flag;
@@ -2726,7 +2763,8 @@ bool __stdcall unit_animation_advance_channels(long unit_index, long *animation_
 			}
 		}
 	}
-	// A missing base or the end of a nonrepeatable set forces a change even without a new request.
+	// A missing base or the end of a nonrepeatable set forces an attempt to change the base
+	// even without a new request. The attempt can fail or leave the base unchanged.
 	bool has_base_animation = unit_channel_has_animation(&state->channels[_animation_channel_base]);
 	bool is_change_requested = false;
 	bool is_change_forced = false;
@@ -2734,9 +2772,9 @@ bool __stdcall unit_animation_advance_channels(long unit_index, long *animation_
 		is_change_requested = true;
 	if (next_set != state->current_set && next_set != _string_id_current)
 		is_change_requested = true;
-	if (must_replace || !has_base_animation)
+	if (must_replace_base || !has_base_animation)
 		is_change_forced = true;
-	if ((is_change_requested && (skips_check || unit_animation_can_change_to(unit_index, next_set, allow_idle))) ||
+	if ((is_change_requested && (skip_interrupt_check || unit_animation_can_change_to(unit_index, next_set, allow_idle))) ||
 		is_change_forced)
 	{
 		if (!unit_animation_base_change(unit_index, next_mode, _string_id_current, _string_id_current, next_set, 0.0f, false,
@@ -2757,7 +2795,7 @@ bool __stdcall unit_animation_advance_channels(long unit_index, long *animation_
 			state->resources_request(state->active_stance, state->current_weapon_class, state->current_weapon_type, true, true);
 		for (long slot_index = 0; slot_index < k_unit_weapon_slot_count; slot_index++)
 		{
-			long weapon_index = ((s_unit_record *)unit_data)->weapon_object_indices[slot_index];
+			long weapon_index = unit_data->weapon_object_indices[slot_index];
 			if (weapon_index != NONE)
 				weapon_request_animations(weapon_index, unit_index);
 		}
@@ -2800,7 +2838,7 @@ bool __stdcall unit_animation_advance_channels(long unit_index, long *animation_
 					if (first_overlay->set_id == first_name && !unit_animation_keeps_overlays_at_end(unit_index))
 					{
 						first_overlay->clear();
-						if (((s_object_common_datum *)unit_data)->object_type != _object_kind_vehicle)
+						if (unit_data->object_type != _object_kind_vehicle)
 							object_blend_node_orientations(unit_index, k_action_blend_seconds);
 					}
 				}
@@ -2827,7 +2865,7 @@ bool __stdcall unit_animation_advance_channels(long unit_index, long *animation_
 				if (second_overlay->set_id == second_name && !unit_animation_keeps_overlays_at_end(unit_index))
 				{
 					second_overlay->clear();
-					if (((s_object_common_datum *)unit_data)->object_type != _object_kind_vehicle)
+					if (unit_data->object_type != _object_kind_vehicle)
 						object_blend_node_orientations(unit_index, k_animation_half_blend_seconds);
 				}
 			}
@@ -2864,7 +2902,8 @@ const long g_unit_animation_hit_reaction_table[k_indexed_hit_set_count] =
 	_animation_soft_flinch, _animation_hard_flinch, _animation_indexed_death, _animation_indexed_death_over_threshold
 };
 
-/* the channel's position in the clip in seconds, at 30 frames per second, or 0 when it plays nothing */
+/* Returns the channel's position in the clip in seconds at 30 frames per second.
+   A paused or ended clip keeps its position. A channel without a clip gives zero. */
 static inline real channel_position_seconds(c_animation_channel const *channel)
 {
 	real elapsed = 0.0f;
@@ -2874,15 +2913,17 @@ static inline real channel_position_seconds(c_animation_channel const *channel)
 	return elapsed;
 }
 
-// Returns true if a hit starts an indexed flinch or death clip or changes the base set alone.
-// An indexed animation has clips for the different sides of a hit and their variants. Only an indexed
-// clip reports a side and variant. A light flinch or a death that falls back to the flinch channel
-// returns false if the reaction there has not passed the light flinch interrupt time.
+// Returns true if a hit starts an indexed flinch or death clip or the unit accepts the base set.
+// Accepting the set can suffice even if no clip starts. An indexed animation has clips for
+// different sides of a hit and their variants. The lookup can report the side and variant
+// even if playback fails. Only a successful indexed start sets played_indexed_animation to true.
+// A light flinch or a death that falls back to the flinch channel returns false if the reaction
+// there has not passed the light flinch interrupt time.
 // @retail 0x10ff40
 bool unit_animation_play_hit_reaction(long unit_index, long type, short side, short variant,
 	bool *played_indexed_animation, short *side_out, short *variant_out)
 {
-	s_unit_animation_object *unit = UNIT_ANIMATION_OBJECT(unit_index);
+	s_unit_record *unit = UNIT_RECORD_AT(unit_index);
 	s_unit_animation_control *control = UNIT_ANIMATION_CONTROL(unit);
 	s_unit_definition *definition = (s_unit_definition *)TAG_BYTES(unit->definition_index);
 	s_animation_state *state = UNIT_ANIMATION_STATE(unit);
@@ -2892,9 +2933,9 @@ bool unit_animation_play_hit_reaction(long unit_index, long type, short side, sh
 	long lookup = g_unit_hit_animation_index_table[type];
 	bool force_overlay = false;
 	bool result = false;
-	long animation = NONE;
+	long indexed_set = NONE;
 	if (lookup != NONE)
-		animation = g_unit_animation_hit_reaction_table[lookup];
+		indexed_set = g_unit_animation_hit_reaction_table[lookup];
 	c_animation_channel *overlay;
 	if (set != NONE)
 	{
@@ -2914,26 +2955,26 @@ bool unit_animation_play_hit_reaction(long unit_index, long type, short side, sh
 					force_overlay = true;
 			}
 		}
-		if (animation != NONE)
+		if (indexed_set != NONE)
 		{
 			// Try the directional hit on a copy before committing to a new base set.
 			byte channel_storage[sizeof(c_animation_channel)];
 			c_animation_channel *channel = (c_animation_channel *)channel_storage;
 			channel->copy_from(&state->channels[_animation_channel_base]);
-			if (!state->channel_play_indexed(channel, animation, side, variant, 0, 0))
+			if (!state->channel_play_indexed(channel, indexed_set, side, variant, 0, 0))
 				force_overlay = true;
 		}
 		// Try a lighter flinch or the alternate death on the overlay channel.
 		if (force_overlay)
 		{
-			if (animation == _animation_hard_flinch)
+			if (indexed_set == _animation_hard_flinch)
 			{
-				animation = _animation_soft_flinch;
+				indexed_set = _animation_soft_flinch;
 				set = NONE;
 			}
-			else if (animation == _animation_indexed_death_over_threshold)
+			else if (indexed_set == _animation_indexed_death_over_threshold)
 			{
-				animation = _animation_indexed_death;
+				indexed_set = _animation_indexed_death;
 				set = NONE;
 			}
 			else
@@ -2954,26 +2995,26 @@ bool unit_animation_play_hit_reaction(long unit_index, long type, short side, sh
 	{
 		long selected_mode = _string_id_current;
 		long play_flags = k_animation_set_tries_default_set_flag;
-		if (animation != NONE)
+		if (indexed_set != NONE)
 			play_flags = k_animation_set_tries_default_set_flag | k_animation_set_accepts_names_flag |
 				k_animation_set_only_looks_up_flag;
-		if ((unit->parent_index == NONE || ((s_unit_record *)unit)->parent_seat_index == NONE) && mode != NONE)
+		if ((unit->parent_index == NONE || unit->parent_seat_index == NONE) && mode != NONE)
 			selected_mode = mode;
 		result = unit_animation_base_change(unit_index, selected_mode, _string_id_current, _string_id_current, selected_set,
 			0.0f, false, play_flags);
 	}
-	if (animation != NONE)
+	if (indexed_set != NONE)
 	{
 		// Report the actual side and variant selected by the graph.
 		bool animated;
 		if (overlay)
 		{
-			animated = state->channel_play_indexed(overlay, animation, side, variant, side_out, variant_out);
+			animated = state->channel_play_indexed(overlay, indexed_set, side, variant, side_out, variant_out);
 			if (animated)
 				control->is_playing_hit_reaction = true;
 		}
 		else
-			animated = state->play_indexed(animation, side, variant, side_out, variant_out);
+			animated = state->play_indexed(indexed_set, side, variant, side_out, variant_out);
 		if (animated)
 		{
 			*played_indexed_animation = result = true;

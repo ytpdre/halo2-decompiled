@@ -1,5 +1,5 @@
 /* The list of saved profiles, from which a controller signs in or picks a profile to edit, and the screen
-   that shows the focused profile's settings and appearance beside that list. */
+   that shows the focused profile's settings, appearance and campaign progress beside that list. */
 
 #ifndef PROFILE_SELECT_SCREEN_H
 #define PROFILE_SELECT_SCREEN_H
@@ -25,15 +25,15 @@ public:
 	virtual void initialize();
 	/* Drops the pending deletion when the list closes. */
 	virtual void dispose();
-	/* Refreshes the cache for the visible rows, or rebuilds the list after an edit or deletion. Waits until
-	   no saved game request is outstanding. */
+	/* Refreshes the cache for the visible rows. Rebuilds the list first when an edit ends or
+	   a pending deletion clears. Both steps wait until no saved game request is outstanding. */
 	virtual void update_tree();
 	/* Returns the row widgets. get_item_count gives their capacity, including unused rows. */
 	virtual void *get_item_data() = 0;
 	virtual long get_item_count() = 0;
 	/* Returns the cache of s_profile_list_entry records and writes its capacity to count. */
 	virtual void *get_items(long *count) = 0;
-	/* Each row shows a profile's name and appearance or the option to create a profile. */
+	/* Fills the row widget with a profile's name and appearance or the option to create a profile. */
 	virtual void bind_item_row(c_ui_widget *item, long unused);
 	/* Looks up a file index and returns its cached colors, model and emblem, or null. */
 	virtual void *profile_list_get_appearance(long file_index);
@@ -45,11 +45,14 @@ public:
 	   adds the gamertag if present. */
 	virtual word const *profile_list_get_display_name(long file_index, bool append_gamertag);
 	/* Opens the keyboard with the first free name and returns true, or shows a storage error
-	   and returns false. In the sign-in list, a new profile signs in if nobody is signed in yet.
-	   Otherwise it opens for editing. */
+	   and returns false. In the sign-in list, a new profile starts sign-in if nobody is signed
+	   in yet. The player may need to choose an online account. Otherwise, if someone is
+	   already signed in, the new profile opens for editing. */
 	bool profile_list_prompt_new_name(long controller);
-	/* Creates, edits or signs in with the selected profile. Offers to delete an unreadable file. */
-	void profile_list_on_selection(s_controller_reference **controller, long *item);
+	/* Opens the keyboard to name a new profile, opens the selected profile's actions in edit mode
+	   or starts sign-in with the selected profile. Offers to delete an unreadable file.
+	   datum_index identifies the row in the list pool. The row holds the profile's file index. */
+	void profile_list_on_selection(s_controller_reference **controller, long *datum_index);
 
 	byte requires_online_sign_in;
 	bool is_edit_mode;
@@ -138,7 +141,8 @@ public:
 	c_profile_mode_screen(long channel, long window_slot, word user_flags);
 	/* Passes the sign-in mode to the list before it loads. */
 	virtual void before_load();
-	/* Selects the heading according to whether the player is in a party. */
+	/* Shows the second heading while the machine is in a party. Shows the first when the
+	   machine starts leaving or has no party. */
 	virtual void on_loaded();
 	virtual screen_load_proc get_load_proc();
 

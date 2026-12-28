@@ -1,8 +1,9 @@
 // @flags /O2 /Ob1 /Gr /arch:SSE
-// The screen effects that scripts and cutscenes start: fades, a blur of the near and far parts of the view,
-// color changes and a fade from a saved picture of the screen. Most move from one value to another over time.
-// Start at timed_effect_update, which works out from the frame clock how much of each effect shows. The other
-// functions set up or clear the state. The script functions in hs_game_evaluators.cpp set up the rest.
+// Updates the screen effects that scripts and cutscenes start. These include fades, blur in the near and
+// far parts of the view, color changes and a fade from a saved picture of the screen.
+// Start at timed_effect_update, which uses the frame clock to work out how much of each effect shows.
+// Its helpers interpolate values and replace a black tint with green. The remaining functions set up
+// or clear the state. The script functions in hs_game_evaluators.cpp set up the rest.
 #include "base_definitions.h"
 #include <string.h>
 #include "crc.h"
@@ -20,8 +21,8 @@
 s_timed_effect_globals *g_timed_effect_globals;
 long g_render_player_view_count;
 /* Red, green and blue of two colors, read as a point3f because tint_color is one. */
-point3f *g_color_rgb_black = (point3f *)&g_color_opaque_black.red;
-point3f *g_color_rgb_green = (point3f *)&g_color_opaque_green.red;
+point3f *g_color_rgb_black = (point3f *)&g_color_opaque_black.rgb;
+point3f *g_color_rgb_green = (point3f *)&g_color_opaque_green.rgb;
 
 // Allocates the timed effect state in the game state, clears it and sets the channel scales and gamma to 1.
 // @retail 0x1fbb0
@@ -104,7 +105,9 @@ void timed_effect_finish_screen_capture(void)
 		g_timed_effect_globals->is_capture_requested = 0;
 }
 
-// Sets the bitmap of the effect and turns it on. Ignores a tag of another kind or without images.
+// Selects and enables a bitmap tag of k_timed_effect_bitmap_kind that contains at least one image.
+// The kind belongs to the whole tag. Each image has its own type.
+// NONE or an unsuitable tag leaves the previous selection and enable flag unchanged.
 // @retail 0x204b0
 void timed_effect_set_bitmap(long tag_index)
 {
@@ -139,11 +142,11 @@ PRIVATE inline void timed_effect_point_fallback(point3f *point)
 		*point = *g_color_rgb_green;
 }
 
-// Updates fades, blur and colors for this frame and returns the state, or the argument if effects are off.
+// Updates fades, blur and colors for this frame and returns the state, or fallback_state if effects are off.
 // Multiple player views suppress the single view effect. Blur clears when no initial or target strength
 // is positive, or when both transitions have ended with zero targets.
 // @retail 0x1fd20
-s_timed_effect_globals *timed_effect_update(s_timed_effect_globals *result)
+s_timed_effect_globals *timed_effect_update(s_timed_effect_globals *fallback_state)
 {
 	s_timed_effect_globals *globals = g_timed_effect_globals;
 
@@ -159,6 +162,7 @@ s_timed_effect_globals *timed_effect_update(s_timed_effect_globals *result)
 				(globals->paired_fade_end_time - globals->paired_fade_start_time), 0.0, 1.0)
 			: 1.0f;
 
+		// The references let the interpolation helpers write directly into the global state.
 		real &single_view_strength = globals->single_view_strength;
 		timed_effect_interpolate(globals->initial_single_view_strength, globals->target_single_view_strength,
 			single_view_fraction, &single_view_strength);
@@ -176,8 +180,8 @@ s_timed_effect_globals *timed_effect_update(s_timed_effect_globals *result)
 		if (g_render_player_view_count > 1 || faded)
 		{
 			globals->single_view_strength = 0.0f;
-			globals->second_single_view_word = 0;
-			globals->first_single_view_word = 0;
+			globals->unknown_single_view_word_1 = 0;
+			globals->unknown_single_view_word_0 = 0;
 		}
 
 		if (globals->primary_fade_strength <= k_timed_effect_epsilon &&
@@ -297,7 +301,7 @@ s_timed_effect_globals *timed_effect_update(s_timed_effect_globals *result)
 		}
 		globals->fade_strength = screen_fade_fraction;
 		globals->current_fade_exponent = globals->fade_exponent;
-		result = globals;
+		fallback_state = globals;
 	}
-	return result;
+	return fallback_state;
 }

@@ -19,7 +19,7 @@
 struct s_firing_position_source_record
 {
 	point3f position;
-	short output_index; /* Path node for the position, or NONE for world coordinates. */
+	short binding_index; /* Path node for the position, or NONE for world coordinates. */
 	union
 	{
 		struct
@@ -35,7 +35,7 @@ struct s_firing_position_source_record
 };
 CHECK_SIZE(s_firing_position_source_record, 0x18);
 CHECK_OFFSET(s_firing_position_source_record, position, 0);
-CHECK_OFFSET(s_firing_position_source_record, output_index, 0xc);
+CHECK_OFFSET(s_firing_position_source_record, binding_index, 0xc);
 
 /* The search measures paths to the candidate from both the actor and the target.
    Distances are in world units. Unmeasured path lengths and clearance start at FLT_MAX.
@@ -68,9 +68,11 @@ struct s_firing_position_candidate
 {
 	s_firing_position_source_record *definition;
 	s_reference reference;
-	/* 0 means clear and 1 partial. On a blocked line at least one unit long, a hit within one
-	   unit of the source gives 2. Otherwise retreat and cover give 3 for a hit less than four
-	   units from the target. Other blocked lines and invisible clusters give 4. */
+	/* 0 means clear. 1 means the center trace and a side trace disagree about whether
+	   the view is clear. A blocked line shorter than one unit gives 4.
+	   On longer lines, including lines exactly one unit long, a hit less than one unit
+	   from the source gives 2. Otherwise retreat and cover give 3 for a hit less than
+	   four units from the target. Other blocked lines and invisible clusters give 4. */
 	short visibility_rating;
 	byte unknown0a[2];
 	union
@@ -119,13 +121,16 @@ struct s_firing_position_search_context
 
 	byte type; /* Low byte of the short in s_firing_position_request and s_firing_position_search. */
 	byte unknown01[3];
-	/* Repositioning distances share storage with the settings for seeking a lost target. */
+	/* Retreat and repositioning use the same distance settings.
+	   These share storage with the settings for seeking a lost target. */
 	union
 	{
 		struct
 		{
 			bool checks_visited_areas;
 			byte unknown05[3];
+			/* A prop is an object the actor tracks. This reference identifies the prop
+			   whose previously searched areas the scorer checks. NONE skips the check. */
 			long search_prop_ref_index;
 			byte last_detection_time[4]; /* Game ticks when looking for a lost target. */
 			bool allows_visible_points;
@@ -138,7 +143,9 @@ struct s_firing_position_search_context
 		struct
 		{
 			byte unknown04_[4];
-			/* The travel bonus peaks at twice the minimum and fades to zero at travel_score_range. */
+			/* The travel bonus rises from the minimum to twice that distance.
+			   If travel_score_range extends farther, the bonus reaches 8 and fades to zero
+			   at travel_score_range. Otherwise it drops to zero at twice the minimum. */
 			real minimum_travel_distance;
 			real minimum_target_distance;
 			real preferred_target_distance;
@@ -159,7 +166,7 @@ struct s_firing_position_search_context
 	bool requires_forward_approach;
 	byte unknown5d[3];
 	real forward_score_weight;
-	void *cover_markers;
+	s_object_marker *cover_markers; /* Dynamic positions select a marker by reference.entry_index. */
 	byte unknown68[0x70 - 0x68];
 	/* With any spheres, a position outside them all earns 10 points. Inside, the bonus falls
 	   toward zero at the center, using the smallest distance as a fraction of the sphere's radius. */
@@ -199,10 +206,12 @@ struct s_firing_position_search_context
 	long target_root_index;
 	long target_sector_index;
 	point3f target_path_point;
-	short target_output_index;
+	short target_binding_index; /* Object node the target point is relative to, or NONE for world space. */
 	byte unknown65e[2];
 	short target_cluster_index;
 	byte unknown662[2];
+	/* The actor's reference to the target or threat chosen during search preparation.
+	   An explicit target point gives NONE. */
 	long prop_ref_index;
 	bool has_preferred_direction;
 	byte unknown669[3];
@@ -228,21 +237,25 @@ struct s_firing_position_search_context
 	bool restricts_default_areas;
 	byte unknown69d;
 	short area_type_mask;
-	long flight_point_cache; /* First four bytes of the request's s_flight_point_list. Pass its address for the list. */
+	long flight_point_cache; /* First four bytes of the request's s_flight_point_list.
+	   Pass this field's address for the list only when the context occupies
+	   a full s_firing_position_request. The rest of the list extends past this field. */
 };
+CHECK_OFFSET(s_firing_position_search_context, cover_markers, 0x64);
 CHECK_OFFSET(s_firing_position_search_context, has_weapon_aim_offset, 0x5fc);
 CHECK_OFFSET(s_firing_position_search_context, aim_offset, 0x600);
 CHECK_OFFSET(s_firing_position_search_context, flight_origin, 0x60c);
 CHECK_OFFSET(s_firing_position_search_context, target_root_index, 0x648);
 CHECK_OFFSET(s_firing_position_search_context, target_sector_index, 0x64c);
 CHECK_OFFSET(s_firing_position_search_context, target_path_point, 0x650);
-CHECK_OFFSET(s_firing_position_search_context, target_output_index, 0x65c);
+CHECK_OFFSET(s_firing_position_search_context, target_binding_index, 0x65c);
 CHECK_OFFSET(s_firing_position_search_context, target_cluster_index, 0x660);
 CHECK_OFFSET(s_firing_position_search_context, prop_ref_index, 0x664);
 CHECK_OFFSET(s_firing_position_search_context, area_type_mask, 0x69e);
 
-/* With a candidate, a rule returns whether it remains valid. Without one, the rule adds
-   its maximum bonus to remaining_score_bonus or returns false to prevent an early stop. */
+/* Applies a final scoring rule and returns true if the candidate remains valid.
+   With no candidate, true means the rule permits an early stop. The rule then adds
+   its maximum possible bonus to remaining_score_bonus. False prevents an early stop. */
 typedef bool (__stdcall *firing_position_evaluate_proc)(
 	long actor_index, s_firing_position_search_context *context, s_firing_position_candidate *position);
 

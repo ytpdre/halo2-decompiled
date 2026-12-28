@@ -21,16 +21,33 @@ static DWORD const FRONT = 0xff20c040, BACK = 0xffc04020, CLEARED = 0xff101010;
 /* v10 passed on as the back's colour (output 7) */
 static own_move const sides_program[1] = { { 10, 7 } };
 
+/* Set the front and back color inputs for both immediate and indexed draws. */
+static inline __attribute__((always_inline)) void set_side_colors(void)
+{
+	D3DDevice_SetVertexDataColor(TEST_COLOR_INPUT, FRONT);
+	D3DDevice_SetVertexDataColor(sides_program[0].from, BACK);
+}
+
 static void vertex(float x, float y, float w)
 {
-	D3DDevice_SetVertexDataColor(9, FRONT);
-	D3DDevice_SetVertexDataColor(10, BACK);
-	D3DDevice_SetVertexData4f(D3DVSDE_VERTEX, (x - 320.5f) * w / 320.0f, (y - 240.5f) * w / -240.0f, 0.5f * w, w);
+	set_side_colors();
+	set_window_vertex(x, y, 0.5f * w, w);
 }
 
 enum shape { LIST, STRIP, FAN, QUAD, BEHIND, INDEXED, SHAPES };
 static char const *const shape_names[SHAPES] = { "a list", "a strip", "a fan", "a quad", "a corner behind the eye",
 	"a list through indices" };
+
+/* Clockwise from the top left. Triangles use the first three corners. */
+static float const corner_offsets[4] = { 40, 240, 240, 40 };
+static float const corner_heights[4] = { 100, 100, 300, 300 };
+
+/* Reflect the corner across the shape's vertical midline for the opposite winding. */
+static inline __attribute__((always_inline)) float corner_position_x(int corner, float left, bool turned)
+{
+	float const x = left + corner_offsets[corner];
+	return turned ? 2 * left + (corner_offsets[0] + corner_offsets[1]) - x : x;
+}
 
 /* Draws repeated copies of an indexed triangle with positions from the stream
    and the same front and back colors for every vertex. Each winding uses its own
@@ -39,23 +56,18 @@ static void indexed_drawn(float left, bool turned)
 {
 	static float (*places)[4];
 	static D3DResource header;
-	static struct
-	{
-		long stream, offset, format;
-		unsigned char flags[2];
-		short unused;
-	} table[16];
+	static port_attribute_entry table[16];
 	static DWORD streams[1][3];
-	WORD indices[24];
-	float const x[3] = { left + 40, left + 240, left + 240 }, y[3] = { 100, 100, 300 };
-	int const first = turned ? 24 : 0;
+	enum { VERTICES_PER_WINDING = 24 };
+	WORD indices[VERTICES_PER_WINDING];
+	int const first = turned ? VERTICES_PER_WINDING : 0;
 	if (!places)
 		places = (float (*)[4])port_video_alloc(4096, 4096);
-	for (int i = 0; i < 24; i++)
+	for (int i = 0; i < VERTICES_PER_WINDING; i++)
 	{
-		float const at = turned ? 2 * left + 280 - x[i % 3] : x[i % 3];
+		float const at = corner_position_x(i % 3, left, turned);
 		places[first + i][0] = (at - 320.5f) / 320.0f;
-		places[first + i][1] = (y[i % 3] - 240.5f) / -240.0f;
+		places[first + i][1] = (corner_heights[i % 3] - 240.5f) / -240.0f;
 		places[first + i][2] = 0.5f;
 		places[first + i][3] = 1.0f;
 		indices[i] = (WORD)(first + i);
@@ -64,24 +76,21 @@ static void indexed_drawn(float left, bool turned)
 	header.Data = (DWORD)port_video_physical(places);
 	header.Lock = 0;
 	for (int i = 0; i < 16; i++)
-		table[i].format = 2;
-	table[0].format = 0x42;
+		table[i].format = ATTRIBUTE_EMPTY;
+	table[0].format = ATTRIBUTE_FLOAT4;
 	streams[0][0] = (DWORD)&header;
-	streams[0][1] = 16;
+	streams[0][1] = sizeof(*places);
 	streams[0][2] = 0;
 	D3DDevice_SetVertexShaderInputDirect((D3DVERTEXATTRIBUTEFORMAT *)table, 1, (D3DSTREAM_INPUT *)streams);
 	D3DDevice_SetIndices(NULL, 0);
-	D3DDevice_SetVertexDataColor(9, FRONT);
-	D3DDevice_SetVertexDataColor(10, BACK);
-	D3DDevice_DrawIndexedVertices(D3DPT_TRIANGLELIST, 24, indices);
+	set_side_colors();
+	D3DDevice_DrawIndexedVertices(D3DPT_TRIANGLELIST, VERTICES_PER_WINDING, indices);
 }
 
 /* one shape in the half of the window from left on: turning clockwise, or
    turned over */
 static void shape_drawn(int kind, float left, bool turned)
 {
-	/* top left, top right, bottom right, bottom left: clockwise */
-	float const x[4] = { left + 40, left + 240, left + 240, left + 40 }, y[4] = { 100, 100, 300, 300 };
 	static int const orders[SHAPES][4] = { { 0, 1, 2, -1 }, { 0, 1, 3, 2 }, { 0, 1, 2, 3 }, { 0, 1, 2, 3 },
 		{ 0, 1, 2, -1 }, { 0 } };
 	static D3DPRIMITIVETYPE const primitives[SHAPES] = { D3DPT_TRIANGLELIST, D3DPT_TRIANGLESTRIP, D3DPT_TRIANGLEFAN,
@@ -96,33 +105,23 @@ static void shape_drawn(int kind, float left, bool turned)
 	for (int i = 0; i < count; i++)
 	{
 		int c = orders[kind][i];
-		/* turned over: left and right changed */
-		float const at = turned ? 2 * left + 280 - x[c] : x[c];
+		float const at = corner_position_x(c, left, turned);
 		if (kind == BEHIND && i == 2)
 			/* With negative w the visible edges extend away from this projected
 			   corner. Put it above the top edge so the triangle extends down. */
-			vertex(at, y[0] - 200.0f, -1.0f);
+			vertex(at, corner_heights[0] - 200.0f, -1.0f);
 		else
-			vertex(at, y[c], 1.0f);
+			vertex(at, corner_heights[c], 1.0f);
 	}
 	D3DDevice_End();
-}
-
-static DWORD pixel(D3DSurface *surface, int x, int y)
-{
-	D3DLOCKED_RECT locked;
-	DWORD value;
-	D3DSurface_LockRect(surface, &locked, NULL, 0);
-	value = *(DWORD const *)((BYTE const *)locked.pBits + y * locked.Pitch + 4 * x);
-	D3DSurface_UnlockRect(surface);
-	return value;
 }
 
 /* Compare RGB at the left (clockwise) and right (counter-clockwise) sample points.
    A culled side must still have the clear colour. */
 static void check(char const *what, D3DSurface *back, DWORD clockwise, DWORD other)
 {
-	DWORD const left = pixel(back, 200, 130) | 0xff000000, right = pixel(back, 400, 130) | 0xff000000;
+	DWORD const left = surface_word_at(back, 200, 130) | 0xff000000;
+	DWORD const right = surface_word_at(back, 400, 130) | 0xff000000;
 	bool const good = left == clockwise && right == other;
 	test_failures += !good;
 	printf("%s twosided %s: clockwise %08lx (wanted %08lx), counter-clockwise %08lx (wanted %08lx)\n",
@@ -130,16 +129,15 @@ static void check(char const *what, D3DSurface *back, DWORD clockwise, DWORD oth
 		(unsigned long)other);
 }
 
-/* the next back buffer cleared, and the states of a case; case_ended shows
-   it and lets it go */
+/* Set up the drawing state for one case and return the cleared back buffer.
+   Pass the buffer to case_ended to display it and release it. */
 static D3DSurface *case_begun(D3DSurface *depth, int cull, int front, int on)
 {
-	D3DVIEWPORT8 whole = { 0, 0, WIDTH, HEIGHT, 0.0f, 1.0f };
 	D3DSurface *back = NULL;
 	D3DDevice_GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &back);
 	D3DDevice_SetRenderTarget(back, depth);
-	D3DDevice_SetViewport(&whole);
-	D3DDevice_Clear(0, NULL, 0xf3, CLEARED, 1.0f, 0);      /* the colour, the depth and the stencil */
+	set_viewport(0, 0, WIDTH, HEIGHT);
+	D3DDevice_Clear(0, NULL, CLEAR_ALL, CLEARED, 1.0f, 0);
 	D3DDevice_SetRenderState(D3DRS_CULLMODE, cull);
 	D3DDevice_SetRenderState(D3DRS_FRONTFACE, front);
 	load_own_program(sides_program, 1);
@@ -156,12 +154,13 @@ static void case_ended(D3DSurface *back)
 	D3DResource_Release(back);
 }
 
-/* For the run with HALO2_PORT_PLACES=check: a draw that the cull drops whole, then one with the state on, which has more
-   vertices. The second must not be compared with the first one's */
+/* Tests the comparison of triangle positions after culling removes every triangle from a draw.
+   The next draw turns on two-sided lighting and supplies more vertices.
+   HALO2_PORT_PLACES=check enables the comparison. It must not use vertices from the first draw. */
 static void places_compared(D3DSurface *depth)
 {
 	unsigned long counts[5];
-	D3DSurface *back = case_begun(depth, 0x901, 0x900, 0);
+	D3DSurface *back = case_begun(depth, D3DCULL_CCW, D3DCULL_CW, 0);
 	shape_drawn(LIST, 0, true);
 	D3DDevice_SetRenderState(D3DRS_TWOSIDEDLIGHTING, 1);
 	shape_drawn(INDEXED, 0, false);
@@ -192,10 +191,10 @@ int main()
 	D3DDevice_SetRenderState(D3DRS_ALPHATESTENABLE, 0);
 	D3DDevice_SetRenderState(D3DRS_STENCILENABLE, 0);
 	for (int on = 0; on < 2; on++)
-		for (int face = 0x900; face <= 0x901; face++)
+		for (int face = D3DCULL_CW; face <= D3DCULL_CCW; face++)
 			for (int kind = 0; kind < SHAPES; kind++)
 			{
-				DWORD const clockwise = on && face == 0x901 ? BACK : FRONT, other = on && face == 0x900 ? BACK : FRONT;
+				DWORD const clockwise = on && face == D3DCULL_CCW ? BACK : FRONT, other = on && face == D3DCULL_CW ? BACK : FRONT;
 				back = case_begun(depth, 0, face, on);
 				shape_drawn(kind, 0, false);
 				shape_drawn(kind, 320, true);
@@ -204,13 +203,13 @@ int main()
 				case_ended(back);
 			}
 	/* Keep two-sided lighting on and the clockwise face in front. Cull each winding in turn. */
-	for (int cull = 0x900; cull <= 0x901; cull++)
+	for (int cull = D3DCULL_CW; cull <= D3DCULL_CCW; cull++)
 	{
-		back = case_begun(depth, cull, 0x900, 1);
+		back = case_begun(depth, cull, D3DCULL_CW, 1);
 		shape_drawn(INDEXED, 0, false);
 		shape_drawn(INDEXED, 320, true);
 		sprintf(what, "a list through indices, the state on, cull mode %x", cull);
-		check(what, back, cull == 0x900 ? CLEARED : FRONT, cull == 0x900 ? BACK : CLEARED);
+		check(what, back, cull == D3DCULL_CW ? CLEARED : FRONT, cull == D3DCULL_CW ? BACK : CLEARED);
 		case_ended(back);
 	}
 	places_compared(depth);

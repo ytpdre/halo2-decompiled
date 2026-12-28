@@ -1,20 +1,25 @@
-"""--sample and --watch: a running program read as it goes."""
+"""Test how the linker samples a running program and reports what it finds.
+
+Start with check_sample for threads and callers, check_watches for values in memory
+and check_sampled_bodies for scripts. check_module_views tests what a sample module
+sees. check_watch_growth tests watches added during a run. check_sample_chains
+tests which threads get call chains and when the sampler computes them.
+"""
 
 import contextlib
 import json
-import os
 import re
 import shlex
 import shutil
 import struct
 import subprocess
-import sys
 import threading
 import time
 from pathlib import Path
+from unittest.mock import patch
 
-from .case import ROOT, failed, fresh, passed, refusals_missed, rel, verdict
-from .windows_run import WINSAMPLE_CHILD, WINSAMPLE_PLACES, winsample_map
+from .case import failed, fresh, passed, plain_c_command, refusals_missed, rel, verdict
+from .windows_run import SampledProcess
 
 
 WATCH_SPECS = ["g_game_time_globals->8:4", "g_hs_threads", "port_test_absent:2", "unit=port_test_place_index",
@@ -52,17 +57,36 @@ def main_thread_faults(code, seconds, rows):
     return []
 
 
+def expression_levels(function):
+    """The expression of the test program's script thread as read_scripts gives it: six calls of function 3, one in another,
+    the last with the value 7."""
+    tree = ("value", 0, 7)
+    for _ in range(6):
+        tree = ("call", 3, function, [tree])
+    return tree
+
+
+def matches_script_thread(code, thread):
+    """Return True if script 5 is waiting until tick 100 with the expected nested call in its only frame."""
+    if thread.id != (0x1234 << 16 | 1) or thread.script != 5 or thread.sleep != 100:
+        return False
+    if len(thread.frames) != 1:
+        return False
+    frame, = thread.frames
+    if len(frame) < 4:
+        return False
+    kind, number, evaluator, expression = frame[:4]
+    named = code.function(evaluator or 0)
+    return (kind, number) == ("function", 3) and bool(named) and "port_test_evaluate" in named[1] and \
+        expression == expression_levels(evaluator)
+
+
 def script_faults(code, seconds, scripts):
     """What is wrong with a sample's script threads: game time 40 and one thread, of script 5 until tick 100, which evaluates
     function 3 (port_test_evaluate) with the expression that expression_levels describes."""
     time, threads = scripts or (None, [])
-    if time == 40 and len(threads) == 1 and threads[0][0] == (0x1234 << 16 | 1) and threads[0][2:4] == (5, 100) and \
-            len(threads[0][5]) == 1 and len(threads[0][5][0]) > 3:
-        kind, number, evaluator, expression = threads[0][5][0][:4]
-        named = code.function(evaluator or 0)
-        if (kind, number) == ("function", 3) and named and "port_test_evaluate" in named[1] and \
-                expression == expression_levels(evaluator):
-            return []
+    if time == 40 and len(threads) == 1 and matches_script_thread(code, threads[0]):
+        return []
     return ["%.1f s: script threads %s at game time %s" % (seconds, threads, time)]
 
 
@@ -97,6 +121,12 @@ def check_sample(link, out, image, unlink):
                    "value 7" % len(sampler.samples))
 
 
+def watched_texts(link, sampler):
+    """Format the values present at each sample, including rows taken before later watches were added."""
+    return [[link.watch_text(value, watch[3]) for value, watch in zip(values, sampler.watches)]
+            for _, values in sampler.watched]
+
+
 def check_watches(link, out, image, unlink):
     """--watch (WATCH_SPECS): a pointer's field, a global's value, an index by an earlier watch's label and masked (the salt in
     the high half) times a record's size, the same index read by an expression of its own, the game's none as an index (no
@@ -104,7 +134,7 @@ def check_watches(link, out, image, unlink):
     folder, faults = fresh(out / "watches"), []
     sampler = sampled(link, folder, image, unlink, watch=WATCH_SPECS)
     note, _ = lists_of(link, folder, sampler)
-    texts = [[link.watch_text(value, watch[3]) for value, watch in zip(values, sampler.watches)] for _, values in sampler.watched]
+    texts = watched_texts(link, sampler)
     why = dict((spec, sampler.watch_why.get(spec)) for spec in sampler.watch_bad)
     if why != WATCH_BAD or [watch[0] for watch in sampler.watches] != [spec for spec in WATCH_SPECS if spec not in WATCH_BAD]:
         faults.append("not read: %s" % why)
@@ -189,18 +219,19 @@ class MadeUpScripts:
         return bytes(got) if None not in got else None
 
     def load(self):
-        """The scenario comes."""
+        """Load the two scripts, their expression nodes and function 9's evaluator into the simulated memory."""
         link = self.link
         self.word(self.addresses["g_hs_expression_nodes"], self.NODES)
         # each node: its function, script or type, its flags, the next node, its value (a call's value names its name node)
-        nodes = [(9, 0, -1, 1), (9, 1, 2, 0), (6, 1, 3, 0x40200000), (8, 1, -1, -70000), (0, 2, -1, 5), (0, 1, -1, 0)]
+        nodes = [(9, 0, -1, 1), (9, link.HS_PRIMITIVE, 2, 0), (6, link.HS_PRIMITIVE, 3, 0x40200000),
+                 (8, link.HS_PRIMITIVE, -1, -70000), (0, link.HS_SCRIPT_CALL, -1, 5), (0, link.HS_PRIMITIVE, -1, 0)]
         for place, value in ((link.POOL_SIZE, link.HS_NODE_SIZE), (link.POOL_HIGH_WATER, len(nodes)), (link.POOL_DATA, self.NODE_DATA)):
             self.word(self.NODES + place, value)
         for i, (kind, flags, following, value) in enumerate(nodes):
             self.put(self.NODE_DATA + i * link.HS_NODE_SIZE, struct.pack("<hhhBBiii", i, kind, 0, flags, 0, following, 0, value))
-        # function 9's entry gives its evaluator at +4
-        self.word(self.addresses["g_hs_functions_table"] + 4 * 9, 0x6000)
-        self.word(0x6004, self.EVALUATOR)
+        signature = 0x6000
+        self.word(self.addresses["g_hs_functions_table"] + link.HS_POINTER_SIZE * 9, signature)
+        self.word(signature + link.HS_EVALUATE_OFFSET, self.EVALUATOR)
         self.word(self.addresses[link.SCENARIO_GLOBAL], self.SCENARIO)
         self.word(self.SCENARIO + link.HS_SCENARIO_SCRIPT_COUNT, 2)
         self.word(self.SCENARIO + link.HS_SCENARIO_SCRIPTS, self.SCRIPTS)
@@ -267,17 +298,9 @@ def check_script_body_list(link):
     """--script-body's values: indexes in any order, all, and what is no index."""
     faults = ["%s: %s" % (texts, link.script_body_list(texts)) for texts, want in (
         (["all", "4"], None), (["4,2", "4"], [2, 4])) if link.script_body_list(texts) != (want, None)]
-    faults += ["%s is taken" % text for text in ("x", "3,-1", "0x8000") if not link.script_body_list([text])[1]]
+    invalid = ("x", "3,-1", hex(link.HS_SCRIPTS_MOST))
+    faults += ["%s is taken" % text for text in invalid if not link.script_body_list([text])[1]]
     return verdict("body list", faults, "indexes and all are taken; a word, a number below 0 and one past the most are refused")
-
-
-def expression_levels(function):
-    """The expression of the test program's script thread as read_scripts gives it: six calls of function 3, one in another,
-    the last with the value 7."""
-    tree = ("value", 0, 7)
-    for _ in range(6):
-        tree = ("call", 3, function, [tree])
-    return tree
 
 
 SAMPLE_MODULE_FILE = r"""
@@ -454,8 +477,10 @@ def view_faults(rows, sampler, specs, words, folder):
 
 
 def check_module_views(link, out, image, unlink):
-    """The test program's 'deep' run with a --sample-module file: its begin, a call a sample with what the sample holds
-    and its end. A caller that wraps the linker's own functions sees the same values."""
+    """Check what a sample module sees during the test program's 'deep' run.
+    The module gets one begin call, one call per sample and one end call.
+    Compare sample times, watched values and game time with what a wrapper around Sampler.take records.
+    Check that the wrapper around StreamLines.__init__ sees both streams."""
     if image is None:
         return passed("module views: left out (no test program)")
     specs = [spec for spec in WATCH_SPECS if spec not in WATCH_BAD]
@@ -488,8 +513,7 @@ def check_module_streams(link, out):
         module, path, _ = link.load_sample_module(shlex.quote(str(file)))
         source_file, image, calls = folder / "lines.c", folder / "lines.elf", folder / "calls.txt"
         source_file.write_text(SAMPLE_LINES_SOURCE)
-        command = [f for f in (link.folder_c_command("port/link") or ["clang", "--target=i686-linux-gnu"] + link.PORT_C_FLAGS)
-                   if f != "-c"]
+        command = [f for f in plain_c_command(link, "port/link") if f != "-c"]
         p = link.run(command + ["-o", rel(image), rel(source_file)])
         if p.returncode:
             return failed("module streams: the program does not build: %s" % p.stderr[-300:])
@@ -558,8 +582,10 @@ def sample(view):
 
 
 def check_watch_file(link, out):
-    """What WatchFile's looks at a file that grows give: nothing new, nothing given; a last line with no end once it stays the
-    same; and the others again when a line is taken out."""
+    """Check what WatchFile.look returns as the file changes and which --watch-file arguments the linker refuses.
+    After an edit, including the removal of a line, it returns all watches still listed in the file.
+    A missing or unreadable file gives an empty list. An unchanged file normally does too.
+    A last line without a newline must stay the same for two reads unless the caller asks for the whole file."""
     folder = fresh(out / "watch-file")
     file, whole = folder / "looks.txt", folder / "whole.txt"
     reader = link.WatchFile(str(file))
@@ -604,7 +630,7 @@ def growth_values(link, sampler):
     """What is wrong with what was watched, and with the values of each sample."""
     specs, wanted = zip(*GROWTH_WANT)
     counts = [len(values) for _, values in sampler.watched]
-    texts = [[link.watch_text(v, w[3]) for v, w in zip(values, sampler.watches)] for _, values in sampler.watched]
+    texts = watched_texts(link, sampler)
     faults = []
     if tuple(w[0] for w in sampler.watches) != specs or sampler.watch_why != GROWTH_WHY or sorted(sampler.watch_bad) != sorted(GROWTH_WHY):
         faults.append("watched %s, not read %s" % ([w[0] for w in sampler.watches], sampler.watch_why))
@@ -616,7 +642,7 @@ def growth_values(link, sampler):
 def growth_lists(link, sampler, folder, log, added):
     """What is wrong with watch.tsv, the report's words, the answers in the added watches' file and the module's log."""
     specs, wanted = zip(*GROWTH_WANT)
-    note, _ = link.write_samples(folder, sampler, lambda a: "0x%08x" % a, lambda fn: "port_test" in fn[1])
+    note, _ = lists_of(link, folder, sampler)
     table = [line.split("\t") for line in (folder / "watch.tsv").read_text().splitlines()]
     times = tuple("%.1f" % seconds for seconds, _ in sampler.watched)
     faults = []
@@ -674,25 +700,22 @@ def check_watch_growth(link, out, image, unlink):
 
 
 def check_windows_watch_growth(link, out):
-    """The same of a Windows run, over a stand-in for its process (WINSAMPLE_CHILD) with the program moved in memory: the file
-    grows once the program's place is known."""
+    """Check that the Windows sampler reads new watches at the program's loaded address.
+    WINSAMPLE_CHILD stands in for the Windows process and loads the program at a different address.
+    After the first sample, the test adds two watches through a pointer and one for a missing global."""
     folder = fresh(out / "watch-growth-windows")
-    image, map_file, listed = folder / "image-run.exe", folder / "image-run.map", folder / "windows.txt"
-    image.write_bytes(b"MZ" + bytes(0x2000 - 2))
-    map_file.write_text(winsample_map(link.WINDOWS_BASE))
+    process = SampledProcess(link, folder)
+    listed, log = folder / "windows.txt", folder / link.WATCH_ADDED_FILE
     listed.write_text("")
-    log, setting = folder / link.WATCH_ADDED_FILE, "Z:" + str(folder / "run" / "root")
-    sampler = link.WindowsSampler(map_file, 0.2, None, ["g_4e0001"], watch_file=link.WatchFile(str(listed)), watch_log=log)
-    reader = link.WindowsProgressReader(image, "HALO2_PORT_ROOT=" + setting, [], time.monotonic(), sampler)
-    reader.start()
-    child = subprocess.Popen([sys.executable, "-I", "-c", WINSAMPLE_CHILD % dict(WINSAMPLE_PLACES, offset=link.GAME_TIME_OFFSET),
-                              str(image)], env=dict(os.environ, HALO2_PORT_ROOT=setting))
-    while not sampler.watched and child.poll() is None:
-        time.sleep(0.02)
-    listed.write_text("deep=port_test_pointer->8\ng_4e0999\nport_test_pointer->4+[deep&0x6]:2\n")
-    child.wait()
-    reader.join(5)
-    reader.stop()
+    sampler = link.WindowsSampler(process.map, 0.2, None, ["g_4e0001"], watch_file=link.WatchFile(str(listed)), watch_log=log)
+
+    def add_watches(child):
+        """Wait for the first reading before adding watches that depend on the loaded address."""
+        while not sampler.watched and child.poll() is None:
+            time.sleep(0.02)
+        listed.write_text("deep=port_test_pointer->8\ng_4e0999\nport_test_pointer->4+[deep&0x6]:2\n")
+
+    process.sampled(sampler, add_watches)
     sampler.take(lambda place, size: None, 99.0)             # a sample that comes as the program ends leaves no row
     values = [v for _, v in sampler.watched]
     note, _ = link.write_samples(folder, sampler, lambda a: "0x%x" % a, lambda f: True)
@@ -735,6 +758,7 @@ int main(void)
 """
 
 
+STOPPED_STATES = "Tt"              # /proc reports T for a signal stop and t for a tracing stop
 CHAIN_THREADS = 7                   # the main thread and 6 that wait
 
 
@@ -762,8 +786,10 @@ class ChainRun:
         return self.call_chain(sp, pc, data, read_mem)
 
     def work_faults(self):
-        """When the chains were worked out, and how often."""
-        faults, still = [], [work for work in self.worked if work[0] in "Tt"]
+        """Return a list of faults in how the sampler computes call chains.
+        Check when and how often it computes them, how many stack bytes it searches
+        and whether it times every stop."""
+        faults, still = [], [work for work in self.worked if work[0] in STOPPED_STATES]
         if still:
             faults.append("%d of %d chains worked out while the run stood still" % (len(still), len(self.worked)))
         if any(size > self.link.SAMPLE_STACK_BYTES for _, size in self.worked):
@@ -819,7 +845,7 @@ def check_sample_chains(link, out, cc):
                    "thread while its stack is the same (%s)" % (link.SAMPLE_CHAIN_LINKS, "; ".join(said)))
 
 
-def check_kept_chains(link, out, image):
+def check_kept_chains(link, image):
     """A chain is kept while the thread's place and stack are the same, and only then (chain_rows, on made-up samples)."""
     sampler, asked = link.Sampler(image, 0.1, None, {}), []
     sampler.code.call_chain = lambda sp, pc, data, read_mem: asked.append(sp) or [(sp, "test")]
@@ -831,3 +857,145 @@ def check_kept_chains(link, out, image):
     faults = [] if asked == [4096, 8192, 12288, 8192, 12288, 8192, 12288] and first == second else \
         ["worked out at the stacks %s" % asked]
     return verdict("kept chains", faults, "worked out again where a thread's place or stack is another one, and where it was away")
+
+
+def check_sample_frames(link, out):
+    """Compare a live frame with its script body and check how the report treats return addresses."""
+    from types import SimpleNamespace
+
+    memory = MadeUpScripts(link)
+    memory.load()
+    pool, data, clock = 0x7000, 0x8000, 0x9000
+    memory.word(memory.addresses["g_hs_threads"], pool)
+    memory.word(memory.addresses["g_game_time_globals"], clock)
+    memory.word(clock + link.GAME_TIME_OFFSET, 0xffffffff)
+    memory.word(pool + link.POOL_SIZE, link.HS_THREAD_SIZE)
+    memory.word(pool + link.POOL_HIGH_WATER, 1)
+    memory.word(pool + link.POOL_DATA, data)
+    frame = data + link.HS_THREAD_STACK
+    memory.put(data, bytes(link.HS_THREAD_SIZE))
+    memory.put(data, struct.pack("<hBBiiiI", 1, 0, 0, 0, 0, 0, frame))
+    memory.put(frame, struct.pack("<IiIiIi", frame + 8, 0, frame + 16, 4, 0, 2))
+    tick, threads = link.read_scripts(memory.read, memory.addresses)
+    body = link.read_script_bodies(memory.read, memory.addresses, [0])[1][0]
+    expected = [("function", 9, memory.EVALUATOR, body[4]), ("script", 0), ("value",)]
+    if tick != -1 or len(threads) != 1 or threads[0].frames != expected:
+        return failed("sample frames: %s, %s" % (tick, threads))
+    sampler = link.MemorySampler(0.25, None, memory.addresses, link.ScriptBodies([0]))
+    sampler.start_watches(None, memory.addresses, ["g_hs_threads"])
+    if not sampler.due(0.25):
+        return failed("sample frames: skipped the first interval")
+    sampler.begin_sample(1.5)
+    if sampler.due(0.375) or not sampler.due(0.5):
+        return failed("sample frames: wrong interval on the caller's clock")
+    scripts = sampler.sample_memory(memory.read, 1.5)
+    if scripts != (tick, threads) or sampler.bodies.rows != [(1.5, tick, 2, 0, body)] or sampler.watched != [(1.5, [pool])]:
+        return failed("sample frames: scripts, bodies and watches disagree")
+    sampler.sample_memory(lambda addr, size: None, 2)
+    if len(sampler.watched) != 1 or len(sampler.bodies.rows) != 1:
+        return failed("sample frames: added a row when all reads failed")
+    _, signed, _ = link.script_readers(memory.read, memory.addresses)
+    if signed(0) is not None:
+        return failed("sample frames: missing word read as a clock tick")
+    types = link.hs_type_names()
+    long_integer = next(number for number, name in types.items() if name == "long_integer")
+    for raw, value in ((0, 0), (0x7fffffff, 2147483647), (0x80000000, -2147483648), (0xffffffff, -1)):
+        memory.word(clock, raw)
+        if signed(clock) != value or link.hs_value_text(long_integer, raw, types) != "long_integer %d" % value:
+            return failed("sample frames: signed word %#x" % raw)
+    memory.word(pool + link.POOL_HIGH_WATER, link.HS_MAX_THREADS + 1)
+    if link.read_scripts(memory.read, memory.addresses) != (-1, []):
+        return failed("sample frames: invalid thread count")
+    places = []
+    code = SimpleNamespace(function=places.append)
+    row = (1, True, None, 0, 0, [(12, "direct"), (20, "indirect"), (32, "direct")])
+    sampler = SimpleNamespace(code=code, samples=[(1, [row], None, None)])
+    link.SampleReport(out, sampler, None, None).say_main_thread()
+    if places != [0, 11, 31]:
+        return failed("sample frames: looked up %s" % places)
+    return passed("sample frames: live expression, signed clock and caller addresses")
+
+
+def check_watch_updates(link, out):
+    """Move nested indexes with the image and retry a rejected watch without repeating the log entry."""
+    log = out / "watch-updates.tsv"
+    watches = link.WatchList()
+    watches.start_watches(None, {"a": 0xfffffff0, "b": 4, "c": 8}, [], log=log)
+    watches.watch_shift = 32
+    spec = "a+[b+[c]]"
+    rejected = watches.add_watches([spec, "missing"], 1.0)
+    if rejected != {"missing": "not in the image: missing"}:
+        return failed("watch updates: wrong refusals %s" % rejected)
+    rejected.clear()
+    if not watches.watch_why or link.watch_place(link.watch_parse(spec, {})[1], {"a": 1, "b": 2}) is not None:
+        return failed("watch updates: lost a refusal or accepted a missing nested index")
+    read = watches.watches[0]
+    if link.watch_names((read[1], read[2])) != [16, 36, 40]:
+        return failed("watch updates: %s" % (read,))
+    old = watches.watch_why
+    watches.add_watches(["missing"], 2.0)
+    watches.watch_addrs["missing"] = 12
+    watches.add_watches(["missing"], 3.0)
+    lines = log.read_text().splitlines()
+    log.unlink()
+    if not old or watches.watch_why or watches.watch_bad or len(lines) != 4 or \
+            lines[2:] != ["1.00\tmissing\tno: not in the image: missing", "3.00\tmissing\tfrom the next sample"]:
+        return failed("watch updates: %s, %s" % (watches.watch_why, lines))
+    return passed("watch updates: nested indexes move and a repeated refusal is logged only once")
+
+
+def check_script_links(link):
+    """Stop at a missing name node, an unreadable argument or a cycle in the argument list."""
+    memory = MadeUpScripts(link)
+    memory.load()
+
+    def expression():
+        return link.read_script_bodies(memory.read, memory.addresses, [0])[1][0][4]
+
+    second = memory.NODE_DATA + 2 * link.HS_NODE_SIZE
+    first = ("value", 6, 0x40200000)
+    memory.word(second + link.HS_NODE_NEXT, 2)
+    if expression()[-1] != [first]:
+        return failed("script links: repeated argument")
+    memory.word(second + link.HS_NODE_NEXT, 8)
+    if expression()[-1] != [first, ("...",)]:
+        return failed("script links: unreadable argument")
+    memory.word(memory.NODE_DATA + link.HS_NODE_VALUE, 8)
+    if expression() != ("call", 9, memory.EVALUATOR, []):
+        return failed("script links: unreadable name")
+    return passed("script links: missing names, missing arguments and cycles")
+
+
+def check_watch_symbols(link):
+    """Keep local and read-only data, skip weak symbols and show at most twelve characters of a bad expression."""
+    output = "0001 b local\n0002 R table\n0003 V weak\n0004 v absent\n0005 T code\n0006 D table\n"
+    with patch("linker.watches.subprocess.run", return_value=subprocess.CompletedProcess([], 0, output)):
+        names = link.image_names("image")
+    if names != {"local": 1, "table": 2}:
+        return failed("watch symbols: %s" % names)
+    for spec, message in (("a!abcdefghijkl", "'!abcdefghijk' cannot be read"),
+                          ("a+bad_number_here", "a number is missing at 'bad_number_h'"),
+                          ("a+[b", "']' is missing at ''")):
+        try:
+            link.watch_parse(spec, {})
+        except link.WatchError as error:
+            if str(error) != message:
+                return failed("watch symbols: %s" % error)
+        else:
+            return failed("watch symbols: accepted %s" % spec)
+    return passed("watch symbols: data sections and error previews")
+
+
+def check_sample_reads(link):
+    """Keep short reads for the caller and return None for bad addresses, missing memory and failed reads."""
+    import io
+
+    sampler = link.Sampler.__new__(link.Sampler)
+    sampler.sample_memory = lambda read, seconds: [read(1, 2), read(2, 2), read(0, 1), read(1, 0), read(1 << 80, 1)]
+    with patch("linker.samples.open", return_value=io.BytesIO(b"abc")):
+        got = sampler.read_memory(1, 0)
+    with patch("linker.samples.open", side_effect=OSError):
+        missing = sampler.read_memory(1, 0)
+    if got != [b"bc", b"c", None, None, None] or missing != [None] * 5:
+        return failed("sample reads: %s, %s" % (got, missing))
+    return passed("sample reads: short data, invalid requests and unavailable memory")

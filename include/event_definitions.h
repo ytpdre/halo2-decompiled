@@ -27,27 +27,30 @@ struct s_replication_event_node;
 struct s_bitstream;
 
 /* Defines how the network game sends and applies one type of event. The dispatcher calls these
-   methods through c_simulation_event_definition. data_size counts decoded bytes.
+   methods through c_simulation_event_definition. The return values in the event descriptions
+   below refer to apply. The result of decode says whether it accepts the payload.
+   data_size counts decoded bytes.
    queued_event points to the queue entry whose first fields form an s_simulation_event_header.
    context and recipient point to the receiving machine's s_replication_observer_set.
    Some declarations here carry those addresses in longs. */
 class c_event_definition
 {
 public:
-	virtual long event_type() { return 0; } /* in e_simulation_event */
+	virtual long event_type() { return _simulation_event_damage_aftermath; }
 	virtual const char *get_event_name() { return 0; } /* for reports */
 	virtual long payload_size() { return 0; } /* in decoded bytes, zero for an event with no data */
 	virtual long entity_count() { return 0; } /* entities that the event refers to, from zero to two */
 
-	/* Whether the event may still go out while an entity that it refers to awaits deletion. */
+	/* Returns true if the dispatcher may send the event while an entity it names awaits deletion. */
 	virtual bool allows_pending_deletion() { return false; }
 	virtual bool applies_to_recipient(long queued_event, long recipient) { return true; }
 
 	/* Writes an estimate of the payload bits, zero by default. It can differ from what encode writes. */
 	virtual void estimate_bits(void *queued_event, long context, long *bits);
 
-	/* Relevance to the observers in context, normally based on the entities that the event refers to.
-	   maximum_distance_bits holds a real distance in world units. */
+	/* Returns a score from 0 to 1 for the observers in context, normally based on the entities
+	   the event names. The dispatcher uses the score to interpolate between the event's minimum
+	   and maximum priorities. maximum_distance_bits holds a real distance in world units. */
 	virtual real relevance(long queued_event, long context, long maximum_distance_bits);
 
 	/* Describes the event and its relevance in a buffer of buffer_size bytes. */
@@ -58,12 +61,15 @@ public:
 	   Returns false if it rejects it. */
 	virtual bool decode(long data_size, void *payload, s_bitstream *stream) { return true; }
 
-	/* Applies the event to the local objects of the entities. The dispatcher ignores the result. */
+	/* Applies the event on this machine and returns true on a condition specific to the handler.
+	   Some handlers return true when they issue a request, others only when the request succeeds.
+	   Some always return false even when they act. The dispatcher ignores the result. */
 	virtual bool apply(long entity_count, long const *entities, long data_size, void const *payload) { return false; }
 };
 
-/* A living biped starts a normal strike (1) or a lunge (2). The target can be a biped, a vehicle
-   or NONE. Damage follows separately. Apply always returns false. */
+/* Requests a melee attack by a living biped and always returns false.
+   Mode 1 requests a normal strike and mode 2 a lunge. The target can be a biped,
+   a vehicle or NONE. Damage follows separately. */
 class c_unit_melee_initiate_event_definition : public c_event_definition
 {
 public:
@@ -78,8 +84,8 @@ public:
 	virtual bool apply(long entity_count, long const *entities, long data_size, void const *payload);
 };
 
-/* Only the local user controlling the unit sees the pickup or blocked teleporter message.
-   Ammunition adds a round count. */
+/* Shows a pickup or blocked teleporter message to the local user controlling the unit
+   and always returns false. Ammunition adds a round count. */
 class c_unit_pickup_event_definition : public c_event_definition
 {
 public:
@@ -94,7 +100,9 @@ public:
 	virtual bool apply(long entity_count, long const *entities, long data_size, void const *event_data);
 };
 
-/* The throw supplies the grenade type, position and direction. Speed comes from the local game. */
+/* Requests immediate grenade release from a living biped and returns true once it issues the request.
+   The biped can refuse. The event supplies the grenade type, position and direction.
+   Speed comes from the local game. */
 class c_unit_grenade_release_event_definition : public c_event_definition
 {
 public:
@@ -109,7 +117,8 @@ public:
 	virtual bool apply(long entity_count, long const *entities, long data_size, void const *payload);
 };
 
-/* The driver of a flying vehicle requests a trick: 1 rolls left, 2 rolls right, 3 loops and 0 clears the trick.
+/* Sets the vehicle's trick and returns true if the entity is a vehicle and the trick number is 0 through 3.
+   The driver of a flying vehicle requests the trick. 1 rolls left, 2 rolls right, 3 loops and 0 clears it.
    The default estimate of zero bits stands even though the trick is sent. */
 class c_vehicle_trick_event_definition : public c_event_definition
 {
@@ -124,7 +133,8 @@ public:
 	virtual bool apply(long entity_count, long const *entities, long data_size, void const *payload);
 };
 
-/* A living unit asks to turn a live vehicle upright. The two entity references suffice. */
+/* Requests a vehicle flip and returns true if the vehicle accepts the request.
+   Both the unit and the vehicle must be alive. The two entity references suffice. */
 class c_vehicle_flip_event_definition : public c_event_definition
 {
 public:
@@ -135,8 +145,8 @@ public:
 	virtual bool apply(long entity_count, long const *entities, long data_size, void const *payload);
 };
 
-/* A biped begins a grenade throw. One bit selects grenade definition 0 or 1.
-   The release event follows separately. */
+/* Requests the grenade throw animation and returns true once it issues the request to a living biped.
+   One bit selects grenade definition 0 or 1. The release event follows separately. */
 class c_unit_grenade_initiate_event_definition : public c_event_definition
 {
 public:
@@ -160,8 +170,10 @@ public:
 	virtual bool decode(long data_size, void *payload, s_bitstream *stream);
 };
 
-/* Requests boarding once the unit occupies the specified seat. If necessary, first requests that
-   the current occupant leave and the unit enter. Estimates 32 bits for the five-bit seat. */
+/* Requests an attack on a vehicle's rider from an outside seat and returns true once it issues
+   the request, even if the request fails. The unit must occupy the specified seat.
+   If necessary, first requests that the current occupant leave and the unit enter.
+   Estimates 32 bits for the five-bit seat. */
 class c_unit_board_vehicle_event_definition : public c_unit_vehicle_event_definition
 {
 public:
@@ -174,7 +186,8 @@ public:
 	virtual bool apply(long entity_count, long const *entities, long data_size, void const *payload);
 };
 
-/* The unit must still occupy the specified vehicle and seat to request an exit. */
+/* Requests that the unit leave the vehicle and returns true once it issues the request,
+   even if the unit refuses. The unit must still occupy the specified vehicle and seat. */
 class c_unit_exit_vehicle_event_definition : public c_unit_vehicle_event_definition
 {
 public:
@@ -186,8 +199,9 @@ public:
 	virtual bool apply(long entity_count, long const *entities, long data_size, void const *payload);
 };
 
-/* A living biped hits an object or a breakable surface. A stale surface reference is discarded,
-   but the hit still counts if the target object exists. Apply always returns false. */
+/* Applies a living biped's melee hit to an object or a breakable surface and always returns false.
+   The damage definition must be valid. The handler discards a stale surface reference,
+   but the hit still counts if the target object exists. */
 class c_unit_melee_damage_event_definition : public c_event_definition
 {
 public:
@@ -202,7 +216,8 @@ public:
 	virtual bool apply(long entity_count, long const *entities, long data_size, void const *event_data);
 };
 
-/* An unattached unit requests a seat. Both the unit and vehicle must be alive. */
+/* Requests entry into a vehicle seat and returns true if the request handler accepts it.
+   The unit must be unattached. Both the unit and vehicle must be alive. */
 class c_unit_enter_vehicle_event_definition : public c_unit_vehicle_event_definition
 {
 public:
@@ -214,8 +229,8 @@ public:
 	virtual bool apply(long entity_count, long const *entities, long data_size, void const *payload);
 };
 
-/* Plays the effects of a break reported by the host. The surface group update changes the surface. Relevance
-   is zero. */
+/* Plays the effects of a break reported by the host and always returns false.
+   The surface group update changes the surface. Relevance is zero. */
 class c_breakable_surface_damage_event_definition : public c_event_definition
 {
 public:
@@ -230,7 +245,8 @@ public:
 	virtual bool apply(long entity_count, long const *entities, long data_size, void const *event_data);
 };
 
-/* Destroys a damage stage or starts its delay effect. Already destroyed stages are skipped. */
+/* Returns true if it passes a request to destroy a damage stage or play its delay effect
+   to the damage system. Skips stages already destroyed and delay requests with no effect to play. */
 class c_damage_section_response_event_definition : public c_event_definition
 {
 public:
@@ -246,7 +262,10 @@ public:
 	virtual bool apply(long entity_count, long const *entities, long data_size, void const *event_data);
 };
 
-/* Rebuilds the damage report using the local attacker record. The base type number, zero, is damage aftermath. */
+/* Handles the aftermath of a hit and returns true if the target object exists.
+   A valid damage tag lets it rebuild the report using the local attacker record.
+   An invalid tag skips the report but still gives true for an existing target.
+   The base type number, zero, is damage aftermath. */
 class c_damage_aftermath_event_definition : public c_event_definition
 {
 public:
@@ -267,8 +286,9 @@ public:
 	virtual real relevance(long queued_event, long context, long maximum_distance_bits);
 };
 
-/* Plays the effects of a projectile that hits the world. The payload is an s_projectile_impact_payload that ends
-   after its material index. Both impact handlers return true even when they skip playback. */
+/* Plays the effects of a projectile that hits the world and returns true even when it skips playback.
+   The material index is the last field sent. The decoded record includes the two bytes after
+   that index in s_projectile_impact_payload and ends just before use_attached_effect. */
 class c_projectile_impact_effect_event : public c_projectile_impact_event
 {
 public:
@@ -282,8 +302,8 @@ public:
 	virtual void describe(long queued_event, long context, long maximum_distance_bits, long buffer_size, char *buffer);
 };
 
-/* Plays the effects and the sound of a detonation, whose position rates its relevance. Only material effects
-   include the normal and material. */
+/* Plays the requested detonation effects and sound and returns true even when it skips playback.
+   The detonation position determines relevance. Only material effects include the normal and material. */
 class c_projectile_effect_event : public c_event_definition
 {
 public:
@@ -298,8 +318,9 @@ public:
 	virtual void describe(long queued_event, long context, long maximum_distance_bits, long buffer_size, char *buffer);
 };
 
-/* Plays the effects of a projectile that hits an object. The payload adds the struck node and whether to play the
-   attached effect, which is for a projectile that sticks or is nearly at rest before its timer has started.
+/* Plays the effects of a projectile that hits an object and returns true even when it skips playback.
+   The payload adds the struck node and whether to play the attached effect.
+   That effect is for a projectile that sticks or is nearly at rest before its timer starts.
    Missing targets skip playback. */
 class c_projectile_object_impact_effect_event : public c_projectile_impact_event
 {
@@ -315,7 +336,9 @@ public:
 	virtual void describe(long queued_event, long context, long maximum_distance_bits, long buffer_size, char *buffer);
 };
 
-/* An unparented projectile sticks to the second entity or to the world if that entity has no object. */
+/* Returns true if it calls projectile_attach_at_impact for an unparented projectile.
+   The projectile attaches to the second entity's object or to the world if that object is absent.
+   The target node flag must agree with the presence of a node index. */
 class c_projectile_attached_event : public c_event_definition
 {
 public:
@@ -339,7 +362,8 @@ public:
 	virtual bool decode(long data_size, void *payload, s_bitstream *stream);
 };
 
-/* A living unit puts away the weapon if the hand, slot and definition still match. Apply always returns false. */
+/* Handles a request to put away a weapon and always returns false.
+   A living unit puts it away if the hand, slot and definition still match. */
 class c_weapon_put_away_event : public c_weapon_object_event
 {
 public:
@@ -351,7 +375,8 @@ public:
 	virtual void describe(long queued_event, long context, long maximum_distance_bits, long buffer_size, char *buffer);
 };
 
-/* Replays a shot from the weapon or a unit's inventory slot. Apply returns true if the shot was attempted. */
+/* Replays a shot from the weapon or a unit's inventory slot and returns true if it attempts the shot.
+   A dry fire counts as an attempt. */
 class c_weapon_fire_event : public c_event_definition
 {
 public:
@@ -366,7 +391,8 @@ public:
 	virtual void describe(long queued_event, long context, long maximum_distance_bits, long buffer_size, char *buffer);
 };
 
-/* Checks the unit's weapon set revision and both hand slots before requesting a pickup. */
+/* Requests a weapon pickup and returns true if the request handler accepts it.
+   The unit's weapon set revision and both hand slots must match the event. */
 class c_weapon_pickup_event : public c_event_definition
 {
 public:
@@ -381,7 +407,8 @@ public:
 	virtual bool decode(long data_size, void *payload, s_bitstream *stream);
 };
 
-/* An Assault bomb detonates or returns. The receiving machine chooses the effect tag. */
+/* Plays the detonation or return effect of an Assault bomb and always returns false.
+   The receiving machine chooses the effect tag. The host handles detonation damage separately. */
 class c_weapon_effect_event : public c_event_definition
 {
 public:
@@ -396,7 +423,8 @@ public:
 	virtual bool decode(long data_size, void *payload, s_bitstream *stream);
 };
 
-/* Checks the same hand, slot and definition as putting a weapon away. Apply always returns false. */
+/* Requests that a living unit drop its weapon and always returns false.
+   Checks the same hand, slot and definition as putting a weapon away. */
 class c_weapon_drop_event : public c_weapon_object_event
 {
 public:
@@ -408,8 +436,9 @@ public:
 	virtual void describe(long queued_event, long context, long maximum_distance_bits, long buffer_size, char *buffer);
 };
 
-/* Requests a reload for both hands of a living unit. Even if a request fails, the host or the
-   client controlling the unit can forward the event. */
+/* Requests a reload for both hands of a living unit and returns true once it issues both requests.
+   It ignores their results. Even if a request fails, the host or the client controlling the unit
+   can forward the event. */
 class c_weapon_reload_event : public c_event_definition
 {
 public:
@@ -420,8 +449,10 @@ public:
 	virtual void describe(long queued_event, long context, long maximum_distance_bits, long buffer_size, char *buffer);
 };
 
-/* The victim asks the host to boot the betrayer's machine. The betrayer's slot comes first.
-   Both player slots must still be occupied. Relevance is fixed at 0.8. */
+/* Returns true if it asks the game to remove the machine of the player now in the betrayer's slot.
+   The victim sends the request to the host. The betrayer's slot comes first.
+   Both slots must still be occupied. The request cannot identify their original occupants.
+   Relevance is fixed at 0.8. */
 class c_game_engine_request_boot_player_event : public c_event_definition
 {
 public:
@@ -436,9 +467,12 @@ public:
 	virtual bool decode(long data_size, void *payload, s_bitstream *stream);
 };
 
-/* The game engine event has the same methods as c_event_definition but does not derive from it.
+/* Returns true if apply passes the event to game_engine_event_dispatch using the current
+   occupants of the named player slots. An empty or out-of-range slot gives false.
+   It cannot tell whether another player has taken that slot.
+   This class has the same methods as c_event_definition but does not derive from it.
    applies_to_recipient lets it through only to a recipient whose mask includes every player named.
-   Relevance is zero. apply fails if a named player has left. */
+   Relevance is zero. */
 class c_game_engine_event
 {
 public:

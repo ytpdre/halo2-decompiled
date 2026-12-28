@@ -1,5 +1,6 @@
-/* An effect starts on an object, at given markers or at an impact and plays the events of its tag one
-   after the other. */
+/* These functions start, update, draw and end effects on objects, at given markers or at impacts.
+   The effect's tag holds its settings and the events it plays in order. A marker gives a position
+   and direction. See effects.h for s_effect_marker and s_effect_parameters. */
 
 #ifndef EFFECT_INSTANCES_H
 #define EFFECT_INSTANCES_H
@@ -46,15 +47,17 @@ void effects_update_locations(void);
 void __fastcall effect_markers_from_impact(
 	point3f const *point, vector3f const *direction, s_effect_marker *markers, vector3f const *normal);
 
-/* Resets the data for a new effect, then sets its tag and markers. A creation_mode of 1 permits
-   deterministic tags and skips the range test. */
+/* Resets the data for a new effect, then sets its tag and markers. A creation_mode of 1 skips
+   the range test and permits deterministic tags. These use a random seed shared across machines
+   for event delays, durations and skipping. */
 void __fastcall effect_parameters_set_markers(
 	s_effect_parameters *parameters, long tag_index, long marker_count, s_effect_marker *markers,
 	long creation_mode);
 
-/* Pauses an effect driven by object functions and begins to finish any other. Both lose their looping
-   sound and hide their liquids. When a paused effect is active again it restarts at the first event, or
-   begins to finish if finishes_on_resume is set. Ignores missing effects. */
+/* Pauses an effect driven by object functions and begins to finish any other. Object functions are
+   named values read from the object to set the effect's scales. Both kinds of effect lose their
+   looping sound and hide their liquids. When a paused effect is active again it restarts at the first
+   event, or begins to finish if finishes_on_resume is set. Ignores missing effects. */
 void __fastcall effect_pause_or_finish(long effect_index, bool finishes_on_resume);
 
 /* Ends an effect and returns true if it is missing or this call deletes it because it has no particle
@@ -88,8 +91,9 @@ long __stdcall effect_new_from_parameters(s_effect_parameters *parameters);
 long __fastcall effect_new_as_object_attachment(
 	long object_index, long tag_index, long scale_a_function, long scale_b_function, short tint_color_index);
 
-/* Starts an effect at the first marker of an object with the given name, or at the object's first node if
-   there is none. Its up and down markers follow node_index, with NONE selecting node zero.
+/* Starts an effect on an object with the given marker name. The tag can use several markers
+   of that name. The up and down markers start at the first match or at the object's first node
+   if there is no match. They follow node_index, with NONE selecting node zero.
    Owner, tint and direction are optional. */
 void __fastcall effect_start_at_named_marker(
 	s_effect_owner const *owner, long object_index, long marker_name, real scale_a, long tag_index,
@@ -97,7 +101,7 @@ void __fastcall effect_start_at_named_marker(
 
 /* Starts an effect at caller-supplied world markers and makes them follow node_index.
    NONE selects node zero. With follows_functions, the effect ignores the supplied scales, tint
-   and direction and uses the object function settings, whose names start at zero. */
+   and direction and uses the object function settings. Both function names are empty. */
 void __fastcall effect_new_on_object_node(
 	s_effect_owner const *owner, real scale_a, long tag_index, long object_index, short node_index,
 	short marker_count, s_effect_marker *markers, real scale_b, point3f const *tint_color,
@@ -113,7 +117,8 @@ void __fastcall effect_new_at_markers(
    those on a first person weapon. */
 bool __fastcall effects_any_near_player(void);
 
-/* Queues the lens flares, light beams and beams of every effect whose event is running and visible. */
+/* Queues lens flares, sprite beams and beams from the event's beam list for running, visible events.
+   Also updates liquid opacity. */
 void __fastcall effects_submit_visible_parts(void);
 
 /* Updates attachments and visibility, releases finished effects and advances events by one game tick. */
@@ -133,12 +138,13 @@ bool __fastcall effect_sustain_with_motion(
 	long effect_index, vector3f const *velocity, real scale_a, real scale_b, transform4x3f const *matrix,
 	real const *spawn_extents);
 
-/* Rebuilds marker locations after a model change for the first effect slot only. An empty slot ends the
-   search even if later slots have effects. */
+/* Rebuilds marker locations after a model change for the first effect slot only. An empty effect slot
+   ends the search even if later slots have effects. */
 void __fastcall object_update_effect_locations(long object_index);
 
-/* Returns true if it finds the first sound location and writes its world position, direction and
-   the effect's scale_a. Returns false if the location is missing. */
+/* Returns true if it finds the first sound marker and writes its world position, direction and
+   the effect's scale_a. Returns false if the marker list is empty. The caller must supply a live
+   effect whose tag has a valid looping_sound_location index. */
 bool __fastcall effect_get_looping_sound_position(
 	long effect_index, point3f *point, vector3f *forward, real *scale);
 

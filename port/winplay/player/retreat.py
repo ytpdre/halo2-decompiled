@@ -1,21 +1,26 @@
-"""port/winplay/player/retreat.py: back to where the unit's shield fills again.
+"""Move the unit back to let its shield recharge, then resume the walk.
 
-With its shield low the unit goes back along its own track, or by the way file's places to one out of sight (its "cover"
-lines), stands there until the shield is whole, and walks on. It does not go back from an enemy in sight close by,
-who would only follow, nor from near the middle of the volume it is about to enter."""
+Start with retreat_step(). The unit follows its own track back or takes a "cover" route from the
+way file to a place out of sight. It waits there for its shield to fill. It avoids retreating near
+the center of the target volume or from a nearby enemy in sight who would only follow.
+
+end_retreat() rejoins the current route. If the unit takes cover while waiting without a route,
+sally_step() can lead it back out."""
 
 import math
 
 from winplay.geometry import angles, bearing, flat, frame_to_world, off, world_to_frame
 from winplay.player.common import (
     LEVEL_FIGHT_AIM, LEVEL_FIGHT_RANGE, LEVEL_HUNT_AFTER, LEVEL_HUNT_MOVED, LEVEL_RETREAT_MOST, LEVEL_SEARCH_READS,
-    LEVEL_SHIELD_FULL, LEVEL_SHIELD_LOW, LEVEL_THROW_FAR, LEVEL_TRACK_GAP, LEVEL_VITALS_EVERY, WAY_HIGH, WAY_JOIN)
+    LEVEL_SHIELD_FULL, LEVEL_SHIELD_LOW, LEVEL_THROW_FAR, LEVEL_TRACK_GAP, LEVEL_VITALS_EVERY)
+from winplay.player.way_walk import places_at_height, rejoin_way
 
 TRACK_LOOP = 0.7                # two places of the track this near are one: what lies between is a loop, and is left out
 LEVEL_RETREAT_MIN = 4.0         # without a cover line it goes back so far at least,
 RETREAT_WAY = 8.0               # and with a shorter track so far by the way's own places
 RETREAT_BODY = 0.2              # a body down this much since the retreat began sends it further back at the stand,
 LEVEL_RETREAT_FILL = 9.0        # and so does a shield that has not risen for this long: the place is in somebody's fire
+SHIELD_RISE = 0.005             # a larger increase between readings restarts the wait for the shield
 RETREAT_NEAR = 2.5              # no retreat this near the middle of the box gone for
 RETREAT_AT = 0.5                # a place of it is reached this near
 RETREATS_KEPT = 80              # those the report keeps
@@ -105,8 +110,9 @@ class Retreat:
         return True
 
     def pushes_most(self, walk, left):
-        """The pushes at the place the retreat, or the way out after it, goes to now, before it is passed over; LEFT: how far
-        that is."""
+        """Return the push limit for the current waypoint on the retreat or the walk back out.
+        Use the initial distance LEFT to set the limit. After RETREAT_PUSHES consecutive pushes
+        with too little progress, return the number already made so the caller skips this waypoint."""
         if walk["tries"] == 0:
             walk["most"], walk["held"], walk["left"] = RETREAT_PUSHES + int(left / (LEVEL_SEARCH_READS * self.pace())), 0, left
         elif walk["tries"] != walk.get("told"):
@@ -148,7 +154,7 @@ class Retreat:
         if v is None:
             why = "stood %.0f s (the shield -)" % stood if stood >= LEVEL_RETREAT_MOST else None
         else:
-            if v["shield"] > rt.get("shown", 9.0) + 0.005:
+            if "shown" in rt and v["shield"] > rt["shown"] + SHIELD_RISE:
                 rt["rose"] = second
             rt["shown"], why = v["shield"], None
             if v["shield"] >= LEVEL_SHIELD_FULL:
@@ -213,8 +219,9 @@ class Retreat:
         return (path, length, 0) if path and length >= LEVEL_RETREAT_MIN else None
 
     def begin_retreat(self, second, r, last, note=None):
-        """A retreat along the track from its place LAST back; False when there is nowhere to go. NOTE: that of the retreat
-        that is to go further back."""
+        """Start a retreat or extend one farther back. Return False if there is nowhere to go.
+        A new retreat uses a nearby cover route if available. Otherwise the search starts at
+        track index LAST. Pass the existing NOTE to extend a retreat without trying cover again."""
         u, v = r["unit centre"], self.vital or {}
         cover = self.cover_near(u) if note is None else None
         got = self.back_path(u, last, cover)
@@ -288,9 +295,7 @@ class Retreat:
 
     @staticmethod
     def join_nearest(k, u):
-        """The way K goes on from its place nearest the unit at U."""
-        near = [(flat(u, q), j) for j, q in enumerate(k["places"]) if abs(u[2] - q[2]) <= WAY_HIGH]
-        away, at = min(near) if near else (math.inf, None)
-        if away <= WAY_JOIN:
-            k["at"], k["fails"], k["backs"] = at, 0, 0
-            k["note"]["rejoined"] = k["note"].get("rejoined", 0) + 1
+        """Rejoin route K at the point nearest U in horizontal distance among points within WAY_HIGH in height.
+        Leave the route unchanged if no such point is within WAY_JOIN."""
+        # Check reach after selection. A first distance of NaN leaves the retreat's route unchanged.
+        rejoin_way(k, places_at_height(u, k["places"]))

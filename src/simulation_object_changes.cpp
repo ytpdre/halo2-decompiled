@@ -2,11 +2,13 @@
 /* Collects changes from a live object and compares saved object states at transmission precision.
    Start at simulation_object_collect_changes to follow an update from the live object.
    simulation_object_states_match clears the motion, scale, vitality and smoothing fields
-   in both copies even when the comparison fails. */
+   in both copies even when the comparison fails. Smoothing lets the displayed object
+   catch up gradually after a correction from another machine. */
 
 #include "simulation_object_state.h"
 #include "simulation_player_control_encoding.h"
 #include "model_tag.h"
+#include "tag_links.h"
 #include "object_datum.h"
 #include "object_tag_definitions.h"
 #include "object_regions.h"
@@ -34,12 +36,13 @@ enum { _vitality_body_depleted_bit = 2 };
 #define k_body_vitality_step 0.007874016f
 #define k_shield_vitality_step 0.011811024f
 
-CHECK_OFFSET(s_region_permutation_choice, damage_state, 1);
+CHECK_OFFSET(s_damage_region_choice, damage_state, 1);
 
+// REPLICATED_OBJECT reads the same object pointer as OBJECT_DATUM_AT(index).
 // The object headers are indexed by byte offset to match the original's code.
 #define REPLICATED_OBJECT(index) \
 	(*(s_object_common_datum **)((byte *)g_object_headers->data + (long)offsetof(s_object_header_datum, object) + \
-	((index) & 0xffff) * (long)sizeof(s_object_header_datum)))
+	((index) & k_object_pool_index_mask) * (long)sizeof(s_object_header_datum)))
 
 #define PIN_REAL(value, minimum, maximum) ((minimum) > (value) ? (minimum) : ((value) > (maximum) ? (maximum) : (value)))
 
@@ -71,6 +74,7 @@ long simulation_object_collect_changes(long object_index, long flags, long state
 	long changed = 0;
 
 	// Body depletion determines whether the object counts as dead.
+	// Bit 2 of vitality_flags is the object's body_depleted field.
 	if (flags & k_object_dead_flag)
 	{
 		bool body_depleted = (object->vitality_flags >> (long)_vitality_body_depleted_bit) & 1;
@@ -179,7 +183,7 @@ long simulation_object_collect_changes(long object_index, long flags, long state
 		}
 	}
 
-	// A change to one region marks the whole set for transmission.
+	// A region is a part of the model. A change to one region marks the whole set for transmission.
 	if (flags & k_object_regions_flag)
 	{
 		s_object_common_datum *current = REPLICATED_OBJECT(object_index);
@@ -190,15 +194,21 @@ long simulation_object_collect_changes(long object_index, long flags, long state
 		if (state->region_count == count && count > 0)
 		{
 			byte *saved_damage = state->region_states;
-			// The current and saved permutation arrays precede the per-region damage states.
+			// This form stands to match the original's code.
+			// The current and saved permutation arrays precede one s_damage_region_choice per region.
+			// entry reads s_damage_region_choice::damage_state as a signed byte. The unsigned
+			// s_region_permutation_choice below has the same offsets and size.
 			entry += count * (long)k_region_permutation_array_count + (long)offsetof(s_region_permutation_choice, damage_state);
 			for (long n = count; n > 0; n--)
 			{
+				// This form stands to match the original's code.
 				if (*saved_damage != *entry)
 				{
+					// This form stands to match the original's code.
 					*saved_damage = *entry;
 					changed |= (long)k_object_regions_flag;
 				}
+				// This form stands to match the original's code.
 				entry += (long)sizeof(s_region_permutation_choice);
 				saved_damage++;
 			}
@@ -209,11 +219,11 @@ long simulation_object_collect_changes(long object_index, long flags, long state
 	if (flags & k_object_constraints_flag)
 	{
 		s_object_definition *object_definition =
-			(s_object_definition *)g_tag_instances[object->definition_index & 0xffff].bytes;
+			(s_object_definition *)g_tag_instances[object->definition_index & k_tag_index_mask].bytes;
 		long joint_count = 0;
 		if (object_definition->model_tag_index != NONE)
 		{
-			s_model_tag_view *model = (s_model_tag_view *)g_tag_instances[object_definition->model_tag_index & 0xffff].bytes;
+			s_model_tag_view *model = (s_model_tag_view *)g_tag_instances[object_definition->model_tag_index & k_tag_index_mask].bytes;
 			if (model->damage_info_count > 0)
 			{
 				joint_count = model->damage_info->joint_count;
@@ -246,7 +256,7 @@ bool simulation_object_states_match(long first_address, long second_address, c_o
 	s_entity_data *first = (s_entity_data *)first_address;
 	s_entity_data *second = (s_entity_data *)second_address;
 	bool result = simulation_positions_close(k_motion_position_bits,
-		(real const *)&first->position, (real const *)&second->position);
+		first->position.n, second->position.n);
 	second->position = *g_real_math_origin3d;
 	first->position = second->position;
 	result = result && forward_and_up_match(&first->forward, &first->up, &second->forward, &second->up);

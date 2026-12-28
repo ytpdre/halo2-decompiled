@@ -15,9 +15,9 @@ import sys
 SOUND = Path(__file__).resolve().parent
 sys.path += [str(SOUND.parent), str(SOUND)]
 import test_settings  # noqa: E402  (port/test_settings.py)
-from test_bench import OBSERVED, Bench  # noqa: E402
+from test_bench import OBSERVED, Bench, c_source_names, linux_link_command  # noqa: E402
 from test_build import (  # noqa: E402
-    GAME_CXX, GAME_SUPPORT, LINK, OUT, RESET_COUNTER, ROOT, RUNTIME_CC, STAND_IN_CC, compile_one, game_support, inventory,
+    GAME_CXX, GAME_SUPPORT, OUT, RESET_COUNTER, ROOT, RUNTIME_CC, STAND_IN_CC, compile_one, game_support, inventory,
     link_objects, llvm_nm, prepare_header, run, startup_constants, symbols)
 from test_clock import clock_edges_part, clock_part, order_part, order_wave_part  # noqa: E402
 from test_levels import levels_part  # noqa: E402
@@ -74,8 +74,7 @@ class Device:
     def build(self, args):
         """Build the device and runtime, check the device's exports and link the C++ test programs."""
         def files(folder, prefix):
-            return [compile_one(self.host, path, prefix, self.log) for path in sorted(folder.glob("*.c"))
-                    if "_test" not in path.stem]
+            return [compile_one(self.host, folder / (name + ".c"), prefix, self.log) for name in c_source_names(folder)]
         self.native = files(SOUND, "sound_")
         self.check_exports()
         everything = self.native + files(args.runtime, "runtime_")
@@ -100,8 +99,9 @@ class Device:
         for family, test in tests.items():
             wrap = OBSERVED + (("?sound_effects_reload_image~~YIXXZ",) if family == "game" else ())
             program = self.programs[family + "_test"] = OUT / (family + "_test")
-            run(LINK + ["-Wl,--wrap=" + name for name in wrap] + ["-o", program, linked[test], *self.objects.values()] +
-                [linked[obj] for obj in more.get(family, [])] + ["-lpthread", "-lm", "-ldl"], self.log)
+            objects = [linked[test], *self.objects.values()]
+            objects.extend(linked[obj] for obj in more.get(family, []))
+            run(linux_link_command(program, objects, wrap), self.log)
 
     def check_exports(self):
         """Require exactly the game's named calls and the reset counter. Other exports must start with sound_."""
@@ -155,8 +155,9 @@ def part_checks(parts, bench, windows):
     """Run the parts in order. A part can return a function to check its long runs.
     Call these functions last so the long runs overlap the other tests.
 
-    A run in which the PC held a thread up for longer than an output keeps sound in hand says nothing of the output. So a
-    part that plays by the clock and failed in such a run is run again, by itself. What is wrong fails every time.
+    A delay longer than the output's reserve can interrupt playback even when the output works.
+    If Witness detects a delay, retry each failed part in BY_THE_CLOCK on its own, up to RUNS attempts in all.
+    A check that passes on a later attempt counts as passed.
     """
     def begin(name, part, system):
         check = Checks(name + system)

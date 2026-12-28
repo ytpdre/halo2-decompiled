@@ -1,6 +1,7 @@
 // @flags /O2 /Gr /arch:SSE
-/* Tests points and lines against a collection of collision shapes: spheres, cylinders and prisms.
-   Start at collision_find_deepest_penetration for points or collision_trace_shapes for lines. */
+/* Tests points and segments against a collection of spheres, cylinders and prisms.
+   A prism extends a flat polygon along its normal by the given thickness.
+   Start at collision_find_deepest_penetration for points or collision_trace_shapes for segments. */
 
 #include "base_definitions.h"
 #include "real_math_types.h"
@@ -21,7 +22,8 @@ enum
 	k_collision_shape_type_count
 };
 
-// Use the same two axes and winding as the stored polygon.
+// Projects a 3D point into the stored polygon's two coordinates. The order of the axes keeps
+// vertices that run counterclockwise around the plane normal counterclockwise in 2D.
 PRIVATE void prism_project(real const *point, short axis, byte side, point2f *out)
 {
 	out->x = point[g_projection_axis_order_table[side + axis * (long)k_prism_projection_side_count][0]];
@@ -29,8 +31,8 @@ PRIVATE void prism_project(real const *point, short axis, byte side, point2f *ou
 }
 
 // Tells whether a point lies inside the cylinder, including its flat ends but excluding its curved side.
-// Depth and the tangent plane refer to the curved side. Near the axis the normal defaults to straight up
-// and depth is the full radius.
+// Depth measures the distance to the curved side. The plane is tangent to that side except near the axis.
+// There the normal defaults to straight up and depth is the full radius.
 // @retail 0x245bd0
 bool collision_point_is_in_cylinder(
 	point3f const *point,
@@ -98,7 +100,8 @@ bool collision_point_is_in_prism(
 	real height = plane_distance_to_point(&prism->plane, point);
 	if (height >= 0.f && prism->thickness > height)
 	{
-		// Drop the point onto the base before testing the winding at each edge.
+		// Drop the point onto the base. It must lie on or to the left of every edge
+		// as we follow the vertices counterclockwise.
 		real offset = 0.f - height;
 		real plane_point[3];
 		plane_point[0] = offset * prism->plane.i + point->x;
@@ -199,8 +202,8 @@ PRIVATE inline void shape_copy_header(s_shape_header const *source, s_shape_head
 	out->material_index = source->material_index;
 }
 
-// Finds the shape in which a point lies deepest. Returns false and leaves the result alone if the point is
-// outside all of them.
+// Returns true if the point lies inside any shape and records the shape in which it lies deepest.
+// Returns false and leaves the result alone if the point is outside all shapes.
 // @retail 0x245ef0
 bool collision_find_deepest_penetration(s_collision_shape_collection const *shapes, point3f const *point, s_shape_result *result)
 {
@@ -259,8 +262,9 @@ PRIVATE inline real shape_dot_reverse(vector3f const *first, vector3f const *sec
 	return first->k * second->k + first->j * second->j + first->i * second->i;
 }
 
-// Finds the first hit on a sphere as a fraction of the segment. A start inside or on the sphere counts
-// immediately. The normal points from the center toward the hit and defaults to straight up near the center.
+// Returns true if the segment intersects the sphere and writes the fraction of the segment at the first hit.
+// A start inside or on the sphere counts immediately. The normal points from the center toward the hit
+// and defaults to straight up near the center.
 // @retail 0x2461a0
 bool collision_trace_sphere(
 	s_sphere_shape const *sphere,
@@ -293,10 +297,10 @@ bool collision_trace_sphere(
 			if (discriminant >= 0.f)
 			{
 				/* The order of the comparison and division matches the original's code. */
-				real root = direction_dot_to_center - sqrt(discriminant);
-				if (direction_length_squared >= root)
+				real entry_numerator = direction_dot_to_center - sqrt(discriminant);
+				if (direction_length_squared >= entry_numerator)
 				{
-					*hit_fraction = root / direction_length_squared;
+					*hit_fraction = entry_numerator / direction_length_squared;
 					result = true;
 				}
 			}
@@ -320,9 +324,9 @@ bool collision_trace_sphere(
 	return result;
 }
 
-// Finds the first hit on a cylinder as a fraction of the segment. A segment parallel to the axis misses
-// if the denominator rounds to zero. Even for entry through an end, the normal points radially outward
-// and defaults to positive X near the axis.
+// Returns true if the test finds an intersection with the cylinder and writes the fraction of the
+// segment at the first hit. A segment parallel to the axis misses if the denominator rounds to zero.
+// Even for entry through an end, the normal points radially outward and defaults to positive X near the axis.
 // @retail 0x246360
 bool collision_trace_cylinder(
 	vector3f const *direction,
@@ -435,8 +439,12 @@ bool collision_trace_cylinder(
 	return true;
 }
 
-// Returns true if the segment intersects the prism. Writes the first fraction inside the prism
-// to hit_fraction, or zero for a start inside. Even a side hit gives the plane of the outer face.
+// Returns true if the segment hits the prism and writes the fraction at first contact to hit_fraction.
+// A start inside gives zero. If the displacement along the normal has magnitude below 0.0001,
+// the start must be on or above the base and strictly below the outer face.
+// If the 2D cross product of the projected displacement and an edge has magnitude below 0.0001,
+// the test treats them as parallel. The projected start must then lie on or to the left of that edge.
+// Even a side hit gives the plane of the outer face.
 // @retail 0x2466b0
 bool collision_trace_prism(
 	point3f const *start,
@@ -554,8 +562,9 @@ bool collision_trace_prism(
 	return true;
 }
 
-// Finds the nearest hit for which the dot product of direction and the returned normal is below -0.0001.
-// This also applies to hits at time zero. A miss gives the end of the line and time 1.
+// Returns true if a hit has a normal whose dot product with direction is below -0.0001.
+// Records the nearest such hit. The same test applies at time zero.
+// A miss gives the end of the line and time 1.
 // @retail 0x2469b0
 bool collision_trace_shapes(s_collision_shape_collection const *shapes, point3f const *start,
 	vector3f const *direction, s_ray_shape_result *result)

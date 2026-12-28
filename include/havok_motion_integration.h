@@ -1,21 +1,19 @@
 /* A rigid body step advances the centre of mass and orientation from the current velocities.
-   The fourth component of the previous centre stores the distance swept at the motion's radius. */
+   The fourth component of the previous centre stores the distance swept at the motion's radius.
+   The current centre stores the fraction of the step completed in that same lane.
+   Both are written through the vector class, not as angular_sweep_distance and sweep_fraction,
+   to match the original's code. */
 
 #ifndef HAVOK_MOTION_INTEGRATION_H
 #define HAVOK_MOTION_INTEGRATION_H
 #include "havok_motion_base.h"
 #include "havok_quaternions.h"
+#include "float_rounding.h"
 
+#define k_havok_angular_sweep_lane 3
+#define k_havok_sweep_fraction_lane 3
 #define k_havok_motion_keep_lane 0xffffffff
-#define k_havok_motion_half_step 0.5f
-
-/* The PC build widens the first factor so the sweep distance rounds only when stored,
-   as it does in the original floating-point calculation. */
-#if GAME_BUILD
-#define MOTION_UNROUNDED (double)
-#else
-#define MOTION_UNROUNDED
-#endif
+#define k_havok_half_angular_velocity_factor 0.5f
 
 /* The integrator uses the same four lanes for arithmetic on velocities, centres and rotations. */
 struct s_havok_motion_vector
@@ -66,15 +64,19 @@ inline __m128 havok_motion_rotate_vector(s_havok_motion_rotation_matrix const &r
 	return _mm_add_ps(_mm_add_ps(x, y), z);
 }
 
+/* Return a reference to the same four lanes as a motion vector. Writes change the original vector. */
 inline s_havok_motion_vector &havok_motion_as_vector(__m128 &vector)
 {
 	return *(s_havok_motion_vector *)&vector;
 }
 
-/* Sphere and diagonal motions save both velocities for interpolation, advance by *step seconds,
-   normalize the new rotation and set the sweep fraction to 1.
-   Both steps recover the body origin by subtracting the rotated local centre from the world centre.
-   One rotates the offset with the matrix and the other uses the quaternion directly. */
+/* havok_motion_integrate_pose advances the center and orientation of a sphere or diagonal
+   motion by *step seconds. It saves the velocities for interpolation and normalizes the new rotation.
+   Both step functions call it, recover the body origin and set the sweep fraction to 1.
+   They subtract the rotated local center from the world center to get the origin.
+   havok_motion_step_with_matrix rotates the offset with the rotation matrix.
+   havok_motion_step_with_quaternion uses the quaternion directly.
+   The quaternion routines share one four-lane rotation, with the scalar in the last lane. */
 #define HAVOK_MOTION_STEP \
 	__forceinline void havok_motion_integrate_pose(float const *step) \
 	{ \
@@ -83,11 +85,11 @@ inline s_havok_motion_vector &havok_motion_as_vector(__m128 &vector)
 		previous_centre_and_sweep = world_centre_and_fraction; \
 		havok_motion_as_vector(world_centre_and_fraction).add_mul( \
 			havok_motion_broadcast_scalar(*step), world_linear_velocity); \
-		havok_motion_as_vector(previous_centre_and_sweep)(3) = MOTION_UNROUNDED sweep_radius * \
+		havok_motion_as_vector(previous_centre_and_sweep)(k_havok_angular_sweep_lane) = PORT_UNROUNDED(sweep_radius) * \
 			*step * havok_motion_as_vector(world_angular_velocity).xyz_length(); \
 		c_havok_rotation_quaternion spin; \
 		havok_motion_as_vector(spin.vector).set_mul( \
-			havok_motion_broadcast_scalar(k_havok_motion_half_step), world_angular_velocity); \
+			havok_motion_broadcast_scalar(k_havok_half_angular_velocity_factor), world_angular_velocity); \
 		spin.vector = _mm_and_ps(spin.vector, *(__m128 const *)g_havok_motion_xyz_mask); \
 		c_havok_rotation_quaternion change; \
 		change.havok_quaternion_multiply(spin, *(c_havok_rotation_quaternion const *)&rotation); \
@@ -100,7 +102,7 @@ inline s_havok_motion_vector &havok_motion_as_vector(__m128 &vector)
 		havok_motion_integrate_pose(step); \
 		transform_translation = _mm_sub_ps(world_centre_and_fraction, \
 			havok_motion_rotate_vector(transform_rotation, local_centre_inverse_mass)); \
-		havok_motion_as_vector(world_centre_and_fraction)(3) = 1.0f; \
+		havok_motion_as_vector(world_centre_and_fraction)(k_havok_sweep_fraction_lane) = 1.0f; \
 	} \
 	__forceinline void havok_motion_step_with_quaternion(float const *step) \
 	{ \
@@ -111,7 +113,7 @@ inline s_havok_motion_vector &havok_motion_as_vector(__m128 &vector)
 				*(s_havok_quaternion_rotated_vector const *)&local_centre_inverse_mass); \
 			transform_translation = _mm_sub_ps(world_centre_and_fraction, centre.v); \
 		} \
-		havok_motion_as_vector(world_centre_and_fraction)(3) = 1.0f; \
+		havok_motion_as_vector(world_centre_and_fraction)(k_havok_sweep_fraction_lane) = 1.0f; \
 	}
 
 #endif

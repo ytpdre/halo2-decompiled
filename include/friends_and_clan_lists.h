@@ -40,12 +40,10 @@ struct s_online_player_data_globals
 	/* Network time in milliseconds when the last clan member lookup started. Zero initially without a clan. */
 	long clan_members_time;
 	/* friends_list_reset closes these three tasks, but nothing starts them. */
-	long task_index_28;
-	long task_index_2c;
-	long task_index_30;
+	long unused_task_indices[3];
 	/* Presence updates keep the first nonzero ID from each list. The clan list can include senders
-	   of invitations. The recent player is the newest eligible online user with a name, excluding
-	   guests. Only friends_and_clan_lists.cpp uses these IDs. */
+	   of invitations. Each XUID is an online user ID. The recent player is the newest eligible online user
+	   with a name, excluding guests. Only friends_and_clan_lists.cpp uses these IDs. */
 	XUID first_friend_id;
 	XUID first_clan_list_user_id;
 	XUID recent_player_xuid;
@@ -57,7 +55,9 @@ struct s_online_player_data_globals
 /* The clan menu sorts these references instead of moving the members in the list. */
 struct s_friend_player_reference
 {
-	byte slot_header[4]; /* The first two bytes hold the record pool salt. */
+	/* The first two bytes hold the salt that the pool uses to check whether the slot has been reused.
+	   Sorting keeps the salt with the slot even when the slot refers to a different player. */
+	byte slot_header[4];
 	long player_index;
 };
 
@@ -70,12 +70,16 @@ struct s_friend_clan_id
 };
 
 /* Both lists end with an empty entry whose ID is zero. The menu shows the gamertag and may add a clan
-   name or rank. status_flags combines the flags from online_friend_state_get_flags and online presence
-   (e_friend_flag_bit). */
+   name or rank. status_flags uses the bits of e_friend_flag_bit. Friends start with the flags from
+   online_friend_state_get_flags. Clan entries start with the invitation flags from the roster or inbox.
+   Presence updates add flags to both lists. */
 struct s_friend
 {
 	byte salt[2];
-	short list_index; /* Order supplied by the list update, before the menu sorts it. */
+	/* Friends use their position in the service results. Invitation senders use the order in which
+	   the list adds them. Roster entries use their roster position plus the number of senders added.
+	   Skipping the local user can leave a gap. Sorting moves the references and leaves this index alone. */
+	short list_index;
 	union
 	{
 		XUID xuid;
@@ -96,7 +100,7 @@ struct s_friend
 		dword status_flags;
 		struct
 		{
-			byte online_status;
+			byte status_flags_low_byte;
 			byte : 2;
 			byte has_incoming_clan_invite : 1;
 			byte has_outgoing_clan_invite : 1;
@@ -120,7 +124,8 @@ extern s_online_player_data_globals g_online_player_data;
    ended, and keeps that result for the error dialog, or E_FAIL if the task no longer exists. */
 void __fastcall online_task_screen_dispose_task(c_online_task_screen *screen);
 
-/* Closes the task and takes the callback off, which makes the screen close at its next update. */
+/* Closes the task and removes the callback. The next update starts the closing animation
+   unless the screen is already closing. */
 void __fastcall online_task_screen_finish(c_online_task_screen *screen);
 
 /* Waits while the task runs, then finishes the screen and shows a dialog on failure. */
@@ -131,8 +136,9 @@ void __stdcall online_task_screen_end_with_error(c_online_task_screen *screen);
    even if the task fails. */
 void __stdcall online_task_screen_end_clan_change(c_online_task_screen *screen);
 
-/* Clears the cached clan record after a rank change, a member removal or a declined or blocked invitation.
-   The cache is cleared even if the task fails. */
+/* Ends the wait for a clan edit and clears the cached clan record even if the task fails.
+   The edit changes a rank, removes a member, cancels an invitation or declines or blocks one.
+   A failure also opens an error dialog. */
 void __stdcall online_task_screen_end_clan_edit(c_online_task_screen *screen);
 
 /* Returns true when the friends task has results, even if it is still running. */
@@ -153,22 +159,24 @@ bool __fastcall friends_list_contains(XUID const *xuid);
 /* Tells whether a user is on the clan members list, which holds the senders of clan invitations too. */
 bool __fastcall clan_members_list_contains(XUID const *xuid);
 
-/* Tells whether the controller's user is the only leader of the clan clan_xuid. Requires leader rank and
-   a clan list. The list leaves out the user, so any leader of that clan on it is another one. */
+/* Returns true if the controller's user has leader rank and the clan list exists and shows no other
+   leader of clan_xuid. The list leaves out the user. It can still be incomplete when this test runs. */
 bool __fastcall clan_user_is_only_leader(long controller_index, XUID const *clan_xuid);
 
 /* Writes the localized title, an empty string for a zero ID or "?" on failure.
    name_length is the capacity in wide characters. */
 void __fastcall title_name_get(WCHAR *name, long name_length, DWORD title_id);
 
-/* Closes tasks and forgets the user. dispose frees all five pools. Otherwise empties only
-   the friends, clan members and sorted references. */
+/* Closes tasks and forgets the user. If dispose is true, it frees all five pools.
+   Otherwise it empties only the friends, clan members and sorted references.
+   All three pools must exist in that case. */
 void __fastcall friends_list_reset(bool dispose);
 
 /* Gets the name of an e_clan_rank. */
 void __fastcall clan_rank_get_name(long rank, word *buffer);
 
-/* Turns an entry of the friends or the clan members list back into a friend of the online service. */
+/* Fills an XONLINE_FRIEND record from a friends list or clan list entry.
+   A received clan invitation counts as a received friend request in the result. */
 void __fastcall friend_get_online_friend(s_friend const *player, XONLINE_FRIEND *result);
 
 /* Reports membership in both lists. A friend supplies the title, session and optional service

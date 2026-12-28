@@ -1,11 +1,15 @@
 /* port/graphics/graphics_triangles_cut.c: a draw's triangles cut where a part
    of them has no place in the picture, for both ways of drawing.
 
-   There are four cuts. The device (graphics_target_draw.c) asks for the near
-   plane, the eye's plane or the depth range as the depth test needs, and after
-   the cull for lines far outside the window. A triangle wholly inside is passed
-   on as it is, one wholly outside is left out, and one across is cut into
-   pieces whose new corners carry every number of the old ones, weighed.
+   Start at port_clip_pieces to see how one plane cuts a triangle.
+   port_guard_pieces shows how four lines cut a triangle around the window.
+
+   The device (graphics_target_draw.c) chooses the near plane, the eye's
+   plane or the depth range according to the depth test. After culling,
+   it clips against the four lines far outside the window. A triangle
+   wholly inside passes through unchanged. One wholly outside drops out.
+   Where an edge crosses a plane, the new corner gets a weighted average
+   of the values at the two ends.
 
    The game's vertex programs end in the window: x times a scale over w plus a
    centre, for x, y and z (render_view_set_constants's registers -86 and -85,
@@ -27,7 +31,7 @@
 #define PORT_CLIP_PARTS 29   /* x, y, z, w, then what else a corner carries */
 #define PORT_CLIP_CARRIED 4  /* where that begins: colour 4, specular 4, textures 16, fog */
 
-static void port_corner_carried(struct port_triangle const *t, int i, float parts[PORT_CLIP_PARTS])
+static void port_pack_corner_attributes(struct port_triangle const *t, int i, float parts[PORT_CLIP_PARTS])
 {
 	float *to = parts + PORT_CLIP_CARRIED;
 	memcpy(to, t->color[i], 4 * sizeof(float));
@@ -36,7 +40,7 @@ static void port_corner_carried(struct port_triangle const *t, int i, float part
 	to[24] = t->fog[i];
 }
 
-static void port_corner_carry(struct port_triangle *t, int i, float const parts[PORT_CLIP_PARTS])
+static void port_unpack_corner_attributes(struct port_triangle *t, int i, float const parts[PORT_CLIP_PARTS])
 {
 	float const *from = parts + PORT_CLIP_CARRIED;
 	memcpy(t->color[i], from, 4 * sizeof(float));
@@ -58,7 +62,8 @@ static int port_clip_before(float const a[PORT_CLIP_PARTS], float const b[PORT_C
 	return 0;
 }
 
-/* the corner ALONG of the way from FIRST to SECOND */
+/* Interpolates every component of a corner along an edge and writes it to out.
+   A fraction of 0 starts at first and 1 reaches second. */
 static void port_clip_between(float const first[PORT_CLIP_PARTS], float const second[PORT_CLIP_PARTS], float along,
 	float out[PORT_CLIP_PARTS])
 {
@@ -74,7 +79,7 @@ static void port_unproject(struct port_triangle const *t, int i, float const sca
 	out[1] = (t->y[i] - centre[1]) * t->w[i] / scale[1];
 	out[2] = (t->z[i] - centre[2]) * t->w[i] / scale[2];
 	out[3] = t->w[i];
-	port_corner_carried(t, i, out);
+	port_pack_corner_attributes(t, i, out);
 }
 
 static void port_project(struct port_triangle *t, int i, float const in[PORT_CLIP_PARTS], float const scale[3],
@@ -85,16 +90,18 @@ static void port_project(struct port_triangle *t, int i, float const in[PORT_CLI
 	t->y[i] = in[1] * scale[1] * over + centre[1];
 	t->z[i] = in[2] * scale[2] * over + centre[2];
 	t->w[i] = in[3];
-	port_corner_carry(t, i, in);
+	port_unpack_corner_attributes(t, i, in);
 }
 
 /* ---- the planes ---- */
 
-/* what one plane keeps of a triangle, into OUT; how many (0 to 2). INSIDE says
-   which corners it keeps. The plane lies where w is NEAR, or, with a DISTANCE of
-   each corner from it, where that is 0: then NEAR is the least w a new corner may
-   have, as one made next to the eye's plane may round to a w of 0, which has no
-   window place */
+/* Clips one triangle against one plane, writes the pieces to out and
+   returns their count (0 to 2). inside says which corners to keep.
+   If distance is NULL, the plane is at w = near.
+   Otherwise distance gives each corner's signed distance from the plane.
+   The plane is at distance zero, and near sets the minimum w for a new
+   corner. Near the eye, rounding can give a new corner a w of zero,
+   which leaves it without a position in the window. */
 static unsigned port_clip_pieces(struct port_triangle const *triangle, int const inside[3], float const *distance,
 	float near, struct port_triangle *out)
 {
@@ -133,6 +140,17 @@ static unsigned port_clip_pieces(struct port_triangle const *triangle, int const
 	return made;
 }
 
+/* Mark the corners at or beyond the plane and return 1 if all three are inside.
+   A NaN fails the comparison even when the other corners are inside. */
+static inline __attribute__((always_inline)) int port_triangle_at_or_beyond(struct port_triangle const *t,
+	float near, int inside[3])
+{
+	inside[0] = t->w[0] >= near;
+	inside[1] = t->w[1] >= near;
+	inside[2] = t->w[2] >= near;
+	return inside[0] && inside[1] && inside[2];
+}
+
 /* the cut at the plane where w is NEAR, each triangle cut counted in CUTS */
 static unsigned port_clip_w(struct port_triangle const *triangles, unsigned count, struct port_triangle *out, float near,
 	unsigned long *cuts)
@@ -141,8 +159,8 @@ static unsigned port_clip_w(struct port_triangle const *triangles, unsigned coun
 	for (t = 0; t < count; t++)
 	{
 		struct port_triangle const *triangle = &triangles[t];
-		int const inside[3] = { triangle->w[0] >= near, triangle->w[1] >= near, triangle->w[2] >= near };
-		if (inside[0] && inside[1] && inside[2])
+		int inside[3];
+		if (port_triangle_at_or_beyond(triangle, near, inside))
 		{
 			out[made++] = *triangle;
 			continue;
@@ -177,24 +195,14 @@ unsigned port_clip_near(struct port_triangle const *triangles, unsigned count, s
    may lie far out (the guard lines cut them after the cull). A draw whose
    corners all lie past it is left as it is. */
 
-/* whether every corner has a finite place */
-static int port_triangle_placed(struct port_triangle const *t)
-{
-	int i;
-	for (i = 0; i < 3; i++)
-		if (!isfinite(t->w[i]) || !isfinite(t->x[i]) || !isfinite(t->y[i]) || !isfinite(t->z[i]))
-			return 0;
-	return 1;
-}
-
 /* Checks whether any corner falls short of the eye's plane or has a nonfinite coordinate. */
 int port_eye_cut_needed(struct port_triangle const *triangles, unsigned count)
 {
 	unsigned t;
 	for (t = 0; t < count; t++)
 	{
-		float const *w = triangles[t].w;
-		if (!(w[0] >= PORT_EYE_NEAR && w[1] >= PORT_EYE_NEAR && w[2] >= PORT_EYE_NEAR) ||
+		int inside[3];
+		if (!port_triangle_at_or_beyond(&triangles[t], PORT_EYE_NEAR, inside) ||
 			!port_triangle_placed(&triangles[t]))
 			return 1;
 	}
@@ -268,14 +276,14 @@ static unsigned port_clip_depth_bound(struct port_triangle const *triangles, uns
 	return made;
 }
 
+/* Clip to the eye plane before the two depth bounds. They meet at w = 0.
+   Without the eye cut the two cuts can leave a corner there, where projection
+   would divide by zero and discard the whole piece.
+   Each cut can double the triangle count, so out needs room for eight triangles
+   per input triangle and between needs four. */
 unsigned port_clip_depth_range(struct port_triangle const *triangles, unsigned count, struct port_triangle *out,
 	struct port_triangle *between, float largest)
 {
-	/* the eye's plane first: the two bounds meet where w is 0, so the edge
-	   the first leaves along z w = 0 was cut by the second at a corner with
-	   no window place, and the piece with it was lost. Up to two pieces a
-	   triangle from each cut, eight in all. OUT needs eight per triangle,
-	   BETWEEN four */
 	unsigned made = port_clip_eye(triangles, count, out);
 	made = port_clip_depth_bound(out, made, between, 1, 0.0f);
 	return port_clip_depth_bound(between, made, out, 0, largest);
@@ -357,18 +365,19 @@ static void port_guard_corner_of(struct port_triangle *piece, int i, struct port
 	piece->y[i] = c >= 0 ? from->y[c] : corner->part[1] / corner->part[3];
 	piece->z[i] = c >= 0 ? from->z[c] : corner->part[2] / corner->part[3];
 	piece->w[i] = corner->part[3];
-	port_corner_carry(piece, i, corner->part);
+	port_unpack_corner_attributes(piece, i, corner->part);
 }
 
-/* whether a triangle is cut at the guard lines: a corner beyond one, every
-   corner before the eye, every place a number. The twelve numbers (x, y, z
-   and w of the three corners, one after another in the triangle) are
-   tested side by side: finite as its exponent bits not all set (isfinite's
-   answer), a finite w above 0 as its bits above 0 as a signed whole number
-   (so a tiny w counts as above 0 even with denormals taken as zero), and
-   the size of x and y above the guard. The answer is 0 when any corner
-   fails a test, else whether any is beyond, which does not depend on the
-   order the tests are made in. */
+/* port_guard_cuts returns 1 if any corner lies beyond a guard line,
+   all twelve coordinates are finite and all three w values are positive.
+   Otherwise it returns 0. The order of these tests does not matter.
+
+   Three vectors hold the twelve consecutive floats for x, y, z and w.
+   A float is finite if its exponent bits are not all set, as in isfinite.
+   For finite w, the signed integer formed from its bits is positive
+   exactly when w is positive. This keeps even a tiny positive w when
+   floating-point arithmetic treats denormals as zero.
+   The last comparison tests the absolute values of x and y against guard. */
 typedef char port_guard_numbers_in_a_row[offsetof(struct port_triangle, w) ==
 	offsetof(struct port_triangle, x) + 9 * sizeof(float) ? 1 : -1];
 
@@ -412,7 +421,7 @@ static unsigned port_guard_pieces(struct port_triangle const *triangle, struct p
 		a[i].part[1] = triangle->y[i] * triangle->w[i];
 		a[i].part[2] = triangle->z[i] * triangle->w[i];
 		a[i].part[3] = triangle->w[i];
-		port_corner_carried(triangle, i, a[i].part);
+		port_pack_corner_attributes(triangle, i, a[i].part);
 		a[i].source = i;
 	}
 	for (line = 0; line < 4; line++)

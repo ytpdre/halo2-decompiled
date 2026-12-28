@@ -9,6 +9,7 @@ import json
 import re
 
 from winplay.geometry import angles, distance, is_direction, turn
+from winplay.pad_scripts import joined, line_words
 from winplay.report_words import shown
 
 WATCH_MOVED = 0.05              # minimum distance for a moving read or a span with movement
@@ -20,6 +21,10 @@ THEN_HEAD_RE = re.compile(r"^# the second script(?:, round (\d+))?, from script 
 
 
 # ---- the table
+
+# A float can contain a decimal point or an exponent. The n also catches nan and inf.
+FLOAT_MARKERS = ".en"
+
 
 def watch_cell(value):
     if value is None:
@@ -45,7 +50,7 @@ def read_watch_table(path):
             return None
         if "," in cell:
             return [float(x) for x in cell.split(",")]
-        return float(cell) if any(c in cell for c in ".en") else int(cell)
+        return float(cell) if any(c in cell for c in FLOAT_MARKERS) else int(cell)
     try:
         with open(path) as f:
             lines = [line.split("\t") for line in f.read().splitlines()]
@@ -76,10 +81,10 @@ def then_steps(copy):
                 if head:
                     rnd, step = int(head.group(1) or 1), 0
                     continue
-                text, mark, note = raw.rstrip("\n").partition("#")
-                if rnd is not None and text.split():
+                words, note = line_words(raw.rstrip("\n"))
+                if rnd is not None and words:
                     step += 1
-                    got[n] = (rnd, step, " ".join(text.split()[1:]) + (" #" + note if mark else ""))
+                    got[n] = (rnd, step, joined(words[1:], note))
     except OSError:
         pass
     return got
@@ -107,6 +112,15 @@ def watch_summary(specs, samples, spans, unread=0, where=None):
             "second script steps": step_rows(rows, samples, spans)}
 
 
+def measure_movement(points):
+    """Return path length, jump count and moving reads, excluding jumps from both movement measures."""
+    steps = [distance(a, b) for a, b in zip(points, points[1:])]
+    path = sum(d for d in steps if d < WATCH_JUMP)
+    jumps = sum(1 for d in steps if d >= WATCH_JUMP)
+    moving = sum(1 for d in steps if WATCH_MOVED <= d < WATCH_JUMP)
+    return path, jumps, moving
+
+
 def spec_row(spec, values, reads):
     """What the VALUES [(second, value)] of one spec did."""
     row = {"spec": spec, "read": len(values), "unread": reads - len(values)}
@@ -124,10 +138,8 @@ def spec_row(spec, values, reads):
         ups = [angles(v)[0] for v in points]
         row.update({"kind": "direction", "up-down angle range": [min(ups), max(ups)]})
     else:
-        steps = [distance(v, before) for v, before in zip(points[1:], points)]
-        row.update({"kind": "point", "path": sum(d for d in steps if d < WATCH_JUMP),
-                    "jumps": sum(1 for d in steps if d >= WATCH_JUMP),
-                    "moving reads": sum(1 for d in steps if WATCH_MOVED <= d < WATCH_JUMP),
+        path, jumps, moving = measure_movement(points)
+        row.update({"kind": "point", "path": path, "jumps": jumps, "moving reads": moving,
                     "farthest from the first": max(distance(v, points[0]) for v in points)})
     return row
 
@@ -141,8 +153,7 @@ def step_rows(rows, samples, spans):
         if script_step is None or end is None or end - start < 1.0:
             continue
         _, step, line = script_step
-        entry = got.setdefault(step, {"step": step, "line": line, "what": what,
-                                               "spans": 0, "per spec": {}})
+        entry = got.setdefault(step, {"step": step, "line": line, "what": what, "spans": 0, "per spec": {}})
         entry["spans"] += 1
         for i, row in enumerate(rows):
             values = [v[i] for s, v in samples if start <= s <= end and v[i] is not None]
@@ -151,9 +162,9 @@ def step_rows(rows, samples, spans):
             cell = entry["per spec"].setdefault(row["spec"], {"spans read": 0, "values": [], "jumps": 0})
             cell["spans read"] += 1
             if row["kind"] == "point":
-                steps = [distance(a, b) for a, b in zip(values, values[1:])]
-                cell["jumps"] += sum(1 for d in steps if d >= WATCH_JUMP)
-                cell["values"].append(round(sum(d for d in steps if d < WATCH_JUMP), 4))
+                path, jumps, _ = measure_movement(values)
+                cell["jumps"] += jumps
+                cell["values"].append(round(path, 4))
             else:
                 cell["values"].append([round(x, 2) for x in turn(values[0], values[-1])])
 

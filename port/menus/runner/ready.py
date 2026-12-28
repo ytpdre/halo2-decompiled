@@ -14,19 +14,24 @@ from runner.scripts import expected_row, expected_screen, level_offsets, read_st
 READY_LEAST, READY_MOST = 5.0, 600.0        # how long a press may be told to wait for its screen, in seconds
 # so many presses made without their screen or row end the run: nothing after them can go right
 READY_FAILS = 2
-# a run ends so many seconds after the last step of its group: on the screen its path ends on, or on whatever is there
+# After the group's last step, wait at least READY_END seconds for a normal finish.
+# The expected final screen must stay on top for READY_END_SCREEN seconds unless any screen is allowed.
+# End the run after READY_END_MOST seconds even if the expected screen never appears.
 READY_END, READY_END_MOST = 12.0, 60.0
 READY_ROOM = 900.0                          # more seconds for the time limit, since the runner ends the run
+MIN_REPORTED_WAIT_SECONDS = 0.05
 # {program stops} in a step's comment: the program ends there, without a word
 PROGRAM_STOPS = "program stops"
 READY_COMMENT = "# made by port/menus/run.py when the game is ready for it: "
 
 
 def ready_steps(play, path):
-    """The steps of a script for --ready, in the file's order, and its problems: {line, text (as the runner adds it),
-    level (a level mark), press, pad (from 0), button, screen (the id a press's comment names, or None), row ([row,
-    rows] or None)}. The runner has a clock in seconds and the level's start; a time in the game's reads or ticks is a
-    problem."""
+    """Return the steps for --ready in script order and a list of problems with their line numbers.
+    Each step has its line number and the text the runner uses. The level and press flags identify level marks
+    and button presses. The pad index starts at 0. A press has a button and may name a screen ID and a row
+    in its comment. The row is [row, row count]. An unspecified screen or row is None.
+    The probe field names the requested measurement. The stops flag tells the runner to end the program.
+    The runner knows seconds and the start of the level. Times in game reads or ticks are problems."""
     steps, _ = read_steps(play, path)
     offsets, mark = level_offsets(path)
     out, problems = [], []
@@ -39,35 +44,41 @@ def ready_steps(play, path):
         words = s["words"][:1] if press else s["words"]
         pad = s.get("pad", 1)
         screen = expected_screen(s["note"]) if press else None
+        probe = probe_name(s["note"])
         out.append({"line": s["line"], "level": level, "press": press, "pad": pad - 1,
                     "button": words[0] if press else None, "screen": screen if isinstance(screen, int) else None,
-                    "row": expected_row(s["note"]) if press else None, "probe": probe_name(s["note"]),
-                    "stops": probe_name(s["note"]) == PROGRAM_STOPS,
+                    "row": expected_row(s["note"]) if press else None, "probe": probe, "stops": probe == PROGRAM_STOPS,
                     "text": "level mark" if level else " ".join(
                         ["+0"] + (["pad %d" % pad] if pad != 1 else []) + ["tap" if press else s["action"]] + words)})
     return out, problems
 
 
 def ready_times(play, group, pace=1.0):
-    """The second of each step of a group's scripts on one clock, one {line: second} for each path of GROUP: the first
-    pads' own seconds up to a game's start, and from there the place group_clocks gives each copy's level, so a step
-    made in one copy's level comes in the scripts' order with the other copies'. A copy's steps never go back in time.
-    PACE is the factor for every one of them."""
+    """Return one {line: second} mapping for each path in GROUP, in group order.
+    Use the script's times before the level starts. The first timed step common to the script clock and the
+    group clock tells us where the group's first level starts in script seconds. Add the offset from group_clocks
+    for each copy's level so steps in different copies keep their order. If the clocks have no such step in
+    common, use the previous step's time for the level mark.
+
+    A step never comes before the previous step in its copy. Multiply all the resulting times by PACE."""
     scripts = []
     for path in group:
         offsets, mark = level_offsets(path)
         scripts.append({"steps": read_steps(play, path)[0], "offsets": offsets, "mark": mark})
     clocks = group_clocks(scripts)
-    zero = [s["time"] - clock[s["line"]] for x, (_, clock) in zip(scripts, clocks) for s in x["steps"]
-            if s["time"] is not None and s["line"] in clock and s["line"] not in x["offsets"]]
+    group_start_in_script_seconds = next((
+        step["time"] - clock[step["line"]]
+        for script, (_, clock) in zip(scripts, clocks) for step in script["steps"]
+        if step["time"] is not None and step["line"] in clock and step["line"] not in script["offsets"]
+    ), None)
     out = []
-    for x, (level, clock) in zip(scripts, clocks):
+    for x, (level, _) in zip(scripts, clocks):
         times, last = {}, 0.0
         start = None
         for s in x["steps"]:
             n = s["line"]
             if n == x["mark"]:
-                at = start = zero[0] + level if zero else last
+                at = start = last if group_start_in_script_seconds is None else group_start_in_script_seconds + level
             elif n in x["offsets"]:
                 at = (start if start is not None else last) + x["offsets"][n]
             else:
@@ -154,7 +165,7 @@ class ReadyClock:
 def ready_words(ready):
     """The table's line on --ready's waits."""
     made = ready["made"]
-    late = [m for m in made if m[2] >= 0.05]
+    late = [m for m in made if m[2] >= MIN_REPORTED_WAIT_SECONDS]
     text = "steps made by the runner, each once its screen and row were up (--ready): %d, of which %d waited, %.1f s " \
            "in all" % (len(made), len(late), sum(m[2] for m in late))
     if late:
@@ -165,9 +176,10 @@ def ready_words(ready):
             ready["most"], "" if len(ready["failed"]) == 1 else "s", ", ".join(str(n) for n in ready["failed"]))
     moves = ready.get("moves")
     if moves:
+        _, _, row, wanted, rows, line = moves[0]
         text += "; the main menu opened on row %d of %d, the choice made last in the kept preferences: %d move%s of " \
                 "the runner's own brought the focus to row %d for line %d" % (
-                    moves[0][2], moves[0][4], len(moves), "" if len(moves) == 1 else "s", moves[0][3], moves[0][5])
+                    row, rows, len(moves), "" if len(moves) == 1 else "s", wanted, line)
     finds = ready.get("finds")
     if finds:
         text += ("; the games list lost its focus to its first entry: %d move%s of the runner's own brought it back "

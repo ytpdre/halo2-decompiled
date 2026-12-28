@@ -166,13 +166,13 @@ static inline real normalize2d(vector2f *vector)
 	return length;
 }
 
-/* Whether the two points are at least epsilon apart on either axis. */
+/* Returns true if the points differ by at least 0.0001 on either axis. */
 static inline bool points2d_differ(point2f const *from, point2f const *to)
 {
 	return !(fabs(to->x - from->x) < k_real_epsilon && fabs(to->y - from->y) < k_real_epsilon);
 }
 
-/* Whether the two points lie within epsilon of each other on both axes. */
+/* Returns true if the points differ by less than epsilon on both axes. */
 PRIVATE __forceinline bool polygon2d_is_same_point(point2f const *from, point2f const *to, real epsilon)
 {
 	return fabs(to->x - from->x) < epsilon && fabs(to->y - from->y) < epsilon;
@@ -254,9 +254,10 @@ long polygon2d_build_xy_hull(long count, point3f const *points, point2f *hull)
 	return polygon2d_build_convex_hull(count, points2d, hull);
 }
 
-// Drops points that nearly coincide and writes the corners of the convex hull. Returns their number, or 0
-// when the points have no area. The count must be at most 48. The last point takes the place of a dropped
-// one and is not compared with the same point again, so a near duplicate can stay.
+// Writes the corners of the convex hull and returns their number. Returns 0 if the points span no area
+// or the hull walk finds fewer than three corners. The count must be at most 48.
+// First drops points that nearly coincide. The last point takes the place of a dropped one and is
+// not compared with the same point again, so a near duplicate can stay.
 // @retail 0x239d50
 long polygon2d_build_convex_hull(long count, point2f const *points, point2f *hull)
 {
@@ -293,7 +294,9 @@ long polygon2d_build_convex_hull(long count, point2f const *points, point2f *hul
 	return hull_count;
 }
 
-/* Finds which points are the corners of the convex hull and returns their number, or zero for points on a line.
+/* Writes the indices of the points visited on the convex hull and returns their count.
+   Returns zero if the points span no area. The walk can return fewer than three indices
+   if it finds no point far enough away or returns to the start after one edge.
    Walks counterclockwise from the lowest point, favoring the leftmost within tolerance.
    Each step considers points more than 1/4096 unit away and takes the
    smallest left turn. Ties favor the start point, then the farther point. */
@@ -473,9 +476,14 @@ bool polygon2d_is_point_inside(point2f const *points, short count, point2f const
 /* Clips a nonempty polygon to the side the normal points to and returns the number of points left.
    Overflow restores the input points and returns NONE. The output must hold the original points.
    In place, the input limit is 512 points.
+   Edges cross at zero distance. If no vertex lies more than epsilon on the retained side, the result
+   is zero. Otherwise, if no vertex lies more than epsilon on the discarded side, the original points
+   and count are restored. A split leaving fewer than three points gives zero.
    Retained vertices carry their point_mask bits forward. Intersections set their bits and set clipped
    even if the duplicate check drops them. The mask has room for only 32 vertex bits.
-   Each new point is dropped if it matches the first or previous output point within epsilon. */
+   A new point is dropped if it differs from the first or previous output point by less than
+   epsilon on both axes. With zero epsilon, even identical points stay.
+   Restoring the original points does not restore the mask. */
 // @retail 0x23a6f0
 short polygon2d_clip_with_vertex_mask(point2f *output, short count, point2f const *points,
 	plane2f const *plane, short capacity, dword *point_mask, bool *clipped, real epsilon)
@@ -608,7 +616,8 @@ short polygon2d_clip_with_vertex_mask(point2f *output, short count, point2f cons
 // Clips the polygon to the inside of the convex polygon clip and returns the number of points left. Goes from edge
 // to edge, skipping those shorter than 0.0001. Each call to polygon2d_clip_to_line takes at most 128 input points
 // and never returns NONE.
-// An uncut polygon is copied in full regardless of capacity.
+// Each cut copies an uncut polygon in full regardless of capacity.
+// With no clip edges, the function returns the input count and leaves the output untouched.
 // @retail 0x23a2b0
 short polygon2d_clip_to_polygon(short count, point2f const *points, short clip_count,
 	point2f const *clip, short capacity, point2f *output, real epsilon)

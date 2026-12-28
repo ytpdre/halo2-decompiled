@@ -1,9 +1,21 @@
-/* First person weapon animations, sounds, attachment markers and models for each local player. */
+/* First person weapon animations, sounds, attachment markers and models for each local player.
+   A marker is a named attachment point on the weapon or arms model. */
 
 #ifndef FIRST_PERSON_USERS_H
 #define FIRST_PERSON_USERS_H
 
+/* The heads-up display (HUD) style identifies each pair of player models.
+   The multiplayer model has its own representation index but uses the same weapon animations. */
+enum
+{
+	_first_person_character_standard_hud = 0,
+	_first_person_character_alternate_hud = 1,
+	_multiplayer_representation_standard_hud = 2,
+	_multiplayer_representation_alternate_hud = 3
+};
+
 /* Selects the frame that ends the delay returned by first_person_weapon_animation_ticks.
+   The primary event marks an action such as loading ammunition.
    Event type 4 marks when some unit actions can be interrupted. Drawing, putting away
    and recovery use its first occurrence if it falls before the end of the animation.
    Otherwise they use the end. */
@@ -17,8 +29,12 @@ enum e_weapon_animation_timing
 
 /* first_person_weapon_state_animation chooses the animation. unit_set_first_person_state
    selects the hand and weapon_reload_first_person_state distinguishes empty magazines.
-   States 5 and 6 request different animations. Both can interrupt only idle or random idle
-   and return to idle when they finish. */
+   The 0 and 1 on fire and failed-shot states identify the barrel. Either hand can use these states.
+   Both alternate draw states select the same animation. unit_set_first_person_state sends both
+   to the primary hand. When the opposite weapon awaits recovery, the draw code requests
+   _first_person_draw_alternate_0 for either hand.
+   States 5 and 6 request the animation string IDs 0x8000063 and 0x9000062 respectively.
+   Both can interrupt only idle or random idle and return to idle when they finish. */
 enum e_held_weapon_view_state
 {
 	_first_person_idle = 0,
@@ -73,12 +89,17 @@ struct point2f;
 extern point2f *g_real_math_zero_euler2d;
 
 /* Writes up to marker_count named markers in world space and returns the number written.
-   Uses the arms model for the arms marker. Requires a first person camera and the corresponding
-   node map, but the weapon slot can be inactive. */
+   Both marker lookup functions below use the s_object_marker record from object_markers.h.
+   Callers cast their output buffer to s_first_person_marker *, which adds no fields.
+   Uses the arms model for the arms marker. Each model has a node map that matches its
+   moving parts by name to nodes in the weapon's animation graph.
+   Requires a first person camera and the selected model's node map.
+   The weapon slot can be inactive. */
 short __fastcall first_person_weapon_get_markers_internal(
 	long weapon_index, long marker_name, s_first_person_marker *markers, short marker_count);
 
-/* Restricts the lookup to the local user whose view is being drawn. Other views get zero markers. */
+/* Writes up to marker_count named markers in world space and returns the number written.
+   Only the view of the local user who holds the weapon gets its markers. Other views get zero. */
 short __fastcall first_person_weapon_get_markers(
 	long weapon_index, long marker_name, s_first_person_marker *markers, short marker_count);
 
@@ -89,8 +110,9 @@ long __fastcall first_person_weapon_state_animation(short state);
 void __fastcall first_person_weapon_set_active(long user_index, long equipped_slot_index, bool active);
 
 /* Returns the weapon's first person animation for the player who holds it, or null.
-   Only the first sound event is checked. If it names a sound, its tag goes to
-   first_sound_tag_index_out when supplied. Otherwise the output stays unchanged. */
+   Only the first sound event is checked. If it has a graph entry, its tag index goes
+   to first_sound_tag_index_out when supplied. The tag index can be NONE.
+   Without an entry, the output stays unchanged. */
 s_animation const *__fastcall first_person_weapon_animation_get(
 	long weapon_index, long animation_name, long *first_sound_tag_index_out);
 
@@ -111,14 +133,16 @@ void __fastcall first_person_users_reset_all(void);
 /* Takes the unit away from the first person state of every local user. */
 void __fastcall first_person_users_detach_all(void);
 
-/* Rebuilds the first person weapon slots that show a weapon object that is being deleted. */
-void __stdcall first_person_weapons_on_object_deleted(long weapon_index);
+/* Rebuilds every first person weapon slot that holds the object being deleted.
+   Inactive slots count too. */
+void __stdcall first_person_weapons_on_object_deleted(long object_index);
 
 /* Follows each local user's unit and weapon slots, and updates the first person weapons for a tick. */
 void __fastcall first_person_users_tick_all(void);
 
 /* Plays the animation for a weapon state. For a local user, equipped_slot_index selects
-   the weapon (0 primary, 1 offhand) and weapon_index is ignored. Primary fire adds recoil.
+   the weapon (0 primary, 1 offhand) and weapon_index is ignored.
+   Firing barrel 0 adds recoil to the selected hand.
    The standard draw and immediate removal rebuild both slots. Later reload stages let
    the previous sound continue. With user_index NONE, the function calls
    weapon_play_holder_animation if weapon_index is supplied. */

@@ -1,5 +1,7 @@
-/* The script scheduler and evaluator share these records. Each thread keeps its stack
-   and wake time so it can resume an unfinished expression on a later tick. */
+/* Defines the records shared by the script scheduler and evaluator and declares the
+   functions that start and stop the runtime, find threads and run them when due.
+   Each thread keeps its stack and wake time so it can resume an unfinished expression
+   on a later tick. */
 
 #ifndef HS_SCHEDULER_H
 #define HS_SCHEDULER_H
@@ -13,6 +15,7 @@ enum
 {
 	k_hs_name_capacity = 32,
 	k_hs_frame_data_bytes = 2,
+	/* The thread occupies 0x418 bytes. The bottom frame ends where stack_bytes begins at offset 0x28. */
 	k_hs_thread_stack_bytes = 0x418 - 0x28,
 	k_maximum_hs_threads = 0x140,
 	k_maximum_hs_expression_nodes = 0x9000,
@@ -202,7 +205,8 @@ long __stdcall hs_thread_for_script_name(char const *name);
 void hs_map_end(void);
 
 /* Attaches the loaded scenario's nodes, clears both object list pools and starts the scheduler.
-   When string binding runs, it rewrites every string-typed node, including calls and global references. */
+   When string binding runs, it converts each string-typed node's source offset to a pointer
+   into the scenario's string data. It stores the pointer in value, even for calls and global references. */
 void hs_map_begin(void);
 
 /* The script system creates its pools once and immediately sets up the current map. */

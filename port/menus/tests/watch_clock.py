@@ -1,8 +1,9 @@
 """The clock of the stand-in games: the runner's watch moves it on, and nothing else does.
 
-A look of the watch takes LOOK_EVERY of this clock's time, however long a busy PC takes over it, and the watch looks again
-only when the game has done all that is due by then. So a check that names seconds means the same on every PC. The game's
-half is stand_ins.py's CLOCK_C: g_watch_clock, the milliseconds now and those the game waits for.
+Each look advances the clock by LOOK_EVERY seconds, however long the PC takes. The watch waits for the game
+to finish the work due by then, up to STANDS_STILL seconds of real time. This keeps checks that measure
+seconds independent of the PC's speed while the game keeps up. In stand_ins.py, CLOCK_C defines
+g_watch_clock. It holds the current time and the time the game waits for, both in milliseconds.
 
     python3 port/menus/tests/watch_clock.py PATH ...    # run.py with these words, on this clock (common.run_on_watch_clock)
 """
@@ -18,7 +19,7 @@ from runner.linux_program import symbol_address  # noqa: E402
 from runner.processes import end_run as pc_end_run  # noqa: E402
 
 CLOCK = "g_watch_clock"
-# a game that comes to no wait for so many real seconds stands still for ever: the watch goes on without it
+# The watch waits at most this many real seconds for the game to catch up each time it advances the clock.
 STANDS_STILL = 120.0
 NEVER = 1 << 30
 
@@ -32,7 +33,8 @@ class GameClock:
         self.go_on(0.0)
 
     def waits_for(self):
-        """The millisecond that the game waits for, NEVER when it has ended."""
+        """Return the millisecond the game waits for, or NEVER if the four bytes cannot be read.
+        This happens when the game ends."""
         try:
             self.memory.seek(self.at + 4)
             got = self.memory.read(4)
@@ -41,7 +43,9 @@ class GameClock:
         return struct.unpack("<i", got)[0] if len(got) == 4 else NEVER
 
     def go_on(self, seconds):
-        """Moves the clock on by SECONDS, and returns when the game waits for a later time or has ended."""
+        """Advance the clock by SECONDS and wait for the game to request a later time.
+        Stop waiting after STANDS_STILL real seconds. If the game's clock can no longer
+        be read, sleep for SECONDS in real time so its harness has time to finish."""
         self.now += round(seconds * 1000)
         try:
             self.memory.seek(self.at)

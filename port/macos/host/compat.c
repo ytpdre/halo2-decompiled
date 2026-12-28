@@ -2,6 +2,7 @@
    on the Mac. This file is built without that header: here the names are the system's own. */
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <mach/mach_time.h>
 #include <stdio.h>
@@ -9,10 +10,13 @@
 #include <pthread.h>
 #include <string.h>
 #include <sys/event.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "../pass/guest_bias.h"
+#include "sockets.h"
 #include "window.h"
 
 /* ---- waits until a time of a chosen clock ---- */
@@ -39,7 +43,9 @@ int port_mac_cond_clockwait(pthread_cond_t *c, pthread_mutex_t *m, clockid_t clo
     return pthread_cond_timedwait_relative_np(c, m, &rest);
 }
 
-/* the Mac has no lock with a time limit: it is tried every half millisecond */
+/* Try to acquire the mutex until the deadline on the given clock.
+   Return 0 on success, ETIMEDOUT if the mutex is still busy at the deadline, or another lock error.
+   The Mac has no timed mutex lock, so retry every half millisecond. */
 int port_mac_mutex_clocklock(pthread_mutex_t *m, clockid_t clock, const struct timespec *until)
 {
     for (;;) {
@@ -53,9 +59,12 @@ int port_mac_mutex_clocklock(pthread_mutex_t *m, clockid_t clock, const struct t
     }
 }
 
-/* macOS puts the end of a plain sleep off by some milliseconds to group wake-ups (seen: 3 ms at the median, 4 at the
-   most), which shows as uneven frames: the game's vertical blank is timed by this call. A timer of a kqueue marked
-   critical wakes on time (0.05 ms at the most). One queue a thread, made at its first sleep and kept */
+/* Sleep for the requested interval, or until the requested time on the given clock if flags is nonzero.
+   Return 0 on success or an error number on failure. If the queue wait is interrupted during a relative
+   sleep, it reports the full interval in *unslept when supplied. The fallback uses nanosleep.
+   This call times the game's vertical blank. macOS groups ordinary wake-ups, which makes frames uneven.
+   The measured delay has a median of 3 ms and a maximum of 4 ms. A kqueue timer marked critical has a
+   measured maximum delay of 0.05 ms. Each thread creates and keeps a queue from its first successful setup. */
 int port_mac_clock_nanosleep(clockid_t clock, int flags, const struct timespec *asked, struct timespec *unslept)
 {
     struct timespec rest = flags ? left(clock, asked) : *asked;
@@ -99,6 +108,59 @@ int port_mac_fallocate(int file, int mode, long long at, long long size)
     return -1;
 }
 
+/* ---- sockets (port/online/online_host_posix.c) ---- */
+
+#ifdef __APPLE__ /* test/on_linux_test.py builds this file too */
+int port_mac_socket(int family, int kind, int protocol)
+{
+    int s = socket(family, kind & ~PORT_MAC_SOCK_CLOEXEC, protocol), on = 1;
+    if (s >= 0) {
+        if (kind & PORT_MAC_SOCK_CLOEXEC)
+            fcntl(s, F_SETFD, FD_CLOEXEC);
+        setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+    }
+    return s;
+}
+
+/* MESSAGE as the system can read it. The compiler pass moves an address that is handed to a system call into the window,
+   not one that lies in memory the call reads, and the system refuses the game's low ones (EFAULT). So PARTS gets the
+   message's parts with the addresses moved. The header returned points into PARTS, which the caller keeps until the call
+   is over. */
+#define PARTS_MOST 2
+
+static struct msghdr message_with_host_addresses(const struct msghdr *message, struct iovec *parts)
+{
+    struct msghdr copy = *message;
+    if (copy.msg_iovlen > PARTS_MOST) /* port/online sends two: the header and the game's bytes */
+        abort();
+    for (int i = 0; i < copy.msg_iovlen; ++i) {
+        parts[i] = message->msg_iov[i];
+        uint64_t at = (uint64_t)parts[i].iov_base;
+        if (at && at < 0x100000000ULL)
+            parts[i].iov_base = (void *)(GUEST_BIAS | at);
+    }
+    copy.msg_iov = parts;
+    return copy;
+}
+
+ssize_t port_mac_sendmsg(int s, const struct msghdr *message, int flags)
+{
+    struct iovec parts[PARTS_MOST];
+    struct msghdr copy = message_with_host_addresses(message, parts);
+    return sendmsg(s, &copy, flags);
+}
+
+ssize_t port_mac_recvmsg(int s, struct msghdr *message, int flags)
+{
+    struct iovec parts[PARTS_MOST];
+    struct msghdr copy = message_with_host_addresses(message, parts);
+    ssize_t read = recvmsg(s, &copy, flags);
+    message->msg_namelen = copy.msg_namelen;
+    message->msg_flags = copy.msg_flags;
+    return read;
+}
+#endif
+
 /* ---- threads, whose stacks lie in the window ---- */
 
 /* The threads that somebody will wait for, with their stacks. Only when the wait is over has a thread surely left its
@@ -134,6 +196,8 @@ static void *stack_take(pthread_t thread)
     return stack;
 }
 
+uint64_t window_round_up(uint64_t size); /* window.c, in whole Mac pages */
+
 int port_mac_thread_create(pthread_t *thread, const pthread_attr_t *asked, void *(*start)(void *), void *argument)
 {
     size_t size = 0;
@@ -142,7 +206,8 @@ int port_mac_thread_create(pthread_t *thread, const pthread_attr_t *asked, void 
         pthread_attr_getstacksize(asked, &size);
         pthread_attr_getdetachstate(asked, &detached);
     }
-    size = (size < 0x100000 ? 0x100000 : size) + 0x3fff & ~(size_t)0x3fff; /* 1 MB at least, in whole pages */
+    const size_t minimum = 1024 * 1024;
+    size = window_round_up(size < minimum ? minimum : size);
     void *stack = window_pages(size, 0);
     if (!stack)
         return EAGAIN;
@@ -179,18 +244,6 @@ int port_mac_thread_detach(pthread_t thread)
 
 void *port_mac_malloc(size_t size) { return window_alloc(size, 0); }
 void *port_mac_calloc(size_t count, size_t size) { return window_alloc(count * size, 1); }
-
-void *port_mac_realloc(void *block, size_t size)
-{
-    void *grown = window_alloc(size, 0);
-    if (grown && block) {
-        /* a block's size, header included, lies in the 16 bytes ahead of it */
-        size_t old = *(uint64_t *)((GUEST_BIAS | (uint32_t)(uintptr_t)block) - 16) - 16;
-        memcpy(grown, (void *)(GUEST_BIAS | (uint32_t)(uintptr_t)block), old < size ? old : size);
-        window_free(block);
-    }
-    return grown;
-}
 
 char *port_mac_strdup(const char *text)
 {

@@ -2,7 +2,7 @@
    The leader chooses the map and rules or a playlist for matchmaking, which the code calls a hopper.
    The lobby also searches for sessions and joins them, moves between the menus as the session changes and
    tells friends what the players do. Start with session_lobby_update_screen, which chooses the screen,
-   and session_lobby_get_status, which gives the lobby's message. */
+   and session_lobby_get_status, which gives the status code the screen uses to choose its message. */
 
 #ifndef SESSION_LOBBY_H
 #define SESSION_LOBBY_H
@@ -45,7 +45,8 @@ enum e_session_menu_state
 	_session_menu_joining
 };
 
-/* The menus have texts for these codes even though the lobby never selects them. */
+/* The menus have text for the unused status codes even though the lobby never selects them.
+   The playlist refusal codes below account for the gap from status 13 through 15. */
 enum
 {
 	_lobby_status_unused_2 = 2,
@@ -86,10 +87,11 @@ enum e_lobby_status
 	_lobby_status_playlist_has_guests,
 	_lobby_status_playlist_player_without_account,
 	_lobby_status_playlist_checking_maps,
-	_lobby_status_playlist_level_too_low
+	_lobby_status_playlist_access_level_too_low
 };
 
-/* The matchmaking screen shows a search step while the search runs and its outcome when it ends. */
+/* The matchmaking screen uses these stages for the search steps, success and cancellation.
+   Failures give _matchmaking_stage_none. The lobby reports them separately. */
 enum e_matchmaking_stage
 {
 	_matchmaking_stage_none = 0,
@@ -128,14 +130,18 @@ enum e_session_join_result
 	_session_join_failed
 };
 
-/* A delay restarts the timer. The leader can skip ahead only as far as the last three seconds. */
+/* A player who delays the start resets the countdown to ten seconds. A player who shortens it
+   can skip ahead only as far as the last three seconds. For the party's own game, the host
+   adds one second each time the timer reaches zero while a machine still needs the map.
+   For matchmaking, the host stops the timer at zero and checks playlist eligibility. */
 enum
 {
 	k_countdown_restart_seconds = 10,
 	k_countdown_least_seconds = 3
 };
 
-/* The lobby shows this message while machines copy the map, before and during the countdown. */
+/* The lobby uses this message for the loading map status. When a machine holds up the countdown,
+   multiplayer uses the same message and campaign uses a separate one. */
 enum { _text_lobby_loading_map = 0x0a000208 };
 
 struct s_game_variant;
@@ -151,7 +157,8 @@ bool __fastcall session_lobby_is_custom_game(void);
 bool __fastcall session_lobby_is_matchmaking(void);
 bool __fastcall session_lobby_is_campaign(void);
 
-/* Only local games count as offline. System Link games pass neither the offline nor the online test. */
+/* The offline test returns true for local games. The online test returns true for Xbox Live campaign,
+   custom games and matchmaking. System Link games pass neither test. */
 bool __fastcall session_lobby_is_offline(void);
 bool __fastcall session_lobby_is_online(void);
 
@@ -174,8 +181,10 @@ bool __fastcall session_party_can_add_player(void);
 /* Returns an e_lobby_privacy. Unknown settings appear closed. Without a live party the lobby appears open. */
 long __fastcall session_lobby_get_privacy(void);
 
-/* Tells whether a player can join a friend. This requires networking and is blocked while a game starts, during
-   another join and from the start of matchmaking through play. Players can join again from the results screen. */
+/* Returns true if networking is running and the session state lets the menu offer a join with a friend.
+   The menu blocks the offer while a game starts, during another join and from the start of matchmaking
+   through play. It allows the offer again on the results screen. The session manager also checks party
+   leadership and rejects a join during a party game even though this test passes. */
 bool __fastcall session_lobby_can_join_friend(void);
 
 /* Returns the e_session_menu_state for the session manager, or _session_menu_none with networking off. */
@@ -198,15 +207,18 @@ bool __fastcall session_match_has_player(long player_index);
 /* Returns the party's player index for a controller of this machine, or NONE if the controller has no player. */
 long __fastcall session_party_find_controller_player(long controller);
 
-/* Return the s_player_properties that the host assigned to a player, or a null pointer for an empty slot. */
+/* Return the s_player_properties that the host assigned to a player, or a null pointer for an empty slot.
+   The low 16 bits of player_index must select a slot from 0 through 15. Neither getter checks the range. */
 byte *__fastcall session_party_get_player_properties(long player_index);
 byte *__fastcall session_match_get_player_properties(long player_index);
 
-/* True if the occupied slot belongs to this machine. */
+/* Returns true if the occupied slot belongs to this machine.
+   The low 16 bits of player_index must select a slot from 0 through 15. The test does not check the range. */
 bool __fastcall session_party_player_is_local(long player_index);
 
-/* True if the player is on the party leader's machine. Leadership belongs to a machine, so all players on it
-   pass this test. */
+/* Returns true if the player is on the party leader's machine. Leadership belongs to a machine, so all players
+   on it pass this test. The low 16 bits of player_index must select a slot from 0 through 15.
+   The test does not check the range. */
 bool __fastcall session_leader_has_player(long player_index);
 
 /* Returns the first player index on the party leader's machine, or NONE if it has no players. */
@@ -227,11 +239,14 @@ bool __fastcall session_hopper_has_teams(void);
 bool __fastcall session_party_can_boot_player(void);
 
 /* Returns true if the leader requests removal of a remote player and everyone else on that machine.
+   Supply a slot index from 0 through 15. The removal request uses the full index even though
+   the preliminary tests use only its low 16 bits.
    The request can succeed even if the machine stays in the party. */
 bool __fastcall session_party_boot_player(long player_index);
 
 /* Returns true if this machine transfers party leadership to another player's machine or asks the host to do so.
-   NONE selects the first remote player. */
+   NONE selects the first remote player. Otherwise supply a slot index from 0 through 15.
+   The transfer request uses the full index even though the preliminary tests use only its low 16 bits. */
 bool __fastcall session_party_transfer_leadership(long player_index);
 
 /* Opens the browser's search for up to 32 sessions, online or over System Link, the local network. */
@@ -243,7 +258,8 @@ void __fastcall session_search_menu_close(void);
 /* Starts or stops the browser's search. Stopping frees the results but keeps the browser registered for a restart. */
 void __fastcall session_search_menu_set_running(bool start);
 
-/* Returns the next result slot in use after start, or NONE at the end. NONE as start begins at slot zero. */
+/* Returns the next used, listed result slot after start, or NONE at the end.
+   NONE as start begins at slot zero. */
 long __fastcall session_search_menu_next(long start);
 
 /* True for a used, listed slot in an open search, even before the host replies. */
@@ -253,8 +269,9 @@ bool __fastcall session_search_menu_has_result(long index);
    (outside 0 to 16). */
 byte *__fastcall session_search_menu_get_description(long index);
 
-/* Sets the names that this machine and its session show to others. Requires networking and a session name (up to
-   31 characters). A null machine name means an empty name. Otherwise it holds up to 15 characters. */
+/* Returns true if networking is running and it sets the names that this machine and its session show to others.
+   The session name is required and holds up to 31 characters. A null machine name means an empty name.
+   Otherwise it holds up to 15 characters. */
 bool __fastcall session_lobby_set_names(const word *machine_name, const word *session_name);
 
 /* Starts an attempt to join a session from the search results with all local session users. The attempt reads
@@ -263,8 +280,9 @@ bool __fastcall session_lobby_set_names(const word *machine_name, const word *se
    is marked to end early without statistics. */
 void __fastcall session_search_menu_join(long index);
 
-/* Starts an attempt to join a friend with all local users. An invitation allows a private session. An active
-   online round is marked to end early without statistics. Without a signed-in player the failure dialog appears
+/* Starts an attempt to join a friend with all local users. friend_record points to an XONLINE_FRIEND
+   that supplies the friend's session ID. An invitation allows a private session. An active online round
+   is marked to end early without statistics. Without a signed-in player the failure dialog appears
    on the shared window, where only the requesting controller can answer it. */
 void __fastcall session_lobby_join_target(const void *friend_record, long controller, bool is_invited);
 
@@ -309,8 +327,9 @@ bool __stdcall session_lobby_set_variant(s_game_variant *variant);
    The result of clearing the variant does not affect the return value. */
 bool __fastcall session_lobby_set_difficulty(short difficulty);
 
-/* Restores the map and the variant of the last custom game, each on its own. The fallbacks are the first
-   multiplayer map and the default Slayer variant. */
+/* Tries to restore the saved map and variant for a custom game, each on its own.
+   Campaign play can also set the saved map ID. The fallbacks are the first multiplayer map
+   and the default Slayer variant. */
 void __fastcall session_lobby_restore_custom_game(void);
 
 /* Clears the local campaign choices and requests a playlist reset. Only the leader clears the session's variant. */
@@ -323,7 +342,10 @@ long __fastcall session_join_get_result(void);
 long __fastcall session_lobby_status_string(long status);
 
 /* Returns an e_lobby_status. Matchmaking checks playlist eligibility. Other games check the map and roster.
-   Optional progress starts at zero. It reports the slowest copy from 0 to 1, or 1 when all maps are ready. */
+   Optional progress starts at zero. It stays there without an established party, outside the lobby,
+   in matchmaking or on a map failure. Otherwise it reports the slowest copy from 0 to 1.
+   A machine that has yet to report its map status does not count, so progress can reach 1 before
+   every machine is ready. */
 long __fastcall session_lobby_get_status(real *progress);
 
 /* Returns true if a local user requests a start or a shorter countdown.
@@ -336,11 +358,13 @@ bool __fastcall session_lobby_advance_countdown(long controller, long countdown,
    while the lobby shows the countdown. */
 bool __fastcall session_lobby_interrupt_countdown(long controller, long seconds);
 
-/* Returns the seconds left on the countdown, or zero both when it ends and when it is inactive. */
+/* Returns the seconds left while the lobby shows the countdown.
+   Returns zero when the timer ends, is inactive or another lobby status hides it. */
 long __fastcall session_lobby_countdown_seconds(void);
 
-/* True during the lobby countdown or while a party game starts or runs. Match start and play do not count. */
-bool __fastcall session_lobby_is_starting(void);
+/* Returns true while the lobby shows the countdown or a party game starts or runs.
+   A running timer hidden by another lobby status does not count. Match start and play do not count. */
+bool __fastcall session_lobby_is_counting_down_starting_or_playing(void);
 
 /* Returns true if the leader sets its editing flag or asks the host to set it.
    Other players see a different waiting message while the leader edits the game settings. */
@@ -375,12 +399,13 @@ void __fastcall session_lobby_reset_tracking(void);
    follows the scenario. */
 void __fastcall session_lobby_update_presence(void);
 
-/* Sends the party back to the pregame lobby if this machine leads it. */
+/* Requests a return to the pregame lobby if this machine leads the party.
+   A remote host still has to apply the request. */
 void __fastcall session_party_return_to_lobby(void);
 
 /* Sets up the lobby for a new e_lobby_game. The first available player name becomes both machine and session name.
    For campaign the leader chooses a level and Normal difficulty. A custom game restores its map and rules.
-   Other modes only set names. */
-void __fastcall session_lobby_initialize_game(long mode);
+   Matchmaking and NONE only set names. */
+void __fastcall session_lobby_initialize_game(long game);
 
 #endif

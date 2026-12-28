@@ -3,12 +3,30 @@ speaker, and prints what the device answers to the game's question for its speak
 import array
 
 from test_bench import wave_data
+from test_runs import wrapped_product_modulo
 
 SOUND_FRAMES = 24000
-ANSWER = {2: "SPEAKERS 0 0", 6: "SPEAKERS 0 65538"}
+SURROUND_FLAG, SURROUND_LOW_WORD = 0x10000, 2
+ANSWER = {2: "SPEAKERS 0 0", 6: f"SPEAKERS 0 {SURROUND_FLAG | SURROUND_LOW_WORD}"}
 SIX = tuple(range(6))
-# the output's channel at each place of the kernel library's order: front pair, rear pair, centre, low frequency
+# The output channel at each position in ALSA's order is front left, front right, rear left,
+# rear right, center and low frequency.
 KERNEL_ORDER = (0, 1, 4, 5, 2, 3)
+
+# The opening calls below use each stand-in's field order.
+# ALSA gives format (2 for signed 16-bit little-endian samples), access (3 for interleaved writes),
+# channels, frames per second, permission to resample and latency in microseconds.
+# PulseAudio gives the application, device and stream names, format (3 for signed 16-bit
+# little-endian samples), frames per second, channels, channel map and target buffer size in bytes.
+# Windows gives the format tag (1 for PCM or 65534 for the extended format), channels,
+# frames per second, bytes per second, bytes per frame, bits per sample and extra format bytes.
+ALSA_PAIR_OPENED = "shape 2 3 2 48000 1 100000"
+ALSA_SIX_OPENED = "shape 2 3 6 48000 1 100000"
+PULSE_OPENED = "play Halo 2|-|Game sound 3 48000 "
+PULSE_PAIR_OPENED = PULSE_OPENED + "2 - 19200"
+PULSE_SIX_OPENED = PULSE_OPENED + "6 map6:1,2,3,7,5,6 57600"
+WINDOWS_PAIR_OPENED = "1 2 48000 192000 4 16 0"
+WINDOWS_SIX_OPENED = "65534 6 48000 576000 12 16 22"
 
 
 def answer_problems(lines, channels):
@@ -20,7 +38,13 @@ def answer_problems(lines, channels):
 def speaker_sound(c):
     """surround_test.c's sound C"""
     step, sign = 7919 + 104729 * c, -1 if c % 2 else 1
-    return array.array("h", (sign * (1000 * (c + 1) + (i * step & 0xffffffff) % 3000) for i in range(SOUND_FRAMES)))
+    return array.array("h", (sign * (1000 * (c + 1) + wrapped_product_modulo(i, step, 3000))
+                             for i in range(SOUND_FRAMES)))
+
+
+def first_nonzero(samples):
+    """Return the first nonzero sample's index, or the length for silence."""
+    return next((i for i, v in enumerate(samples) if v), len(samples))
 
 
 def speaker_problems(data, order=SIX):
@@ -28,7 +52,7 @@ def speaker_problems(data, order=SIX):
     samples, problems = array.array("h", data), []
     for place, c in enumerate(order):
         channel = samples[place::6]
-        start = next((i for i, value in enumerate(channel) if value), len(channel))
+        start = first_nonzero(channel)
         if channel[start:start + SOUND_FRAMES] != speaker_sound(c) or any(channel[start + SOUND_FRAMES:]):
             problems.append(f"channel {place} has not the sound of bin {c} alone")
     return problems
@@ -45,13 +69,13 @@ def speakers_part(bench, check):
     six = {"HALO2_PORT_SOUND_CHANNELS": "6"}
     going = {kind: bench.start("surround_test", ["speakers"], HALO2_PORT_SOUND_OUTPUT=kind, **six) for kind in bench.outputs}
     for kind, order, opened, how in (
-            ("alsa", KERNEL_ORDER, ["shape 2 3 6 48000 1 100000"], "in its own order"),
-            ("pulse", SIX, ["play Halo 2|-|Game sound 3 48000 6 map6:1,2,3,7,5,6 57600"], "with the map of the six"),
-            ("windows", SIX, ["open 4294967295 65534 6 48000 576000 12 16 22", "extended 16 63 01000000-00001000800000aa00389b71"],
+            ("alsa", KERNEL_ORDER, [ALSA_SIX_OPENED], "in its own order"),
+            ("pulse", SIX, [PULSE_SIX_OPENED], "with the map of the six"),
+            ("windows", SIX, ["open 4294967295 " + WINDOWS_SIX_OPENED, "extended 16 63 01000000-00001000800000aa00389b71"],
              "in the extended format, with the mask of the six")):
         if kind in going:
             run = going[kind].finish()
-            problems = answer_problems(run.stdout, 6) + speaker_problems(run.data, order) + run.stderr
+            problems = answer_problems(run.stdout, 6) + speaker_problems(run.data, order) + run.said()
             for line in opened:
                 if not any(call.startswith(line) for call in run.calls):
                     problems.append("opened with " + " | ".join(run.calls[:4]))
@@ -79,7 +103,6 @@ HOST_SPEAKERS_SAID = "sound: {} output: the host has six speakers, using 6 chann
 PULSE_ASKED = ["connect -|Halo 2 1 -", "sink @DEFAULT_SINK@", "operation unref", "disconnect", "context unref", "loop free"]
 PULSE_UNANSWERED = ["connect -|Halo 2 1 -", "disconnect", "context unref", "loop free"]
 SERVER_SILENT = "sound: pulse output: the sound server does not answer"
-PULSE_OPENED = "play Halo 2|-|Game sound 3 48000 "
 ALSA_OPEN_ASKED = "open default 0 131073"
 
 
@@ -92,70 +115,76 @@ def alsa_asked(fewest, most, maps, looked):
     return steps + ["shape free", "close"]
 
 
-# (label, settings, channels taken, the bin at each place in a six-channel frame, the question's steps (None: not asked),
-# what is said, the line of the open)
+# Each case gives the label, settings, channel count, bin at each position in a six-channel frame,
+# query steps (None means no query), expected messages and expected opening call.
+# SOUND_STAND_IN_SPEAKERS uses the host's own numbers. Each pair lists left before right.
+# PulseAudio uses 1,2 for front, 3 for center, 7 for low frequency, 5,6 for rear and 10,11 for sides.
+# ALSA gives the channel range followed by maps separated by slashes. It uses 3,4 for front,
+# 5,6 for rear, 7 for center, 8 for low frequency and 9,10 for sides.
+# Windows gives the channel count and a hexadecimal speaker mask separated by a colon.
 HOST_SPEAKER_CASES = (
     ("pulse: a sink of the six speakers", {"HALO2_PORT_SOUND_OUTPUT": "pulse", "SOUND_STAND_IN_SPEAKERS": "1,2,3,7,5,6"},
      6, SIX, PULSE_ASKED, [HOST_SPEAKERS_SAID.format("pulse")],
-     PULSE_OPENED + "6 map6:1,2,3,7,5,6 57600"),
+     PULSE_SIX_OPENED),
     ("auto (the server first, the setting auto): a sink with a side pair",
      {"HALO2_PORT_SOUND_OUTPUT": "auto", "HALO2_PORT_SOUND_CHANNELS": "auto", "SOUND_STAND_IN_SPEAKERS": "1,2,3,7,10,11"},
      6, SIX, PULSE_ASKED, ["sound: auto output: pulse", HOST_SPEAKERS_SAID.format("pulse")],
-     PULSE_OPENED + "6 map6:1,2,3,7,5,6 57600"),
+     PULSE_SIX_OPENED),
     ("pulse: a stereo sink", {"HALO2_PORT_SOUND_OUTPUT": "pulse", "SOUND_STAND_IN_SPEAKERS": "1,2"},
-     2, None, PULSE_ASKED, [], PULSE_OPENED + "2 - 19200"),
+     2, None, PULSE_ASKED, [], PULSE_PAIR_OPENED),
     ("pulse: four speakers, no centre or low frequency",
      {"HALO2_PORT_SOUND_OUTPUT": "pulse", "SOUND_STAND_IN_SPEAKERS": "1,2,5,6"},
-     2, None, PULSE_ASKED, [], PULSE_OPENED + "2 - 19200"),
+     2, None, PULSE_ASKED, [], PULSE_PAIR_OPENED),
     ("pulse: a server that never answers (the question gives up)",
      {"HALO2_PORT_SOUND_OUTPUT": "pulse", "SOUND_STAND_IN_SPEAKERS": "never"},
-     2, None, PULSE_UNANSWERED, [], PULSE_OPENED + "2 - 19200"),
+     2, None, PULSE_UNANSWERED, [], PULSE_PAIR_OPENED),
     ("pulse: the setting 2 is not asked",
      {"HALO2_PORT_SOUND_OUTPUT": "pulse", "HALO2_PORT_SOUND_CHANNELS": "2", "SOUND_STAND_IN_SPEAKERS": "1,2,3,7,5,6"},
-     2, None, None, [], PULSE_OPENED + "2 - 19200"),
+     2, None, None, [], PULSE_PAIR_OPENED),
     ("pulse: the setting 6 is not asked",
      {"HALO2_PORT_SOUND_OUTPUT": "pulse", "HALO2_PORT_SOUND_CHANNELS": "6", "SOUND_STAND_IN_SPEAKERS": "1,2"},
-     6, SIX, None, [], PULSE_OPENED + "6 map6:1,2,3,7,5,6 57600"),
+     6, SIX, None, [], PULSE_SIX_OPENED),
     ("alsa: a card that can carry six, with a map of the six",
      {"HALO2_PORT_SOUND_OUTPUT": "alsa", "SOUND_STAND_IN_SPEAKERS": "2-8/3,4/3,4,5,6,7,8"},
-     6, KERNEL_ORDER, alsa_asked(2, 8, 2, True), [HOST_SPEAKERS_SAID.format("alsa")], "shape 2 3 6 48000 1 100000"),
+     6, KERNEL_ORDER, alsa_asked(2, 8, 2, True), [HOST_SPEAKERS_SAID.format("alsa")], ALSA_SIX_OPENED),
     ("alsa: a surround device in its own order (front pair, centre, low frequency, rear pair)",
      {"HALO2_PORT_SOUND_OUTPUT": "alsa", "SOUND_STAND_IN_SPEAKERS": "6-6/3,4,7,8,5,6"},
      6, SIX, alsa_asked(6, 6, 1, False), [HOST_SPEAKERS_SAID.format("alsa")],
-     "shape 2 3 6 48000 1 100000"),
+     ALSA_SIX_OPENED),
     ("alsa: a side pair, centre and low frequency first",
      {"HALO2_PORT_SOUND_OUTPUT": "alsa", "SOUND_STAND_IN_SPEAKERS": "2-8/3,4/7,8,3,4,9,10"},
      6, (2, 3, 0, 1, 4, 5), alsa_asked(2, 8, 2, True), [HOST_SPEAKERS_SAID.format("alsa")],
-     "shape 2 3 6 48000 1 100000"),
+     ALSA_SIX_OPENED),
     ("alsa: a device of two (the mixing device's own channels)",
      {"HALO2_PORT_SOUND_OUTPUT": "alsa", "SOUND_STAND_IN_SPEAKERS": "2-2"},
-     2, None, alsa_asked(2, 2, 0, False), [], "shape 2 3 2 48000 1 100000"),
+     2, None, alsa_asked(2, 2, 0, False), [], ALSA_PAIR_OPENED),
     ("alsa: can carry six, offers no map",
      {"HALO2_PORT_SOUND_OUTPUT": "alsa", "SOUND_STAND_IN_SPEAKERS": "2-8"},
-     2, None, alsa_asked(2, 8, 0, True), [], "shape 2 3 2 48000 1 100000"),
+     2, None, alsa_asked(2, 8, 0, True), [], ALSA_PAIR_OPENED),
+    ("alsa: the way to a sound server, which takes any number of channels",
+     {"HALO2_PORT_SOUND_OUTPUT": "alsa", "SOUND_STAND_IN_SPEAKERS": "1-64/2/3,4/3,4,5,6,7,8"},
+     2, None, alsa_asked(1, 64, 3, False), [], ALSA_PAIR_OPENED),
     ("alsa: a studio's interface of ten channels and no fewer",
      {"HALO2_PORT_SOUND_OUTPUT": "alsa", "SOUND_STAND_IN_SPEAKERS": "10-10"},
-     2, None, alsa_asked(10, 10, 0, True), [], "shape 2 3 2 48000 1 100000"),
+     2, None, alsa_asked(10, 10, 0, True), [], ALSA_PAIR_OPENED),
     ("alsa: a busy device gives no answer",
      {"HALO2_PORT_SOUND_OUTPUT": "alsa", "SOUND_STAND_IN_SPEAKERS": "fail"},
-     2, None, [ALSA_OPEN_ASKED], [], "shape 2 3 2 48000 1 100000"),
+     2, None, [ALSA_OPEN_ASKED], [], ALSA_PAIR_OPENED),
     ("auto: the server refuses, the kernel library is asked next",
      {"HALO2_PORT_SOUND_OUTPUT": "auto", "SOUND_STAND_IN_REFUSE": "pulse",
       "SOUND_STAND_IN_SPEAKERS": "2-8/3,4,5,6,7,8"},
      6, KERNEL_ORDER, PULSE_UNANSWERED + alsa_asked(2, 8, 1, True),
-     ["sound: auto output: alsa", HOST_SPEAKERS_SAID.format("alsa")], "shape 2 3 6 48000 1 100000"),
+     ["sound: auto output: alsa", HOST_SPEAKERS_SAID.format("alsa")], ALSA_SIX_OPENED),
     # (the stand-in's open would answer: the real library's waits)
     ("auto: the server takes the connection and never answers, the card plays",
      {"HALO2_PORT_SOUND_OUTPUT": "auto", "SOUND_STAND_IN_SPEAKERS": "never"},
      2, None, PULSE_UNANSWERED + alsa_asked(0, 0, 0, False), [SERVER_SILENT, "sound: auto output: alsa"],
-     "shape 2 3 2 48000 1 100000"),
+     ALSA_PAIR_OPENED),
 )
 COMPONENT_MAKE = ("make bcde0395-e52f-467c-8e3d-c4579291692e a95664d2-9614-4f35-a746-de8db63617e6 23 -")
 COMPONENT_ASKED = ["setup - 0", COMPONENT_MAKE, "default device 0 0",
                    "activate 1cb9ad4c-dbfa-4c32-b178-c2f568a703b2 23 -", "mix format", "free format",
                    "release client 0", "release device 0", "release list 0", "let go: 0 objects, 0 formats left"]
-WINDOWS_SIX_OPENED = "65534 6 48000 576000 12 16 22"
-WINDOWS_PAIR_OPENED = "1 2 48000 192000 4 16 0"
 WINDOWS_SPEAKER_CASES = (
     ("windows: the six speakers (front, centre, low frequency, rear)", {"SOUND_STAND_IN_SPEAKERS": "6:3f"}, 6, SIX,
      COMPONENT_ASKED, [HOST_SPEAKERS_SAID.format("windows")], WINDOWS_SIX_OPENED),
@@ -181,6 +210,6 @@ def host_speakers_part(bench, check):
             problems.append("asked " + (" | ".join(run.asked) if run.asked is not None else "nothing"))
         if not any(opened in call for call in run.calls):
             problems.append("opened with " + " | ".join(run.calls[:4]))
-        if run.stderr != said:
+        if run.said() != said:
             problems.append("said " + " | ".join(run.stderr))
         check(f"{label}: {'six channels' if channels == 6 else 'the pair'}", problems)

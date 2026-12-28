@@ -1,5 +1,8 @@
-/* port/runtime/windows/pc_check_pc.c: the parts of check-pc.exe on the PC itself: Windows, the game's fixed memory, the
-   folder of the saves and its lock, the clocks. */
+/* port/runtime/windows/pc_check_pc.c checks whether Windows can run the game,
+   reserve its memory, keep its saves and meet its timing needs.
+   Start with part_system for Windows and the processor, part_memory for fixed
+   addresses, part_drives for saves and settings, part_lock for two copies
+   sharing a saves folder or part_clock for power settings and short waits. */
 
 #include "pc_check.h"
 #include "../host_memory.h"
@@ -8,6 +11,7 @@
 
 void part_system(void)
 {
+	enum { PF_XMMI64_INSTRUCTIONS_AVAILABLE = 10 }; /* SSE2 */
 	void *ntdll = dlopen("ntdll.dll", RTLD_NOW);
 	long (__stdcall *version_of)(struct port_version *) = NULL;
 	struct port_version version;
@@ -28,12 +32,12 @@ void part_system(void)
 			"32-bit program the addresses the game's memory is at.", version.major, version.minor, version.build);
 	if (version.major < 10)
 		result(TO_KNOW, "The port is written for Windows 10 and 11, and this one is older.");
-	if (GetACP() == 65001)
+	if (GetACP() == UTF_8)
 		result(PASSED, "Folders with letters of any language in their names can be used.");
 	else
 		result(TO_KNOW, "Only folders with the letters of this Windows's own language can be used (Windows 10 version "
 			"1903 and later take them all): keep the game in a folder with plain letters.");
-	if (IsProcessorFeaturePresent(10))
+	if (IsProcessorFeaturePresent(PF_XMMI64_INSTRUCTIONS_AVAILABLE))
 		result(PASSED, "The processor has what the game asks of it (%ld processors, %lu MB of memory free).",
 			sysconf(_SC_NPROCESSORS_ONLN), (unsigned long)(port_host_free_memory() >> 20));
 	else
@@ -63,9 +67,18 @@ static const char *who_sits(char *to, size_t size, const char *words)
 	return to;
 }
 
-/* the places of the game's memory, which the runtime holds before main as
-   in the game, then the graphics memory's two views, where the graphics
-   device puts them; says what is wrong and gives 1, or 0 */
+/* The game's two views start 0x5000 bytes into the Windows mappings
+   described in host_memory.h. Test the first word the graphics device sees. */
+#define GRAPHICS_VIEW 0x83145000u
+#define GRAPHICS_SECOND_VIEW 0xf3145000u
+#define GRAPHICS_VIEW_BYTES (0x84000000u - GRAPHICS_VIEW)
+#define GRAPHICS_TEST_WORD 0x68616c6fu
+
+/* Checks the fixed memory ranges the runtime reserves before main, as it does
+   in the game. Then maps the two views of graphics memory at the addresses
+   the graphics device uses and checks that a write through one is visible
+   through the other.
+   Reports the problem and returns 1 on failure. Returns 0 on success. */
 static int look_at_memory(void)
 {
 	const struct port_host_place *places;
@@ -75,7 +88,7 @@ static int look_at_memory(void)
 	places = port_host_places(&count);
 	if (again)
 		snprintf(starts, sizeof(starts), " in %d starts, one after another", again + 1);
-	if (port_host_highest_address() < 0x83145000u)
+	if (port_host_highest_address() < GRAPHICS_VIEW)
 	{
 		result(FAILED, "The game's fixed memory lies past the highest address this Windows gives a program. It needs a "
 			"64-bit Windows.");
@@ -94,15 +107,15 @@ static int look_at_memory(void)
 	}
 	if (lacking)
 		return 1;
-	twin = port_host_map_twin((void *)0x83145000u, (void *)0xf3145000u, 0x4000000u - 0x3145000u);
+	twin = port_host_map_twin((void *)GRAPHICS_VIEW, (void *)GRAPHICS_SECOND_VIEW, GRAPHICS_VIEW_BYTES);
 	if (twin != 0)
 	{
 		result(FAILED, "The graphics memory could not be made (error %d): the PC may be out of memory. "
 			"End other programs, or restart the PC, and try again.", errno);
 		return 1;
 	}
-	*(volatile unsigned long *)0x83145000u = 0x68616c6fu;
-	if (*(volatile unsigned long *)0xf3145000u != 0x68616c6fu)
+	*(volatile unsigned long *)GRAPHICS_VIEW = GRAPHICS_TEST_WORD;
+	if (*(volatile unsigned long *)GRAPHICS_SECOND_VIEW != GRAPHICS_TEST_WORD)
 	{
 		result(FAILED, "The graphics memory's two views do not show the same bytes. "
 			"Restart the PC and try again. If it comes again, send this file when you ask for help.");
@@ -131,8 +144,10 @@ static int put_file(const char *path, const char *text)
 	return close(file) == 0 && good ? 0 : -1;
 }
 
-/* the names in a folder that start as the host layer's own second names do */
-static int second_names(const char *folder)
+/* Counts entries in this folder whose names begin with port~.
+   The Windows file layer uses this prefix for temporary names when it
+   replaces or deletes open files. */
+static int count_temporary_names(const char *folder)
 {
 	DIR *list = opendir(folder);
 	struct dirent *entry;
@@ -144,9 +159,12 @@ static int second_names(const char *folder)
 	return count;
 }
 
-/* overwrites and deletes one.bin and two.bin in folder */
+/* Tests whether open files can be replaced and deleted, checks for
+   temporary names left behind and times repeated small file operations.
+   This test overwrites and deletes one.bin and two.bin in folder. */
 static void look_at_files(const char *folder)
 {
+	enum { SMALL_FILE_COUNT = 200, SLOW_FILE_MS = 250 };
 	char one[PATH_ROOM + 40], two[PATH_ROOM + 40], back[16];
 	struct timespec start;
 	long slowest = 0, took;
@@ -176,11 +194,11 @@ static void look_at_files(const char *folder)
 			"The game's saves may fail there: copy its folder to a disk inside the PC.", errno);
 	if (held >= 0)
 		close(held);
-	if (second_names(folder))
+	if (count_temporary_names(folder))
 		result(FAILED, "The files' second names (port~...) stayed behind. "
 			"With no game running they can be deleted.");
 	/* many small files: a virus scanner looks at each */
-	for (i = 0; i < 200; i++)
+	for (i = 0; i < SMALL_FILE_COUNT; i++)
 	{
 		clock_gettime(CLOCK_MONOTONIC, &start);
 		if (put_file(two, "a small file") || rename(two, one) != 0 || (i % 2 && unlink(one) != 0))
@@ -193,7 +211,7 @@ static void look_at_files(const char *folder)
 		result(FAILED, "%d of 200 small files could not be written, renamed or deleted (the last error %d): another program "
 			"holds them. End programs that copy or sync the folder, or copy it to a place of your own. A virus scanner can do it "
 			"too: leave that one on, and send this file when you ask for help.", failed, errno);
-	else if (slowest > 250)
+	else if (slowest > SLOW_FILE_MS)
 		result(TO_KNOW, "200 small files were written, but one took %ld ms: a virus scanner may be looking at each. That "
 			"is no fault; the game may stand still for a moment when it saves.", slowest);
 	else
@@ -220,17 +238,23 @@ static uint64_t bytes_of_copies(const char *root)
 }
 
 /* the room the game's copies of its maps want, and the files of a disc's
-   image when the player gives one, in MB */
+   image when the player has them copied, in MB */
 #define COPIES_MB 1600
 #define IMAGE_MB 5000
 
-/* folder: a folder of the check's own in root, where the game's saves are */
+/* Reports the drive type, file system, precision of file times and available
+   space for map copies and saves. Also reports when unpacking a disc image
+   may need more space.
+   folder is the check's own directory inside root, the game's saves folder.
+   place identifies which saves folder the game uses. */
 static void look_at_drive(const char *folder, const char *root, int place)
 {
 	port_wide path[PORT_HOST_WIDE_SIZE], volume[300], kind[64];
 	char plain[80], word[80], file_name[PATH_ROOM + 40];
 	struct statvfs room;
-	struct port_file_times times = {1700000001, 1700000001}; /* an odd second */
+	enum { DRIVE_REMOVABLE = 2, DRIVE_FIXED = 3, DRIVE_REMOTE = 4 };
+	const int64_t odd_second = 1700000001;
+	struct port_file_times times = {odd_second, odd_second};
 	struct stat status;
 	unsigned int drive;
 	int file, coarse = 0;
@@ -247,13 +271,13 @@ static void look_at_drive(const char *folder, const char *root, int place)
 	if (put_file(file_name, "x") == 0 && (file = open(file_name, O_RDWR)) >= 0)
 	{
 		if (_futime64(file, &times) == 0 && fstat(file, &status) == 0)
-			coarse = status.st_mtim.tv_sec != 1700000001;
+			coarse = status.st_mtim.tv_sec != odd_second;
 		close(file);
 	}
 	unlink(file_name);
 	result(TO_KNOW, "The folder is on %s with the file system %s; its files' times are kept to %s.",
-		drive == 2 ? "a drive that can be taken out" : drive == 4 ? "a drive on the network" :
-		drive == 3 ? "a fixed drive" : "a drive", outside_words(plain, sizeof(plain), word),
+		drive == DRIVE_REMOVABLE ? "a drive that can be taken out" : drive == DRIVE_REMOTE ? "a drive on the network" :
+		drive == DRIVE_FIXED ? "a fixed drive" : "a drive", outside_words(plain, sizeof(plain), word),
 		coarse ? "two seconds" : "a second or better");
 	if (statvfs(folder, &room) == 0)
 	{
@@ -275,9 +299,10 @@ static void look_at_drive(const char *folder, const char *root, int place)
 		else
 			result(PASSED, "There is room for the game's copies and saves (about 1,500 MB; %lu GB are free).", free_mb >> 10);
 		if (place == SAVES_USERS && free_mb >= COPIES_MB && free_mb < COPIES_MB + IMAGE_MB &&
-			!(getenv("HALO2_PORT_DRIVE_D") && *getenv("HALO2_PORT_DRIVE_D")) && !remembered_copy(copy, sizeof(copy)))
-			result(TO_KNOW, "If you play from the image of your disc, its files are copied there too, once: that takes about "
-				"5 GB more, and %lu MB are free. A folder with the disc's files is used where it is.", free_mb);
+			!port_setting("HALO2_PORT_DRIVE_D") && !remembered_copy(copy, sizeof(copy)))
+			result(TO_KNOW, "If you want the files of your disc's image copied, they go there too: that takes about 5 GB more, and "
+				"%lu MB are free. The game can also play from the image where it lies, or from a folder with the disc's files.",
+				free_mb);
 	}
 }
 
@@ -313,7 +338,7 @@ static unsigned long names_left(const char *folder, int depth)
 		if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, ".."))
 			continue;
 		if (strcmp(entry->d_name, "port~saves.room") == 0)
-			continue; /* room kept for one more save (saves.c) when the disk allows */
+			continue; /* room kept for one more save (save_full_disk.c) when the disk allows */
 		if (strncmp(entry->d_name, "port~", 5) == 0)
 			count++;
 		else if (snprintf(path, sizeof(path), "%s\\%s", folder, entry->d_name) < (int)sizeof(path) && is_folder(path))
@@ -339,22 +364,13 @@ static void look_at_own_folder(void)
 	unlink(path);
 }
 
-void part_drives(void)
+/* Warn about unusable settings and problems with the game's folder. */
+static void check_saves_location(int kind)
 {
-	char root[PATH_ROOM], folder[PATH_ROOM + 40];
-	const char *letters = GetACP() == 65001 ? LETTERS : PLAIN_LETTERS;
-	DIR *list;
-	struct dirent *entry;
-	int was_there, seen = 0, kind = saves_folder(root, sizeof(root));
-	if (kind < 0)
-	{
-		result(FAILED, "This folder's name is too long, or has letters this Windows does not give the game. Put the game's folder "
-			"nearer to the top of the drive, in a folder with plain letters.");
-		return;
-	}
-	if (port_settings_unusable())
+	const unsigned unusable = port_settings_unusable();
+	if (unusable)
 		result(TO_KNOW, "The settings file, settings.txt, has lines that the game cannot use (%u of them): its own values count there. "
-			"The game's log, log.txt, says of each what is wrong with it.", port_settings_unusable());
+			"The game's log, log.txt, says of each what is wrong with it.", unusable);
 	if (port_settings_beside())
 		result(TO_KNOW, "There is a settings.txt in this folder, beside the game's program, and the game does not read it. It reads the "
 			"one in %s: put your lines into that one.", saves_words(kind));
@@ -365,18 +381,58 @@ void part_drives(void)
 			"folder to a place that is not synced.");
 	if (kind != SAVES_BESIDE)
 		look_at_own_folder();
+}
+
+/* Reports temporary names in an existing saves folder before the check
+   creates its test files there. */
+static void check_leftover_files(const char *root, int kind)
+{
+	unsigned long left = names_left(root, 0);
+	if (left)
+		result(FAILED, "%lu files with a name that begins with port~ are left from an earlier game, in %s: a game that "
+			"was cut off (or one that runs now) leaves them, no other should. With no game running they can be deleted.",
+			left, saves_words(kind));
+	else
+		result(PASSED, "Earlier games left no half-written files.");
+}
+
+/* Check that the directory listing preserves the test folder's exact name. */
+static void check_folder_name(const char *root, const char *letters, int utf8)
+{
+	int seen = 0;
+	struct dirent *entry;
+	DIR *list = opendir(root);
+	while (list && (entry = readdir(list)) != NULL)
+		seen |= strcmp(entry->d_name, letters) == 0;
+	if (list)
+		closedir(list);
+	if (!seen)
+		result(FAILED, "A folder with letters of other languages in its name did not come back as it was made. Keep the game in "
+			"a folder with plain letters.");
+	else if (utf8)
+		result(PASSED, "The folder for saves and settings can be written to, and one with a space and letters of other "
+			"languages in its name works.");
+	else
+		result(PASSED, "The folder for saves and settings can be written to.");
+}
+
+void part_drives(void)
+{
+	char root[PATH_ROOM], folder[PATH_ROOM + 40];
+	const int utf8 = GetACP() == UTF_8;
+	const char *letters = utf8 ? LETTERS : PLAIN_LETTERS;
+	int was_there, kind = saves_folder(root, sizeof(root));
+	if (kind < 0)
+	{
+		result(FAILED, "This folder's name is too long, or has letters this Windows does not give the game. Put the game's folder "
+			"nearer to the top of the drive, in a folder with plain letters.");
+		return;
+	}
+	check_saves_location(kind);
 	was_there = is_folder(root);
 	if (was_there)
-	{
-		unsigned long left = names_left(root, 0);
-		if (left)
-			result(FAILED, "%lu files with a name that begins with port~ are left from an earlier game, in %s: a game that "
-				"was cut off (or one that runs now) leaves them, no other should. With no game running they can be deleted.",
-				left, saves_words(kind));
-		else
-			result(PASSED, "Earlier games left no half-written files.");
-	}
-	if (!was_there && mkdir(root, 0777) != 0)
+		check_leftover_files(root, kind);
+	else if (mkdir(root, 0777) != 0)
 	{
 		result(FAILED, kind == SAVES_USERS ? USERS_WORDS : "The folder that HALO2_PORT_ROOT names for saves and settings is not there "
 			"and could not be made (error %d). Name another one, or take the setting away.", errno);
@@ -392,26 +448,14 @@ void part_drives(void)
 	}
 	else
 	{
-		list = opendir(root);
-		while (list && (entry = readdir(list)) != NULL)
-			seen |= strcmp(entry->d_name, letters) == 0;
-		if (list)
-			closedir(list);
-		if (!seen)
-			result(FAILED, "A folder with letters of other languages in its name did not come back as it was made. Keep the game in "
-				"a folder with plain letters.");
-		else if (letters[9] != 'p')
-			result(PASSED, "The folder for saves and settings can be written to, and one with a space and letters of other "
-				"languages in its name works.");
-		else
-			result(PASSED, "The folder for saves and settings can be written to.");
+		check_folder_name(root, letters, utf8);
 		look_at_files(folder);
 		look_at_drive(folder, root, kind);
 		if (rmdir(folder) != 0)
 		{
-			int no = errno;
+			const int saved_errno = errno;
 			result(TO_KNOW, "The check's own folder, its name beginning with pc-check, could not be taken away (error %d): delete "
-				"it by hand, in %s.", no, saves_words(kind));
+				"it by hand, in %s.", saved_errno, saves_words(kind));
 		}
 	}
 	if (!was_there)
@@ -436,9 +480,13 @@ static unsigned long pc_time(void)
 	return (unsigned long)now.tv_sec * 1000 + (unsigned long)(now.tv_nsec / 1000000);
 }
 
-/* the first copy: takes the lock, says so and since when, and is gone half a
-   second later without letting go, as a copy ended from the task list is */
 #define LOCK_HELD_MS 500
+#define HOLDER_START_TIMEOUT_MS 10000
+#define LOCK_RELEASE_TIMEOUT_MS 5000
+#define LOCK_ATTEMPTS 3
+
+/* Take the lock, report when it was acquired and terminate half a second
+   later without releasing it, as if stopped from the task list. */
 void part_lock_holder(void)
 {
 	char folder[PATH_ROOM], line[40];
@@ -454,13 +502,12 @@ struct holder
 {
 	char text[64];
 	unsigned long status;
-	int answer;
 };
 
 static void *run_holder(void *argument)
 {
 	struct holder *holder = argument;
-	holder->answer = run_part("lock-holder", holder->text, sizeof(holder->text), &holder->status, 10);
+	(void)run_part("lock-holder", holder->text, sizeof(holder->text), &holder->status, 10);
 	return NULL;
 }
 
@@ -473,7 +520,6 @@ void part_lock(void)
 	intptr_t lock = -1;
 	int was_there, answer = 0, refused = 0, late = 0, turn;
 	long waited = 0;
-	memset(&holder, 0, sizeof(holder));
 	if (saves_folder(root, sizeof(root)) < 0 || lock_folder(folder, sizeof(folder)) != 0)
 		return;
 	was_there = is_folder(root);
@@ -486,7 +532,7 @@ void part_lock(void)
 	}
 	/* A PC with much to do may look only when the other process is gone again:
 	   the lock is free by then, and that shows nothing. So it is tried anew */
-	for (turn = 0; turn < 3 && (!turn || late); turn++)
+	for (turn = 0; turn < LOCK_ATTEMPTS && (!turn || late); turn++)
 	{
 		memset(&holder, 0, sizeof(holder));
 		answer = refused = late = 0;
@@ -494,12 +540,12 @@ void part_lock(void)
 			return;
 		clock_gettime(CLOCK_MONOTONIC, &start);
 		/* until the other process has it; then until it is gone */
-		while (milliseconds_since(&start) < 10000 && !strstr(holder.text, "."))
+		while (milliseconds_since(&start) < HOLDER_START_TIMEOUT_MS && !strstr(holder.text, "."))
 			pause_ms(5);
 		if (stands_in("busy"))
 			pause_ms(2 * LOCK_HELD_MS);
 		clock_gettime(CLOCK_MONOTONIC, &start);
-		while (milliseconds_since(&start) < 5000 && (answer = port_host_folder_take(folder, &lock)) == 0)
+		while (milliseconds_since(&start) < LOCK_RELEASE_TIMEOUT_MS && (answer = port_host_folder_take(folder, &lock)) == 0)
 		{
 			refused = 1;
 			pause_ms(1);
@@ -526,7 +572,7 @@ void part_lock(void)
 	else if (answer != 1)
 		result(FAILED, "A copy that ended while it saved kept the saves locked for more than 5 s. "
 			"After a game that was cut off, wait a minute before you start the next.");
-	else if (second_names(folder))
+	else if (count_temporary_names(folder))
 		result(FAILED, "The lock's file (port~saves.lock) stayed behind. "
 			"With no game running it can be deleted.");
 	else
@@ -564,6 +610,8 @@ struct port_power
 
 void part_clock(void)
 {
+	const unsigned long WS_POPUP = 0x80000000ul;
+	const long wait_limit_ms = 600; /* total for 200 one-millisecond waits */
 	void *user = dlopen("user32.dll", RTLD_NOW), *kernel = dlopen("kernel32.dll", RTLD_NOW);
 	void *(__stdcall *create)(unsigned long, const char *, const char *, unsigned long, int, int, int, int, void *, void *,
 		void *, void *) = NULL;
@@ -572,7 +620,7 @@ void part_clock(void)
 	struct port_power power;
 	void *window = NULL;
 	long took, worst, hidden = 0;
-	int tries;
+	int tries, short_enough;
 	memset(&power, 0, sizeof(power));
 	power.plugged_in = 1;
 	if (kernel)
@@ -586,7 +634,7 @@ void part_clock(void)
 	else if (!power.plugged_in)
 		result(TO_KNOW, "This PC runs on its battery: many are slower then.");
 	took = wait_often(&worst);
-	if (took <= 600)
+	if (took <= wait_limit_ms)
 		result(PASSED, "Short waits are short: 200 waits of a millisecond took %ld ms, the longest %ld ms.", took, worst);
 	else
 		result(FAILED, "200 waits of a millisecond took %ld ms (up to 600 is right), the longest %ld ms: the game would run "
@@ -600,7 +648,7 @@ void part_clock(void)
 		*(void **)&destroy = dlsym(user, "DestroyWindow");
 	}
 	if (create)
-		window = create(0, "STATIC", "", 0x80000000ul, 0, 0, 64, 64, NULL, NULL, NULL, NULL);
+		window = create(0, "STATIC", "", WS_POPUP, 0, 0, 64, 64, NULL, NULL, NULL, NULL);
 	if (!window)
 	{
 		result(NOT_CHECKED, "No window could be made, so the waits of a covered game were not looked at.");
@@ -614,13 +662,14 @@ void part_clock(void)
 		long once = wait_often(&worst) + (stands_in("covered") ? 2900 : 0);
 		if (tries == 0 || once < hidden)
 			hidden = once;
-		if (hidden <= 600 || hidden <= took + took / 2)
+		short_enough = hidden <= wait_limit_ms || hidden <= took + took / 2;
+		if (short_enough)
 			break;
 		pause_ms(500);
 	}
 	if (destroy)
 		destroy(window);
-	if (hidden <= 600 || hidden <= took + took / 2)
+	if (short_enough)
 		result(PASSED, "They stay short in a program whose window nobody sees (%ld ms).", hidden);
 	else
 		result(FAILED, "They get long in a program whose window nobody sees (%ld ms): the game would slow down while another "

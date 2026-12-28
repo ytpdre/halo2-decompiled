@@ -199,7 +199,8 @@ CHECK_OFFSET(s_squad_datum, bsp_index, 0x7e);
 CHECK_OFFSET(s_squad_datum, target_object_index, 0x80);
 CHECK_OFFSET(s_squad_datum, enabled_types, 0x84);
 
-/* An actor in g_actors as the squad code reads it: its links to its squad and its status flags.
+/* An actor in g_actors as the squad code reads it, with its squad links and status flags.
+   Its clump is a group of nearby actors on the same team that share what they know about objects.
    s_actor_view in actor_datum.h is the same record with the behavior slots and commands. */
 struct s_actor_datum
 {
@@ -256,7 +257,7 @@ struct s_actor_datum
 	byte unknown32a[0x3f4 - 0x32a];
 	long location_record_index;    /* Dynamic firing point record, or NONE. */
 	long location_record_owner_index; // Object supplying dynamic firing points, or NONE.
-	short location_record_update_count; // Failed updates in ticks. Passing the attachment test resets the count.
+	short location_record_failed_update_ticks; // Failed updates in ticks. Passing the attachment test resets the count.
 	byte unknown3fe[0x620 - 0x3fe];
 	short fire_inhibit_ticks;
 	byte unknown622[0x858 - 0x622];
@@ -278,7 +279,8 @@ CHECK_OFFSET(s_actor_datum, is_pursuing_aggressively, 0x225);
 CHECK_OFFSET(s_actor_datum, character_index, 0x54);
 CHECK_OFFSET(s_actor_datum, fire_inhibit_ticks, 0x620);
 
-/* A walk over g_squads. squad_index is the slot in the pool, without the salt. */
+/* A walk over g_squads. When the walk sets squad_index, it gives the pool slot without the salt.
+   next_squad_record in squad_management.cpp leaves this field untouched. It keeps the slot in records.index. */
 struct s_squad_pool_iterator
 {
 	s_squad_datum *squad;

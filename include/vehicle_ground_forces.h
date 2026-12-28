@@ -1,4 +1,6 @@
-/* Hover points lift the vehicle. Wheels and other friction points support it, grip the ground and slip.
+/* Defines the vehicle's driving flags and the ground contacts used in each physics step.
+   The flags track driving and motion and help select which model regions show fast motion.
+   Hover points lift the vehicle. Wheels and other friction points support it, grip the ground and slip.
    Each tick the drive combines the forces at these markers and tests whether the parking brake can hold. */
 
 #ifndef VEHICLE_GROUND_FORCES_H
@@ -55,7 +57,7 @@ struct s_hover_point_definition
 	byte unknown24[0x32 - 0x24];
 	short region_index;  /* Outside the region array, damage causes no wobble. */
 	byte unknown34[4];
-	real strengths[k_hover_damage_state_count];  /* Fraction of lift that noise can remove at each damage state. */
+	real wobble_by_damage_state[k_hover_damage_state_count];  /* Fraction of lift that noise can remove at each damage state. */
 };
 
 /* The vehicle tag selects which contacts the drive powers, the handbrake stops or damage can destroy. */
@@ -92,12 +94,13 @@ struct s_friction_point_definition
 	c_surface_material_index material;
 	short damage_state_threshold;
 	long damage_region_name;
-	long region_index;  /* NONE if damage cannot disable this point. */
+	long region_index;  /* NONE prevents damage from disabling this point. A valid region also requires can_be_destroyed
+	                    for damage at or above damage_state_threshold to disable the point. */
 };
 
 CHECK_SIZE(s_hover_point_definition, 0x4c);
 CHECK_OFFSET(s_hover_point_definition, region_index, 0x32);
-CHECK_OFFSET(s_hover_point_definition, strengths, 0x38);
+CHECK_OFFSET(s_hover_point_definition, wobble_by_damage_state, 0x38);
 CHECK_SIZE(s_friction_point_definition, 0x4c);
 CHECK_OFFSET(s_friction_point_definition, flags, 4);
 CHECK_OFFSET(s_friction_point_definition, material, 0x40);
@@ -146,7 +149,8 @@ struct s_friction_point
 	bool touching;
 	bool sliding;
 	bool braking;  /* The handbrake is engaged and this point uses it. */
-	bool locked;  /* The wheel drive has stopped rotation with the wheel brakes. */
+	bool locked;  /* The wheel brakes make friction oppose all motion along the surface.
+	                 The drive sets the rolling speed of powered wheels to zero. */
 	real compression;  /* Radius minus hit distance in world units, clamped to 0.001 through radius on a hit,
 	                      zero on a miss. */
 	real load;  /* Support force along the normal. */
@@ -155,7 +159,8 @@ struct s_friction_point
 	vector3f support;
 	vector3f normal;
 	long contact_handle;  /* Set to NONE on a batch hit. */
-	/* The driver clears these explicitly. A material constructor would also write them on entry. */
+	/* The drive clears each contact's material index explicitly. A material constructor
+	   would also write the index on entry. */
 	short material_index;
 	byte unknownb2;
 	bool destroyed;
@@ -163,14 +168,16 @@ struct s_friction_point
 };
 CHECK_SIZE(s_friction_point, 0xd8);
 
-/* One tick of the vehicle's physics. Setup supplies the body and marker transforms. The drive
-   sets steering in radians and the rolling speeds. Ground friction then contributes to engine_load_torque. */
+/* One tick of the vehicle's physics. Setup supplies the body and marker transforms.
+   The skating drive stores the heading error in radians in steering. The wheel drive
+   turns the contact matrices. The drive supplies rolling speeds for powered contacts.
+   Ground friction then contributes to engine_load_torque. */
 struct s_vehicle_physics_state
 {
 	long object_index;
 	s_vehicle_physics_definition *definition;
 	transform4x3f matrix;
-	matrix3x3 world_inertia_tensor;
+	matrix3x3 local_inertia_tensor;
 	point3f mass_center;
 	real mass;
 	real engine_load_torque;  /* Powered contacts subtract forward friction and add backward friction. */
@@ -203,7 +210,7 @@ CHECK_OFFSET(s_friction_point, speed, 0x8c);
 CHECK_OFFSET(s_friction_point, material_index, 0xb0);
 CHECK_OFFSET(s_friction_point, destroyed, 0xb3);
 CHECK_OFFSET(s_vehicle_physics_state, matrix.rotation, 0xc);
-CHECK_OFFSET(s_vehicle_physics_state, world_inertia_tensor, 0x3c);
+CHECK_OFFSET(s_vehicle_physics_state, local_inertia_tensor, 0x3c);
 CHECK_OFFSET(s_vehicle_physics_state, mass_center, 0x60);
 CHECK_OFFSET(s_vehicle_physics_state, mass, 0x6c);
 CHECK_OFFSET(s_vehicle_physics_state, movement_input, 0x74);

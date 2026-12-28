@@ -1,7 +1,8 @@
 // @flags /O2 /arch:SSE /Gr
 /* Keeps an object's placement, physics and cluster membership in step as it joins or leaves a parent,
-   moves through the map or leaves the game. The map is divided into clusters, regions joined by portals,
-   and an object is linked to each one that its bounding sphere reaches.
+   moves through the map or leaves the game. Clusters are regions of the map joined by portals.
+   An object's bounding sphere normally selects its clusters. A flag can select the whole map instead.
+   The game links an object to at most 256 clusters.
    Also creates scenario objects, tests visibility for cleanup and sends a local player's melee hit to the host.
    Start at object_attach_by_markers near the end for child objects, at object_add_to_clusters for the map and at
    object_start_attachments for lights, sounds, effects and contrails. */
@@ -307,6 +308,7 @@ short object_find_markers(long object_index, long marker_name, s_object_marker *
 	return result;
 }
 
+// Requests rest for an object or wakes it and its parents.
 // Kept out of line to match the original's code.
 __declspec(noinline) void __stdcall object_set_physics_at_rest(long object_index, bool at_rest);
 // Sets the rest flag or wakes the object and its parents. Bipeds, vehicles, machines, crates and
@@ -1105,6 +1107,7 @@ void __stdcall object_add_to_clusters(long object_index, long supplied_location)
 		object->object_flags |= k_object_outside_structure_flag;
 
 	// A full mask selects every cluster, but the partition takes only the first 256.
+	// Round the cluster count up to whole 32-bit words. Each cluster takes one bit.
 	dword cluster_bits[k_game_cluster_mask_words];
 	dword *bits = 0;
 	if ((bool)((object->object_flags >> _object_all_clusters_bit) & 1))
@@ -1393,7 +1396,12 @@ long __stdcall simulation_object_create_from_scenario(s_entity_info *info)
 	return result;
 }
 
-// Copies the pose from the main rigid body and velocity from the first, and notes whether the object rests.
+// Updates the object's pose, velocities and rest flag from physics. A movable main body supplies the pose
+// unless animation controls it. While the bodies are active, the first body supplies the velocities in
+// that case. A rotation lock leaves the object's orientation and angular velocity alone during that update.
+// An immovable main body or one controlled by animation leaves the pose alone and sets both velocities
+// to zero. The first inactive tick keeps the last pose and velocities. Later inactive ticks set both
+// velocities to zero if the component has rigid bodies.
 // An object without active physics inherits its parent's rest flag or rests if it has no parent.
 // @retail 0xbc5e0
 void __stdcall object_copy_physics_motion(long object_index)
@@ -1413,7 +1421,8 @@ void __stdcall object_copy_physics_motion(long object_index)
 		else
 			component->flags &= ~k_component_normalize_axes;
 
-		// A point-tracked or immovable component keeps its pose and zeroes its velocities.
+		// Point tracking lets animation move the body. A point-tracked or immovable component
+		// keeps its pose and zeroes its velocities.
 		if (component->rigid_bodies.size > 0)
 		{
 			if (!TEST_FIELD_BIT(component->is_point_tracked) && havok_component_main_rigid_body_movable(component))
@@ -1489,9 +1498,9 @@ PRIVATE __forceinline void object_attachment_point(transform4x3f const *matrix, 
 	result->z = matrix->forward.k * x + matrix->left.k * y + matrix->up.k * z + matrix->position.z;
 }
 
-// Attaches an object to a node of a parent, keeping its world pose while moving its updates and cluster links
-// to the root. It does nothing if the object has a parent or sibling link, is held by another unit, or would
-// become its own ancestor.
+// Attaches an object to a node of its parent and keeps its world pose. The child loses its own cluster
+// links and relies on the root for cluster membership and updates. The function does nothing if the object
+// has a parent or sibling link, is held by another unit, or would become its own ancestor.
 // @retail 0xb93b0
 void __stdcall object_link_to_parent_node(long parent_index, long child_index, short node)
 {
@@ -1585,8 +1594,10 @@ void __stdcall object_link_to_parent_node(long parent_index, long child_index, s
 	}
 }
 
-// Attaches an object to a parent so that its marker meets the marker of the parent. Without a name for the
-// object's own marker, its origin goes there. Even a rejected attachment moves and deactivates the child.
+// Attaches an object to a parent so that their markers meet. Without a name for the child's marker,
+// the child's origin goes to the parent marker. The function deactivates the child, removes its cluster
+// links and tries to move it before checking whether it can attach. Rejection of the link does not
+// undo these steps.
 // @retail 0xb8ee0
 void __stdcall object_attach_by_markers(long parent_index, long parent_marker_name, long child_index, long child_marker_name)
 {

@@ -1,8 +1,9 @@
-/* port/runtime/saves_test_folder.h: the "broken" tests in saves_test.cpp.
-   Check which damaged or unfinished saves the game lists or recovers,
-   and whether it can still create and delete a save beside them. */
-
-static const wchar_t g_second_name[] = L"Second";
+/* port/runtime/saves_test_folder.h tests how the game handles damaged,
+   unfinished and copied saves in the "broken" mode of saves_test.cpp.
+   Start with broken() for the order of the checks. They cover damaged
+   name files, unfinished profiles, interrupted renames, creating and
+   deleting saves beside damaged ones, and save dates on Linux.
+   See saves_test_names.h for duplicate names and the longest name. */
 
 static void strange_neighbours()
 {
@@ -24,20 +25,20 @@ static void strange_neighbours()
 			CreateDirectoryA(left[i].folder, NULL);
 		if (left[i].size < 0)
 			CreateDirectoryA(left[i].file, NULL);
-		else if (port_host_path(left[i].file, host, sizeof(host)) == 0)
+		else if (left[i].file && port_host_path(left[i].file, host, sizeof(host)) == 0)
 		{
 			memset(g_back, 'a', sizeof(g_back));
-			if (left[i].file)
-				make_file(host, left[i].bytes ? (const void *)left[i].bytes : g_back, left[i].size);
+			make_file(host, left[i].bytes ? (const void *)left[i].bytes : g_back, left[i].size);
 		}
 		/* Wait until the runtime can rule out a save still being made by another program. */
 		if (left[i].folder)
 			Sleep(PAST_MAKING_MS);
 		before = list();
-		bool good = XCreateSaveGame("u:\\", g_second_name, CREATE_NEW, 0, folder, sizeof(folder)) == ERROR_SUCCESS &&
+		bool good = XCreateSaveGame("u:\\", g_other_name, CREATE_NEW, 0, folder, sizeof(folder)) == ERROR_SUCCESS &&
 			list() == before + 1;
-		good = good && XCreateSaveGame("u:\\", g_second_name, CREATE_NEW, 0, folder, sizeof(folder)) != ERROR_SUCCESS;
-		XDeleteSaveGame("u:\\", g_second_name);
+		good = good && XCreateSaveGame("u:\\", g_other_name, CREATE_NEW, 0, folder, sizeof(folder)) != ERROR_SUCCESS &&
+			list() == before + 1;
+		XDeleteSaveGame("u:\\", g_other_name);
 		TEST_CHECK("XCreateSaveGame", left[i].what, good && list() == before);
 		if (left[i].file && left[i].size >= 0)
 			DeleteFileA(left[i].file);
@@ -66,9 +67,9 @@ static void lost_names()
 		make_file(host, "words", 5);
 		port_host_path("u:\\00000001\\savename.port", host, sizeof(host));
 		make_file(host, lost[i].bytes, lost[i].size);
-		bool good = list() == 0 && XCreateSaveGame("u:\\", g_second_name, CREATE_NEW, 0, folder, sizeof(folder)) == ERROR_SUCCESS &&
+		bool good = list() == 0 && XCreateSaveGame("u:\\", g_other_name, CREATE_NEW, 0, folder, sizeof(folder)) == ERROR_SUCCESS &&
 			strstr(folder, "00000002") != NULL && list() == 1;
-		XDeleteSaveGame("u:\\", g_second_name);
+		XDeleteSaveGame("u:\\", g_other_name);
 		good = good && list() == 0 && GetFileAttributesA("u:\\00000001\\profile") != 0xffffffff;
 		TEST_CHECK("XFindFirstSaveGame", lost[i].what, good);
 		DeleteFileA("u:\\00000001\\savename.port");
@@ -81,25 +82,25 @@ static void lost_names()
    or zero for a save another program may still be writing. saves is the expected list size. */
 static void half_made_saves()
 {
+	static const long long FUTURE_SAVE_TIME = 4000000000ll;
 	char folder[256], host[1100];
 	static const struct { const char *what; int size; long long made; int saves; const char *picture; } half[] = {
-		{"a save that was being made when the program ended is none", 0, 1000000000ll, 0, ""},
-		{"the same with its picture still to be put in its place is none", 0, 1000000000ll, 0, ".port-whole"},
-		{"the same in a folder whose time is ahead of the PC's clock is none", 0, 4000000000ll, 0, ""},
-		{"the same with its file written is one", 5, 1000000000ll, 1, ""},
+		{"a save that was being made when the program ended is none", 0, OLD_SAVE_TIME, 0, ""},
+		{"the same with its picture still to be put in its place is none", 0, OLD_SAVE_TIME, 0, ".port-whole"},
+		{"the same in a folder whose time is ahead of the PC's clock is none", 0, FUTURE_SAVE_TIME, 0, ""},
+		{"the same with its file written is one", 5, OLD_SAVE_TIME, 1, ""},
 		{"a save another program is making now is one", 0, 0, 1, ""}};
 	for (int i = 0; i < 5; i++)
 	{
 		CreateDirectoryA("u:\\00000001", NULL);
 		port_host_path("u:\\00000001\\savename.port", host, sizeof(host));
-		make_file(host, g_second_name, sizeof(g_second_name) - sizeof(g_second_name[0]));
+		make_file(host, g_other_name, sizeof(g_other_name) - sizeof(g_other_name[0]));
 		port_host_path("u:\\00000001\\profile", host, sizeof(host));
 		make_file(host, "words", half[i].size);
 		port_host_path("u:\\00000001\\SaveImage.xbx", host, sizeof(host));
 		make_file(beside(host, half[i].picture), "picture", 7);
-		port_host_path("u:\\00000001\\profile", host, sizeof(host));
-		host[test_length(host) - sizeof("/profile") + 1] = 0;
 #ifdef __ELF__
+		port_host_path("u:\\00000001", host, sizeof(host));
 		if (half[i].made)
 			host_age(host, half[i].made);
 #else
@@ -117,10 +118,10 @@ static void half_made_saves()
 		/* The name is free exactly when the old save is absent from the list. */
 		if (half[i].made)
 			good = good &&
-				(XCreateSaveGame("u:\\", g_second_name, CREATE_NEW, 0, folder, sizeof(folder)) == ERROR_SUCCESS)
+				(XCreateSaveGame("u:\\", g_other_name, CREATE_NEW, 0, folder, sizeof(folder)) == ERROR_SUCCESS)
 					== !half[i].saves &&
 				list() == 1;
-		XDeleteSaveGame("u:\\", g_second_name);
+		XDeleteSaveGame("u:\\", g_other_name);
 		TEST_CHECK("XFindFirstSaveGame", half[i].what, good && (!half[i].made || list() == 0));
 		DeleteFileA("u:\\00000001\\SaveImage.xbx");
 		DeleteFileA("u:\\00000001\\SaveImage.xbx.port-whole");
@@ -143,7 +144,7 @@ static void strange_dates()
 		SYSTEMTIME time;
 		FILETIME local;
 		memset(&time, 0, sizeof(time));
-		XCreateSaveGame("u:\\", g_second_name, OPEN_ALWAYS, 0, folder, sizeof(folder));
+		XCreateSaveGame("u:\\", g_other_name, OPEN_ALWAYS, 0, folder, sizeof(folder));
 		port_host_path(folder, host, sizeof(host));
 		host[test_length(host) - (host[test_length(host) - 1] == '/')] = 0;
 		host_age(host, dates[i].seconds + 40 * 86400);
@@ -174,6 +175,14 @@ static void retry_name()
 	XDeleteSaveGame("u:\\", g_name);
 }
 
+/* Write a signed, numbered profile directly to the host path. */
+static void make_signed_profile(const char *path, DWORD number)
+{
+	fill(number, PROFILE);
+	sign(g_data, PROFILE, g_data + PROFILE);
+	make_file(path, g_data, PROFILE + MARK);
+}
+
 /* A first profile whose signed file never got its final name. */
 static void waiting_profile()
 {
@@ -183,16 +192,14 @@ static void waiting_profile()
 	make_file(host, g_name, sizeof(g_name));
 	port_host_path("u:\\00000001\\profile", host, sizeof(host));
 	make_file(host, "", 0);
-	fill(7, PROFILE);
-	sign(g_data, PROFILE, g_data + PROFILE);
-	make_file(beside(host, ".port-new-00000abc"), g_data, PROFILE + MARK);
+	make_signed_profile(beside(host, g_other_suffix), 7);
 #ifdef __ELF__
 	port_host_path("u:\\00000001", host, sizeof(host));
-	host_age(host, 1000000000);
+	host_age(host, OLD_SAVE_TIME);
 #else
 	Sleep(PAST_MAKING_MS);
 #endif
-	g_scanned_until = seconds_now() + 3600;
+	g_scanned_until = seconds_now() + SCANNER_HOLD_SECONDS;
 	port_saves_start();
 	g_scanned_until = 0;
 	TEST_CHECK("XFindFirstSaveGame", "a first profile waiting beside an empty file survives cleanup",
@@ -200,36 +207,57 @@ static void waiting_profile()
 	XDeleteSaveGame("u:\\", g_name);
 }
 
-/* An interrupted rename leaves the new profile full of zeros and its signed
-   replacement beside it. Recover the replacement before choosing which save to keep. */
-static void waiting_name()
+/* Make the two saves left by an interrupted rename. Leave the second
+   profile's final path in host even if its signed file still has a suffix. */
+static void make_interrupted_rename(const char *suffix, char (&host)[1100])
 {
-	char host[1100];
 	CreateDirectoryA("u:\\00000001", NULL);
 	CreateDirectoryA("u:\\00000002", NULL);
 	port_host_path("u:\\00000001\\savename.old-00000002", host, sizeof(host));
 	make_file(host, g_name, sizeof(g_name));
 	port_host_path("u:\\00000002\\savename.port", host, sizeof(host));
-	make_file(host, g_second_name, sizeof(g_second_name));
-	for (DWORD number = 1; number <= 2; number++)
-	{
-		port_host_path(number == 1 ? "u:\\00000001\\profile" : "u:\\00000002\\profile", host, sizeof(host));
-		fill(number, PROFILE);
-		sign(g_data, PROFILE, g_data + PROFILE);
-		make_file(number == 1 ? host : beside(host, ".port-new-00000abc"), g_data, PROFILE + MARK);
-	}
+	make_file(host, g_other_name, sizeof(g_other_name));
+	port_host_path("u:\\00000001\\profile", host, sizeof(host));
+	make_signed_profile(host, 1);
+	port_host_path("u:\\00000002\\profile", host, sizeof(host));
+	make_signed_profile(beside(host, suffix), 2);
+}
+
+/* An interrupted rename leaves the new profile full of zeros and its signed
+   replacement beside it. Recover the replacement before choosing which save to keep. */
+static void waiting_name()
+{
+	char host[1100];
+	make_interrupted_rename(g_other_suffix, host);
 	memset(g_data, 0, PROFILE + MARK);
 	make_file(host, g_data, PROFILE + MARK);
 	other_drive();
 	TEST_CHECK("XFindFirstSaveGame", "a new name whose file waits beside zeros is the one that counts",
 		list() == 1 && read_back("u:\\00000002\\profile", PROFILE) == 2 && GetFileAttributesA("u:\\00000001") == 0xFFFFFFFF);
-	XDeleteSaveGame("u:\\", g_second_name);
+	XDeleteSaveGame("u:\\", g_other_name);
+}
+
+/* An interrupted rename whose new file is whole, but cannot be read at the next start: neither save may go for that. */
+static void held_name()
+{
+	char host[1100];
+	make_interrupted_rename("", host);
+	other_drive();
+	g_held = "/00000002/profile";
+	list();
+	unwatch();
+	bool good = read_back("u:\\00000001\\profile", PROFILE) == 1 && read_back("u:\\00000002\\profile", PROFILE) == 2;
+	TEST_CHECK("XFindFirstSaveGame", "a new name whose file another program holds: both saves stay until it can be read", good);
+	good = list() == 1 && read_back("u:\\00000002\\profile", PROFILE) == 2 && GetFileAttributesA("u:\\00000001") == 0xFFFFFFFF;
+	TEST_CHECK("XFindFirstSaveGame", "and then the new one counts", good);
+	XDeleteSaveGame("u:\\", g_other_name);
 }
 
 static void broken()
 {
 	retry_name();
 	waiting_name();
+	held_name();
 	waiting_profile();
 	strange_neighbours();
 	lost_names();

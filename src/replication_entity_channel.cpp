@@ -2,8 +2,8 @@
 // Builds the packets of a network game for one other machine. Ranks entity changes for each packet, tracks them until
 // delivery or loss and reads incoming entity messages. Also clears a machine's event channel.
 // Start at c_replication_packet_client::write_packet to see how events, entities and controls share the packet.
-// An entity is a thing that all machines know, such as a unit. A chain is a set of linked entities. The salt in an
-// entity's handle tells it from earlier ones in the same slot.
+// An entity is something the machines can share, such as a unit. A chain is a set of linked entities.
+// The salt in an entity's handle distinguishes it from earlier occupants of the same slot.
 
 #include "base_definitions.h"
 #include "globals.h"
@@ -160,9 +160,9 @@ long c_replication_entity_channel::list_candidates(long observers, long max_coun
 	return count;
 }
 
-// Makes room for a new entity in the slot of an older one, and tells whether the slot is free now. A free slot always
-// qualifies. For an occupied slot the adjusted salt difference must be -7 through -4 or 0 through 3. Replacing a
-// member removes its entire chain.
+// Makes room for a received entity and returns true if its slot is now free. A free slot always qualifies.
+// For an occupied slot, subtract the old salt from the new one. Add 16 if the difference is -8 or less.
+// The result must be -7 through -4 or 0 through 3. Replacing a member removes its entire chain.
 // @retail 0x991d0
 bool replication_entity_replace_older(c_replication_entity_channel *self, long handle, long handler_index, void const *payloads)
 {
@@ -217,7 +217,9 @@ static inline void free_block(void *block)
 	allocator_globals_release(g_network_heap.allocator, block);
 }
 
-// Keep these scans out of line for the original callers.
+// Find the next entity whose creation still awaits delivery.
+// A separate function, replication_entity_is_known_to_peer, tests whether the other machine knows a given entity.
+// Keep both functions out of line for the original callers.
 __declspec(noinline) long replication_entity_next_uncreated(long handle, c_replication_entity_channel *self);
 
 /* Finds the next creation that is pending or awaiting acknowledgement. NONE starts the scan
@@ -532,8 +534,9 @@ static __forceinline void bitstream_finish_and_append(s_bitstream *channel_strea
 	output->rollback_count += STREAM_FIELD(stream_sizes, rollback_count);
 }
 
-// Writes changes in priority order and returns true if a candidate's estimated size exceeds the remaining budget.
-// Smaller candidates can still fit. A sequence of NONE writes only the channel terminators.
+// Tries changes in priority order and returns true if a candidate's estimated size exceeds the remaining budget.
+// Smaller candidates can still fit. The packet carries events first, then entities, then controls.
+// A sequence of NONE writes only the channel terminators.
 // reserved_bits stay free for others and client_bits is not used.
 // @retail 0x97ab0
 bool c_replication_packet_client::write_packet(long sequence, s_bitstream *out, long client_bits, long reserved_bits)
@@ -547,7 +550,8 @@ bool c_replication_packet_client::write_packet(long sequence, s_bitstream *out, 
 
 	// Rate all three channels for the same observers before sorting them together.
 	// The casts to c_replication_entity_channel below use the common virtual methods of c_view_replicator.
-	// A child can carry events, entities or controls.
+	// A child can carry events, entities or controls. The entity signatures let write_item take
+	// a slot index or an event address as a long and write_terminator take the full bitstream.
 	long observers = (long)source->collect_observers();
 	for (long i = 0; i < k_packet_channel_count; i++)
 	{

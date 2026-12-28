@@ -1,29 +1,41 @@
-"""port/online/menu_screens.py: what the menu tests read from a copy's memory: the
-names of an image's addresses, the screens the game shows, the lists on them
-with the item in focus, the session, and the results.
+"""Read a running game's memory for the menu tests.
 
-Nothing here changes the game's memory. Each reader is made for one image, since
-a Linux and a Windows program have their own addresses. The session and results
-readers also keep logs on the copy and in its folder."""
+Start with Screens.objects to find the screens the game shows.
+ScreenReader.read calls the reader for a particular screen. The list
+readers find the visible items and the one in focus. Session.look tracks
+the session state and its leader. Session.log_session_details records the players,
+machines, game type and map. Results.look records the post-game results.
+Names.where gives a function name for a code address.
+
+Nothing here changes the game's memory. Each reader is made for one image,
+since the Linux and Windows programs have their own addresses. The session
+and results readers also keep logs on the copy and in its folder."""
 import os
 import re
 import struct
 import subprocess
 
+MIN_POINTER = 0x10000            # Ignore small integers where a pointer is expected.
+MAX_SYMBOL_OFFSET = 0x100000     # Beyond this, show the address without guessing a function.
 MAP_ROW_RE = re.compile(r"^\s*([0-9a-f]{4}):([0-9a-f]{8})\s+(\S+)\s+([0-9a-f]{8,16})\s+\S")
 MAP_SECTION_RE = re.compile(r"^\s*([0-9a-f]{4}):([0-9a-f]{8})\s+([0-9a-f]+)H\s+(\S+)\s+(CODE|DATA)\s*$")
 MAP_BASE_RE = re.compile(r"^\s*Preferred load address is ([0-9a-fA-F]+)")
 
 
 def map_symbols(map_file):
-    """(the rows, the preferred load address) of a Windows image's map file
-    (the linker's /MAP): each public and static symbol as (address, kind,
-    name), in the address's order, with the address the image has at its
-    preferred base, the kind in nm's letters by the row's section (T in a
-    code section, D in .data or .bss, R in any other), and the name as the
-    ELF image has it: a C name without the underscore a 32-bit COFF object
-    puts in front (C++ names, which start with '?', and fast-call names,
-    with '@', are left)."""
+    """Return the symbol rows and preferred load address from a Windows
+    linker map file (/MAP).
+
+    Each public or static symbol gives one row (address, kind, name).
+    Addresses assume the preferred load address. Rows are in address order.
+
+    The kind uses nm's letters. T means code, D means .data or .bss,
+    and R means any other or unknown section.
+
+    Remove the leading underscore that 32-bit COFF adds to C names so
+    they match the ELF names. Leave import names beginning with '__imp_',
+    C++ names beginning with '?' and fast-call names beginning with '@'
+    unchanged."""
     sections = {}                 # number -> [(start, end, letter)]
     rows = []
     base = 0
@@ -117,7 +129,7 @@ class Names:
         if i < 0:
             return "0x%08x" % address
         base, name = self.syms[i]
-        if address - base > 0x100000:
+        if address - base > MAX_SYMBOL_OFFSET:
             return "0x%08x" % address
         if base in self.folded:
             return "%s+0x%x (one code for %d functions)" % (self.folded[base][0], address - base,
@@ -128,6 +140,8 @@ class Names:
 # ---------------------------------------------------------------- screens
 
 WINDOW_MANAGER = "g_window_manager"         # the game's window manager (include/window_channels.h)
+MANAGER_READ_LIMIT = 0x2000
+MANAGER_READ_DEFAULT = 0x1400     # bytes to read when no symbol follows the manager
 VTABLE_RE = re.compile(r"^\?\?_7([A-Za-z_]\w*)[@~][@~]6B[@~]$")
 
 
@@ -149,7 +163,7 @@ class Screens:
             if Names.plain(name) == WINDOW_MANAGER and kind in "bBdD":
                 self.manager = address
         later = [a for a in syms if self.manager is not None and a > self.manager]
-        self.size = min(min(later) - self.manager, 0x2000) if later else 0x1400
+        self.size = min(min(later) - self.manager, MANAGER_READ_LIMIT) if later else MANAGER_READ_DEFAULT
 
     def objects(self, copy):
         """{class name: the addresses of its screen objects} the copy's
@@ -164,7 +178,7 @@ class Screens:
                 data = mem.read(self.size)
                 found = {}
                 for (pointer,) in struct.iter_unpack("<I", data[:len(data) // 4 * 4]):
-                    if pointer < 0x10000:
+                    if pointer < MIN_POINTER:
                         continue
                     try:
                         mem.seek(pointer)
@@ -209,6 +223,11 @@ WIDGETS_MOST = 32                 # a list has fewer: more of them is a chain th
 
 class Unreadable(Exception):
     """A copy's memory has no whole answer at an address."""
+
+
+def has_focused_item(view):
+    """Return True when the list has visible items and one of them has focus."""
+    return view is not None and bool(view["items"]) and view["focus"] is not None
 
 
 class ScreenReader:
@@ -296,6 +315,11 @@ class ScreenReader:
         return dict(more, items=items, focus=focus[0] if len(focus) == 1 else None)
 
     @staticmethod
+    def pool_note(view):
+        """Show the pool count if it differs from the number of visible items."""
+        return "" if view["data"] == len(view["items"]) else "; %d in the list's pool" % view["data"]
+
+    @staticmethod
     def describe_items(view, words):
         """WORDS of each item, with its number and the focus."""
         return "; ".join("%d %s%s" % (i + 1, words(item), " [focus]" if view["focus"] == i else "")
@@ -306,6 +330,9 @@ class ScreenReader:
 # The title's list of profiles
 PROFILE_LIST = "c_profile_mode_screen"
 PROFILE_SCREEN_LIST = 0x614       # c_profile_mode_screen::menu (c_profile_mode_list), after c_screen_with_menu
+PROFILE_CACHED_FLAG = 1 << 21     # saved_game_list_by_type marks cached file locations
+PROFILE_DATUM_MIN_SIZE = 4
+PROFILE_DATUM_MAX_SIZE = 0x100
 DATUM_INDEX = 4                   # s_profile_list_datum::index: the profile's file index, NONE for "create new profile"
 LIST_ENTRIES = 0x2a8              # c_profile_mode_list::profiles: the shown items' profiles (refresh_cached_records)
 LIST_ENTRY_SIZE = 0x248           # s_profile_list_entry
@@ -332,6 +359,26 @@ ACCOUNT_NONE = 0x1023             # "Don't sign in"
 ACCOUNT_NEW = 0x1971              # the new account item
 
 
+def read_wide_text(record, offset, characters):
+    """Read a field of UTF-16 code units up to its first zero or its end."""
+    return record[offset:offset + 2 * characters].decode("utf-16-le", "replace").split("\0")[0]
+
+
+def read_gamertag(record, offset):
+    """Read the account name up to the first zero or the end of its 16-byte field."""
+    return record[offset:offset + 16].split(b"\0")[0].decode("ascii", "replace")
+
+
+def is_cached_profile_index(index):
+    """Return True for a profile in the game's cache, such as Default."""
+    return bool(index & PROFILE_CACHED_FLAG)
+
+
+def create_profile_position(items):
+    """Return the first visible "create new profile" position, or None if absent."""
+    return next((i for i, item in enumerate(items) if item["index"] is None), None)
+
+
 class ProfileList(ScreenReader):
     """The title's list of profiles. A datum's index is a profile's file index, or
     NONE for "create new profile" (profile_list_rebuild). The name and the account
@@ -346,7 +393,7 @@ class ProfileList(ScreenReader):
         the list's pool holds}."""
         lst = screen + PROFILE_SCREEN_LIST
         size, count, data = self.pool(mem, lst)
-        if not 4 <= size <= 0x100:
+        if not PROFILE_DATUM_MIN_SIZE <= size <= PROFILE_DATUM_MAX_SIZE:
             return None
         profiles, items = self.profiles(mem, lst), []
         for widget, datum in self.widgets(mem, lst):
@@ -365,8 +412,7 @@ class ProfileList(ScreenReader):
             entry = self.peek(mem, lst + LIST_ENTRIES + k * LIST_ENTRY_SIZE, LIST_ENTRY_SIZE)
             index = struct.unpack_from("<I", entry, ENTRY_INDEX)[0]
             if index != NONE_WORD:
-                out[index] = (entry[ENTRY_NAME:ENTRY_NAME + 64].decode("utf-16-le", "replace").split("\0")[0],
-                              entry[ENTRY_ACCOUNT:ENTRY_ACCOUNT + 16].split(b"\0")[0].decode("ascii", "replace"))
+                out[index] = (read_wide_text(entry, ENTRY_NAME, 32), read_gamertag(entry, ENTRY_ACCOUNT))
         return out
 
     @classmethod
@@ -375,10 +421,10 @@ class ProfileList(ScreenReader):
             name = item["name"] if item["name"] is not None else "(no name read)"
             if item["index"] is None:
                 return name
-            return "%s (%s %d%s)" % (name, "the game's own, cached" if (item["index"] >> 21) & 1 else "file", item["index"],
-                                     ", remembers the account %s" % item["account"] if item["account"] else "")
-        return cls.describe_items(view, words) + (
-            "" if view["data"] == len(view["items"]) else "; %d in the list's pool" % view["data"])
+            source = "the game's own, cached" if is_cached_profile_index(item["index"]) else "file"
+            account = ", remembers the account %s" % item["account"] if item["account"] else ""
+            return "%s (%s %d%s)" % (name, source, item["index"], account)
+        return cls.describe_items(view, words) + cls.pool_note(view)
 
 
 class AccountList(ScreenReader):
@@ -398,7 +444,7 @@ class AccountList(ScreenReader):
         for widget, datum in self.widgets(mem, lst):
             raw = self.peek(mem, data + datum * size, size)
             kind = {ACCOUNT_NONE: "none", ACCOUNT_NEW: "new"}.get(struct.unpack_from("<H", raw, ACCOUNT_DATUM_KIND)[0], "account")
-            tag = raw[ACCOUNT_DATUM_TAG:ACCOUNT_DATUM_TAG + 16].split(b"\0")[0].decode("ascii", "replace")
+            tag = read_gamertag(raw, ACCOUNT_DATUM_TAG)
             items.append({"widget": widget, "kind": kind,
                           "name": {"none": "Don't sign in", "new": "the new account item"}.get(kind, tag)})
         return self.view(mem, moved, items, data=count)
@@ -470,8 +516,7 @@ class PauseList(ScreenReader):
 
     @classmethod
     def describe(cls, view):
-        return cls.describe_items(view, lambda item: item["name"]) + (
-            "" if view["data"] == len(view["items"]) else "; %d in the list's pool" % view["data"])
+        return cls.describe_items(view, lambda item: item["name"]) + cls.pool_note(view)
 
 
 class ChoiceDialog(ScreenReader):
@@ -538,12 +583,15 @@ SESSION_LIVE_STATES = range(3, 9)
 SLOTS = "g_player_slots"
 SLOT_SIZE = 0xc70
 SLOT_SIGNED_IN = 0x10
+SLOT_USER_INDEX = 4
 # the map the copy has loaded (g_current_game, the game's options: its name)
 MAP_OPTIONS = "g_current_game"
 MAP_NAME = 0x24                   # its name
+MAP_NAME_BYTES = 0x100
 SESSION_NAMES = {0: "none", 1: "pre-game (the lobby)", 2: "the game's start", 3: "in the game",
                  4: "post-game (the results)", 5: "joining", 6: "matchmaking"}
-SESSION_MARK = "=state %d"
+SESSION_MARK_PREFIX = "=state "
+SESSION_MARK = SESSION_MARK_PREFIX + "%d"
 SESSION_IN_GAME = 3
 SESSION_POST_GAME = 4
 SESSION_PRE_GAME = 1
@@ -552,8 +600,14 @@ SESSION_PRE_GAME = 1
 def session_state(seen):
     """The session's owner state among what a copy shows (HISTORY's marks), or
     None when it was not read."""
-    marks = [name for name in seen if name.startswith("=state ")]
+    marks = [name for name in seen if name.startswith(SESSION_MARK_PREFIX)]
     return int(marks[0].split()[1]) if marks else None
+
+
+def append_session_line(copy, t, text):
+    """Append one timestamped change to the copy's session log."""
+    with open(os.path.join(copy.folder, "session.txt"), "a") as f:
+        f.write("%8.1f %s\n" % (t, text))
 
 
 class Session:
@@ -568,11 +622,15 @@ class Session:
             elif kind in "bBdD" and plain == MAP_OPTIONS:
                 self.options = address
 
-    def house(self, copy):
-        """{"members", "players", "type", "teams": the session's, or None
-        each while there is no live session; "local": whether each of the machine's
-        four controllers is signed in and has a local session user index}, or None
-        when the copy cannot be read."""
+    def read_session_details(self, copy):
+        """Return the session details and the status of the four local controllers.
+        The fields "members", "players", "type" and "teams" are None when
+        there is no live session. Each entry in "local" says whether that
+        controller is signed in and has a local session user index.
+
+        Return None if the required addresses or process are unavailable
+        or a read raises an error. A read that returns fewer than four
+        bytes supplies zero for that word."""
         where = copy.memory()
         if self.address is None or self.slots is None or where is None:
             return None
@@ -586,36 +644,36 @@ class Session:
                     return struct.unpack("<i", data)[0] if len(data) == 4 else 0
                 base = self.address + moved
                 session = word(base + SESSION_OBJECT) & 0xffffffff if word(base) & 0xff else 0
-                if session >= 0x10000 and word(session + SESSION_LIVE) in SESSION_LIVE_STATES:
+                if session >= MIN_POINTER and word(session + SESSION_LIVE) in SESSION_LIVE_STATES:
                     out.update(members=word(session + SESSION_MEMBERS), players=word(session + SESSION_PLAYERS),
                                type=word(session + SESSION_TYPE), teams=word(session + SESSION_TEAMS) & 1)
                 for i in range(4):
                     slot = self.slots + moved + i * SLOT_SIZE
-                    out["local"][i] = bool(word(slot) & SLOT_SIGNED_IN) and word(slot + 4) != -1
+                    out["local"][i] = bool(word(slot) & SLOT_SIGNED_IN) and word(slot + SLOT_USER_INDEX) != -1
         except (OSError, ValueError, OverflowError, struct.error):
             return None
         return out
 
-    def look_house(self, copy, t):
+    def log_session_details(self, copy, t):
         """Notes the session's machines, players and game type, and the map
         loaded, each time one of them changed."""
-        house = self.house(copy)
-        if house is None:
+        details = self.read_session_details(copy)
+        if details is None:
             return
-        text = "no session" if house["members"] is None else \
+        text = "no session" if details["members"] is None else \
             "%d machine%s, %d player%s, game type %d%s" % (
-                house["members"], "" if house["members"] == 1 else "s", house["players"],
-                "" if house["players"] == 1 else "s", house["type"], " with teams" if house["teams"] else "")
-        text += "; this machine's own players: %d" % sum(house["local"])
+                details["members"], "" if details["members"] == 1 else "s", details["players"],
+                "" if details["players"] == 1 else "s", details["type"], " with teams" if details["teams"] else "")
+        text += "; this machine's own players: %d" % sum(details["local"])
         if self.options is not None:
             pid, moved = copy.memory()
             try:
                 with open("/proc/%d/mem" % pid, "rb", buffering=0) as mem:
                     mem.seek(self.options + moved)
                     at, = struct.unpack("<I", mem.read(4))
-                    if at >= 0x10000:
+                    if at >= MIN_POINTER:
                         mem.seek(at + MAP_NAME)
-                        name = mem.read(0x100).split(b"\0")[0].decode("latin-1")
+                        name = mem.read(MAP_NAME_BYTES).split(b"\0")[0].decode("latin-1")
                         if name:
                             text += "; the map loaded: %s" % name.replace("/", "\\").split("\\")[-1]
             except (OSError, struct.error, ValueError, OverflowError):
@@ -623,8 +681,7 @@ class Session:
         if copy.house_log and copy.house_log[-1][1] == text:
             return
         copy.house_log.append((t, text))
-        with open(os.path.join(copy.folder, "session.txt"), "a") as f:
-            f.write("%8.1f %s\n" % (t, text))
+        append_session_line(copy, t, text)
 
     def look(self, copy, t, history):
         where = copy.memory()
@@ -643,8 +700,7 @@ class Session:
         seen = history.setdefault(copy.name, {})
         if leads != bool(copy.lead_log and copy.lead_log[-1][1]):
             copy.lead_log.append((t, leads))
-            with open(os.path.join(copy.folder, "session.txt"), "a") as f:
-                f.write("%8.1f %s\n" % (t, "leads the session" if leads else "does not lead the session"))
+            append_session_line(copy, t, "leads the session" if leads else "does not lead the session")
         if not leads:
             seen.pop(SESSION_LEADS, None)
         elif SESSION_LEADS not in seen:
@@ -655,20 +711,25 @@ class Session:
         if state is None and not copy.state_log:
             return
         copy.state_log.append((t, state))
-        for name in [n for n in seen if n.startswith("=state ")]:
+        for name in [n for n in seen if n.startswith(SESSION_MARK_PREFIX)]:
             del seen[name]
         if state is not None:
             seen[SESSION_MARK % state] = t
-        with open(os.path.join(copy.folder, "session.txt"), "a") as f:
-            f.write("%8.1f %s\n" % (t, Session.describe(state)))
+        append_session_line(copy, t, Session.describe(state))
 
     @staticmethod
     def leads(mem, data):
-        """network_session_manager_is_leader's answer from the session manager's bytes DATA."""
+        """Return True if this copy is the leader of a live session.
+
+        Use the same test as network_session_manager_is_leader. Read the
+        session pointer from the manager's bytes in data and compare the
+        local member index with the leader index. Return False if the
+        manager is not initialized, the pointer is too small or a read
+        gives too few bytes."""
         if len(data) != SESSION_OBJECT + 4 or not data[0]:
             return False
         session, = struct.unpack_from("<I", data, SESSION_OBJECT)
-        if session < 0x10000:
+        if session < MIN_POINTER:
             return False
         values = []
         for offset in (SESSION_LIVE, SESSION_MEMBER, SESSION_LEADER):
@@ -677,7 +738,7 @@ class Session:
             if len(word) != 4:
                 return False
             values.append(struct.unpack("<i", word)[0])
-        return 2 < values[0] <= 8 and values[1] == values[2]
+        return values[0] in SESSION_LIVE_STATES and values[1] == values[2]
 
     @staticmethod
     def describe(state):
@@ -696,6 +757,7 @@ RESULTS_COUNT = "g_postgame_player_count"
 RESULTS_TYPE = "g_postgame_statistics_game_type"
 RESULTS_ROWS = "g_postgame_players"
 RESULTS_ROW_SIZE = 0x114
+RESULTS_MAX_PLAYERS = 16
 RESULTS_ROW_NAME = 0
 RESULTS_ROW_SCORE = 0x40
 RESULTS_ROW_STANDING = 0x70
@@ -725,17 +787,15 @@ class Results:
                 mem.seek(self.where[RESULTS_TYPE] + moved)
                 kind, = struct.unpack("<i", mem.read(4))
                 rows = []
-                for k in range(max(0, min(count, 16))):
+                for k in range(min(count, RESULTS_MAX_PLAYERS)):
                     mem.seek(self.where[RESULTS_ROWS] + moved + k * RESULTS_ROW_SIZE)
                     raw = mem.read(RESULTS_ROW_SIZE)
                     if len(raw) != RESULTS_ROW_SIZE:
                         return
 
-                    def text(offset, length):
-                        return raw[offset:offset + 2 * length].decode("utf-16-le", "replace").split("\0")[0]
                     rows.append("%s (score %s, place %s, standing %d)" % (
-                        text(RESULTS_ROW_NAME, 32), text(RESULTS_ROW_SCORE, 16) or "-",
-                        text(RESULTS_ROW_PLACE, 16) or "-", struct.unpack_from("<h", raw, RESULTS_ROW_STANDING)[0]))
+                        read_wide_text(raw, RESULTS_ROW_NAME, 32), read_wide_text(raw, RESULTS_ROW_SCORE, 16) or "-",
+                        read_wide_text(raw, RESULTS_ROW_PLACE, 16) or "-", struct.unpack_from("<h", raw, RESULTS_ROW_STANDING)[0]))
         except (OSError, ValueError, OverflowError, struct.error):
             return
         line = "%d player%s, game type %d: %s" % (count, "" if count == 1 else "s", kind, "; ".join(rows) or "no row")

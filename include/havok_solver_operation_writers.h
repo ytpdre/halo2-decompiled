@@ -1,11 +1,14 @@
-/* Joint and contact builders share the solver's row and operation buffers. */
+/* Defines how joint and contact builders address their shared solver rows and operations.
+   It also declares the joint header writer and the type used to store solver callbacks. */
 
 #ifndef HAVOK_SOLVER_OPERATION_WRITERS_H
 #define HAVOK_SOLVER_OPERATION_WRITERS_H
 
 #include <xmmintrin.h>
 
-/* The joint builder advances these two pointers independently as it writes rows and operations. */
+/* The joint builder advances these two pointers independently as it writes rows and operations.
+   term points to the next free vector. A linear row uses three vectors and an angular row uses two.
+   ops points to the first byte of the next operation. */
 struct s_havok_joint_operation_cursors
 {
 	__m128 *term;
@@ -19,7 +22,8 @@ struct s_havok_joint_solver_pair
 	long body_b;
 };
 
-/* Contact modifiers write into the same buffers one operation word at a time. */
+/* Contact modifiers use the same row and operation buffers. term points to the next row.
+   ops points to the first word of the next operation. */
 struct s_havok_contact_operation_cursors
 {
 	void *term;

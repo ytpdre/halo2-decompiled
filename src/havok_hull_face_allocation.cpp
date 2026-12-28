@@ -1,7 +1,8 @@
 // @flags /O2 /GL-
-// To find how deep two shapes overlap, the physics grows a hull of the differences between their points.
-// The hull grows by joining a new vertex to each edge along the horizon, the loop of edges around the faces
-// being replaced.
+// Allocates faces for a new hull vertex and joins it to each edge along the horizon.
+// The horizon is the loop of edges around the faces being replaced. The allocator reuses
+// discarded faces before taking unused slots.
+// The physics grows this hull of differences between points on two shapes to find how deeply they overlap.
 
 #include "havok_penetration_hull.h"
 #include "havok_referenced_objects.h"
@@ -94,7 +95,9 @@ struct s_havok_hull_expansion_faces
 };
 
 // Joins a new vertex to each horizon edge and returns zero on success.
-// The caller counts discarded faces when checking for room for one triangle per edge.
+// The caller checks for room for one vertex and one triangle per edge.
+// Discarded faces count toward the available space. The temporary list must hold
+// all the new face pointers. It has room for 100.
 // A failed link returns a nonzero result and leaves the new vertex and allocated face slots in the hull.
 // @retail 0x30ae70
 int c_havok_penetration_hull::havok_hull_expand_with_vertex(long horizon_edge_count, s_havok_hull_half_edge *horizon, __m128 const *position)

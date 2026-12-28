@@ -30,8 +30,8 @@ struct s_device_type_definition;
 extern s_device_type_definition g_object_type_device;
 
 /* Sets every member's power or position immediately to the group value clamped to [0, 1].
-   Stops motion on the affected channel. Ignores NONE. A snap bypasses the single-change rule
-   and leaves the group's record of earlier changes intact. */
+   Clears the channel velocity. Scripted motion has its own velocity. Ignores NONE.
+   A snap bypasses the single-change rule and leaves the group's record of earlier changes intact. */
 void __fastcall device_group_snap_value(long group_index, real value);
 
 /* Plays an effect or sound on the device. Ignores NONE and other kinds of tags. */
@@ -65,7 +65,8 @@ void __fastcall device_group_set_single_change(long group_index, bool single_cha
    that has used its one change prevents operation. */
 bool __fastcall device_can_be_operated(long device_index);
 
-/* Returns false only for a one-sided control whose facing marker points along the given direction
+/* Returns true if the control allows use from the given direction.
+   Returns false only for a one-sided control whose facing marker points along that direction
    (positive dot product). */
 bool __fastcall control_is_usable_from_direction(long control_index, vector3f const *direction);
 
@@ -86,8 +87,9 @@ void __fastcall device_position_motion_start(
 	long device_index, real target, real duration, real ramp_up_time, real ramp_down_time,
 	bool keep_velocity);
 
-/* Moves the scripted power animation without changing the device's power level.
-   Uses the same target and timing rules as device_position_motion_start and always starts at rest. */
+/* Starts motion on the power animation if scripted power is enabled.
+   Leaves the device's power level unchanged. Uses the same target and timing rules as
+   device_position_motion_start and always starts at rest. */
 void __fastcall device_power_motion_start(
 	long device_index, real target, real duration, real ramp_up_time, real ramp_down_time);
 

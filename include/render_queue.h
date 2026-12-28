@@ -20,7 +20,9 @@ enum
 	k_transparent_type_usual = 3,
 };
 
-/* Light transfer sorts by group and subkey first. Other stages compare group after shader and material. */
+/* Light transfer sorts by group and subkey first. Particles use their system index as the subkey.
+   k_no_sort_subkey marks a record with no secondary key. Other stages compare group after shader
+   and material. */
 enum
 {
 	_sort_group_rigid = 1,
@@ -46,10 +48,14 @@ struct s_record_sources;
 struct s_visibility_slot;
 struct s_water_plane_view;
 
-/* What one source (a queued material with its geometry) draws in one stage. index is the place of the source in its
-   queue, key the low word of its material's tag index. shader_block is the address of the shader variant, and
-   geometry_key groups records by geometry for sorting. object points to the shader inputs of a visible part or the shared
-   shader input context of a beam. Other sources set it to 0. */
+/* Describes what one source (a queued material with its geometry) draws in one stage.
+   When the queue collects records for sorting, index is the source's place in the queue and key is the low
+   word of its material's tag index. material_draw_transparent_layers leaves both fields unset.
+   material_variant selects a variant of the shader pass.
+   shader_block is the address stored in pass. Visible parts store the selected variant's address.
+   render_queue_fill_surface_record stores the start of the variant array even when it selects another variant.
+   geometry_key groups records by geometry for sorting. object points to the shader inputs of a visible part or the
+   shared shader input context of a beam. Other sources set it to 0. */
 struct s_sort_record
 {
 	word index;
@@ -69,8 +75,9 @@ struct s_sort_record
 };
 CHECK_SIZE(s_sort_record, 0x18);
 
-/* Builds the draw record of one queued material (tag) for a stage and returns false to omit it. The template of a
-   material has a group of shader passes for each level of detail and, within a group, a list of passes for each stage.
+/* Builds the draw record of one queued material (tag) for a stage and returns true to keep the record.
+   Returns false to omit it. A material's template has a group of shader passes for each level of detail.
+   Within each group it has a list of passes for each stage.
    pass selects the group, stage the list (e_render_mode) and entry the shader pass in it. The callback chooses that
    pass's variant, which is its program for one kind of geometry or light.
    context holds the number of the render mode's queue (e_render_queue) in place of a pointer. handle is what the
@@ -91,7 +98,7 @@ struct s_transparent_material_item
 		long flags;
 		long material_tag;
 	};
-	byte active;  /* sorted by sort_plane instead of position */
+	byte has_sort_plane;  /* use sort_plane in place of the depth comparison */
 	byte unknown0d[3];
 	plane3f sort_plane;
 	union
@@ -104,8 +111,8 @@ struct s_transparent_material_item
 		long tag;
 		long beam_index;
 	};
-	void *context;
-	byte payload_tail[0x64 - 0x2c];  /* rest of the callback payload after tag and context */
+	void *geometry_handle;
+	byte payload_tail[0x64 - 0x2c];  /* rest of the callback payload after tag and geometry_handle */
 	point3f position;
 };
 CHECK_SIZE(s_transparent_material_item, 0x70);
@@ -116,17 +123,18 @@ CHECK_OFFSET(s_transparent_material_item, draw_beam, 0x20);
 CHECK_OFFSET(s_transparent_material_item, beam_index, 0x24);
 CHECK_OFFSET(s_transparent_material_item, position, 0x64);
 
-/* What visible_part_get_sort_info finds out about a visible part. With active set, the part is sorted by the
-   plane instead of its position. */
+/* Holds the material and sorting information that visible_part_get_sort_info finds for a part.
+   With has_sort_plane set, the sort tests the other item's position and the camera against this plane
+   in place of comparing depths. The part's position is still available for tests against another plane. */
 struct s_visible_part_sort_context
 {
 	long material;
 	point3f position;
 	real sort_depth_bias;
-	byte active;
+	byte has_sort_plane;
 	byte unknown15[3];
 	plane3f plane;
-	real priority;
+	real detail_size_scale;  /* Multiplies the projected size when choosing a group of shader passes. */
 };
 CHECK_SIZE(s_visible_part_sort_context, 0x2c);
 
@@ -138,12 +146,17 @@ void __fastcall render_queues_initialize(void);
 /* Frees each allocated queue and clears its pointer. The counts and capacities stay unchanged. */
 void __fastcall render_queues_dispose(void);
 
-/* Queues a material with the callbacks that build and draw its records. The size on the screen in pixels, given in
-   screen_size_or_pass, selects the group of passes by detail, and the number of that group then takes its place there.
-   The material draws in the stages (group's stages & and_mask) | or_mask. Skips group NONE and full queues. Ignores kind. */
+/* Queues a material with the callbacks that build and draw its records. group selects the render queue.
+   The function skips queue NONE and full queues. It ignores the part type.
+   screen_size_or_pass supplies the size used to choose a group of shader passes by detail.
+   Visible parts use a scaled size in pixels. Some callers supply a fixed size for full detail.
+   The selected pass group number replaces the size in the same word.
+   The source requests the stages (pass group's stages & and_mask) | or_mask.
+   The fill callback can still reject a record for a requested stage.
+   geometry_handle becomes handle in t_record_fill. The callback gets the queue number in context. */
 void __fastcall render_queue_add_material(
-	short group, long tag, real screen_size_or_pass, long detail_level, long kind,
-	dword and_mask, dword or_mask, t_record_fill fill, dword draw, void *context);
+	short group, long tag, real screen_size_or_pass, long detail_level, long unused_part_type,
+	dword and_mask, dword or_mask, t_record_fill fill, dword draw, void *geometry_handle);
 
 /* Queues a part of visible geometry entry index. weight is a quarter of its projected diameter in pixels,
    rounded down and clamped to a byte. NONE for material_override keeps the part's own material.

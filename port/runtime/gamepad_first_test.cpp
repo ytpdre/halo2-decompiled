@@ -1,8 +1,13 @@
-/* port/runtime/gamepad_first_test.cpp: who is player one (input.c). The window's
-   keyboard and a gamepad have ports by the order in which they came; the first
-   press of start or A at the title makes whoever it comes from the game's first gamepad. The
-   test is both of them, and the game that reads its four ports in turn. Each
-   HALO2_PORT_TEST_MODE is a start of its own, since the first press comes once:
+/* port/runtime/gamepad_first_test.cpp tests how input.c chooses player one.
+   The keyboard and gamepad claim ports in the order they arrive. When
+   both are present, the first Start or A press at the title can swap
+   their places in the game's order. If the first port is empty, the
+   keyboard in the second port stays there.
+   The test supplies both devices and reads all four ports as the game
+   does. Start at main to find the test for each HALO2_PORT_TEST_MODE.
+   Each mode runs separately because the first press can happen only
+   once. Read picture to see how the game reads the ports in its own
+   order. g_keyboard and g_gamepad keep the ports the devices claim.
 
      keyboard-first  the keyboard came first, and the gamepad is pressed first
      gamepad-first   the gamepad came first, and a key is tapped first
@@ -142,7 +147,7 @@ static void test_gamepad_first()
 	TEST_CHECK("XInputGetState", "the gamepad is the second from then on", next_reads_are(0, START) && port_gamepad_seat(g_gamepad) == 1);
 }
 
-static void test_same()
+static void test_first_gamepad_stays_first()
 {
 	plug_gamepad_in();
 	plug_keyboard_in();
@@ -233,7 +238,7 @@ int main()
 	else if (test_same(mode, "gamepad-first"))
 		test_gamepad_first();
 	else if (test_same(mode, "same"))
-		test_same();
+		test_first_gamepad_stays_first();
 	else if (test_same(mode, "away"))
 		test_away();
 	else if (test_same(mode, "alone"))

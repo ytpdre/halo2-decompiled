@@ -1,16 +1,42 @@
 """port/winplay/tests/test_aim.py: the aim of the level answer's fights: a weapon that climbs, the turn
-of the view, the game's rule for the look stick."""
+of the view, the game's rule for the look stick. Start at level_climb, level_spin and rule_run, which play a fight for
+the checks."""
 
 import math
 import re
 import types
 
-from winplay import geometry, player_report
+from winplay import geometry
 from winplay.player import aim, common, fight, look
 from winplay.tests.support import change, check, put_back
-from winplay.tests.worlds import DeviceWorld
+from winplay.tests.worlds import DeviceWorld, level_report_text
 from winplay.tests.level_worlds import answer_of
-from winplay.tests.fight_worlds import ClimbWorld, FightWatcher, RuleWatcher, RuleWorld, fire_world_run
+from winplay.tests.fight_worlds import ClimbWorld, FightWatcher, FightWorld, RuleWatcher, RuleWorld, fire_world_run
+
+
+@check
+def look_reading_limits():
+    """Ignore invalid view angles and clamp each axis's held time independently."""
+    player = aim.Aim()
+    for value, expected in ((None, [0.0, 0.0]), ([], [0.0, 0.0]), ([math.nan, 2.0], [0.0, 2.0]),
+                            ([-math.inf, math.inf], [0.0, 5.0]), ([-1.0, 5.1], [0.0, 5.0])):
+        player.watch_value = lambda spec: value
+        assert player.look_held() == expected, value
+    for value in ([10.0, 0.0], [0.0, -1.6], [math.nan, 0.0], [0.0, math.nan]):
+        player.watch_value = lambda spec: value
+        assert player.look_now() is None, value
+
+
+@check
+def near_aim():
+    """Wrap yaw at the back of the view and use the minimum horizontal distance for pitch."""
+    side, up = aim.aim_offsets((0, 0, 0), (-0.1, 0, 0.3), -170.0, 10.0)
+    assert side == -10.0 and abs(up - 35.0) < 1e-6, (side, up)
+    # The simulated target uses a closer minimum range than the player's aim calculation.
+    world = FightWorld([0, 0, 0], {}, (), foe=(-0.1, 0, 0.2), yaw=-170.0)
+    world.pitch = 10.0
+    side, up, away = world.aim_off()
+    assert side == -10.0 and abs(up - 35.0) < 1e-6 and away == 0.2, (side, up, away)
 
 
 @check
@@ -27,10 +53,10 @@ def level_climb():
     with put_back():
         change(FIGHT_TILT=common.DEVICE_TURN_READS, CLIMB_MOST=0.0)
         w2, lv2 = go()
-    assert w.foe_gone is not None and w.deaths == 0 and w.told >= 0.7 * w.fired and max(lv.climbs.values()) >= 4.0, (
-        w.foe_gone, w.deaths, w.told, w.fired, lv.climbs)
-    assert w2.told < 0.5 * w2.fired and (w2.foe_gone is None or w2.foe_gone > w.foe_gone + 10.0), (
-        w2.foe_gone, w2.told, w2.fired)
+    assert w.foe_gone is not None and w.deaths == 0 and w.hits >= 0.7 * w.fired and max(lv.climbs.values()) >= 4.0, (
+        w.foe_gone, w.deaths, w.hits, w.fired, lv.climbs)
+    assert w2.hits < 0.5 * w2.fired and (w2.foe_gone is None or w2.foe_gone > w.foe_gone + 10.0), (
+        w2.foe_gone, w2.hits, w2.fired)
     # what the tilts that fire teach: nothing, whatever way the view went meanwhile
     lv3 = answer_of(w, FightWatcher)
     here = lambda up: {"point": [0.0, 0.0, 1.6], "unit centre": [0.0, 0.0, 1.0],
@@ -43,34 +69,46 @@ def level_climb():
     lv3.judge(None, push, here(8.0), 2.0)
     assert abs(lv3.pitch_rate - (0.5 * was[0] + 1.0)) < 0.01 and lv3.pitch_sign == was[1], lv3.pitch_rate
     # a big turn has the stick right over, whose rate is learnt apart from the usual one's
-    fast = [q for q in lv.rows if "the fight, a turn" in q["what"] and re.search(r"\((\d+) degrees", q["what"]) and
-            int(re.search(r"\((\d+) degrees", q["what"]).group(1)) >= common.LEVEL_TURN_FAST]
-    assert fast and lv.turn_fast is not None and lv.turn_fast > 1.5 * lv.turn_rate, (len(fast), lv.turn_fast, lv.turn_rate)
+    fast = 0
+    for row in lv.rows:
+        if "the fight, a turn" in row["what"]:
+            angle = re.search(r"\((\d+) degrees", row["what"])
+            if angle and int(angle.group(1)) >= common.LEVEL_TURN_FAST:
+                fast += 1
+    assert fast and lv.turn_fast is not None and lv.turn_fast > 1.5 * lv.turn_rate, (fast, lv.turn_fast, lv.turn_rate)
     return "the enemy gone at %.0f s, %d of %d reads of fire told; without the rule %s, %d of %d" % (
-        w.foe_gone, w.told, w.fired, "never" if w2.foe_gone is None else "at %.0f s" % w2.foe_gone, w2.told, w2.fired)
+        w.foe_gone, w.hits, w.fired, "never" if w2.foe_gone is None else "at %.0f s" % w2.foe_gone, w2.hits, w2.fired)
 
 
 class SpunWorld(ClimbWorld):
-    """ClimbWorld (its weapon lifting nothing) whose look stick, right over, turns the view 2.1 times as fast from its seventh
-    read in a row on."""
+    """Simulate a weapon with no climb and a look stick that speeds up during a long horizontal turn.
+    Each read counts the horizontal stick setting before it applies new commands. After six consecutive
+    readings at full horizontal deflection, either axis at full deflection turns 2.1 times as fast."""
+
+    FULL_DEFLECTION = 0.99
 
     def __init__(self, *args, **world):
         ClimbWorld.__init__(self, *args, climb=0.0, **world)
-        self.over = 0
+        self.full_yaw_reads = 0
 
     def look_part(self, v):
-        return ClimbWorld.look_part(self, v) * (2.1 if abs(v) >= 0.99 and self.over > 5 else 1.0)
+        fast = abs(v) >= self.FULL_DEFLECTION and self.full_yaw_reads >= 6
+        return ClimbWorld.look_part(self, v) * (2.1 if fast else 1.0)
 
     def read(self):
-        self.over = self.over + 1 if abs(self.sticks["right"][0]) >= 0.99 else 0
+        full = abs(self.sticks["right"][0]) >= self.FULL_DEFLECTION
+        self.full_yaw_reads = self.full_yaw_reads + 1 if full else 0
         ClimbWorld.read(self)
 
 
 @check
 def level_spin():
-    """A turn with the look stick right over goes further than its length says, past 180 degrees for a long one. The turn's
-    end the other way round is read as the long way, its later reads count more, and an enemy behind the unit is fired at
-    after a turn or two; without the rule the unit swings past it again and again."""
+    """Check that the unit defeats an enemy behind it in at most three turns with the look stick fully over.
+    The turn speeds up and can pass 180 degrees. The rule gives later reads more weight and can recognize
+    a long turn even when the shortest angle points the other way.
+
+    In a separate calculation, the rule brings an enemy 138 degrees off target to less than 40 degrees
+    off target in at most two turns. Without the rule, the calculation reaches its limit of eleven turns."""
     w, lv = fire_world_run(watcher=FightWatcher, kind=SpunWorld, foe_until=1e9, fight=True, foe=(-1.4, 0.3, 1.0),
                            turn=-10.0, shield=0.03, body=0.01, limit=120.0)
     turns = [q for q in lv.rows if "the fight, a turn" in q["what"]]
@@ -78,7 +116,8 @@ def level_spin():
         6.0 <= lv.turn_fast <= 14.0, (w.foe_gone, len(turns), lv.turn_fast)
 
     def swings(late, turned):
-        """The turns at an enemy that stands 138 degrees off until it is within 40, by one player's turns."""
+        """Return the number of turns needed to bring an enemy from 138 degrees off target to under 40 degrees.
+        Use one player's measured turns and stop after eleven attempts."""
         off_by, rate, n = 138.0, 7.5, 0
         with put_back():
             change(FAST_LATE=late)
@@ -101,9 +140,10 @@ def level_spin():
 
 @check
 def level_look_slow():
-    """The aim on a machine so busy that the game's frames come a fifth of a second apart: a push of the look stick lasts three
-    of them at the least, for the game holds the stick for a whole one, and the enemy is gone. With pushes as short as at a
-    quick pace each turns the view too far, and nothing tells."""
+    """Check that the unit keeps its aim and defeats the enemy when frames come 0.2 seconds apart.
+    The game holds the stick for a whole frame, so each push lasts at least three frames. With that
+    minimum the view is on target in over 80 percent of reads. With the short pushes used at a faster
+    pace the view turns too far, stays on target in under 20 percent of reads and the enemy survives."""
     got = []
     for frames in (common.LOOK_LEAST_FRAMES, 0):
         with put_back(DeviceWorld):
@@ -154,16 +194,17 @@ def since_begun(lv, second):
 
 @check
 def level_look_rule():
-    """The fight's aim by that rule: at an enemy that walks round the first shot that tells comes sooner and more of the fire
-    tells than by the pushes one after another, and the enemy is gone sooner; the push after it lets the trigger and the
-    stick go."""
+    """Compare the game's look rule with aiming one push at a time at an enemy that walks in a circle.
+    With the rule the first hit comes no later, a larger share of shots hit and the enemy dies sooner.
+    The next push releases the trigger and the stick."""
     (a, la, gone), (b, lb, slower) = rule_run(), rule_run(rule=False)
-    first, part = [since_begun(lv, w.first_told) for w, lv in ((a, la), (b, lb))], [w.told / max(1.0, w.fired) for w in (a, b)]
+    first = [since_begun(lv, w.first_hit_at) for w, lv in ((a, la), (b, lb))]
+    part = [w.hits / max(1.0, w.fired) for w in (a, b)]
     assert la.problem is None and a.deaths == 0 and la.tracks[0] > 20 and not lb.tracks[0], (la.problem, a.deaths, la.tracks)
     assert gone < 0.7 * slower and part[0] > part[1] and first[0] <= first[1], (gone, slower, part, first, la.tracks)
     assert "right-trigger" not in a.downs and abs(a.sticks["right"][0]) < 0.01 and not la.tracked and \
         [p[0] for p in a.passed] == [9, 12], (a.downs, a.sticks, a.passed)
-    text = "\n".join(player_report.level_text(dict(la.summary(), rows=la.rows)))
+    text = level_report_text(la.summary(), la.rows)
     assert "the view kept on an enemy" in text and "by the game's look rule" in text, text
     return "the enemy gone in %.1f s (%s by one push after another); %d%% of the fire told, %d%% by the pushes; on it at %d of " \
         "%d reads" % (gone, "never" if slower > 1e6 else "%.1f s" % slower, 100 * part[0], 100 * part[1], la.tracks[1],
@@ -183,16 +224,22 @@ def level_look_late():
 
 @check
 def level_look_pulls():
-    """A weapon fired pull by pull is pulled on over the pushes that are made again ten times a second, at its own pace: one
-    that gives a shot a pull sooner than one that fires a burst. No grenade is thrown while the view is kept so and there is
-    something to fire, and letting go drops what waits."""
+    """Check that trigger pulls keep the weapon's firing pace while aim updates ten times a second.
+    A single-shot weapon gets another pull sooner than a burst weapon. While tracking the enemy with
+    ammunition available, the unit throws no grenade. Ending tracking cancels pending commands and
+    releases the trigger and the look stick."""
     w = RuleWorld([0.0, 0.0, 1.6], {}, (9,), record=False)          # (the view is the one given here)
     lv, sent = answer_of(w, RuleWatcher), []
     lv._row = lambda *args: None
     pad = types.SimpleNamespace(made_lines={})
     assert lv.look_rule(50.0) is not None, "the rule is not read"
-    seen = types.SimpleNamespace(inverted=False, frame_time=0.03,
-                                 _step=lambda pad, now, steps, note: sent.append(steps) or list(range(len(steps))))
+
+    def record_steps(pad, now, steps, note):
+        """Keep the commands for the timing check and return their line numbers."""
+        sent.append(steps)
+        return list(range(len(steps)))
+
+    seen = types.SimpleNamespace(inverted=False, frame_time=0.03, _step=record_steps)
     o = {"index": 2, "at": [5.0, 0.0, 1.0], "distance": 5.0, "body": 1.0, "shield": 0.0}
     shot = types.SimpleNamespace(enemy=o, away=5.0, want=0.0, pulls=True, may_have_rounds=True, unarmed=False, reach=False, keep=False)
     for quick, least, most in ((True, 0.22, 0.32), (False, 0.38, 0.49)):
@@ -214,7 +261,9 @@ def level_look_pulls():
 
 
 def pull_times(sent):
-    """When the trigger went down, by pushes made 0.1 s apart that each drop what still waits of the one before."""
+    """Return the times the trigger goes down, in seconds from the first push.
+    Each push cancels pending commands from the previous push. Ignore commands due at or after
+    the next push, 0.1 seconds later. Another down command while the trigger is held adds no pull."""
     pulled, is_down = [], False
     for k, steps in enumerate(sent):
         assert steps[0] == ("drop", []), steps

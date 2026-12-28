@@ -5,8 +5,8 @@ import re
 
 from .common import ROOT, plural, say
 from .link_copies import assembled
-from .names import C_DECORATED_RE, c_name
-from .objects import STRONG_TYPES, UNDEF_TYPES, read_symbols
+from .names import c_name
+from .objects import STACK_NOTE, STRONG_TYPES, UNDEF_TYPES, read_symbols
 
 
 # For an unresolved game call such as memset, look for port_game_memset in the port's objects
@@ -15,36 +15,46 @@ from .objects import STRONG_TYPES, UNDEF_TYPES, read_symbols
 GAME_RUNTIME_PREFIX = "port_game_"
 
 
+def defined_names(tables):
+    """Collect all definitions across the link, including file-local names."""
+    return {name for symbols in tables.values() for name, kind, _ in symbols if kind not in UNDEF_TYPES}
+
+
+def callers_by_name(tables, built, matches=None):
+    """Group the selected objects by the undefined names they reference, keeping only names that match."""
+    callers = collections.defaultdict(set)
+    for result in built:
+        obj = result["object"]
+        for name, kind, _ in tables.get(obj, ()):
+            if kind in UNDEF_TYPES and (matches is None or matches(name)):
+                callers[name].add(obj)
+    return callers
+
+
 def game_runtime_plan(tables, built, port_built, host):
     """Return (rows, renames) for unresolved game calls supplied by the host or a prefixed port definition.
     Each row holds [name, kind, game callers, port callers, port source file, host library].
     Callers are object names. A missing file or library is "".
     renames maps each game object to {original name: prefixed name} for calls to redirect."""
-    defined = set()
-    for syms in tables.values():
-        defined.update(n for n, t, size in syms if t not in UNDEF_TYPES)
-    gref, pref = collections.defaultdict(set), collections.defaultdict(set)
-    for refs_of, rs in ((gref, built), (pref, port_built)):
-        for r in rs:
-            for n, t, size in tables.get(r["object"], ()):
-                if t in UNDEF_TYPES:
-                    refs_of[n].add(r["object"])
+    defined = defined_names(tables)
+    game_callers = callers_by_name(tables, built)
+    port_callers = callers_by_name(tables, port_built)
     port_defs = {}
-    for r in port_built:
-        for n, t, size in tables.get(r["object"], ()):
-            if t in STRONG_TYPES and n.startswith(GAME_RUNTIME_PREFIX) and len(n) > len(GAME_RUNTIME_PREFIX):
-                port_defs.setdefault(n[len(GAME_RUNTIME_PREFIX):], r["file"])
+    for result in port_built:
+        for name, kind, _ in tables.get(result["object"], ()):
+            if kind in STRONG_TYPES and name.startswith(GAME_RUNTIME_PREFIX) and len(name) > len(GAME_RUNTIME_PREFIX):
+                port_defs.setdefault(name[len(GAME_RUNTIME_PREFIX):], result["file"])
     rows, renames = [], collections.defaultdict(dict)
-    for n in sorted(gref):
-        if n in defined or not (n in host.code or n in port_defs):
+    for name in sorted(game_callers):
+        if name in defined or not (name in host.code or name in port_defs):
             continue
         # Match undefined.tsv's group_of when both a compiler support file and a runtime library define the name.
-        kind = "compiler-helper" if n in host.helper else "runtime"
-        rows.append([n, kind, sorted(gref[n]), sorted(pref.get(n, ())), port_defs.get(n, ""),
-                     host.helper.get(n) or host.runtime.get(n) or ""])
-        if n in port_defs:
-            for o in gref[n]:
-                renames[o][n] = GAME_RUNTIME_PREFIX + n
+        kind = "compiler-helper" if name in host.helper else "runtime"
+        rows.append([name, kind, sorted(game_callers[name]), sorted(port_callers.get(name, ())), port_defs.get(name, ""),
+                     host.helper.get(name) or host.runtime.get(name) or ""])
+        if name in port_defs:
+            for obj in game_callers[name]:
+                renames[obj][name] = GAME_RUNTIME_PREFIX + name
     return rows, renames
 
 
@@ -64,8 +74,9 @@ SOUND_WORK_RE = re.compile(r"^(?!static\b)[^\n;{}#]*?\b(\w+)\s*\(\s*void\s*\)\s*
 
 
 def sound_work_call():
-    """The game's sound work call's name: the one function of SOUND_FOLDER's C files (tests left out) whose whole body is
-    SOUND_PUMP's call, or None."""
+    """Return the name of the function whose whole body calls SOUND_PUMP.
+    Search the C files in SOUND_FOLDER except those ending in _test.c.
+    Return None unless exactly one distinct name matches."""
     found = set()
     for path in sorted((ROOT / SOUND_FOLDER).glob("*.c")):
         if path.name.endswith("_test.c"):
@@ -80,8 +91,7 @@ def sound_work_call():
 def work_call_name(name, work):
     """Whether an object's name is the work call's (work, a plain name): a plain C name, a Microsoft-decorated one (_name@N,
     @name@N) or an Itanium one."""
-    return bool(work) and (name == work or (C_DECORATED_RE.match(name) is not None and c_name(name) == work) or
-                           re.match(r"_Z%d%sv$" % (len(work), work), name) is not None)
+    return bool(work) and (c_name(name) == work or re.match(r"_Z%d%sv$" % (len(work), work), name) is not None)
 
 
 def work_call_plan(tables, built, link_names, work=None):
@@ -91,12 +101,8 @@ def work_call_plan(tables, built, link_names, work=None):
     work = work or sound_work_call()
     if not work:
         return None, {}, "no function of %s has %s's call as its whole body" % (SOUND_FOLDER, SOUND_PUMP)
-    defined = set(n for syms in tables.values() for n, t, size in syms if t not in UNDEF_TYPES)
-    callers = collections.defaultdict(set)
-    for r in built:
-        for n, t, size in tables.get(r["object"], ()):
-            if t in UNDEF_TYPES and work_call_name(n, work):
-                callers[n].add(r["object"])
+    defined = defined_names(tables)
+    callers = callers_by_name(tables, built, lambda name: work_call_name(name, work))
     if not callers:
         return None, {}, "no game object calls %s" % work
     names = sorted(n for n in callers if n in defined)
@@ -113,7 +119,7 @@ def work_call_plan(tables, built, link_names, work=None):
                       "\t.size\t%s, .-%s" % (WORK_ENTRY, WORK_ENTRY), "\t.data", "\t.globl\t%s" % WORK_COUNTER,
                       "\t.type\t%s, @object" % WORK_COUNTER, "\t.p2align\t2", "%s:" % WORK_COUNTER,
                       "\t.zero\t4", "\t.size\t%s, 4" % WORK_COUNTER,
-                      "\t.section\t.note.GNU-stack,\"\",@progbits", ""])
+                      STACK_NOTE])
     return text, dict((o, {name: WORK_ENTRY}) for o in callers[name]), name
 
 

@@ -1,35 +1,50 @@
-"""The pictures two programs drew of one screen, and what the frames of a press were spent on."""
+"""Check how the runner compares pictures of the same screen and measures the time from a press
+to the finished screen.
+Start with pictures_of_the_same_screen_are_compared_by_their_writing for picture comparisons.
+Start with the_frames_of_a_press_are_counted_to_its_finished_screen for frame timing."""
 import os
 import shutil
 import struct
 import subprocess
-import sys
 import tempfile
 import time
+from typing import NamedTuple
 
 import pictures
-from runner import MENUS, ROOT
+from runner import MENUS
 from runner.linux_program import image_symbols
 from runner.press_times import (
-    FrameWatcher, frame_lines, linux_counter, press_frames, read_parts, read_samples, timed_presses,
-    windows_counter, write_samples)
+    FrameSample, FrameWatcher, frame_counter, frame_lines, linux_counter, press_frames, read_parts, read_samples,
+    sample_key, timed_presses, upper_median_or_zero, windows_counter, write_samples)
 from runner.screens import WINDOWS
-from tests.common import check, not_built, scratch_root, wait_for, written
+from tests.common import build_stand_in, check, run_menu_script, scratch_root, wait_for, written
+
+
+def write_bitmap(path, width, height, data):
+    """Write a 32-bit BMP with the supplied pixel bytes, bottom up for positive heights and top down for negative."""
+    with open(path, "wb") as f:
+        f.write(b"BM" + struct.pack("<IIIIiiHHIIiiII", 54 + len(data), 0, 54, 40, width, height, 1, 32, 0, len(data),
+                                    0, 0, 0, 0) + data)
 
 
 def draw_picture(path, lines, shift=0, width=160, height=120):
     """A 32-bit picture as the graphics device writes one (its rows bottom up): a backdrop that slopes, moved by SHIFT,
     and at each (row, column, marks) of LINES a line of writing, a bright stroke for each '#'."""
-    rows = [bytearray((40 + (x + shift) % 64 // 2,) * 3 + (0,)) for y in range(height) for x in range(width)]
+    pixels = [bytes((40 + (x + shift) % 64 // 2,) * 3 + (0,)) for y in range(height) for x in range(width)]
     for y, x, marks in lines:
         for i, c in enumerate(marks):
             if c == "#":
                 for down in range(6):
-                    rows[(y + down) * width + x + i] = bytearray((230, 220, 210, 0))
-    data = b"".join(b"".join(bytes(p) for p in rows[y * width:(y + 1) * width]) for y in reversed(range(height)))
-    with open(path, "wb") as f:
-        f.write(b"BM" + struct.pack("<IIIIiiHHIIiiII", 54 + len(data), 0, 54, 40, width, height, 1, 32, 0, len(data),
-                                    0, 0, 0, 0) + data)
+                    pixels[(y + down) * width + x + i] = bytes((230, 220, 210, 0))
+    data = b"".join(b"".join(pixels[y * width:(y + 1) * width]) for y in reversed(range(height)))
+    write_bitmap(path, width, height, data)
+
+
+class PictureComparison(NamedTuple):
+    """The two fractions of missing writing and the verdict in one row of pictures.py's report."""
+    missing_from_second: float
+    missing_from_first: float
+    different: bool
 
 
 @check
@@ -52,20 +67,24 @@ def pictures_of_the_same_screen_are_compared_by_their_writing():
         for name, lines in (("p-one-010-0x6", text), ("p-one-012-0x13", text), ("p-one-014-0xe", text[:2]),
                             ("p-one-016-0xd", text[:1] + [(38, 20, text[1][2])] + text[2:]), ("p-one-020-0x7", text)):
             draw_picture(os.path.join(b, name + ".bmp"), lines, shift=9)
-        p = subprocess.run([sys.executable, os.path.join(MENUS, "pictures.py"), a, b, "--sheets", sheets], cwd=ROOT,
-                           capture_output=True, text=True, timeout=60)
+        p = run_menu_script(os.path.join(MENUS, "pictures.py"), (a, b, "--sheets", sheets), timeout=60)
         assert p.returncode == 1, p.stdout + p.stderr
-        rows = dict((line.split()[0], line) for line in p.stdout.splitlines() if line.startswith("0x"))
-        got = dict((k, (float(v.split()[3]), float(v.split()[4]), v.endswith("DIFFERENT"))) for k, v in rows.items())
-        assert got["0x6"] == (0.0, 0.0, False), got
-        assert got["0x13"][0] == 0 and got["0x13"][1] == 1 and got["0x13"][2], got
-        assert got["0xe"][0] == 1 and got["0xe"][1] == 0 and got["0xe"][2], got
-        assert got["0xd"][0] > 0.5 and got["0xd"][1] > 0.5 and got["0xd"][2], got
+        comparisons = {}
+        for line in p.stdout.splitlines():
+            if line.startswith("0x"):
+                screen, _, _, missing, extra, *_ = line.split()
+                comparisons[screen] = PictureComparison(float(missing), float(extra), line.endswith("DIFFERENT"))
+        assert comparisons["0x6"] == PictureComparison(0, 0, False), comparisons
+        assert comparisons["0x13"] == PictureComparison(0, 1, True), comparisons
+        assert comparisons["0xe"] == PictureComparison(1, 0, True), comparisons
+        moved = comparisons["0xd"]
+        assert moved.missing_from_second > 0.5 and moved.missing_from_first > 0.5 and moved.different, comparisons
         assert "only the first run has a picture of: 0x9" in p.stdout, p.stdout
         assert "only the second run has a picture of: 0x7" in p.stdout, p.stdout
         assert "4 screens compared, 4 pairs of pictures, 3 of them different" in p.stdout, p.stdout
         assert "different in every pair: 0xd (1 of 1), 0xe (1 of 1), 0x13 (1 of 1)" in p.stdout, p.stdout
-        assert os.listdir(sheets) == ["sheet-001.png"], os.listdir(sheets)
+        files = os.listdir(sheets)
+        assert files == ["sheet-001.png"], files
         # no more than three pairs a screen, from different paths first
         for path in ("q", "r", "s"):
             for folder in (a, b):
@@ -80,15 +99,41 @@ def made_up_frames(places, frame=0.05, cpu=0.2):
     """Make FrameWatcher samples starting at second 0 and frame 100.
     Each entry in PLACES is (topmost screen, opening ms, closing ms). A positive duration marks a moving frame.
     FRAME and CPU give elapsed and processor seconds per frame."""
-    return [(round(i * frame, 4), 100 + i, int(1000 * i * frame), i * cpu, i * 0.01, i * 0.002, i * 4096, 0,
-             top, int(opens + goes > 0), opens, goes) for i, (top, opens, goes) in enumerate(places)]
+    return [FrameSample(round(i * frame, 4), 100 + i, int(1000 * i * frame), i * cpu, i * 0.01, i * 0.002,
+                        i * 4096, 0, top, int(opens + goes > 0), opens, goes)
+            for i, (top, opens, goes) in enumerate(places)]
+
+
+@check
+def the_frame_counter_and_sample_fields_keep_their_meaning():
+    """Use the first counter with the right name and keep only changes a frame sample records."""
+    fields = [("clears", 4, "<I"), ("frames presented", 8, "<Q"), ("frames presented", 16, "<I")]
+    assert frame_counter(fields) == (8, "<Q") and frame_counter(fields[:1]) is None
+    sample = made_up_frames([(None, 0, 0)])[0]
+    assert sample_key(sample) == sample_key(sample._replace(second=1, cpu=2, run=3, queue=4, read=5, clock=6))
+    for field in ("frame", "jobs", "top", "moving", "opens", "goes"):
+        assert sample_key(sample) != sample_key(sample._replace(**{field: 1})), field
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "frames.tsv")
+        write_samples(path, [sample])
+        with open(path) as f:
+            assert f.readline().split() == "second frame clock cpu run queue read jobs top moving opens goes".split()
+        saved = read_samples(path)
+        assert saved == [sample] and saved[0].top is None
+        with open(path, "a") as f:
+            f.write("1\t101\t1000\t1\t0\t0\t1\t0\t6\t0\t0\t0\t9\n2\t102")
+        first, extended, short = read_samples(path)
+        assert first == sample and extended.top == 6 and extended[-1] == 9 and short == (2, 102)
+        written(path, "second\tframe\n1\t101\n2\tbad\n3\t103\n")
+        assert read_samples(path) == []
 
 
 @check
 def the_frames_of_a_press_are_counted_to_its_finished_screen():
-    """Frames with a known answer: a screen that goes for four frames while the next one opens for six, a move of the
-    focus on a screen that stays, a screen that comes and goes by itself before the one the next press finds, and
-    presses with nothing to count."""
+    """Check the frame count from a press through the first frame presented after the target screen settles.
+    One screen closes for four frames while the next opens for six.
+    Other cases cover a focus change on the same screen, a temporary screen before the next press
+    and presses for which the runner cannot give a count."""
     still, new, between = (0x6, 0, 0), (0x13, 0, 0), (0xb6, 0, 0)
     opening = [(0x13, 320, 250)] * 4 + [(0x13, 320, 0)] * 2
     samples = made_up_frames([still] * 10 + opening + [new] * 10)
@@ -123,6 +168,22 @@ def the_frames_of_a_press_are_counted_to_its_finished_screen():
     text = "\n".join(frame_lines(rows))
     assert "1 presses, median 10 frames" in text and "line 1, one" in text and "80%" in text, text
     assert frame_lines(rows[1:]) == []
+    # A missing or zero press time leaves the next read as the deadline. The last press uses its own final screen.
+    for at in (None, 0.0):
+        following = {**rows[1], "run second": at}
+        pair = [rows[0].copy(), following]
+        timed_presses(pair, [0.51], samples, parts)
+        assert pair[0]["frames"] == rows[0]["frames"], pair
+        following["read"] = {"second": 0.7, "on": 0x13}
+        timed_presses(pair, [0.51], samples, parts)
+        assert pair[0]["frames"] is None, pair
+    last = {**rows[0], "top after": 0x13}
+    timed_presses([last], [0.51], samples, parts)
+    assert last["frames"] == rows[0]["frames"], last
+    summary = "\n".join(frame_lines([rows[0], last]))
+    assert "2 presses" in summary and "wait 80%" in summary, summary
+    assert upper_median_or_zero([]) == 0.0
+    assert upper_median_or_zero([8, 1, 3, 2]) == 3
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "x.tsv")
         write_samples(path, samples)
@@ -138,30 +199,36 @@ FRAMES_STAND_IN = """
    it is given a byte */
 #include <stdio.h>
 #include <string.h>
+enum
+{
+	current_screen = 0x40c, previous_screen = current_screen + 0x28, clock_ms = 0x20,
+	screen_id = 0x70, animation = 0x34, duration = 0x54,
+	opening = 0, closing = 3, idle = 4
+};
 static unsigned char manager[0x700], screen[0x80], old[0x80];
 static unsigned int frames;
 static void put(unsigned char *at, unsigned int value) { memcpy(at, &value, 4); }
 int main(void)
 {
 	int i;
-	put(manager + 0x40c, (unsigned int)(size_t)screen);
-	put(screen + 0x70, 0x13);
-	put(screen + 0x34, 0);
-	put(screen + 0x54, 320);
-	put(manager + 0x40c + 0x28, (unsigned int)(size_t)old);
-	put(old + 0x70, 0x6);
-	put(old + 0x34, 3);
-	put(old + 0x54, 250);
+	put(manager + current_screen, (unsigned int)(size_t)screen);
+	put(screen + screen_id, 0x13);
+	put(screen + animation, opening);
+	put(screen + duration, 320);
+	put(manager + previous_screen, (unsigned int)(size_t)old);
+	put(old + screen_id, 0x6);
+	put(old + animation, closing);
+	put(old + duration, 250);
 	printf("%u %u\\n", (unsigned int)(size_t)manager, (unsigned int)(size_t)&frames);
 	fflush(stdout);
 	for (i = 0; i < 60; i++)
 	{
 		if (i == 10)
 		{
-			put(screen + 0x34, 4);
-			put(manager + 0x40c + 0x28, 0);
+			put(screen + animation, idle);
+			put(manager + previous_screen, 0);
 		}
-		put(manager + 0x20, i * 20);
+		put(manager + clock_ms, i * 20);
 		if (getchar() == EOF)
 			return 1;
 		frames++;
@@ -176,29 +243,27 @@ def the_frames_are_read_from_a_running_program():
     """Check that FrameWatcher sees each of the stand-in's 60 frames, which go on once they are seen, reads both animation
     lengths during the transition and stops when the program exits."""
     with tempfile.TemporaryDirectory() as d:
-        src, image = os.path.join(d, "frames.c"), os.path.join(d, "frames")
-        written(src, FRAMES_STAND_IN)
-        p = subprocess.run(["clang", "-m32", "-no-pie", "-O0", "-o", image, src], capture_output=True, text=True)
-        if p.returncode:
-            not_built("clang", p)
+        image = build_stand_in(os.path.join(d, "frames"), FRAMES_STAND_IN)
         game = subprocess.Popen([image], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         manager, frames = [int(x) for x in game.stdout.readline().split()]
         watcher = FrameWatcher(game.pid, lambda: {"manager": manager, "frames": (frames, "<I"), "jobs": None},
                                WINDOWS, time.time(), every=0.002)
         watcher.start()
         for frame in range(60):
-            assert wait_for(lambda: watcher.samples and watcher.samples[-1][1] == frame), "frame %d was not seen" % frame
+            seen = wait_for(lambda: watcher.samples and watcher.samples[-1].frame == frame)
+            assert seen, "frame %d was not seen" % frame
             game.stdin.write("+")
             game.stdin.flush()
         game.wait(300)
         watcher.join(300)
         assert not watcher.is_alive(), "the watcher outlives its program"
         got = watcher.samples
-        read = [s for s in got if s[8] is not None]   # the last look can fall on the moment at which the program ends
-        assert set(range(60)) <= set(s[1] for s in got) and len(got) - len(read) <= 1 and read[-1][8] == 0x13, got[-3:]
-        moving = [s for s in got if s[9]]
-        assert moving and all(s[8:] == (0x13, 1, 320, 250) for s in moving) and moving[-1][1] in (9, 10), moving[-2:]
-        assert all(b[3] >= a[3] and b[4] >= a[4] for a, b in zip(got, got[1:])), "a processor time that goes back"
+        read = [s for s in got if s.top is not None]  # The final look can coincide with the program's exit.
+        assert set(range(60)) <= {s.frame for s in got} and len(got) - len(read) <= 1 and read[-1].top == 0x13, got[-3:]
+        moving = [s for s in got if s.moving]
+        assert moving and all((s.top, s.moving, s.opens, s.goes) == (0x13, 1, 320, 250) for s in moving), moving[-2:]
+        assert moving[-1].frame in (9, 10), moving[-2:]
+        assert all(b.cpu >= a.cpu and b.run >= a.run for a, b in zip(got, got[1:])), "a processor time that goes back"
 
 
 @check
@@ -206,14 +271,31 @@ def the_devices_count_of_frames_is_found_in_both_programs():
     """--times reads the graphics device's count of frames where port/linker/ finds it: here in a small Linux program,
     and in a Windows program's map, that have the device's record under its own name."""
     with tempfile.TemporaryDirectory(dir=scratch_root()) as d:
-        image = os.path.join(d, "device")
-        source = written(image + ".c", "char port_graphics[0x10000];\nint main(void) { return port_graphics[1]; }\n")
-        p = subprocess.run(["clang", "-m32", "-no-pie", "-O0", "-o", image, source], capture_output=True, text=True)
-        if p.returncode:
-            not_built("clang", p)
+        source = "char port_graphics[0x10000];\nint main(void) { return port_graphics[1]; }\n"
+        image = build_stand_in(os.path.join(d, "device"), source)
         starts = dict((name, at) for at, name in image_symbols(image))["port_graphics"]
         at, kind = linux_counter(image, d)
         assert 0 <= at - starts < 0x10000 and kind in ("<I", "<Q"), (at, starts, kind)
         row = " 0003:00000000       _port_graphics      00500000     device.obj\n"
         at, kind = windows_counter(written(os.path.join(d, "device.map"), row), d)
         assert 0 <= at - 0x500000 < 0x10000 and kind in ("<I", "<Q"), (at, kind)
+
+
+@check
+def bitmap_rows_keep_their_order_and_colours():
+    """Both row orders give the same brightness and half-size RGB, including the last of three rows."""
+    with tempfile.TemporaryDirectory(dir=scratch_root()) as d:
+        path = os.path.join(d, "rows.bmp")
+        rows = [bytes((b, g, r, 255)) + bytes(4) for b, g, r in ((3, 2, 1), (4, 6, 5), (7, 8, 9))]
+        for height, order in ((-3, rows), (3, reversed(rows))):
+            write_bitmap(path, 2, height, b"".join(order))
+            # The reader also accepts uncompressed pictures with both length fields left at zero.
+            with open(path, "r+b") as f:
+                for offset in (2, 34):  # file size and pixel data size
+                    f.seek(offset)
+                    f.write(bytes(4))
+            assert pictures.read_grey(path) == (2, 3, [[3, 0], [6, 0], [9, 0]])
+            assert pictures.read_rows(path) == [bytes((1, 2, 3)), bytes((9, 8, 7))]
+    assert pictures.tall([]) == []
+    assert pictures.tall([1, 2, 1]) == [1, 2, 1]
+    assert pictures.tall([1, 2, 4]) == [0, 2, 0]

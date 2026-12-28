@@ -25,9 +25,16 @@ FAULT_SIGNALS = {4: "an instruction that is none", 6: "the process's own abort",
                  15: "an end asked for from outside"}
 OWN_FAULTS, BAD_MEMORY = (4, 7, 8, 11), 11      # the signals a fault of the thread's own raises
 NOTE_STATUS, NOTE_TABLE, NOTE_SIGNAL, NOTE_FILES = 1, 6, 0x53494749, 0x46494c45
-# the host always keeps its own pages: the page its calls go through, by the process's start-up table, and a few under it; in a
-# 64-bit process also its one old call page
-TABLE_CALL_PAGE, HOST_PAGES, HOST_OLD_PAGE = 33, 0x10000, 0xffffffffff600000
+SIGNAL_MIN_BYTES = 24
+SIGNAL_ADDRESS_32, SIGNAL_ADDRESS_64 = 12, 16  # byte offsets in the signal note
+FILE_HEADER_WORDS = 2           # mapping count and page size
+FILE_MAPPING_WORDS = 3          # start, end and offset in pages
+SEGMENT_VALUES_SHOWN = 4
+# The host always keeps some of its own pages. Use entry TABLE_CALL_PAGE in the process's startup table
+# to find the page used for system calls. Without that address, count no ranges as host pages.
+# Count ranges that start at that address or up to 65536 bytes below it. For a 64-bit process,
+# also count a range that starts at the old system call page, HOST_OLD_PAGE.
+TABLE_CALL_PAGE, HOST_PAGE_WINDOW_BYTES, HOST_OLD_PAGE = 33, 0x10000, 0xffffffffff600000
 # Register names follow the host's order in each thread's status note.
 # MACHINES maps a machine number to (register offset, thread ID offset, format, names, IP register, SP register).
 REGS_32 = "ebx ecx edx esi edi ebp eax ds es fs gs orig_eax eip cs eflags esp ss".split()
@@ -39,6 +46,7 @@ GENERAL = ("eax", "ebx", "ecx", "edx", "esi", "edi", "ebp",
            "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15")
 SMALL = 0x10000                 # a register under this is told as a number; one that points nowhere is not kept: it may be data
 WINE_SIGNAL = 1 << 9            # the signal Wine stops its own threads with: every thread Wine made leaves it open
+FOLDER_EVERY = 1.0              # seconds between checks of the process's working directory
 NAMES_EVERY, NAMES_MOST = 10.0, 4096    # seconds between two reads of the threads' names, and how many are kept
 
 
@@ -63,13 +71,14 @@ def read_fault_file(path):
                     continue
                 if what == NOTE_STATUS:
                     got["threads"] += thread_note(elf.machine, data)
-                elif what == NOTE_SIGNAL and len(data) >= 24:
+                elif what == NOTE_SIGNAL and len(data) >= SIGNAL_MIN_BYTES:
                     got["signal"], _, got["code"] = struct.unpack_from("<iii", data, 0)
-                    got["address"], = struct.unpack_from(elf.word, data, 16 if elf.wide else 12)
+                    offset = SIGNAL_ADDRESS_64 if elf.wide else SIGNAL_ADDRESS_32
+                    got["address"], = struct.unpack_from(elf.word, data, offset)
                 elif what == NOTE_TABLE:
                     page = call_page(elf, data)
                     got["host pages kept"] = sum(n for start, n in kept if page is not None and (
-                        page - HOST_PAGES <= start <= page or elf.wide and start == HOST_OLD_PAGE))
+                        page - HOST_PAGE_WINDOW_BYTES <= start <= page or elf.wide and start == HOST_OLD_PAGE))
                 elif what == NOTE_FILES:
                     got["files"] += file_note(elf, data)
             got["memory kept"] = sum(n for _, n in kept) - got["host pages kept"]
@@ -98,12 +107,16 @@ def call_page(elf, data):
 
 def file_note(elf, data):
     """The mapped files, each a MappedFile."""
-    if len(data) < 2 * elf.step:
+    header = FILE_HEADER_WORDS * elf.step
+    stride = FILE_MAPPING_WORDS * elf.step
+    if len(data) < header:
         return []
-    count, page_size = (struct.unpack_from(elf.word, data, k * elf.step)[0] for k in (0, 1))
-    names, got = data[(2 + 3 * count) * elf.step:].split(b"\0"), []
-    for k in range(min(count, len(names), (len(data) // elf.step - 2) // 3)):
-        start, end, pages = (struct.unpack_from(elf.word, data, (2 + 3 * k + j) * elf.step)[0] for j in range(3))
+    count, page_size = (struct.unpack_from(elf.word, data, at)[0] for at in range(0, header, elf.step))
+    names = data[header + count * stride:].split(b"\0")
+    got = []
+    for k in range(min(count, len(names), (len(data) - header) // stride)):
+        at = header + k * stride
+        start, end, pages = (struct.unpack_from(elf.word, data, at + j * elf.step)[0] for j in range(FILE_MAPPING_WORDS))
         got.append(MappedFile(start, end, pages * page_size, names[k].decode("utf-8", "replace")))
     return got
 
@@ -111,8 +124,9 @@ def file_note(elf, data):
 # ---- its words
 
 def fault_words(record, image, places, base=None, hide=(), names=None):
-    """A record as the report's dictionary: its numbers, and the lines that say where the faulting thread was. NAMES: {a
-    thread's id: (the host's name of it, the signals it blocks)}, as read while the process ran."""
+    """Return a dictionary of fault counts and report lines that describe where the faulting thread stopped.
+    The caller must first reject records that contain process memory.
+    NAMES maps each thread ID to (host thread name, blocked signals) as read during the run."""
     at, threads, signal = FaultPlaces(record, image, places, base, hide), record["threads"], record["signal"]
     own = (record["code"] or 0) > 0             # Treat a positive code as a signal raised by the host.
     out = {"signal": signal, "code": record["code"], "threads": len(threads), "ranges": len(record["ranges"]),
@@ -144,8 +158,10 @@ def fault_words(record, image, places, base=None, hide=(), names=None):
 
 
 def whose_thread(out, threads, names):
-    """The faulting thread's place among the others, and whether Wine made it. A thread that a host library made for itself,
-    such as a worker of the software graphics driver, blocks the signal Wine stops its own threads with."""
+    """Report the faulting thread's rank by thread ID and infer whether a host library made it.
+    Without an entry in NAMES, report only the rank if available. A thread that a host library makes for itself,
+    such as a worker of the software graphics driver, blocks the signal Wine uses to stop its own threads.
+    Treat the thread as one made by a host library only if its signal mask shows that it blocks this signal."""
     ids, own = sorted(t["id"] for t in threads if t["id"]), threads[0]["id"]
     if own in ids and len(ids) == len(threads):
         out["thread"] = [ids.index(own) + 1, len(ids)]
@@ -164,8 +180,11 @@ def whose_thread(out, threads, names):
 
 
 def segment_words(out, threads, signal):
-    """The faulting thread's segment registers beside the other threads'. Wine's handler cannot take a fault on a thread that
-    Wine did not make: it loads the segment registers from a thread block that such a thread lacks, and faults again."""
+    """Report the faulting thread's segment registers and compare FS and GS with those of the other threads.
+    Suspect a second fault if a thread classified as host-made has a memory fault and its FS or GS differs
+    from the one value all other threads share for that register.
+    Wine's handler loads the segment registers from a thread block that a thread Wine did not make lacks.
+    The handler then faults again."""
     regs, lines, odd = threads[0]["regs"], out["lines"], []
     out["segments"] = dict((n, "0x%x" % regs[n]) for n in SEGMENTS)
     lines.append("its segment registers: %s" % ", ".join("%s 0x%x" % (n, regs[n]) for n in SEGMENTS))
@@ -175,8 +194,8 @@ def segment_words(out, threads, signal):
             continue
         top = sorted(others.items(), key=lambda kv: (-kv[1], kv[0]))
         lines.append("the other %d threads' %s: %s%s" % (
-            len(threads) - 1, n, ", ".join("0x%x in %d" % kv for kv in top[:4]),
-            "" if len(top) <= 4 else " and %d more values" % (len(top) - 4)))
+            len(threads) - 1, n, ", ".join("0x%x in %d" % kv for kv in top[:SEGMENT_VALUES_SHOWN]),
+            "" if len(top) <= SEGMENT_VALUES_SHOWN else " and %d more values" % (len(top) - SEGMENT_VALUES_SHOWN)))
         if regs[n] not in others and len(top) == 1:
             (value, _), = top
             odd.append("%s is 0x%x where every other thread's is 0x%x%s" % (
@@ -195,7 +214,9 @@ def segment_words(out, threads, signal):
 
 
 def register_words(regs, at):
-    """Where each general register points."""
+    """Return a report line for the general registers, or an empty list if none are present.
+    Show values below SMALL as numbers and describe where mapped addresses point.
+    Withhold other values because they may contain process data."""
     words = []
     for n in GENERAL:
         v = regs.get(n)
@@ -203,17 +224,20 @@ def register_words(regs, at):
             continue
         if v < SMALL:
             words.append("%s 0x%x" % (n, v))
-        elif at.kind(v)[0] == "none":
+            continue
+        mapped = at.mapped_where(v)
+        if mapped is None:
             words.append("%s no address of the process (not kept)" % n)
         else:
-            words.append("%s 0x%x (%s)" % (n, v, at.where(v)))
+            words.append("%s 0x%x (%s)" % (n, v, mapped))
     return ["its general registers, by where each points: %s" % "; ".join(words)] if words else []
 
 
 # ---- the run's record
 
 class FaultRecord:
-    """The record of one run: let on once its process is known, and read after the run."""
+    """Manage core files for one run. Call poll() during the run to enable recording once the process is known.
+    Call take_report() after the run to read the record and remove the core file."""
 
     def __init__(self, run_dir):
         self.inside = os.path.realpath(run_dir)
@@ -277,7 +301,7 @@ class FaultRecord:
             return
         if self.pid is None:
             self.problem = self.begin(pid, now)
-        elif now - self.checked >= 1.0:
+        elif now - self.checked >= FOLDER_EVERY:
             self.checked = now
             folder = self.own_folder(pid)
             if folder is None:

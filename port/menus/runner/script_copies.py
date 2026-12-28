@@ -1,4 +1,4 @@
-"""Copies of the scripts with every wait shorter (--pace)."""
+"""Scale waits in seconds for --pace. Start with pace_copy for a script or pace_line for one step."""
 import os
 import re
 import tempfile
@@ -19,28 +19,31 @@ def write_if_changed(path, text):
 
 # --pace: the waits between the scripts' presses are for a machine that draws a menu frame in 0.3 to 7 s. With most
 # frames undrawn (--draw-frames) the game keeps about 30 a second, and most of a path's time is those waits. A copy at
-# pace FACTOR has every wait and hold of the script times FACTOR, the same in every script, so the copies of a group
-# keep their order and the presses, screens and rows are the script's own. PACE_HOLD: no hold gets shorter than this
-# many seconds. PACE_ROOM: what a path's time limit keeps whatever the pace, for the waits that are the game's own (a
-# countdown, a level's load, the finish countdown).
+# pace FACTOR scales waits in seconds by the same factor in every script so the copies of a group keep their order.
+# The presses, screens and rows are the script's own. Scale holds down to PACE_HOLD seconds at most and leave
+# shorter holds at their original duration before rounding. Round times and holds to two decimal places.
+# PACE_ROOM reserves time at every pace for the game's own waits (a countdown, a level's load, the finish countdown).
 PACE_LEAST, PACE_HOLD, PACE_ROOM = 0.05, 2.0, 45.0
-PACE_STEP_RE = re.compile(r"^(?P<at>\s*\+?)(?P<time>[0-9.]+)(?P<gap>\s+)(?P<pad>pad\s+\d+\s+)?"
-                          r"(?P<action>[a-z]+)(?P<words>[^#\n]*?)(?P<room>[ \t]*)(?P<note>#.*)?$")
+DEFAULT_HOLD_SECONDS = 0.5  # PORT_SCRIPT_DEFAULT_HOLD in port/runtime/gamepad_script_lines.h
+PACE_STEP_RE = re.compile(r"^(?P<at>\s*\+?)(?P<time>[0-9.]+)\s+(?P<pad>pad\s+\d+\s+)?"
+                          r"(?P<action>[a-z]+)(?P<words>[^#\n]*?)[ \t]*(?P<note>#.*)?$")
 GAME_READING_RE = re.compile(r"\s*\+?[0-9][^#]*#.*\{game ")
 
 
 def pace_line(line, pace):
-    """A script's line at PACE: its time times PACE, a press's hold shortened no further than PACE_HOLD.
-    A comment, a level mark and a step timed in the game's reads or ticks stay."""
+    """Return the script line with its time in seconds multiplied by PACE.
+    For a press timed in seconds, give the hold in seconds or omit it. Shorten a hold only down to PACE_HOLD.
+    Leave comments, level marks and steps timed in game reads or ticks unchanged."""
     m = PACE_STEP_RE.match(line.rstrip("\n"))
-    if not m or line.lstrip().startswith("#"):
+    if not m:
         return line
     words = m.group("words").split()
     if m.group("action") == "press" and words:
-        hold = float(words[1]) if len(words) > 1 else 0.5
+        hold = float(words[1]) if len(words) > 1 else DEFAULT_HOLD_SECONDS
         words[1:] = ["%g" % round(min(hold, max(PACE_HOLD, hold * pace)), 2)]
     at = "%s%g" % (m.group("at"), round(float(m.group("time")) * pace, 2))
-    text = "%s %s" % (at.ljust(5), " ".join(((m.group("pad") or "") + " ".join([m.group("action")] + words)).split()))
+    pad = (m.group("pad") or "").split()
+    text = "%s %s" % (at.ljust(5), " ".join(pad + [m.group("action")] + words))
     return (text.ljust(29) + " " + m.group("note") if m.group("note") else text) + "\n"
 
 

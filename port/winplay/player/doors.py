@@ -1,9 +1,13 @@
-"""port/winplay/player/doors.py: the doors near the unit, and what else can stand in its way.
+"""Find doors and other obstacles near the player and decide how to get past them.
 
-A door opens by itself for a living unit allowed to open it, which the game looks for every few ticks, and takes about a
-second to. Some do not (DOOR_NOT_ITSELF: a script opens them), and some open from one side only. It stays open while such
-a unit is in its reach, and a script may wait for the shut door behind the player: then the unit itself goes on into the
-box, and an enemy that holds the door open is gone for."""
+Start with read_doors for the door states and things_on for loose objects. door_wait decides when
+to stop at a shut door. leave_door and door_hunt handle a script that may be waiting for a door
+behind the player to close.
+
+The game checks every few ticks for a living unit allowed to open a door. The door takes about
+a second to open and stays open while such a unit is in reach. Some doors open only by script
+(DOOR_NOT_ITSELF). Others open from one side only. To let a door close, the player moves farther
+into the trigger volume or hunts enemies near the door."""
 
 import collections
 import math
@@ -12,10 +16,12 @@ import struct
 from winplay.geometry import box_parts, flat, frame_to_world, off_leg, volume_inside
 from winplay.memory import UNIT_CENTRE
 from winplay.player.common import (
-    DOOR_KEPT_MOST, LEVEL_FIGHT_LEAST, LEVEL_HUNT_AFTER, MACHINE_AT, OBJECT_MACHINE, OBJECT_TEAM, OBJECT_VITALITY,
-    PLAYER_UNIT_HANDLE, TEAMS, TEAMS_AT_PEACE, TEAMS_AT_PEACE_AT, THING_LEAST, THING_MOST, THING_ROUND, WAY_AT, WAY_HIGH)
+    DOOR_KEPT_MOST, LEVEL_FIGHT_LEAST, LEVEL_HUNT_AFTER, MACHINE_AT, OBJECT_MACHINE, OBJECT_VITALITY,
+    PLAYER_UNIT_HANDLE, THING_LEAST, THING_MOST, THING_ROUND, WAY_AT, WAY_HIGH)
+from winplay.player.riding import OBJECT_BIPED, OBJECT_VEHICLE
+from winplay.player.vitals import at_peace, peace_mask, read_team
 
-OBJECT_THINGS = (1, 6, 8, 11)   # what can lie loose on a way, by the object headers' types: a vehicle, scenery, a control, a crate
+OBJECT_THINGS = (OBJECT_VEHICLE, 6, 8, 11)   # loose obstacles on a way include vehicles, scenery, controls and crates
 THING_SIZE = 0x40               # the bytes of one that are read
 STANDS_NEAR, STANDS_HIGH, STANDS_ACROSS = 1.8, 1.6, 0.8     # a unit this near the walk to a place stands in its way
 MACHINE_SIZE = 0x1d4            # the bytes of a machine that are read
@@ -29,13 +35,32 @@ STAY_MOST = 300.0               # seconds a "stay" line keeps the unit back from
 # a unit stands before a shut door on its way, so long at most and this near its middle; the door is one that lies this near
 # the way, at its height
 DOOR_WAIT, DOOR_BESIDE, DOOR_ACROSS, DOOR_HIGH = 25.0, 0.9, 0.8, 1.0
+DOOR_WAIT_FRACTION = 0.7        # wait within this fraction of the opening radius, capped at DOOR_BESIDE
+DOOR_MIN_RADIUS = 0.5           # lower bound on the radius for that calculation
 DOOR_LEAVE_AFTER, DOOR_LEAVES = 4.0, 16     # seconds in a box before the pushes out of an open door's reach; how many
+DOOR_LEAVE_GAIN = 0.1           # minimum progress toward a waypoint when leaving a door
+DOOR_LEAVE_VAIN = 2             # so many pushes in a row without that progress: on to the next waypoint
 DOOR_HUNT_AFTER = 20.0          # seconds in a box before an enemy that holds a door open is gone for,
-DOOR_HUNT_MOST = 90.0           # for so long at most,
-DOOR_HUNT_STILL = 6.0           # and until the hunt has gone so long without a step or a wait for a plan
+DOOR_HUNT_MOST = 90.0           # seconds before the hunt stops seeking enemies or waiting for activity
+                                # A retreat, a walk along a way or a sally can still take the turn.
+DOOR_HUNT_STILL = 6.0           # seconds without a step or a wait for a plan before the hunt ends early
 UNIT_DEAD, UNIT_DEAD_BIT = 0x10a, 2         # the word of a unit's flags that says it is dead
 
 Thing = collections.namedtuple("Thing", "type index centre radius")
+
+
+def door_state(open_fraction, moving):
+    """Classify a door by its motion, using the opening fraction only when stationary."""
+    if moving < 0.0:
+        return "shutting"
+    if moving > 0.0:
+        return "opening"
+    if moving == 0.0:
+        if open_fraction <= 0.0:
+            return "shut"
+        if open_fraction >= 1.0:
+            return "open"
+    return "part open"
 
 
 class Doors:
@@ -61,7 +86,8 @@ class Doors:
     # ---- what is read
 
     def door_kind(self, index, handle):
-        """What a machine's definition says: {type, radius, seconds}, read once; None where it cannot be read."""
+        """Return the machine's handle, type, radius and opening time in seconds, or None if the read fails.
+        Reuse the definition for this object index until its handle changes."""
         kind = self.door_kinds.get(index)
         if kind is None or kind["handle"] != handle:
             at = self.watcher.record("!", handle)
@@ -93,14 +119,14 @@ class Doors:
             self.note_door(door, kind, forward, near, u, second)
 
     def door_from(self, index, kind, raw, u, second):
-        """(A door by its record RAW, seen from the unit at U, its forward vector)"""
+        """Two things of a door from its record RAW: what the rules ask of it, seen from the unit at U, and the door's
+        forward vector"""
         centre, forward = (struct.unpack_from("<3f", raw, MACHINE_AT[k]) for k in ("centre", "forward"))
         radius = kind["radius"] if kind["radius"] >= 0.0001 else struct.unpack_from("<f", raw, MACHINE_AT["radius"])[0]
-        way, moving = struct.unpack_from("<2f", raw, MACHINE_AT["open"])
-        state = "shut" if way <= 0.0 and moving == 0.0 else "open" if way >= 1.0 and moving == 0.0 else \
-            "shutting" if moving < 0.0 else "opening" if moving > 0.0 else "part open"
+        open_fraction, moving = struct.unpack_from("<2f", raw, MACHINE_AT["open"])
+        state = door_state(open_fraction, moving)
         return {"index": index, "second": second, "centre": list(centre), "away": flat(u, centre), "radius": radius,
-                "open": way, "state": state, "flags": struct.unpack_from("<I", raw, MACHINE_AT["flags"])[0],
+                "open": open_fraction, "state": state, "flags": struct.unpack_from("<I", raw, MACHINE_AT["flags"])[0],
                 "front": sum((a - b) * f for a, b, f in zip(u, centre, forward)) > 0.0,
                 "others": sum(1 for o in self.others if o["body"] > 0.0 and math.dist(o["at"], centre) <= radius)}, forward
 
@@ -137,7 +163,7 @@ class Doors:
     def stands_there(self, u, goal):
         """What stands between the unit at U and GOAL, in words: the units first, then the things."""
         got = ["%s %.2f away, %+.2f high, body %.2f, shield %.2f" % (
-            ("a vehicle" if o["kind"] == 1 else "one of its own" if o["peace"] else "an enemy") +
+            ("a vehicle" if o["kind"] == OBJECT_VEHICLE else "one of its own" if o["peace"] else "an enemy") +
             (" that rides" if o.get("rides") else ""), o["distance"], o["height"], o["body"], o["shield"])
             for o in self.others if o["distance"] <= STANDS_NEAR and abs(o["height"]) <= STANDS_HIGH and
             off_leg(o["at"], u, goal) <= STANDS_ACROSS]
@@ -146,6 +172,7 @@ class Doors:
     # ---- the shut doors on a way
 
     def is_shut(self, index):
+        """Return True for a closed door or one moving shut at the last reading."""
         return self.door_states.get(index) in ("shut", "shutting")
 
     @staticmethod
@@ -159,7 +186,7 @@ class Doors:
         dx, dy = goal[0] - u[0], goal[1] - u[1]
         n, got = math.hypot(dx, dy), []
         for d in self.doors_near.values():
-            if n < 0.01 or d["state"] not in ("shut", "shutting") or abs(d["centre"][2] - u[2]) > DOOR_HIGH:
+            if n < 0.01 or not self.is_shut(d["index"]) or abs(d["centre"][2] - u[2]) > DOOR_HIGH:
                 continue
             t = ((d["centre"][0] - u[0]) * dx + (d["centre"][1] - u[1]) * dy) / n
             if 0.0 < t <= n + DOOR_ACROSS and off_leg(d["centre"], u, goal) <= DOOR_ACROSS:
@@ -260,14 +287,15 @@ class Doors:
         if kept is None or kept["index"] != d["index"] or second - kept["last"] > DOOR_KEPT_MOST:
             kept = {"index": d["index"], "from": second}
         self.door_kept = dict(kept, last=second, others=d["others"])
-        if d["away"] > min(DOOR_BESIDE, 0.7 * max(d["radius"], 0.5)):
+        if d["away"] > min(DOOR_BESIDE, DOOR_WAIT_FRACTION * max(d["radius"], DOOR_MIN_RADIUS)):
             return False
         k["door wait"] = True
         return True
 
     def held_doors(self, places, u):
-        """The shut doors that open for nobody who comes near, across what the unit at U has before it of the way by PLACES
-        (the file's, in its frame): from its place nearest the unit on, for such a way may begin at the other one's end."""
+        """Return the indices of shut doors ahead that do not open when a unit approaches.
+        PLACES uses the way file's coordinates. Start at the point nearest U within WAY_HIGH of
+        its height, or at the first point if none qualify. One way may start at the end of another."""
         world = [frame_to_world(self.frame, q) for q in places] if self.frame is not None else [list(q) for q in places]
         level = [k for k, q in enumerate(world) if abs(u[2] - q[2]) <= WAY_HIGH]
         world = world[min(level, key=lambda k: flat(u, world[k])) if level else 0:]
@@ -295,8 +323,8 @@ class Doors:
         is not marked dead. [{index, kind, body, peace, from door}], the nearest first."""
         w, got, mine = self.watcher, [], self.watch_value(PLAYER_UNIT_HANDLE)
         own = (self.vital or {}).get("team")
-        peace = self.watch_value(TEAMS_AT_PEACE % (TEAMS_AT_PEACE_AT + 2 * own)) \
-            if own is not None and 0 <= own < TEAMS else None
+        # Door holders include units with no body strength, which read_others can skip.
+        peace = peace_mask(self.watch_value, own)
         for index, kind, obj in w.objects():
             raw = w.read_at(obj, UNIT_DEAD + 2)
             if raw is None or mine is not None and index == mine & 0xffff:
@@ -305,16 +333,15 @@ class Doors:
             away = math.dist((x, y, z), door["centre"])
             if away > door["radius"] + max(0.0, radius) or struct.unpack_from("<H", raw, UNIT_DEAD)[0] >> UNIT_DEAD_BIT & 1:
                 continue
-            team = w.read_at(obj + OBJECT_TEAM, 2)
-            team = struct.unpack("<h", team)[0] if team else -1
+            other_team = read_team(w, obj)
             got.append({"index": index, "kind": kind, "body": struct.unpack_from("<f", raw, OBJECT_VITALITY + 8)[0],
-                        "from door": away, "peace": team == own or team < 0 or
-                        peace is not None and team < TEAMS and bool(peace >> team & 1)})
+                        "from door": away, "peace": at_peace(own, other_team, peace)})
         return sorted(got, key=lambda o: o["from door"])
 
     def leave_door(self, view, pad, now, second, r):
-        """In a volume's box whose wait goes on, with the unit itself in the reach of an open door: whether it goes on into
-        the box, out of that reach. A place that two pushes bring it no nearer to is passed over."""
+        """Move farther into the trigger volume to let a door close while the script still waits.
+        Return True if the unit takes a step or skips a place after two consecutive pushes
+        each bring it less than 0.1 closer. Return False if this action leaves the turn to the caller."""
         u, went = r["unit centre"], self.leaves.setdefault(self.target, {"pushes": 0, "by": None, "at": 0, "last": None})
         if self.inside_since is None or r["second"] - self.inside_since < DOOR_LEAVE_AFTER or went["pushes"] >= DOOR_LEAVES:
             return False
@@ -337,9 +364,9 @@ class Doors:
             return False
         goal = went["by"][went["at"]]
         left, (last, vain) = flat(u, goal), went["last"] or (math.inf, 0)
-        vain = vain + 1 if left > last - 0.1 else 0
+        vain = vain + 1 if left > last - DOOR_LEAVE_GAIN else 0
         went["last"] = (left, vain)
-        if vain >= 2:
+        if vain >= DOOR_LEAVE_VAIN:
             went["at"], went["last"] = went["at"] + 1, None
             return True
         went["pushes"] += 1
@@ -361,8 +388,10 @@ class Doors:
         return places[:end + 1] if end is not None else []
 
     def door_hunt(self, view, pad, now, second, r):
-        """In a volume's box whose wait goes on: whether the unit hunts enemies while somebody holds a nearby door open.
-        The box may be left for the hunt, and is gone back to when the hunt is over."""
+        """Return True while a hunt by an open door takes the player's turn.
+        The hunt starts if another unit holds a nearby door open during a long wait in the box.
+        Once it starts, the hunt uses time and recent activity to decide when to stop.
+        The player may leave the box for the hunt and returns to it afterward."""
         if self.door_hunted is not None and self.door_hunted["target"] != self.target:
             self.door_hunted, self.finish = None, set()
         if self.door_hunted is None and not self.begin_door_hunt(second, r):
@@ -392,7 +421,7 @@ class Doors:
         if door is None:
             return False
         self.door_hunted = {"target": self.target, "from": second, "moved": second}
-        foes = [o for o in who if not o["peace"] and o["kind"] == 0]
+        foes = [o for o in who if not o["peace"] and o["kind"] == OBJECT_BIPED]
         self.finish = set(o["index"] for o in foes if o["body"] < LEVEL_FIGHT_LEAST)
         self.begin_hunt(second - LEVEL_HUNT_AFTER, r["unit centre"])
         self._row(second, "%.0f s in volume %d's box and the wait goes on, a door (object %d) %.2f away held open by %s%s" % (

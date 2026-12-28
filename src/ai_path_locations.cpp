@@ -1,5 +1,6 @@
 // @flags /O2 /Gr
-// Pathfinding stores a ground point and sector for each actor and each observation of a prop.
+// Pathfinding stores a ground point and sector for each actor and each observation of a prop,
+// an object or swarm known to the group. A sector is a walkable region of the map.
 // Start at actor_update_path_location for an actor or prop_update_path_location for
 // an observation. Both can use path_find_root_ground_point to find the ground under
 // an object or its outermost parent. A point bound to a node moves with the object beneath it.
@@ -25,7 +26,7 @@
 
 // Finds the root object's sector and optionally its ground point. Only sector_out receives the sector.
 // A biped or vehicle supplies its own ground contact. Other objects need a downward probe.
-// Without pathfinding data the probe is skipped and the point stays untouched.
+// For those other objects, missing pathfinding data leaves the point untouched and the sector unknown.
 // @retail 0x26bfa0
 void path_find_root_ground_point(long object_index, long *sector_out, s_location_view *location)
 {
@@ -63,7 +64,7 @@ void path_find_root_ground_point(long object_index, long *sector_out, s_location
 			else
 			{
 				location->point.point = query_point;
-				location->point.output_index = NONE;
+				location->point.binding_index = NONE;
 			}
 		}
 		break;
@@ -80,7 +81,7 @@ void path_find_root_ground_point(long object_index, long *sector_out, s_location
 			else
 			{
 				location->point.point = query_point;
-				location->point.output_index = NONE;
+				location->point.binding_index = NONE;
 			}
 		}
 		break;
@@ -100,7 +101,8 @@ void path_find_root_ground_point(long object_index, long *sector_out, s_location
 
 				probe_point = object->bounds_center;
 				contact.collision.material_type = NONE;
-				sector = path_probe_ground_along_axis(g_real_math_up3d, &probe_point, (long *)location, &contact.collision);
+				sector = path_probe_ground_along_axis(g_real_math_up3d, &probe_point,
+					location ? &location->point : NULL, &contact.collision);
 			}
 		}
 		break;
@@ -121,7 +123,7 @@ void actor_update_path_location(long actor_index)
 	{
 		actor->path_location.point.point = actor->position;
 		actor->has_cached_location = true;
-		actor->path_location.point.output_index = NONE;
+		actor->path_location.point.binding_index = NONE;
 		actor->path_location.sector_index = NONE;
 		if (actor->flying)
 		{
@@ -195,7 +197,7 @@ void path_get_target_location(long object_index, s_actor_object_observation *tar
 void __stdcall prop_update_path_location(long prop_ref_index)
 {
 	s_prop_datum *node = (s_prop_datum *)(g_prop_references->data +
-		(prop_ref_index & 0xffff) * (long)sizeof(s_prop_datum));
+		(prop_ref_index & k_record_pool_index_mask) * (long)sizeof(s_prop_datum));
 	s_actor_object_observation *observation = prop_state_get_from_ref(node);
 	// The prop's perception state is read with a two-byte load to match the original's code.
 	// A direct field read also loads the detection levels.
@@ -223,8 +225,10 @@ void __stdcall prop_update_path_location(long prop_ref_index)
 		if (structure->pathfinding_count > 0)
 			request.pathfinding = structure->pathfinding;
 		request.collision.material_type = NONE;
+		// The probe writes the ground point to path_position and returns the sector separately.
+		// On a miss it writes the observed position and returns NONE. This result is cached too.
 		observation->sector_index = path_probe_ground_along_axis(g_real_math_up3d, &observation->position,
-			(long *)&observation->path_position, &request.collision);
+			&observation->path_position, &request.collision);
 		observation->is_path_location_valid = true;
 	}
 }

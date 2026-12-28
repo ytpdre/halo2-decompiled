@@ -7,7 +7,10 @@
    under Wine, so it checks on both hosts that the game gets the port's
    own version of each.
 
-   For every name two kinds of check:
+   Start at main for the behavior tests. Its last test, test_owners,
+   checks the addresses of the functions listed in g_calls.
+
+   Each name gets two checks:
    - where the call lands: the address the game's declaration resolves to
      is inside the program's own image and is not an import stub (a jump
      through an import pointer, FF 25, which is what a Windows link makes
@@ -35,7 +38,6 @@ extern "C" int __stdcall QueryPerformanceFrequency(__int64 *frequency);
 extern "C" void __stdcall OutputDebugStringA(char const *text);
 
 /* the host C library's own (the same names in glibc and msvcrt.dll) */
-extern "C" char *__cdecl getenv(const char *name);
 extern "C" void *__cdecl fopen(const char *path, const char *mode);
 extern "C" unsigned int __cdecl fread(void *data, unsigned int size, unsigned int count, void *file);
 extern "C" int __cdecl fclose(void *file);
@@ -49,7 +51,9 @@ static const unsigned char *image_end() { return (const unsigned char *)etext; }
 #else
 extern "C" char __ImageBase[];
 static const unsigned char *image_start() { return (const unsigned char *)__ImageBase; }
-/* SizeOfImage, in the PE header the image starts with */
+/* Returns the address just past the Windows image.
+   At offset 0x3c from the image base is the offset of the PE header.
+   At offset 0x50 from that header is SizeOfImage, in bytes. */
 static const unsigned char *image_end()
 {
 	const unsigned char *base = image_start();
@@ -167,7 +171,7 @@ static void test_clock()
 	TEST_CHECK("QueryPerformanceFrequency", "the port's rate, 1,000,000,000 a second (Windows's is its own)",
 		frequency == 1000000000);
 	QueryPerformanceCounter(&before);
-	Sleep(50);
+	Sleep(50); /* The check allows 5 ms of tolerance and accepts 45 ms or more. */
 	QueryPerformanceCounter(&after);
 	TEST_CHECK("Sleep", "waits at least the time asked", seconds_between(before, after, frequency) >= 0.045);
 	TEST_CHECK("QueryPerformanceCounter", "runs forward at its rate", after > before && seconds_between(before, after, frequency) < 5);
@@ -219,7 +223,7 @@ static void test_threads()
 
 static void test_file()
 {
-	HANDLE file = CreateFileA("y:\\names\\file.bin", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+	HANDLE file = test_open("y:\\names\\file.bin", GENERIC_READ | GENERIC_WRITE, CREATE_NEW);
 	TEST_CHECK("CreateFileA", "opens a console path, as a handle of the runtime's table", runtime_handle(file));
 	DWORD count = 0;
 	TEST_CHECK("WriteFile", "writes", WriteFile(file, "console", 7, &count, NULL) && count == 7);
@@ -254,17 +258,25 @@ static void test_host_file()
 		under_root && host_count == 3 && test_same(host_data, "con"));
 }
 
+/* Return the 100 ns count stored in the two halves of a file time. */
+static unsigned __int64 file_time_units(const FILETIME &time)
+{
+	return ((unsigned __int64)time.dwHighDateTime << 32) | time.dwLowDateTime;
+}
+
+static const __int64 units_per_minute = 60 * 10000000ll;
+
 static void test_attributes()
 {
 	WIN32_FILE_ATTRIBUTE_DATA attributes;
 	test_fill(&attributes, 0, sizeof(attributes));
 	FILETIME now;
 	GetSystemTimeAsFileTime(&now);
-	unsigned __int64 now_units = ((unsigned __int64)now.dwHighDateTime << 32) | now.dwLowDateTime;
+	unsigned __int64 now_units = file_time_units(now);
 	bool read_attributes = GetFileAttributesExA("y:\\names\\file.bin", GetFileExInfoStandard, &attributes) != FALSE;
-	unsigned __int64 written = ((unsigned __int64)attributes.ftLastWriteTime.dwHighDateTime << 32) | attributes.ftLastWriteTime.dwLowDateTime;
+	unsigned __int64 written = file_time_units(attributes.ftLastWriteTime);
 	TEST_CHECK("GetFileAttributesExA", "the size and a write time within a minute of now",
-		read_attributes && attributes.nFileSizeLow == 3 && written <= now_units + 600000000ull && written + 600000000ull >= now_units);
+		read_attributes && attributes.nFileSizeLow == 3 && written <= now_units + units_per_minute && written + units_per_minute >= now_units);
 	TEST_CHECK("SetFileAttributesA", "takes NORMAL", SetFileAttributesA("y:\\names\\file.bin", FILE_ATTRIBUTE_NORMAL) != FALSE);
 	TEST_CHECK("GetFileAttributesA", "a file is FILE_ATTRIBUTE_NORMAL", GetFileAttributesA("y:\\names\\file.bin") == FILE_ATTRIBUTE_NORMAL);
 }
@@ -292,10 +304,10 @@ static void test_search()
 static void test_missing()
 {
 	TEST_CHECK("CreateFileA", "a missing file in a folder that exists: ERROR_FILE_NOT_FOUND",
-		CreateFileA("y:\\missing.bin", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE &&
+		test_open("y:\\missing.bin", GENERIC_READ, OPEN_EXISTING, 0) == INVALID_HANDLE_VALUE &&
 		GetLastError() == ERROR_FILE_NOT_FOUND);
 	TEST_CHECK("CreateFileA", "a missing folder: ERROR_PATH_NOT_FOUND",
-		CreateFileA("y:\\no\\such.bin", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE &&
+		test_open("y:\\no\\such.bin", GENERIC_READ, OPEN_EXISTING, 0) == INVALID_HANDLE_VALUE &&
 		GetLastError() == ERROR_PATH_NOT_FOUND);
 }
 
@@ -323,7 +335,7 @@ static void test_times()
 {
 	FILETIME now;
 	GetSystemTimeAsFileTime(&now);
-	unsigned __int64 now_units = ((unsigned __int64)now.dwHighDateTime << 32) | now.dwLowDateTime;
+	unsigned __int64 now_units = file_time_units(now);
 	TEST_CHECK("GetSystemTimeAsFileTime", "100 ns units since 1601: now is between 2020 and 2100",
 		now_units > 132223104000000000ull && now_units < 157469184000000000ull);
 	SYSTEMTIME local;
@@ -350,11 +362,11 @@ static void test_known_time()
 	TEST_CHECK("FileTimeToSystemTime", "2000-01-01 12:34:56",
 		FileTimeToSystemTime(&known_time, &parts) && parts.wYear == 2000 && parts.wMonth == 1 && parts.wDay == 1 &&
 		parts.wHour == 12 && parts.wMinute == 34 && parts.wSecond == 56);
-	FILETIME shifted;
+	FILETIME shifted = {};
 	bool converted = FileTimeToLocalFileTime(&known_time, &shifted) != FALSE;
-	__int64 offset = (__int64)((((unsigned __int64)shifted.dwHighDateTime << 32) | shifted.dwLowDateTime) - known);
+	__int64 offset = (__int64)(file_time_units(shifted) - known);
 	TEST_CHECK("FileTimeToLocalFileTime", "moves by the host's offset from UTC (whole minutes, at most 14 hours)",
-		converted && offset % 600000000 == 0 && offset <= 504000000000ll && offset >= -504000000000ll);
+		converted && offset % units_per_minute == 0 && offset <= 14 * 60 * units_per_minute && offset >= -14 * 60 * units_per_minute);
 }
 
 static void test_memory()

@@ -6,11 +6,26 @@ import math
 from driver import levels
 from driver.geometry import SPEED, flat, heading
 from driver.look import move_stick
+from driver.pace import TICKS_PER_SECOND
 
 STEP, DODGE = 10, 16        # the ticks of a step, and of one to the side under fire
+# After a dodge the stick stays down a little longer. Aim predicts the return step before release.
+DODGE_EXTRA_TICKS, REVERSAL_DELAY = 6, 3
+FRIEND_WAIT = 30            # ticks before stepping past a friend in the line of fire
 STEP_WIDE, DODGE_WIDE = 0.6, 1.15           # and how far each goes
 STUCK = 0.2                 # a step that moved the unit less than this met a wall
 Move = collections.namedtuple("Move", "second vx vy")       # what the feet do from a second on, for the aim
+
+
+def move_command(way, yaw):
+    """Return the move-stick command for a world direction in radians and a view yaw in degrees."""
+    off = way - math.radians(yaw)
+    return "stick left %.3f %.3f" % move_stick(-math.sin(off), math.cos(off))
+
+
+def project_step(pos, way, reach):
+    """Return the endpoint of a horizontal step of length reach in world direction way, in radians."""
+    return pos[0] + reach * math.cos(way), pos[1] + reach * math.sin(way), pos[2]
 
 
 class Steps:
@@ -44,26 +59,31 @@ class Steps:
         f["stepping"] = bool(st)
         if not st:
             return [(0, "stick left 0 0")] if moved else []
-        off = st["way"] - math.radians(yaw)
-        return [(0, "stick left %.3f %.3f" % move_stick(-math.sin(off), math.cos(off))),
-                (max(1, st["t0"] + (DODGE + 6 if st.get("dodge") else STEP) - tick), "stick left 0 0")]
+        duration = DODGE + DODGE_EXTRA_TICKS if st.get("dodge") else STEP
+        return [(0, move_command(st["way"], yaw)),
+                (max(1, st["t0"] + duration - tick), "stick left 0 0")]
+
+    def has_trail_footing(self, to):
+        """Return True if the unit has stood near the proposed endpoint at about the same height."""
+        return any(flat(to, p) <= 0.5 and abs(p[2] - to[2]) <= 0.6 for p in self.s.get("trail") or ())
 
     def footing(self, pos, way, reach=STEP_WIDE):
         """Whether a step from pos along way (radians, in the world) has footing where an edge is near. The level's
         floors are checked at reach, the unit's trail usually at STEP_WIDE."""
-        to = pos[0] + reach * math.cos(way), pos[1] + reach * math.sin(way), pos[2]
         if self.level in (6, 7):
-            return self.tower_footing(to)
+            return self.tower_footing(project_step(pos, way, reach))
         if self.s.get("later"):
             return self.later_footing(pos, way, reach)
         if self.goal not in levels.EDGES:
             return True
-        known = self.platform_footing(to, reach) if self.goal == "aboard5" else None
-        if known is not None:
-            return known
-        if self.goal != "aboard5":
-            to = pos[0] + STEP_WIDE * math.cos(way), pos[1] + STEP_WIDE * math.sin(way), pos[2]
-        return any(flat(to, p) <= 0.5 and abs(p[2] - pos[2]) <= 0.6 for p in self.s.get("trail") or ())
+        if self.goal == "aboard5":
+            to = project_step(pos, way, reach)
+            known = self.platform_footing(to, reach)
+            if known is not None:
+                return known
+        else:
+            to = project_step(pos, way, STEP_WIDE)
+        return self.has_trail_footing(to)
 
     def step_back(self, f, place, pos, tick):
         """A step away from an enemy at place, or to one side where the last one met a wall; none where no way
@@ -87,7 +107,9 @@ class Steps:
     def step_past(self, f, tick, pos, yaw):
         """A step to one side, out of the line behind a friend; to the other where that one has no footing, and none
         where neither has."""
-        f["held"], side = tick - 15, f.get("aside", 1)
+        # If the friend still blocks the shot, wait only half as long before trying again.
+        f["held"] = tick - FRIEND_WAIT // 2
+        side = f.get("aside", 1)
         for aside in (side, -side):
             way = math.radians(yaw - 90.0 * aside)
             if self.footing(pos, way):
@@ -96,8 +118,10 @@ class Steps:
                 return
 
     def dodge(self, f, tick, pos, d, a):
-        """Under fire from an enemy that is not close, a step to the side, square to the way to it, and the next one
-        back over the place it began from. What the feet do from when is kept in f["moves"], for the aim."""
+        """Start a sideways dodge under fire when the enemy is far enough away and there is footing.
+        Step at a right angle to the direction of the enemy. Favor a return toward the starting line
+        when the unit has moved away from it. Store the predicted motion and reversal in f["moves"]
+        so the aim can account for them. The next dodge gets its own check for footing."""
         s = self.s
         home = f.setdefault("home", pos)
         vitality = s.get("vitality")
@@ -117,7 +141,8 @@ class Steps:
         self.begin_step(f, tick, pos, way, dodge=True)
         f["dodges"] += 1
         pace = self.running_pace()
-        begins, fast = self.now + self.felt_after(pace), SPEED * 30.0 * min(1.0, pace / 30.0)
+        begins = self.now + self.felt_after(pace)
+        fast = SPEED * TICKS_PER_SECOND * min(1.0, pace / TICKS_PER_SECOND)
         vx, vy = fast * math.cos(way), fast * math.sin(way)
         f["moves"] = [move for move in f["moves"] if move.second < begins][-3:] + [
-            Move(begins, vx, vy), Move(begins + (DODGE + 3) / pace, -vx, -vy)]          # (and then most likely back)
+            Move(begins, vx, vy), Move(begins + (DODGE + REVERSAL_DELAY) / pace, -vx, -vy)]

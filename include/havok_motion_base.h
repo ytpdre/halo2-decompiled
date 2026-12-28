@@ -1,6 +1,8 @@
 /* Rigid bodies share a motion layout and an interface for stepping the simulation.
    c_motion_fields holds the state and c_motion_dispatch declares the operations.
-   Each motion type determines how forces, impulses and solver results affect the body. */
+   The sweep records the center and angular travel during a step.
+   Each motion type determines how forces, impulses and solver results affect the body.
+   Dynamic bodies respond to forces, keyframed bodies follow prescribed motion and fixed bodies stay put. */
 
 #ifndef HAVOK_MOTION_BASE_H
 #define HAVOK_MOTION_BASE_H
@@ -21,23 +23,6 @@ struct s_havok_block_header;
 
 /* Release the entire motion block using its recorded size in bytes. */
 void __cdecl havok_motion_free_storage(s_havok_block_header *object);
-
-/* The object records its block size for havok_motion_free_storage. */
-#define HAVOK_OPERATOR_NEW_ALLOCATE \
-	static __forceinline void *operator new(unsigned int size) \
-	{ \
-		c_havok_referenced_object *object = (c_havok_referenced_object *) \
-			g_havok_block_allocator->allocate_block(size, k_havok_motion_tag); \
-		object->size_and_flags = (unsigned short)size; \
-		return object; \
-	}
-
-#define HAVOK_OPERATOR_NEW \
-	HAVOK_OPERATOR_NEW_ALLOCATE \
-	static void operator delete(void *object) \
-	{ \
-		havok_motion_free_storage((s_havok_block_header *)object); \
-	}
 
 struct hkRotation;
 struct c_query_transform;
@@ -95,7 +80,8 @@ class c_havok_motion_parameter_base : public c_havok_reference_base
 public:
 	c_havok_motion_parameter_base() : c_havok_reference_base(count_untouched), solver_body_offset(0) {}
 
-	long solver_body_offset; /* Byte offset of this motion in the island solver buffer. */
+	long solver_body_offset; /* Byte offset of this body's record in the solver buffer for its island,
+	                            the group of bodies simulated together. */
 	float sweep_radius; /* Distance from the centre used to estimate travel due to rotation. */
 	union
 	{
@@ -104,7 +90,7 @@ public:
 	};
 	float linear_damping;
 	float angular_damping;
-	char unknown1c[0x20 - 0x1c];
+	char space_before_aligned_vectors[0x20 - 0x1c];
 };
 
 /* The integrator updates a world velocity by adding a scaled vector or applying damping. */
@@ -208,16 +194,13 @@ public:
 	/* Start at rest at the supplied world position and quaternion, with a unit sweep radius. */
 	c_motion_dispatch(void const *position, void const *orientation);
 
-	static void operator delete(void *object)
-	{
-		g_havok_block_allocator->release_block(object, ((c_havok_referenced_object *)object)->size_and_flags,
-			k_havok_motion_tag);
-	}
+	HAVOK_REFERENCED_NEW(k_havok_motion_tag)
 
-	/* Advance the pose by the step duration in seconds. */
+	/* Advance the pose by the step duration in seconds. Fixed bodies stay in place. */
 	virtual void integrate(s_havok_motion_step const *step) = 0;
 
-	/* Apply forces, gravity and damping over the supplied interval in seconds. */
+	/* Apply forces, gravity and damping to a dynamic body over the supplied interval in seconds.
+	   Keyframed and fixed bodies ignore this call. */
 	virtual void apply_accumulated(float const *step, __m128 const *gravity) = 0;
 
 	/* Write the body's solver record and return the next free record.
@@ -225,26 +208,31 @@ public:
 	virtual void *write_state(
 		s_havok_motion_step const *step, __m128 const *gravity, s_havok_motion_output *out) = 0;
 
-	/* Read the solver result and return the next result. Dynamic motions multiply the accumulated
-	   velocities by scale to get the mean velocities for the step and advance the pose.
-	   Keyframed motions advance with their prescribed velocities. Fixed motions stay in place.
-	   Both ignore the solver's velocities. */
+	/* Return the address just past this body's solver result. Dynamic motions read the result
+	   and multiply the accumulated velocities by scale to get the mean velocities for the step.
+	   They advance the pose at those velocities. Keyframed motions advance with their prescribed
+	   velocities. Fixed motions stay in place. Both ignore the solver's velocities. */
 	virtual void const *read_state(
 		s_havok_motion_step const *step, float scale, s_havok_solver_motion_result const *result) = 0;
 
-	/* Size in bytes of one solver record. */
+	/* Return the size of one solver record in bytes.
+	   The next query, kind(), returns the motion type from havok_motion_kinds.h.
+	   All motion types write the same body kind to the solver record. */
 	virtual long output_size() = 0;
 	virtual long kind() = 0;
 
-	/* The base setter maps zero mass to zero inverse mass. Diagonal motion requires nonzero mass. */
+	/* Store the reciprocal of the supplied mass. The base setter maps zero mass to zero inverse mass.
+	   Diagonal motion requires nonzero mass. */
 	virtual void set_mass(float mass);
 	virtual void havok_motion_set_inverse_mass(float new_inverse_mass);
 
-	/* Each inertia query writes three padded columns. inertia returns the matrix in body coordinates. */
+	/* Write the body's inertia matrix into out as three padded columns.
+	   inertia uses the body's axes. inertia_in_world_space uses the world axes. */
 	virtual void inertia(__m128 *out) const = 0;
 	virtual void inertia_in_world_space(__m128 *out) const = 0;
 
-	/* Both setters read only the diagonal of the matrix in body coordinates. */
+	/* Set inertia or inverse inertia from the diagonal of the matrix in body coordinates.
+	   Keyframed and fixed motions ignore both setters. */
 	virtual void set_inertia(float const *matrix) = 0;
 	virtual void set_inverse_inertia(s_havok_inverse_inertia_diagonal const *matrix) = 0;
 	virtual void inverse_inertia_local(__m128 *out) const = 0;
@@ -266,17 +254,22 @@ public:
 	/* Write the velocity of a world point, including the contribution from rotation about the centre. */
 	virtual void velocity_at(__m128 const *point, __m128 *out) const;
 
-	/* Impulses change velocity immediately. The point of application is in world space. */
+	/* Apply impulses to change a dynamic body's velocity immediately.
+	   The point of application is in world space. Keyframed and fixed motions ignore impulses. */
 	virtual void push_linear_change(__m128 const &impulse);
 	virtual void apply_impulse_at(__m128 const &impulse, __m128 const &point) = 0;
 	virtual void push_angular_change(__m128 const &impulse) = 0;
 
-	/* Accumulate a force and its moment about the centre of mass until the next velocity update. */
+	/* Accumulate forces and torques on a dynamic body until the next velocity update.
+	   push_at adds a force and its torque about the center of mass from the world point of application.
+	   add_force and add_torque add the two contributions separately.
+	   Keyframed and fixed bodies ignore all three calls. */
 	virtual void push_at(__m128 const &added_force, __m128 const &point) = 0;
 	virtual void add_force(__m128 const &added_force) = 0;
 	virtual void add_torque(__m128 const &added_torque) = 0;
 
-	/* Reconstruct the pose at a fraction of the sweep. Step length is in seconds. */
+	/* Reconstruct a dynamic body's pose at a fraction of the sweep. Step length is in seconds.
+	   Keyframed and fixed motions leave the pose unchanged. */
 	virtual void interpolate(float fraction, float step_length) = 0;
 
 	/* Copy the nine state vectors without changing the destination mass or damping.

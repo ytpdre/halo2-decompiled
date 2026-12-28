@@ -147,7 +147,7 @@ CHECK_OFFSET(s_render_cone, far_size, 0x30);
 
 /* The light starts with the dimensions from its tag or placement. light_shape_compute_extents fills in the
    render dimensions. For a widening cone, origin_offset measures how far the origin lies behind the light.
-   The renderer reads the prefix through far_distance as s_light_shape_view in render_pass_states.h. */
+   The renderer reads the prefix through cone_render.far_distance as s_light_shape_view in render_pass_states.h. */
 struct s_light_shape
 {
 	long kind;  /* e_light_kind */
@@ -155,8 +155,8 @@ struct s_light_shape
 	{
 		struct
 		{
-			real radius_a;
-			real radius_b;
+			real primary_color_radius;
+			real secondary_color_radius;
 		} sphere;
 		s_light_cone cone;
 	};
@@ -170,8 +170,8 @@ struct s_light_shape
 		struct
 		{
 			real unused;
-			real radius_a;
-			real radius_b;
+			real primary_color_radius;
+			real secondary_color_radius;
 			real radius;  /* Larger of the two scaled radii. */
 		} sphere_render;
 		s_render_cone cone_render;
@@ -208,8 +208,8 @@ struct s_light_settings
 	real shadow_size_bias;
 	short shadow_filter_mode;
 	byte unknown16[2];
-	real radius_a;
-	real radius_b;
+	real primary_color_radius;
+	real secondary_color_radius;
 	s_light_cone cone;
 	dword interpolation_flags;
 	byte unknown38[8];

@@ -13,6 +13,7 @@
 #include "loading.h"
 #include "map_tags_and_load_progress.h"
 #include "screen_ids.h"
+#include "window_manager_variables.h"
 
 enum
 {
@@ -23,10 +24,6 @@ enum
 
 /* The idle timer clears this flag one silence interval before the attract movie is due. */
 extern bool g_attract_mode_music_allowed;
-
-#if !GAME_BUILD // The PC version keeps the interface clock in the window manager.
-extern dword g_window_manager_time_ms;
-#endif
 
 /* Returns the tag index of the menu's looping sound, or NONE without the interface globals. */
 // @retail 0x235b46
@@ -109,8 +106,10 @@ void main_menu_music_update_playing(s_main_menu_music *music)
 extern "C" void _ReadWriteBarrier(void);
 #pragma intrinsic(_ReadWriteBarrier)
 
-/* The campaign screen requests silence when the remaining copy time falls within
-   the silence interval or the map is cached. A longer copy leaves the previous choice intact. */
+/* Sets the campaign screen's music preference from the map's copy status.
+   A missing or failed copy or no selected map enables music. A cached map or a copy
+   with no more than the silence interval left disables it. A longer copy leaves
+   the previous choice intact. */
 // @retail 0x235c4a
 void main_menu_music_check_campaign(s_main_menu_music *music)
 {
@@ -183,8 +182,9 @@ void main_menu_music_check_screen(s_main_menu_music *music)
 	music->enabled = _menu_music_off;
 }
 
-/* Starts or stops the menu music each frame as the focused screen asks. Before the attract movie
-   the idle timer asks for silence instead, which leaves the screen's preference unchanged. */
+/* Updates the menu music request each frame and applies it when the delay between changes allows.
+   Before the attract movie the idle timer asks for silence instead. This leaves the screen's
+   preference unchanged. */
 // @retail 0x235bdb
 void main_menu_music_update(s_main_menu_music *music)
 {
@@ -199,7 +199,8 @@ void main_menu_music_update(s_main_menu_music *music)
 	main_menu_music_update_playing(music);
 }
 
-/* Returns true once the screen has disabled music and the silence interval has passed. The campaign waits for it.
+/* Returns true when the screen has disabled music, the loop's sound index is NONE and more than
+   the silence interval has passed since the stop request. The campaign waits for this result.
    Stopping the loop for the attract movie alone leaves the screen's music enabled. */
 // @retail 0x235cbf
 bool main_menu_music_silence_done(s_main_menu_music *music)

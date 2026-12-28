@@ -46,6 +46,10 @@ int main(void)
 	port_sort_divide(all, 1, minimum_first, &lower, &upper);
 	if (lower.high < keys || lower.low < keys)
 		return 1;
+	/* Repeated flags must leave room for the minus implied by a negative width. */
+	if (print(text, "%00000000+*d|%--*d|%#.0e", -4, 7, -3, 8, 2.0) != 16 ||
+	    strcmp(text, "+7  |8  |2.e+000"))
+		return 1;
 	return print(text, "value %.1f", 1.25) != 9 || strcmp(text, "value 1.3");
 }
 """
@@ -77,12 +81,20 @@ static void port_test()
 }
 """
 
+EXPECTED_PICTURES_PER_SAMPLE = 200
 COUNTER = r"""
 #include "update_rate_test_count.c"
 
 int main(void)
 {
 	static unsigned short ids[3];
+	/* The test starts with an empty environment. Missing fields read as zero. */
+	if (number("RANGE", 0) || number("RANGE", 1))
+		return 1;
+	if (setenv("RANGE", "0x10", 1) || number("RANGE", 0) != 16 || number("RANGE", 1))
+		return 1;
+	if (setenv("RANGE", "0 0x20", 1) || number("RANGE", 0) || number("RANGE", 1) != 32)
+		return 1;
 	numbers = ids;
 	text_size = 3;
 	pass = 1;
@@ -90,12 +102,12 @@ int main(void)
 	strcpy(file, "counts");
 	strcpy(work, "counts.new");
 	/* The first pass starts a picture. Each later pass finishes one. */
-	for (int i = 0; i < 201; i++)
+	for (int i = 0; i < PICTURES_PER_SAMPLE + 1; i++)
 	{
 		rate_enter(pass);
 		rate_enter(tick);
 	}
-	return pictures[0][1] != 200;
+	return pictures[0][1] != PICTURES_PER_SAMPLE;
 }
 """
 
@@ -131,52 +143,84 @@ int __wrap_fesetround(int mode)
 """
 
 
+def build(folder, name, source, *flags):
+    """SOURCE as a 32-bit program in FOLDER."""
+    path = Path(folder, name)
+    path.write_text(source)
+    program = path.with_suffix("")
+    subprocess.run(["clang++" if path.suffix == ".cpp" else "clang", "-m32", "-O2", "-iquote", "port/compat",
+                    *flags, path, "-o", program, "-lm"], cwd=ROOT, check=True)
+    return program
+
+
+def runtime_without_allocation(folder):
+    """Check that partitioning and formatting work with malloc disabled.
+    When the middle key is the minimum, both pointers of the empty lower
+    partition must stay at or above the start of the array."""
+    subprocess.run([build(folder, "runtime.c", RUNTIME)], check=True)
+
+
+def numbers_written_in_pieces(folder):
+    """Numbers written three bytes at a time arrive whole, and a write that fails is told of."""
+    numbers = build(folder, "numbers.cpp", NUMBERS)
+    subprocess.run([numbers], env={}, check=True)
+    assert subprocess.run([numbers], env={"FAIL_WRITE": "1"}).returncode == 1
+
+
+def counts_on_a_full_disk(folder):
+    """The counts of pictures are written, and a full disk leaves the last whole sample."""
+    counter = build(folder, "counter.c", COUNTER)
+    subprocess.run([counter], cwd=folder, env={}, check=True)
+    counts = Path(folder, "counts")
+    assert f"pictures 0 1 {EXPECTED_PICTURES_PER_SAMPLE}" in counts.read_text()
+    # A failed write of the next sample must leave the last complete sample intact.
+    counts.write_text("previous sample")
+    Path(folder, "counts.new").symlink_to("/dev/full")
+    subprocess.run([counter], cwd=folder, env={}, check=True)
+    assert counts.is_file() and counts.read_text() == "previous sample"
+
+
+def vector_test_failures(folder):
+    """Check the order of vector checksums and failures on missing inputs, rounding errors and a full disk."""
+    vectors = build(folder, "vectors.c", VECTORS, "-mssse3", "-mfpmath=sse", "-ffp-contract=off", "-frounding-math",
+                    "-Wl,--wrap=fesetround")
+
+    def read_slots(count):
+        """Read the slot number and operation name from each checksum line."""
+        lines = subprocess.check_output([vectors, count, "sums"], text=True).splitlines()
+        return [line.split()[1] for line in lines if line.startswith("  sum ")]
+
+    # A second input must reuse all the slots from the first, including the last comparison.
+    first = read_slots("1")
+    assert first and first == read_slots("2")
+    assert [int(slot.split("-")[0]) for slot in first] == list(range(len(first)))
+    assert first[-1].endswith("-comilt_sd")
+    assert subprocess.run([vectors, "0"]).returncode == 1
+    assert subprocess.run([vectors, "1"], env={"FAIL_ROUND": "1"}).returncode == 1
+    with open("/dev/full", "wb") as full:
+        assert subprocess.run([vectors, "1"], stdout=full).returncode == 1
+
+
+def worker_creation_and_join_failures(folder):
+    """The test of the assembly blocks fails, and says so, when its threads do not start or cannot be waited for."""
+    # The thread stubs never start a worker. Trap if a comparison runs anyway.
+    for name in x86_in_c_test.BLOCKS:
+        for form in ("inc", "call"):
+            Path(folder, name + "." + form).write_text("__asm { int 3 }\n")
+    workers = build(folder, "workers.cpp", WORKERS, "-std=gnu++11", "-msse2", "-mfpmath=sse", "-fasm-blocks",
+                    "-fms-extensions", "-U__OPTIMIZE__", "-iquote", folder, "-pthread",
+                    "-Wl,--wrap=pthread_create,--wrap=pthread_join")
+    for env in ({"FAIL_CREATE": "1"}, {}):
+        done = subprocess.run([workers], env=env, capture_output=True)
+        assert done.returncode == 1 and b"float test worker" in done.stderr
+
+
 def main():
     (ROOT / "build").mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=ROOT / "build") as folder:
-        def build(name, source, *flags):
-            path = Path(folder, name)
-            path.write_text(source)
-            program = path.with_suffix("")
-            subprocess.run(["clang++" if path.suffix == ".cpp" else "clang", "-m32", "-O2", "-iquote", "port/compat",
-                            *flags, path, "-o", program, "-lm"], cwd=ROOT, check=True)
-            return program
-
-        runtime = build("runtime.c", RUNTIME)
-        subprocess.run([runtime], check=True)
-
-        numbers = build("numbers.cpp", NUMBERS)
-        subprocess.run([numbers], env={}, check=True)
-        assert subprocess.run([numbers], env={"FAIL_WRITE": "1"}).returncode == 1
-
-        counter = build("counter.c", COUNTER)
-        subprocess.run([counter], cwd=folder, env={}, check=True)
-        counts = Path(folder, "counts")
-        assert "pictures 0 1 200" in counts.read_text()
-
-        # A failed write of the next sample must leave the last complete sample intact.
-        counts.write_text("previous sample")
-        Path(folder, "counts.new").symlink_to("/dev/full")
-        subprocess.run([counter], cwd=folder, env={}, check=True)
-        assert counts.is_file() and counts.read_text() == "previous sample"
-
-        vectors = build("vectors.c", VECTORS, "-mssse3", "-mfpmath=sse", "-ffp-contract=off", "-frounding-math",
-                        "-Wl,--wrap=fesetround")
-        assert subprocess.run([vectors, "0"]).returncode == 1
-        assert subprocess.run([vectors, "1"], env={"FAIL_ROUND": "1"}).returncode == 1
-        with open("/dev/full", "wb") as full:
-            assert subprocess.run([vectors, "1"], stdout=full).returncode == 1
-
-        # The thread stubs never start a worker. Trap if a comparison runs anyway.
-        for name in x86_in_c_test.BLOCKS:
-            for form in ("inc", "call"):
-                Path(folder, name + "." + form).write_text("__asm { int 3 }\n")
-        workers = build("workers.cpp", WORKERS, "-std=gnu++11", "-msse2", "-mfpmath=sse", "-fasm-blocks",
-                        "-fms-extensions", "-U__OPTIMIZE__", "-iquote", folder, "-pthread",
-                        "-Wl,--wrap=pthread_create,--wrap=pthread_join")
-        for env in ({"FAIL_CREATE": "1"}, {}):
-            done = subprocess.run([workers], env=env, capture_output=True)
-            assert done.returncode == 1 and b"float test worker" in done.stderr
+    for test in (runtime_without_allocation, numbers_written_in_pieces, counts_on_a_full_disk, vector_test_failures,
+                 worker_creation_and_join_failures):
+        with tempfile.TemporaryDirectory(dir=ROOT / "build") as folder:
+            test(folder)
     print("Compiler layer failure tests passed")
 
 

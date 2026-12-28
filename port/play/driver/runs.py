@@ -3,9 +3,12 @@
 from driver import levels
 from driver.geometry import centre, flat, local
 from driver.levels import level3
+from driver.retreat import RETURN_STATE
 
-RUN_FOR, RUN_FOR_NO_BACK = 900, 1800        # tick limits for ordinary goals and those in NO_BACK
+RUN_FOR, RUN_FOR_NO_BACK = 1200, 1800       # tick limits for ordinary goals and those in NO_BACK
+RUNS_WITH = 0.6                             # the shield that a run needs to begin
 RUN_AGAIN = 100                             # ticks from the end of one to the next
+STRONG_FOR = 900                            # tick limit for a run past enemies that attacks from the front cannot hurt (ARMOURED)
 
 
 class Runs:
@@ -33,7 +36,7 @@ class Runs:
             s.pop("rush_for", None)
             return False
         shield, needed = self.shield_now(), \
-                0.0 if goal in levels.NO_BACK else 0.95 if s.get("retreat") else 0.6
+                0.0 if goal in levels.NO_BACK else 0.95 if s.get("retreat") else RUNS_WITH
         if not there or tick - s.get("rushed", -10000) < RUN_AGAIN or shield < needed:
             return False
         # Give a weapon pickup priority. RUSH_DRY goals require empty weapons except at level four's last volume.
@@ -54,7 +57,8 @@ class Runs:
         return flat(pos, centre(volume)) < reach + (3.0 if runs else 0.0) and -below <= height <= volume.extent[2] + above
 
     def off_slope_platform(self, seconds, tick, pos, goal):
-        """Off the third level's platform on the slope (PLATFORM), before it goes up again with the unit on it."""
+        """Start a run off the third level's sloping platform before it carries the unit back up.
+        Return True when the unit has waited at the lower end for the time in PLATFORM and starts the run."""
         s = self.s
         if goal not in level3.PLATFORM or "origin" not in s:
             return False
@@ -70,7 +74,9 @@ class Runs:
         return True
 
     def past_strong_ones(self, seconds, tick, pos, goal):
-        """Past those whom nothing from the front harms (ARMOURED), once none of them stands in the way."""
+        """Start a timed run past nearby enemies that attacks from the front cannot hurt (ARMOURED).
+        Return True when the run starts. Wait until none of them blocks the path toward the next
+        known waypoint ahead of the unit."""
         s = self.s
         if goal not in levels.ARMOURED or "origin" not in s or s.get("take") or tick - s.get("rushed", -10000) < 60 or \
                 self.shield_now() < 0.7:
@@ -87,7 +93,7 @@ class Runs:
                abs((x - pos[0]) * uy - (y - pos[1]) * ux) < 1.1
                for x, y, _ in hard):
             return False
-        self.run_for(seconds, tick, pos, "%d of the gate's strong ones near and none in the way" % len(hard), 500)
+        self.run_for(seconds, tick, pos, "%d of the gate's strong ones near and none in the way" % len(hard), STRONG_FOR)
         return True
 
     def turned_back_often(self, seconds, tick, pos, goal):
@@ -95,7 +101,7 @@ class Runs:
         s = self.s
         if goal not in levels.TURNED_BACK or s.get("turned_back", {}).get(goal, 0) < 3 or \
                 tick - s.get("rushed", -10000) < RUN_AGAIN or \
-                self.shield_now() < 0.6:
+                self.shield_now() < RUNS_WITH:
             return False
         s["turned_back"][goal] = 1
         self.run_for(seconds, tick, pos, "turned back three times before volume %d" % goal, RUN_FOR)
@@ -111,7 +117,10 @@ class Runs:
         if most:
             s["rush_for"] = most
         self.fight_end(tick, "a run")
-        for k in ("pending", "climb", "retreat", "retreat_stood", "retreat_from", "retreat_back", "retreat_path",
-                  "return", "return_last", "return_stuck", "return_from") + (("known_point", "known_line") if again else ()):
+        clear = ("pending", "climb", "retreat", "retreat_stood", "retreat_from", "retreat_back",
+                 "retreat_path") + RETURN_STATE
+        if again:
+            clear += ("known_point", "known_line")
+        for k in clear:
             s.pop(k, None)
         self.log("%.1f s t%d: %s at %s: a run for it, no fight and no way back" % (seconds, tick, why, self.where(pos)))

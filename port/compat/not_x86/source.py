@@ -7,26 +7,34 @@ The game's source holds some 130 blocks of x86 assembly, and it is kept as it wa
 processor refuses each block. So this program reads src/ and include/, puts C code in the place of each block
 (mostly calls of port/compat/x86_in_c.h, which x86_in_c_test.py holds against the blocks), and writes the files
 that changed to OUT. The compiler is told by OUT/overlay.yaml (clang's -ivfsoverlay) to read those in the place of the
-source's own: every #include finds them, and messages and __FILE__ name the source's file. Lines keep their numbers.
+source's own. Every #include finds them, and messages and __FILE__ name the original file.
+Assembly replacements keep the original line breaks.
 
 port/probe.py does this by itself for its ARM targets unless given --as-written.
 
 CALLS is the first list. A block finds its call by its instructions alone, wherever it stands. Variables and labels
-are numbered in the order in which they come, and the call takes them by their numbers. The source's own instruction
-macros stand as MACRO. So a variable, a function or a file can be renamed or moved without changing CALLS. A block that
-no line knows is an error that names its file and line: a new block, or one with another instruction, is never left out
-silently. A line that no longer finds a block is an error too.
+are numbered in the order in which they come, and the call takes them by their numbers. So a variable, a function or a
+file can be renamed or moved without changing CALLS. A block that no line knows is an error that names its file and line:
+a new block, or one with another instruction, is never left out silently. A line that no longer finds a block is an error
+too.
 
 VOLATILE is the second list: members that another thread writes and that the game reads as plain memory. An x86 shows
 one thread's writes to another in their order. ARM does so for a volatile member alone (with -fms-volatile, which
 port/probe.py gives), so there the member is declared volatile, or read or written through a volatile pointer.
 
-KINDS is the third: a call through a class whose declaration is not the function's, in a way that only an x86 lets
-pass. It hands floats and whole numbers over on the stack alike; ARM has registers for each kind, and the function would
-find other values in its own. And a function that returns a small class writes it where a hidden pointer says, which an
-x86 function also returns as a number; ARM's does not. A record by value lies on the stack in an x86 whether its class
-has a constructor for copies or not; on ARM the one goes as an address and the other in registers, so a caller and a
-function whose classes differ in that do not understand each other.
+KINDS is the third list. It changes declarations and calls so the caller and the function agree on how ARM passes
+arguments and returns results. Some calls through a class use a declaration that differs from the function's.
+Three differences matter here.
+
+On x86 these calls pass floats and integers on the stack alike. ARM uses separate registers for each kind.
+If the caller passes an integer where the function expects a float, the function reads the wrong register.
+
+A function that returns a small class writes the result through a hidden pointer. On x86 it also returns that
+address as a number. On ARM the caller must use the address it supplies.
+
+On x86 a record passed by value goes on the stack whether its class has a copy constructor or not. On ARM the
+caller passes the address of a copy if the class has a copy constructor. Otherwise it passes the record in
+registers. The caller and the function must agree on which form the class takes.
 
 These two lists have to name a file, and a pattern of the passage in it, with as few of its names as will do. When a
 passage is not found, the error says what it was and why it matters.
@@ -62,9 +70,8 @@ CALLS = [
     ("lowest_bit", "bsf ecx, $1 ; mov $2, ecx", "$2 = x86_bsf($1, 0);"),
     ("lowest_bit_or_none", "mov ecx, -1 ; bsf ecx, $1 ; mov $2, ecx", "$2 = x86_bsf($1, -1);"),
     ("highest_bit", "bsr eax, $1 ; mov $2, eax", "$2 = x86_bsr($1, $2);"),
-    ("inverse_root", "PORT_RSQRTSS_XMM0_FROM($1) ; rsqrtss xmm0, $1 ; movss $2, xmm0", "x86_rsqrtss(&($2), x86_read($1));"),
-    ("inverse", "rcpss xmm0, $1 ; movss $2, xmm0", "x86_rcpss(&($2), x86_read($1));"),
-    ("inverse", "PORT_RCPSS_XMM0_FROM($1) ; movss $2, xmm0", "x86_rcpss(&($2), x86_read($1));"),
+    ("inverse_root", "ESTIMATE_INVERSE_ROOT_XMM0_FROM($1) ; movss $2, xmm0", "x86_rsqrtss(&($2), x86_read($1));"),
+    ("inverse", "ESTIMATE_INVERSE_XMM0_FROM($1) ; movss $2, xmm0", "x86_rcpss(&($2), x86_read($1));"),
     ("pack_alpha", "fld $1 ; fld $2 ; fmulp st(1), st(0) ; fistp $3 ; shl $3, 24",
      "$3 = x86_pack_alpha(x86_read($1), x86_read($2));"),
     ("pack_color3", "20 instructions, 563b6552", "$3 = x86_pack_color3f((float const *)($1), x86_read($2));"),
@@ -82,15 +89,14 @@ CALLS = [
     # a function without a frame of its own, whose first two pointers come in registers: the names are its parameters'
     ("transform_product", "69 instructions, f1c6965e",
      "x86_transform_product((float const *)($1), (float const *)($2), (float *)($3)); return (long)($3);"),
-    ("rotation_to_matrix", "75 instructions, 94b06308",
+    ("rotation_to_matrix", "74 instructions, be66625e",
      "x86_orientation_to_matrix((float const *)($1), x86_read($3), x86_read($5), (float *)($2));"),
-    ("rotation_between", "22 instructions, 789115c6",
+    ("rotation_between", "21 instructions, 6e89a633",
      "x86_rotation_between((float const *)($1), (float const *)($2), x86_read($3), (float *)($4));"),
-    ("rotation_load", "23 instructions, e80a418e", "x86_rotation_load($1, (float *)($2));"),
-    ("rotation_load_macro", "22 instructions, 68238e1f", "x86_rotation_load($1, (float *)($2));"),
-    ("rotation_blend_macro", "39 instructions, ef6af73f",
+    ("rotation_load", "22 instructions, d02c8847", "x86_rotation_load($1, (float *)($2));"),
+    ("rotation_blend_macro", "39 instructions, 6aeeccf9",
      "x86_rotation_blend($1, $2, x86_read($4), x86_read($5), (float *)($3));"),
-    ("rotation_blend_shorter", "32 instructions, f61d2e75",
+    ("rotation_blend_shorter", "31 instructions, 9dd69b46",
      "x86_rotation_blend_shorter((float *)($1), (float const *)($2), x86_read($3));"),
     ("rotation_product", "25 instructions, 6b541f20",
      "x86_rotation_product((float const *)($1), (float const *)($2), (float *)($4));"),
@@ -118,6 +124,14 @@ VOLATILE = [
      r"if (((volatile dword *)\1)[\2] != XMEDIAPACKET_STATUS_PENDING)",
      "the look at whether a music decoder's packet is still waiting: the sound's thread sets each when its bytes are there"),
 ]
+
+# On ARM a copy constructor makes the caller pass the address of a copy.
+# The functions in other files expect the one-byte option itself.
+WORLD_OPTION_COPY = (
+    r"^\s*(\w+)\(\1 const &(\w+)\) : (\w+)\(\2\.\3\) \{\}$", "",
+    "the constructor for copies of the one-byte option of a physics world, which the functions that take it do not have",
+)
+
 KINDS = [
     ("src/havok_transform_shape_bounds.cpp", r"^(\tvirtual void \w+\(\w+ const \*\w+, )long( \w+, long \w+\) = 0;)$",
      r"\1float\2", "the bounds function of the shape under a placed one: its second argument, the tolerance, is a float in "
@@ -127,12 +141,8 @@ KINDS = [
     ("src/havok_tree_overlap.cpp", r"if \(\(\((\w+ \*)\)(\(\([^;\n]*->\w+\(\s*&(\w+), \w+, [^;\n]*\))\)->(\w+\(\)\))$",
      r"if (((\1)(\2, &\3))->\4", "the collision filter's answer: a small class, which the function writes where its first "
      "argument points, and which the source reads through the number the function returns"),
-    # a record of one byte by value: two files give its class a copying constructor, and the compiler then hands over the
-    # address of a copy. The files with the functions have none, and take the value itself
-    ("src/havok_world_creation.cpp", r"^\s*(\w+)\(\1 const &(\w+)\) : (\w+)\(\2\.\3\) \{\}$", "",
-     "the constructor for copies of the one-byte option of a physics world, which the functions that take it do not have"),
-    ("src/havok_world_object_dispatch.cpp", r"^\s*(\w+)\(\1 const &(\w+)\) : (\w+)\(\2\.\3\) \{\}$", "",
-     "the constructor for copies of the one-byte option of a physics world, which the functions that take it do not have"),
+    ("src/havok_world_creation.cpp", *WORLD_OPTION_COPY),
+    ("src/havok_world_object_dispatch.cpp", *WORLD_OPTION_COPY),
 ]
 
 SKIPPED = re.compile(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|//[^\n]*|/\*.*?\*/', re.S)
@@ -185,8 +195,8 @@ OPERAND = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*|\d\w*")
 
 
 def numbered(instructions):
-    """(the block as CALLS has it, its names in their order). A macro of the source's own that stands for an
-    instruction is MACRO. The port's (port/compat/msvc.h) keep their names"""
+    """(the block as CALLS has it, its names in their order). An instruction keeps its name, and so do the estimates of
+    an inverse (include/estimate_instructions.h)"""
     names, lines = [], []
 
     def number(m):
@@ -202,8 +212,6 @@ def numbered(instructions):
     for line in instructions:
         m = re.match(r"(\w+)(?![\w:])(.*)$", line)
         first, others = m.groups() if m else ("", line)
-        if first[:1].isupper() and not first.startswith("PORT_"):
-            first = "MACRO"
         lines.append(re.sub(r"\bst\b(?!\()", "st(0)", first + OPERAND.sub(number, others)))
     text = " ; ".join(lines)
     if len(lines) > LONG:
@@ -217,8 +225,8 @@ def with_names(call, names):
 
 
 def parameters(code, at):
-    """for the block at AT, if it begins the body of a function without a frame (naked), the place that says so and the
-    names of the function's parameters, otherwise None"""
+    """Return the span of __declspec(naked) and the function's parameter names.
+    Return None unless the block at AT starts the body of a function without its own stack frame."""
     m = re.search(r"(__declspec\(naked\))[^;{}()]*\(([^;{}()]*)\)\s*\{\s*$", code[:at])
     return m and (m.span(1), [re.findall(r"\w+", one)[-1] for one in m.group(2).split(",")])
 
@@ -228,8 +236,9 @@ class Unknown(Exception):
 
 
 def changed(name, text, places=None, used=None):
-    """the text of the source file NAME without assembly. places: a list that gets (file, line, function, call); used:
-    a set that gets the lines of CALLS that found a block"""
+    """Return the source file NAME with assembly, shared memory accesses and calling conventions adjusted.
+    Append (file, line, function, replacement) to places and add matched CALLS patterns to used.
+    Raise Unknown if a required passage fails to match exactly once or an assembly block has no replacement."""
     left, places, used = [], [] if places is None else places, set() if used is None else used
 
     def line_of(at):

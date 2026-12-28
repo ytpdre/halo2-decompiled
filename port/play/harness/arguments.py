@@ -10,7 +10,8 @@ from harness.script_copy import DIFFICULTIES
 
 
 def parser(about):
-    """The options, by what they are about."""
+    """Return an ArgumentParser for run.py with options grouped by subject.
+    Use about as the program description."""
     ap = argparse.ArgumentParser(description=about)
     data = os.environ.get("HALO2_PORT_DRIVE_D")
 
@@ -56,8 +57,8 @@ def parser(about):
                       "when this is first given; the map copies stay (save them after a run that started a game)")
     kept.add_argument("--keep-saves", metavar="NAME", help="when the run ends, copy its saved games to "
                       "build/play/saves/NAME")
-    kept.add_argument("--saves-from", metavar="NAME", help="begin with a copy of the saved games kept as NAME; with "
-                      "--cache, as if --forget-preferences were given too")
+    kept.add_argument("--saves-from", metavar="NAME", help="begin with a copy of the saved games kept as NAME. With "
+                      "--cache this implies --forget-preferences unless you give --freeze-preferences")
 
     frames = ap.add_argument_group("frames")
     frames.add_argument("--frames", default="", help="frame numbers to keep, a comma list (each: the first frame file "
@@ -88,8 +89,8 @@ def parser(about):
     other = ap.add_argument_group("instead of a run")
     other.add_argument("--dry-run", action="store_true", help="print the command and settings; no build, no run")
     other.add_argument("--report-only", action="store_true", help="write the report again from the last run")
-    other.add_argument("--clean", action="store_true", help="delete every kept frame, scratch root, cache drive and "
-                       "saved game, then stop")
+    other.add_argument("--clean", action="store_true", help="delete kept saves, floor grids, unused caches and "
+                       "finished runs' frames and scratch roots, then stop")
     other.add_argument("--out", default=PLAY_OUT, help=argparse.SUPPRESS)
     return ap
 

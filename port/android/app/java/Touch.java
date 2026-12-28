@@ -22,7 +22,7 @@ final class Touch {
     }
 
     final Place[] places = new Place[LOOK + 1];
-    private final Pad pad = new Pad();
+    private final Pad pad = new Pad(true);
     private float middle, pixelsPerMm;
     private float dx, dy;
     private boolean turning;
@@ -109,8 +109,8 @@ final class Touch {
                 dx += x - p.lastX;
                 dy += y - p.lastY;
             } else if (i == MOVE) {
-                pad.stick(0, (x - p.x) / p.radius, 0);
-                pad.stick(1, (y - p.y) / p.radius, 0);
+                pad.stick(0, (x - p.x) / p.radius);
+                pad.stick(1, (y - p.y) / p.radius);
             }
             p.lastX = x;
             p.lastY = y;
@@ -130,8 +130,8 @@ final class Touch {
                 if (canceled)
                     p.until = 0;
                 if (p == places[MOVE]) {
-                    pad.stick(0, 0, 0);
-                    pad.stick(1, 0, 0);
+                    pad.stick(0, 0);
+                    pad.stick(1, 0);
                 }
             }
         }
@@ -146,8 +146,9 @@ final class Touch {
         dx = dy = 0;
     }
 
-    // Keep the timer running until the last drag has returned to neutral
-    // and every short tap has expired. Times are in milliseconds.
+    // Return true if the timer needs another sample. Keep it running while
+    // a finger holds Look or either trigger, until the last drag returns
+    // to neutral and until every short tap expires. Times are in milliseconds.
     boolean needsSample(long now) {
         if (places[LOOK].owner >= 0 || places[FIRE].owner >= 0 || places[GRENADE].owner >= 0)
             return true;
@@ -159,6 +160,7 @@ final class Touch {
         return false;
     }
 
+    // Return the current pad state with short taps held until their deadlines.
     // The next snapshot overwrites the returned array.
     int[] snapshot(long now) {
         for (int i = 0; i < MOVE; i++) {
@@ -176,8 +178,8 @@ final class Touch {
         fingers = 0;
         turning = false;
         dx = dy = 0;
-        pad.stick(0, 0, 0);
-        pad.stick(1, 0, 0);
+        pad.stick(0, 0);
+        pad.stick(1, 0);
         pad.look(0, 0);
     }
 }

@@ -1,8 +1,9 @@
 // @flags /O2 /Ob1 /Gr
-/* The event queue tracks which machines still need each event in a distributed game. It starts at
-   simulation_event_send_to_machines. The rest of the file is about controls. simulation_controller_set_action
+/* The event queue tracks which machines still need each event in a distributed game,
+   where the host sends changes to the clients. The queue starts at simulation_event_send_to_machines.
+   The rest of the file is about controls. simulation_controller_set_action
    stores a player's action for the tick, and the two simulation_world_distribute functions send the controls
-   of players and actors from the host to the clients. */
+   of players and actors from the host to the clients. A view tracks what one other machine receives. */
 
 #include "simulation_control.h"
 #include "base_definitions.h"
@@ -42,8 +43,10 @@ static __forceinline void simulation_controller_clear_action(s_player_action *ac
 #pragma inline_depth(8)
 
 // Sets up the controller of a player who joins the world, with no action yet. control_mode says where the
-// player's actions come from. A client counts its players as confirmed from the start. The host confirms
-// them later, when all machines know them.
+// player's actions come from. A client counts its players as confirmed from the start. The host waits until
+// every client view counted by simulation_world_get_shared_players knows the player. The watcher tracks
+// session membership. The player's key must still match the key it keeps for that slot.
+// The player must still be in the game and valid.
 // @retail 0x84750
 void simulation_controller_initialize(s_simulation_controller *controller, c_simulation_world_state *world,
 	long player_slot, long player_datum_index, long control_mode, const t_player_key *key, const s_machine_address *machine)
@@ -143,6 +146,8 @@ long simulation_world_get_controlled_unit(void *world, long index)
 }
 
 // Takes an event out of the queue and frees it. The caller releases any entity holds first.
+// A hold adds one to an entity's pending_event_count. The game delays sending the entity's
+// deletion until that count reaches zero.
 // @retail 0x89e70
 void replication_node_remove(s_replication_event_queue *owner, s_replication_event_node *node)
 {
@@ -187,7 +192,9 @@ s_replication_event_node *replication_node_free(s_replication_event_node *node, 
 	return node;
 }
 
-/* Adds an empty event at the end of the queue. Returns null if there is no memory. */
+/* Adds an empty event at the end of the queue. Returns null if there is no memory.
+   Here and in simulation_event_send_to_machines, indexing from first_entity_handle
+   reaches second_entity_handle at index 1. */
 // @retail 0x89df0
 s_replication_event_node *replication_node_new(s_replication_event_queue *owner)
 {
@@ -237,6 +244,7 @@ void simulation_event_send_to_machines(s_event_distribution *distribution, long 
 	const long *entities, dword machine_mask, long size, const void *payload, long timeout)
 {
 	dword view_mask = 0;
+	// All view types qualify here. The machine mask selects recipients below.
 	s_view_iterator iterator = { (dword)NONE, 0 };
 	c_simulation_view *view;
 	while (world_next_view(distribution->world, &iterator, &view))
@@ -257,6 +265,7 @@ void simulation_event_send_to_machines(s_event_distribution *distribution, long 
 			node->timeout = timeout;
 			if (entity_count > 0 && entities[0] != NONE)
 				node->first_entity_handle = entities[0];
+			// The two adjacent handles form the handles array in s_simulation_event_header.
 			for (long i = 1; i < entity_count; i++)
 			{
 				if (entities[i] != NONE)
@@ -290,7 +299,9 @@ void simulation_event_send_to_machines(s_event_distribution *distribution, long 
 
 // Queues controls for the actors in the mask in every client's view, after the player slots.
 // Preparing controls clears the dry-fire flags it reports.
-// Both loops use byte addresses for unaligned packet copies to match the original's code.
+// Both distribution loops use byte addresses for unaligned packet copies to match the original's code.
+// destination points to VIEW_STORAGE(view)->control_channel. Each loop copies the packet into
+// controls[index] and sets the corresponding bit in active_mask.
 // @retail 0x69b50
 void simulation_world_distribute_actor_controls(c_simulation_world_state *world, dword mask, const byte *input)
 {
@@ -337,6 +348,8 @@ void simulation_world_distribute_player_controls(c_simulation_world_state *world
 			if (datum->unit_index != NONE)
 			{
 				long index = player->player_index;
+				// This is s_simulation_controller::machine, without the two padding bytes.
+				// Reading it through the byte array preserves the original address calculation.
 				s_machine_address address = *(s_machine_address *)world->players[i].machine;
 				s_view_iterator iterator = { k_distributed_client_view_mask, 0 };
 				c_simulation_view *view;
@@ -359,10 +372,11 @@ void simulation_world_distribute_player_controls(c_simulation_world_state *world
 	}
 }
 
-// Stores a player's action for this tick and, on a client, queues it for the host.
-// In the modes _control_local_client and _control_send_only the action is kept as it is and queued as controls.
-// Preparing controls clears reported dry-fire flags even without a view of the host. Only a local client also
-// queues motion. Other modes encode and decode the action to give it the precision of a received one.
+// Stores a player's action for this tick and prepares controls for the host in the two sending modes.
+// _control_local_client and _control_send_only keep the full action. They queue controls only if there is
+// a view of the host. Preparing controls clears reported dry-fire flags even without that view.
+// Only _control_local_client also queues motion, if available. Other modes encode and decode the action
+// to give it the precision of a received one.
 // @retail 0x847d0
 void simulation_controller_set_action(s_simulation_controller *controller, s_player_action *input)
 {

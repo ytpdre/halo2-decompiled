@@ -2,7 +2,7 @@
    construction and a zero-byte heap. The heap header and bitmap take the first page
    of each arena, leaving tiny with one usable page. */
 #include "replication_entity_channel.h"
-#include "ring_buffer_and_page_heap.h"
+#include "page_heap.h"
 #include <new>
 #include "checks.h"
 
@@ -23,8 +23,8 @@ extern "C" void __cdecl observe_page_delete(void *block)
 
 s_network_heap_globals g_network_heap;
 void *network_heap_allocate(long size);
-static byte arena[0x25000] __attribute__((aligned(4096)));
-static byte tiny[0x2000] __attribute__((aligned(4096)));
+static byte arena[0x25000] __attribute__((aligned(k_page_heap_page_size)));
+static byte tiny[2 * k_page_heap_page_size] __attribute__((aligned(k_page_heap_page_size)));
 
 static void query_and_release(s_allocator_globals *g, void *block, long expected)
 {
@@ -37,14 +37,28 @@ static void query_and_release(s_allocator_globals *g, void *block, long expected
 	allocator_globals_release(g, block);
 }
 
+typedef long holder_storage[4];
+
+/* Return the game's holder, or null if it does not fit or lacks a page counter.
+   Install the holder in g_network_heap only if it has an allocator. */
+static s_allocator_globals *install_holder(holder_storage &storage, byte *memory, long size, long **counter)
+{
+	s_allocator_globals *g = test_holder(storage, sizeof(storage), memory, size, counter);
+	if (!g || !*counter)
+		return 0;
+	if (g->allocator)
+		g_network_heap.allocator = g;
+	return g;
+}
+
 static void normal_heap()
 {
-	long storage[4], *counter = 0;
-	s_allocator_globals *g = test_holder(storage, sizeof(storage), arena, sizeof(arena), &counter);
-	CHECK("game holder fits", g && counter);
-	if (!g || !counter)
+	holder_storage storage;
+	long *counter = 0;
+	s_allocator_globals *g = install_holder(storage, arena, sizeof(arena), &counter);
+	CHECK("game holder fits", g);
+	if (!g)
 		return;
-	g_network_heap.allocator = g;
 	CHECK("holder starts empty", g->allocator && !g->count && !*counter);
 
 	/* two blocks in one page */
@@ -53,8 +67,8 @@ static void normal_heap()
 	CHECK("game allocation counts both", a && b && a != b && g->count == 2);
 	if (!a || !b)
 		return;
-	CHECK("both blocks belong to page heap", a >= arena + 4096 && a + 13 <= arena + sizeof(arena) &&
-		b >= arena + 4096 && b + 15 <= arena + sizeof(arena));
+	CHECK("both blocks belong to page heap", a >= arena + k_page_heap_page_size && a + 13 <= arena + sizeof(arena) &&
+		b >= arena + k_page_heap_page_size && b + 15 <= arena + sizeof(arena));
 	CHECK("one page serves both requests", *counter == 1);
 	memset(a, 0x35, 13);
 	memset(b, 0xa6, 15);
@@ -113,27 +127,30 @@ static void normal_heap()
 
 static void exhaustion()
 {
-	long storage[4], *counter = 0;
-	s_allocator_globals *g = test_holder(storage, sizeof(storage), tiny, sizeof(tiny), &counter);
-	CHECK("game holder fits", g && counter);
-	if (!g || !counter)
+	holder_storage storage;
+	long *counter = 0;
+	s_allocator_globals *g = install_holder(storage, tiny, sizeof(tiny), &counter);
+	CHECK("game holder fits", g);
+	if (!g)
 		return;
-	g_network_heap.allocator = g;
-	void *blocks[128] = {};
+	enum { slot_bytes = 32, slots = k_page_heap_page_size / slot_bytes };
+	void *blocks[slots] = {};
 	bool all = true;
-	for (unsigned i = 0; i < 128; ++i) {
-		blocks[i] = network_heap_allocate(32);
+	for (unsigned i = 0; i < slots; ++i) {
+		blocks[i] = network_heap_allocate(slot_bytes);
 		all &= blocks[i] != 0;
 	}
-	CHECK("one hundred twenty eight slots on one page", all && *counter == 1 && g->count == 128);
-	CHECK("game compact and retry fails cleanly when full", !network_heap_allocate(32) && g->count == 128);
-	for (unsigned i = 0; i < 128; ++i)
+	CHECK("one hundred twenty eight slots on one page", all && *counter == 1 && g->count == slots);
+	CHECK("game compact and retry fails cleanly when full", !network_heap_allocate(slot_bytes) && g->count == slots);
+	for (unsigned i = 0; i < slots; ++i)
 		allocator_globals_release(g, blocks[i]);
 	CHECK("empty span is cached for its class", !g->count && *counter == 1);
-	byte *whole = (byte *)network_heap_allocate(4096);
-	CHECK("game compact and retry lends the page to another class", whole == tiny + 4096 && g->count == 1 && *counter == 1);
-	CHECK("oversize fails without losing existing block", !network_heap_allocate(4097) && g->allocator->get_info(whole, 0));
-	query_and_release(g, whole, 4096);
+	byte *whole = (byte *)network_heap_allocate(k_page_heap_page_size);
+	CHECK("game compact and retry lends the page to another class",
+		whole == tiny + k_page_heap_page_size && g->count == 1 && *counter == 1);
+	CHECK("oversize fails without losing existing block",
+		!network_heap_allocate(k_page_heap_page_size + 1) && g->allocator->get_info(whole, 0));
+	query_and_release(g, whole, k_page_heap_page_size);
 	g->~s_allocator_globals();
 	CHECK("small heap balanced at teardown", !*counter);
 	g_network_heap.allocator = 0;
@@ -141,10 +158,10 @@ static void exhaustion()
 
 static void placement()
 {
-	struct
-	{
+	enum { expected_allocator_bytes = 0x34 };
+	struct {
 		long before;
-		byte bytes[0x34];
+		byte bytes[expected_allocator_bytes];
 		long after;
 	} storage = {};
 	storage.before = 29;
@@ -167,13 +184,13 @@ static void placement()
 
 static void startup_heap()
 {
-	long storage[4], *counter = 0;
+	holder_storage storage;
+	long *counter = 0;
 	/* the game's first heap has an address and no bytes */
-	s_allocator_globals *g = test_holder(storage, sizeof(storage), tiny, 0, &counter);
-	CHECK("zero-byte startup heap constructs", g && g->allocator && counter);
-	if (!g || !g->allocator || !counter)
+	s_allocator_globals *g = install_holder(storage, tiny, 0, &counter);
+	CHECK("zero-byte startup heap constructs", g && g->allocator);
+	if (!g || !g->allocator)
 		return;
-	g_network_heap.allocator = g;
 	CHECK("empty provider refuses the game retry", !network_heap_allocate(16) && !g->count && !*counter);
 	g->~s_allocator_globals();
 	CHECK("empty provider balances teardown", !storage[0] && !*counter);

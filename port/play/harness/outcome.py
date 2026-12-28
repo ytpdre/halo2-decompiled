@@ -1,10 +1,14 @@
-"""What a finished run reached and where it stopped, from the files that link.py and the driver leave."""
+"""Read the files that link.py and the driver leave after a run.
+Start with summarise for the run's progress, stop and gamepad steps. held_frames estimates how many frames
+each press lasts. The log readers at the end check for port failures and report the driver's progress."""
 import os
 import re
 
 from harness import ROOT
 from harness.script_copy import DIFFICULTIES
 
+MAX_MAIN_STACK_FRAMES = 16
+PACE_WINDOW = 20.0          # seconds before and after a press
 PLACE_RE = re.compile(r"^(?P<function>.+?)\+0x(?P<offset>[0-9a-f]+)(?: \((?P<source>[^()]*)\))?$")
 # The runtime logs the script time and line, sometimes the read number or the tick and level.
 # Pads other than the first carry a number. link.py adds the run time when it has one.
@@ -29,22 +33,24 @@ MILESTONES = ("the second level (", "the held lines", "inside volume 5", "the pl
 # ---- link.py's files
 
 
-def read_tsv(path):
-    """A table's rows, each a dict by the first line's names; [] where there is no such file."""
+def read_lines(path):
+    """Read a run file, replacing invalid characters. Return no lines for a missing file."""
     if not os.path.exists(path):
         return []
     with open(path, errors="replace") as f:
-        lines = f.read().splitlines()
+        return f.read().splitlines()
+
+
+def read_tsv(path):
+    """A table's rows, each a dict by the first line's names; [] where there is no such file."""
+    lines = read_lines(path)
     names = lines[0].split("\t") if lines else []
     return [dict(zip(names, line.split("\t"))) for line in lines[1:] if line]
 
 
 def read_run_txt(path):
     """run.txt as (its summary line, its rows: a kind, then fields)."""
-    if not os.path.exists(path):
-        return "", []
-    with open(path, errors="replace") as f:
-        lines = f.read().splitlines()
+    lines = read_lines(path)
     return (lines[0] if lines else ""), [line.split("\t") for line in lines[1:]]
 
 
@@ -118,8 +124,8 @@ def stop_of(note, rows):
         stop["time limit"] = True
         main = next((t for t in threads if "(main)" in t["thread"]), None)
         if main:
-            stop["main thread"], stop["main stack"] = main["doing"], \
-                    [place(x) for x in main["stack"].split(" <- ") if x][:16]
+            stop["main thread"] = main["doing"]
+            stop["main stack"] = [place(x) for x in main["stack"].split(" <- ") if x][:MAX_MAIN_STACK_FRAMES]
     if chain:
         stop["chain"] = chain
     if not stop and ended:
@@ -204,10 +210,10 @@ def pressed(what):
     def centred(later):
         n = STICK_RE.match(later)
         return bool(n) and n.group("stick") == m.group("stick") and not float(n.group("x")) and not float(n.group("y"))
-    return "%s stick %s %s" % (m.group("stick"), m.group("x"), m.group("y")), centred
+    return m.group(0), centred
 
 
-def held_frames(pad, progress, around=20.0):
+def held_frames(pad, progress, around=PACE_WINDOW):
     """Count frames from each timed press to the next matching release on any pad.
     This estimates how many reads saw the press.
     Include around seconds on either side when measuring the median and longest gaps between frames
@@ -228,6 +234,9 @@ def held_frames(pad, progress, around=20.0):
                     "longest gap": max(gaps, default=None),
                     "shortest two": min((a + b for a, b in zip(gaps, gaps[1:])), default=None),
                     "note": p.get("note", "")})
+        # Keep the usual report.json rows unchanged. Only a different window needs recording.
+        if around != PACE_WINDOW:
+            out[-1]["around"] = around
     return out
 
 

@@ -1,13 +1,23 @@
-"""port/winplay/tests/test_memory.py: the running program's memory: watched places, and the room left below 4 GB."""
+"""port/winplay/tests/test_memory.py checks how the harness reads the running program's memory and reports
+what changes. Start with watch_spec_forms for memory addresses and watch_script_steps for matching samples
+to gamepad actions. address_room checks how much address space remains free below 4 GB."""
 
+import io
 import math
 import os
 import struct
 
-from winplay import image, memory, pad_scripts, room, watched
+from winplay import carriers, image, memory, options, pad_scripts, plan, room, watched
 from winplay.tests.support import capture, check, scratch_folder
 from winplay.tests.stage import Stage
 from winplay.tests.worlds import ScriptMemory
+from winplay.tests.test_faults import MACHINE_AT, windows_header
+
+
+# Keep the simulated records independent of the watch reader's stride and pointer lookup.
+OBJECT_HEADER_SIZE, OBJECT_DATA_OFFSET = 12, 8
+DEVICE_GROUP_SIZE = 12
+TAG_SIZE, TAG_DATA_OFFSET = 16, 8
 
 
 def watcher_of(mem, **addresses):
@@ -15,6 +25,21 @@ def watcher_of(mem, **addresses):
     w = memory.Watcher.__new__(memory.Watcher)
     w.mem, w.base, w.addresses = mem, 0x10000000, addresses
     return w, w.base - image.IMAGE_BASE
+
+
+@check
+def watch_and_plan_reads():
+    """Both readers reject short or failed reads. Only the planner can start at offset zero."""
+    data = io.BytesIO(b"abc")
+    watcher, _ = watcher_of(data)
+    planner = plan.Memory.__new__(plan.Memory)
+    planner.file = data
+    assert planner.bytes(0, 1) == b"a" and watcher.read_at(0, 1) is None
+    for read in (watcher.read_at, planner.bytes):
+        assert read(1, 2) == b"bc" and read(3, 0) == b""
+        assert read(1, 3) is None and read(-1, 1) is None and read(1 << 100, 1) is None
+    data.close()
+    assert watcher.read_at(1, 1) is None and planner.bytes(1, 1) is None
 
 
 @check
@@ -37,21 +62,39 @@ def watch_spec_forms():
 
 
 @check
+def watch_syntax():
+    """The help and refusal list every step the parser accepts, including mixed decimal and hex offsets."""
+    syntax = "NAME[+OFFSET|->OFFSET|@OFFSET|#OFFSET|%OFFSET|!OFFSET...][:KIND]"
+    parser = options.parser("")
+    assert syntax + "|camera|player|sound-work" in parser.format_help()
+    args = parser.parse_args(["--watch", "g_x$0"])
+    try:
+        options.check_watch(args)
+    except SystemExit as error:
+        assert syntax in str(error)
+    else:
+        raise AssertionError("unknown operator accepted")
+    specs, bad = memory.watch_specs(["g_x+0->0xB@2#3%4!5", "g_x!", "g_x+0x", "g_x->-1"])
+    assert bad == ["g_x!", "g_x+0x", "g_x->-1"]
+    assert specs[0][2] == [("+", 0), ("->", 11), ("@", 2), ("#", 3), ("%", 4), ("!", 5)]
+
+
+@check
 def watch_unit_centre():
     """The first player's unit is read as its centre: its handle from the players' data, the unit through the object headers;
     none for no unit or an object that is not there."""
     mem = ScriptMemory()
     w, d = watcher_of(mem, **{"g_player_records": 0x410000, memory.OBJECT_HEADERS: 0x410010})
     mem.word(0x410000 + d, 0x600000)            # the players' pool
-    mem.word(0x600000 + 0x44, 0x610000)         # its data: the first player
+    mem.word(0x600000 + memory.POOL_DATA, 0x610000)  # its data: the first player
     mem.word(0x410010 + d, 0x620000)            # the object headers' pool
-    mem.word(0x620000 + 0x44, 0x630000)
-    mem.put(0x640000 + 0x30, struct.pack("<3f", 1.5, -2.0, 3.25))
+    mem.word(0x620000 + memory.POOL_DATA, 0x630000)
+    mem.put(0x640000 + memory.UNIT_CENTRE, struct.pack("<3f", 1.5, -2.0, 3.25))
     spec = memory.watch_specs(["player"])[0][0]
     for handle, want in ((0x12ab00cd, None), (0x7fff00cd, [1.5, -2.0, 3.25]), (-1, None)):
         mem.word(0x610000 + 0x2c, handle)
         if want:
-            mem.word(0x630000 + 12 * 0xcd + 8, 0x640000)
+            mem.word(0x630000 + OBJECT_HEADER_SIZE * 0xcd + OBJECT_DATA_OFFSET, 0x640000)
         assert w.value(spec) == want, (hex(handle & 0xffffffff), w.value(spec))
 
 
@@ -68,18 +111,22 @@ def watch_record_steps():
     mem.word(0x410000 + d, 0x500000)            # the object-name table
     mem.word(0x500000 + 0x74c, 0x00120007)      # name 467: object 7
     mem.word(0x410010 + d, 0x620000)            # the object headers' pool
-    mem.word(0x620000 + 0x44, 0x630000)
-    mem.put(0x630000 + 12 * 7, struct.pack("<hBBI", 0x12, 0x03, 7, 0))
-    mem.word(0x630000 + 12 * 7 + 8, 0x640000)   # object 7's data
+    mem.word(0x620000 + memory.POOL_DATA, 0x630000)
+    header = 0x630000 + OBJECT_HEADER_SIZE * 7
+    mem.put(header, struct.pack("<hBBI", 0x12, 0x03, 7, 0))
+    mem.word(header + OBJECT_DATA_OFFSET, 0x640000)   # object 7's data
     mem.word(0x640000, 0x00340002)              # its definition: tag 2
     mem.word(0x640000 + 0x13c, 0x00560003)      # its group: 3
     mem.put(0x640000 + 0x140, struct.pack("<f", 0.75))
     mem.word(0x410020 + d, 0x650000)            # the device groups' pool
-    mem.word(0x650000 + 0x44, 0x660000)
-    mem.put(0x660000 + 12 * 3, struct.pack("<hHff", 0x56, 2, 0.0, 0.5))
+    mem.word(0x650000 + memory.POOL_DATA, 0x660000)
+    mem.put(0x660000 + DEVICE_GROUP_SIZE * 3, struct.pack("<hHff", 0x56, 2, 0.0, 0.5))
     mem.word(0x410030 + d, 0x670000)            # the tag table (no pool)
-    mem.word(0x670000 + 16 * 2 + 8, 0x680000)   # tag 2's data
+    mem.word(0x670000 + TAG_SIZE * 2 + TAG_DATA_OFFSET, 0x680000)   # tag 2's data
     mem.put(0x680000 + 0xc8, struct.pack("<f", 1.25))
+    reader = carriers.Reader(w)
+    for handle, expected in ((0x00340002, 0x680000), (-1, None), (None, None), (3, None)):
+        assert reader.definition(0x670000, handle) == w.record("!", handle) == expected
     assert [w.value(g) for g in got] == [0.75, 0.0, 3, 1.25, 2], [w.value(g) for g in got]
     mem.word(0x640000 + 0x13c, 0xffffffff)      # no group
     assert w.value(got[1]) is None and w.value(got[0]) == 0.75
@@ -94,17 +141,30 @@ def watch_record_steps():
 
 
 @check
+def watch_object_headers():
+    """The pool scan and the handle lookup agree on the second slot after an empty one."""
+    mem = ScriptMemory()
+    watcher, shift = watcher_of(mem, g_object_headers=0x410000)
+    mem.word(0x410000 + shift, 0x620000)
+    mem.put(0x620000, bytes(memory.POOL_DATA + 4))
+    mem.word(0x620000 + memory.POOL_DATA, 0x630000)
+    mem.word(0x620000 + memory.POOL_MAXIMUM, 3)
+    mem.word(0x620000 + memory.POOL_HIGH_WATER, 2)
+    mem.put(0x630000, bytes(OBJECT_HEADER_SIZE) + struct.pack("<hBBII", 7, 3, 1, 0, 0x640000))
+    assert watcher.objects() == [(1, 1, 0x640000)]
+    assert watcher.object_type(1) == 1 and watcher.object_address(1) == 0x640000
+    assert watcher.objects(most=1) == []
+
+
+@check
 def watch_program_header():
     """A program's header is read from its file, and nothing from a file that is no program."""
-    head = bytearray(0x200)
-    head[0:2] = b"MZ"
-    struct.pack_into("<I", head, 0x3c, 0x80)
-    head[0x80:0x84] = b"PE\0\0"
-    head[0x84:0x86] = b"\x4c\x01"
+    head = windows_header(0x200)
+    head[MACHINE_AT:MACHINE_AT + 2] = b"\x4c\x01"
     with scratch_folder() as d:
         exe = os.path.join(d, "a.exe")
         with open(exe, "wb") as f:
-            f.write(bytes(head))
+            f.write(head)
         at, sig = image.image_header(exe)
         assert at == 0x80 and sig[:6] == b"PE\0\0\x4c\x01" and len(sig) == 60, (at, sig)
         with open(exe, "wb") as f:
@@ -168,6 +228,23 @@ def two_rounds_of_samples():
     return samples
 
 
+def movement_and_look(summary):
+    """Index the second script's steps and return them with the per-watch results for moving and looking up."""
+    steps = {entry["step"]: entry for entry in summary["second script steps"]}
+    return steps, steps[1]["per spec"], steps[3]["per spec"]
+
+
+def watch_totals(summary):
+    """Collect step counts, missing names and process location for comparison with a rebuilt report."""
+    steps = []
+    for entry in summary["second script steps"]:
+        counts = []
+        for name, values in sorted(entry["per spec"].items()):
+            counts.append((name, values.get("moved"), values.get("up"), values["spans read"]))
+        steps.append((entry["step"], entry["line"], entry["spans"], counts))
+    return [steps, summary["missing"], summary["where"]]
+
+
 @check
 def watch_values_by_step():
     """What a run's values did in each step's span: a point's path inside it, a direction's turn, the idle reads apart and a
@@ -183,13 +260,15 @@ def watch_values_by_step():
     assert p["kind"] == "point" and dr["kind"] == "direction" and "kind" not in n, w["specs"]
     assert p["idle"] == 10 and p["read"] == 20 and n["read"] == 30 and n["distinct"] == 1 and "idle" not in n, (p, n)
     assert p["jumps"] == 1 and abs(p["path"] - 0.5 * 6) < 1e-6 and p["moving reads"] == 6, p
-    by = dict((e["step"], e) for e in w["second script steps"])
-    assert sorted(by) == [1, 3, 4], by
-    fwd, look = by[1]["per spec"], by[3]["per spec"]
+    steps, fwd, look = movement_and_look(w)
+    assert sorted(steps) == [1, 3, 4], steps
     assert fwd["p:f32x3"]["moved"] == 2 and fwd["p:f32x3"]["jumps"] == 1 and fwd["d:f32x3"]["turned"] == 0, fwd
     assert look["p:f32x3"]["moved"] == 0 and look["d:f32x3"]["up"] == 2 and \
         abs(look["d:f32x3"]["up-down change, median"] - 15.0) < 0.1, look
-    assert by[1]["line"] == "stick left 0 1 # forward", by[1]
+    assert steps[1]["line"] == "stick left 0 1 # forward", steps
+    totals, missing, where = watch_totals(dict(w, missing=["absent"]))
+    assert totals[0] == (1, steps[1]["line"], 2, [("d:f32x3", None, 0, 2), ("p:f32x3", 2, None, 2)]), totals
+    assert missing == ["absent"] and where == {"image base": "0x400000"}, (missing, where)
     text = "\n".join(watched.watch_text(w))
     assert "| 1 | `stick left 0 1 # forward` | 2 | moved in 2 of 2" in text and "1 jumps left out" in text, text
     assert "(10 of them idle" in text, text
@@ -227,8 +306,7 @@ def watched_run():
         point, direction, example, nothing = w["specs"]
         assert point["kind"] == "point" and direction["kind"] == "direction" and point["read"] >= 4, w["specs"]
         assert example["read"] >= 4 and nothing["read"] == 0, (example, nothing)
-        by = dict((e["step"], e) for e in w["second script steps"])
-        fwd, look = by[1]["per spec"], by[3]["per spec"]
+        _, fwd, look = movement_and_look(w)
         assert fwd["g_render_view_storage:f32x3"]["moved"] == 1 and \
             0.5 < fwd["g_render_view_storage:f32x3"]["median"] < 2.0, fwd
         # A late sample can put the last bit of forward movement in the step that tilts the view.
@@ -242,15 +320,9 @@ def watched_run():
                          "g_no_such_global"] and len(samples) >= 8, (specs, len(samples))
         status, o, err = capture(stage.argv("--no-data", "--report-only", "--name", "watched"), stage.env())
         assert status == 0, err + o
-        again = stage.report("watched")["summary"]["watch"]
-        def counts(steps):
-            return [(e["step"], e["line"], e["spans"], sorted((k, c.get("moved"), c.get("up"), c["spans read"])
-                                                              for k, c in e["per spec"].items())) for e in steps]
-        assert counts(again["second script steps"]) == counts(w["second script steps"]) and \
-            again["missing"] == w["missing"] and again["where"] == w["where"], \
-            "--report-only sums the reads up otherwise: %r against the run's %r" % (
-                [counts(again["second script steps"]), again["missing"], again["where"]],
-                [counts(w["second script steps"]), w["missing"], w["where"]])
+        original = watch_totals(w)
+        rebuilt = watch_totals(stage.report("watched")["summary"]["watch"])
+        assert rebuilt == original, "--report-only sums the reads up otherwise: %r against the run's %r" % (rebuilt, original)
     return "%d reads, the forward step moved %.2f, the view-up step turned %+.1f degrees" % (
         len(samples), fwd["g_render_view_storage:f32x3"]["median"],
         look["g_render_view_storage+0xc:f32x3"]["up-down change, median"])

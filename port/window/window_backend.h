@@ -14,6 +14,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdlib.h>
 
 #include "window.h" /* the events' parts and the messages' kinds */
 
@@ -26,6 +27,22 @@ struct port_window_picture
 	unsigned area_width, area_height;
 	unsigned x, y, width, height;
 };
+
+/* Return 1 if the buffer has room for the requested bytes.
+   On failure keep the previous allocation and capacity. */
+static inline __attribute__((always_inline)) int port_window_reserve_pixels(unsigned char **pixels,
+	size_t *capacity, size_t bytes)
+{
+	if (bytes > *capacity)
+	{
+		unsigned char *more = (unsigned char *)realloc(*pixels, bytes);
+		if (!more)
+			return 0;
+		*pixels = more;
+		*capacity = bytes;
+	}
+	return 1;
+}
 
 /* ---- a backend ---- */
 
@@ -45,7 +62,9 @@ struct port_window_backend
 	   that place in PICTURE, or 0 when it was not drawn */
 	int (*show)(const unsigned char *pixels, unsigned width, unsigned height, unsigned pitch,
 		struct port_window_picture *picture);
-	/* takes every waiting event and hands it to the calls for events below */
+	/* Passes waiting events to the calls below. The desktop backends take at most
+	   4,096 events per call so a flood of events cannot hold up a frame.
+	   A backend with its own event thread takes no events here. */
 	void (*pump)(void);
 	/* the mouse captured (hidden, held in the window, its motion relative) or let go; 1 when
 	   the backend did it */
@@ -60,12 +79,14 @@ struct port_window_backend
 	void (*describe)(char *text, size_t room);
 	/* the library's number for the window (0 when it has none) */
 	unsigned (*window_id)(void);
-	/* the window's title from now on (plain ASCII text); 1 when the backend set it, 0 when
-	   it cannot (it says why in a note) */
+	/* Sets the window title to the given plain ASCII text. Returns 1 on success
+	   or 0 if the backend cannot set it and reports why in a note.
+	   Android owns the title and returns 1 without changing it. */
 	int (*title)(const char *text);
-	/* the window taken off the display at once, at the player's close (port_window_end). The
-	   program may go on for a while, but nothing is drawn in the window or asked of it after
-	   that; 1 when the backend did it */
+	/* Hides the window immediately when port_window_end closes it. Returns 1 on
+	   success. Android owns the window and returns 1 without hiding it.
+	   The program may keep running for a while. It draws no more frames,
+	   but a status request can still call window_id. */
 	int (*hide)(void);
 	/* 0 when the system's queue holds no message now, so that a pump would take nothing, and
 	   1 when it may hold one. Asked at a frame whose events the game's next read can take
@@ -93,16 +114,27 @@ const char *port_window_library_unseen(void);
 /* its 2-D renderer (HALO2_PORT_WINDOW_RENDERER): the name while it draws the frames, NULL
    while the window's surface does */
 const char *port_window_library_renderer(void);
-/* For tests: from now on (ON, 1) each frame the renderer draws is read back before it goes
-   to the display. The last one's pixels (blue, green, red, a fourth byte; rows of width * 4
-   bytes, top first) and size, or NULL when none was read */
+/* Turns frame readback on (1) or off (0) for tests. Either call clears the recorded
+   size. While readback is on, the renderer reads each frame before it goes to
+   the display. */
 void port_window_library_keep_drawn(int on);
+/* Returns the last frame read back and writes its size to WIDTH and HEIGHT.
+   Returns NULL if no frame is available. Rows run top first, with width * 4
+   bytes per row. Each pixel holds blue, green, red and a fourth byte.
+   The renderer reuses this buffer. Copy the pixels before the next readback
+   if you need to keep them. */
 const unsigned char *port_window_library_drawn(unsigned *width, unsigned *height);
 
 /* ---- Windows's own backend (window_system.c) ---- */
 
 #ifdef _WIN32
+/* a look at the queue that leaves the message there, and one that takes it */
+#define PORT_SYSTEM_LEAVE 0
+#define PORT_SYSTEM_REMOVE 1
 extern const struct port_window_backend port_window_system_backend;
+struct port_system_rect;
+/* Return 1 if the two Windows rectangles have the same four edges. */
+int port_system_same(const struct port_system_rect *a, const struct port_system_rect *b);
 /* For tests: one of the system's calls, by its name in the system's library, handed to a
    stand-in from now on and at a later opening; NULL gives the system's own back. 1 when the
    name is one of those that can be (window_system_calls.c) */
@@ -137,8 +169,10 @@ void port_window_end(void);      /* the end at once: the system's own (a session
 /* the player's close, on any thread: 1 when it waits for a campaign level or a session with
    other machines to be left, which port_window_room_step then does; 0 to end at once */
 int port_window_close_waits(double now);
-/* how far that is. 0: no such close; it is asked for; or what the game has been asked to
-   leave */
+/* port_window_closing returns the stage of the player's close request.
+   It returns 0 when no close is pending. ASKED means the next frame still
+   has to handle the request. LEVEL and SESSION identify what the game
+   is leaving. */
 enum { PORT_WINDOW_CLOSING_ASKED = 1, PORT_WINDOW_CLOSING_LEVEL, PORT_WINDOW_CLOSING_SESSION };
 int port_window_closing(void);
 /* what the title says meanwhile; NULL with no close on its way */
@@ -151,18 +185,33 @@ int port_window_level_ticks(unsigned *ticks);
 
 /* ---- the picture's place and its drawing (window_draw.c) ----
 
-   The player may resize the window or switch it to full screen. The frame keeps its shape:
-   the picture is the largest of the frame's shape (a third wider with
-   HALO2_PORT_WIDESCREEN=1) that fits the window's inside, or with
-   HALO2_PORT_WINDOW_FIT=whole the largest whole multiple of the frame, centered, and the rest
-   is black bars. A backend draws it by port_window_draw, or has the system or the graphics card scale
+   The player may resize the window or switch to full screen. The picture keeps
+   the frame's shape, a third wider with HALO2_PORT_WIDESCREEN=1. It fills as
+   much of the window as possible and sits centered between black bars.
+
+   With HALO2_PORT_WINDOW_FIT=whole, the height is the largest whole multiple
+   of the frame height that fits at that shape. The width rounds to the nearest
+   pixel. If even the original height does not fit at that shape, the picture
+   uses the largest size that fits.
+
+   With HALO2_PORT_WINDOW_FIT=stretch the picture fills the window without bars
+   around it, and changes its shape where the window has another one. A window on
+   a desktop still opens at the picture's shape. On Android the system gives the
+   window its size.
+
+   A backend calls port_window_draw or asks the system or graphics card to scale
    the frame to that place. */
 
-/* The window's first inside size (window.c), which a backend's open asks for before it
-   makes the window: the first frame's size times the scale, or with
-   HALO2_PORT_WINDOW_SCALE=auto the largest whole scale whose window fits the free room. That
-   room is the largest inside a window can have on its display, less the system's panels and
-   the window's own frame; 0 x 0 when not known */
+/* Computes the window's first inside size from the first frame, the picture's
+   shape and the scale (window.c). The backend calls this before it creates the window.
+   Give the available display size after subtracting the system's panels and the
+   window's own frame. Give 0 x 0 if the size is unknown.
+
+   HALO2_PORT_WINDOW_SCALE=auto chooses the largest whole scale up to 16 that fits
+   the available space. Both automatic and explicit scales decrease until each
+   dimension fits within 8,192 pixels or the scale reaches 1. At scale 1 the
+   picture can still exceed a limit. Automatic scaling also uses 1 when either
+   available dimension is unknown. */
 void port_window_first_size(unsigned free_width, unsigned free_height, unsigned *width, unsigned *height);
 
 /* the picture's place for a frame in an area (HALO2_PORT_WIDESCREEN and
@@ -183,9 +232,11 @@ void port_window_draw(unsigned char *area, size_t area_pitch, const unsigned cha
      multiple of the frame both ways.
    - PORT_WINDOW_LINEAR: each is blended from the four frame pixels round its centre, weighted
      by distance. So with linear, and with sharp where no whole factor above 1 fits.
-   - PORT_WINDOW_SHARP: the frame is first made factor_x times wider and factor_y times taller,
-     each pixel repeated, and that blended to the picture's size, so only the seams between the
-     frame's pixels are blended. It is never larger than the picture that way.
+   - PORT_WINDOW_SHARP: repeat each frame pixel factor_x times across and
+     factor_y times down, then blend the result to the picture's size.
+     Repeated copies of the same pixel blend to the same color. Each axis
+     uses the largest whole factor that fits, with a minimum of 1. If the
+     picture is smaller along one axis, the last step shrinks that axis.
 
    The factors are 1 but for the last */
 #define PORT_WINDOW_NEAREST 0
@@ -249,7 +300,8 @@ void port_window_on_loop(int begins);
 
 /* a setting's text; NULL where it is not set, or empty */
 const char *port_window_setting(const char *name);
-/* a line on the standard error, once for each text */
+/* Prints a line to standard error unless its text is among the recent notes
+   kept by port_window_note in window.c. */
 void port_window_note(const char *text);
 
 #endif

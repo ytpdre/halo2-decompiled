@@ -1,5 +1,7 @@
 /* Network games keep units, players and groups of breakable surfaces in sync through entity updates and
-   events for unit actions, vehicles and damage. */
+   events for unit actions, vehicles, damage and pickups. The pickup event also tells a player that a
+   teleporter is blocked. The records below hold decoded events. The definitions declared at the end
+   tell the simulation how to send and apply them. */
 
 #ifndef SIMULATION_UNIT_EVENTS_H
 #define SIMULATION_UNIT_EVENTS_H
@@ -38,7 +40,8 @@ struct s_unit_grenade_release_event_data
 };
 CHECK_SIZE(s_unit_grenade_release_event_data, 0x1c);
 
-/* A melee attack starts with a normal strike (1) or a lunge (2). A grenade throw starts with type 0 or 1. */
+/* A melee attack starts with a normal strike (1) or a lunge (2).
+   For a grenade throw, type selects grenade definition 0 or 1 in the globals tag. */
 struct s_unit_action_event_data
 {
 	short type;
@@ -55,12 +58,12 @@ CHECK_SIZE(s_damage_section_response_event_data, 0xc);
 
 /* The host tells the other machines how a damaged object reacts. The attacker is a player slot or NONE.
    The flags are those of the damage report (k_damage_report_body_depleted and the rest in damage_report.h), of which
-   only bits 1 through 7 and bit 9 travel with the event. The stream also omits unknown04. */
+   only bits 1 through 7 and bit 9 travel with the event. The stream also omits unused_zero. */
 struct s_damage_aftermath_event_data
 {
 	long damage_definition_index;
 	// The sender leaves this zero. No damage calculation reads it.
-	long unknown04; /* cleared on receipt */
+	long unused_zero; /* cleared on receipt */
 	short attacker_slot_index;
 	union
 	{
@@ -80,7 +83,7 @@ struct s_damage_aftermath_event_data
 			dword was_shield_depleted : 1;
 			dword is_area_damage : 1;
 			dword has_base_damage : 1;
-			dword is_friendly_fire : 1;
+			dword is_nonhostile : 1; /* the unit's team is not hostile to the attacker's team */
 			dword suppresses_reactions : 1;
 			dword is_instant_kill : 1;
 			dword hit_lethal_region : 1;
@@ -111,7 +114,7 @@ struct s_unit_pickup_event_data
 	long item_definition_index; /* NONE for a blocked teleporter */
 	union
 	{
-		byte extra[sizeof(short)];
+		byte rounds_bytes[sizeof(short)];
 		short rounds;
 	};
 };
@@ -121,8 +124,11 @@ CHECK_OFFSET(s_unit_pickup_event_data, item_definition_index, 4);
 CHECK_OFFSET(s_unit_pickup_event_data, rounds, 8);
 
 /* A client reports a melee hit to the host. Without a breakable surface all three surface indices
-   are NONE. The damage scale runs from 0 to 1. The low six bits of kind_and_modifier give the
-   damage kind and the high two bits give the modifier. */
+   are NONE. In both surface records below, instance_index selects a placed copy of level geometry
+   or is NONE for the structure itself. collision_surface_index identifies the surface in that geometry.
+   breakable_index selects its bit in the mask of intact surfaces.
+   The damage scale runs from 0 to 1. The low six bits of kind_and_modifier give the damage kind
+   and the high two bits give the modifier. */
 struct s_unit_melee_damage_event_data
 {
 	long damage_definition_index;
@@ -156,7 +162,7 @@ struct s_surface_damage_event_data
 	long collision_surface_index;
 	union
 	{
-		byte payload[sizeof(s_location)];
+		byte location_bytes[sizeof(s_location)];
 		struct
 		{
 			long leaf_index;

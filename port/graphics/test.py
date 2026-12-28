@@ -25,9 +25,12 @@ over, and the game's own texture and push buffer code on the device. The other t
     second_tests.py     a second thread for the drawing, and checks for races
     graphics_tools.py   what they all use
 
-And two screens: every name the device defines for the game is one the game's source uses, and its symbol is the one a
-game object references (name, calling convention, argument bytes). Output goes to build/port/graphics/ (objects,
-programs, their output, summary.txt, test.log).
+Start at main. It calls build_all to build the shared files, then runs the functions in PARTS in report order.
+
+Two checks cover the names the device exports for the game. The first looks for each unqualified name as a word
+in the game's source or headers. The second compiles a file that references the exports through the declarations
+the game sees. It checks the resulting symbols for the name, calling convention and argument bytes.
+Output goes to build/port/graphics/ (objects, programs, their output, summary.txt, test.log).
 """
 
 import argparse
@@ -43,7 +46,8 @@ sys.path += [str(folder) for folder in pathlib.Path(__file__).resolve().parents[
 import graphics_tools  # noqa: E402
 import test_settings  # noqa: E402  (port/test_settings.py)
 from card_tests import (
-    run_cardless_test, run_layer_test, run_least_test, run_light_test, run_made_test, run_rules_test, run_told_test)
+    run_cardless_test, run_layer_test, run_least_test, run_light_test, run_made_test, run_rules_test, run_told_test,
+    vulkan_line)
 from code_tests import run_code_test
 from frame_tests import run_frame_tests
 from graphics_tools import (
@@ -51,10 +55,10 @@ from graphics_tools import (
     build_runtime_files, build_test, build_watch, build_window_archive, game_cxx, run, run_host_test, run_test,
     run_test_program, symbols)
 from picture_tests import (
-    run_combine_test, run_depth_test, run_division_test, run_merge_test, run_outside_test, run_sides_test,
+    backend_name, run_combine_test, run_depth_test, run_division_test, run_merge_test, run_outside_test, run_sides_test,
     run_spread_test, run_stipple_test, run_water_test)
 from second_tests import run_race_test, run_second_test
-from shape_tests import run_levels_test, run_own_test, run_shapes_test
+from shape_tests import run_levels_test, run_own_test, run_shapes_test, shape_vulkan_settings
 from watch_tests import run_behind_test, run_frames_test, run_room_test, run_watch_test
 
 # the settings of the caller's these tests take: the host device they run on, and the second thread for the drawing, with
@@ -73,10 +77,13 @@ HOST_TESTS = (
     ("host/stream_test.c", "stream", "random streams ",
      "vertex streams read into the vertex stage's rows on random attributes"),
     ("host/limits_test.c", "limits", "limits checked ", "the device at its limits"),
+    ("host/boundaries_test.c", "boundaries", "boundaries checked ", "push vertices, texture levels and queued reads"),
     ("host/shapes_test.c", "shapes", "random runs ", "the shapes kept from run to run"),
     ("host/decode_test.c", "decode", "random textures ", "a texture's texels as bytes"),
+    ("host/stages_test.c", "stages", "stages checked ", "texture stages and their state"),
     ("host/code_test.c", "code", "code tries ", "the driver's code kept from run to run"),
     ("host/fraction_test.c", "fraction", "fraction words ", "a depth word's fraction, the exact inverse and root"),
+    ("host/half_test.c", "half", "half precision: ", "what the lighter way's shaders leave to half precision"),
     ("host/slow_test.c", "slow", "slow frames' lines", "the lines for slow frames"),
     ("host/blank_test.c", "blank", "waits for a blank", "the game's wait for the display"))
 
@@ -85,9 +92,9 @@ HOST_TESTS = (
 # software queue's). A literal: port/macos/graphics/build.py reads it
 FAULTS_TEST = "faults_test.cpp"
 FAULTS_PARTS = {"headless": ["filter", "kill", "caster", "room", "wrap", "half", "sliver", "zcut", "blue", "range", "sum",
-                             "self", "bias", "nowhere", "busy", "tint", "strips"],
+                             "self", "bias", "nowhere", "busy", "tint", "strips", "larger", "border", "counted"],
                 "vulkan": ["filter", "kill", "caster", "sliver", "zcut", "blue", "range", "sum", "self", "bias", "nowhere",
-                           "busy", "tint", "strips"]}
+                           "busy", "tint", "strips", "larger", "border", "counted"]}
 
 # the game's built-in vertex program, which draw_test.cpp and others run: its words are read from the game's source (the
 # array vertex_shader_get_program hands out when a shader has no program of its own) into a header in OUT
@@ -177,9 +184,11 @@ def game_source_words():
 
 
 def screen_exports(objs, log):
-    """every name the device exports is one the game's source uses, and each
-    export's symbol is the one a game object built with the platform headers
-    references"""
+    """Return the exports, names absent from the game's source and headers, and symbols that fail to match.
+
+    Look for the last part of each name as a word. Compile a reference file with the game's declarations
+    to check the symbols. If compilation fails, report every export as a mismatch.
+    """
     exports = {}
     for obj in objs:
         for s in symbols(obj, True):
@@ -215,8 +224,9 @@ def screen_exports(objs, log):
 
 
 def write_game_program():
-    """OUT/game_program.h: the words of the game's built-in vertex program as the game's source has them; False when they
-    are not found"""
+    """Write the game's built-in vertex program to OUT/game_program.h and return True.
+    Copy the hexadecimal words from the game's source. Return False if the array is missing
+    or the number of words differs from its declared size."""
     path, name = GAME_PROGRAM
     text = (ROOT / path).read_text(errors="replace")
     m = re.search(r"\b%s\[(\d+)\]\s*=\s*\{([^}]*)\}" % re.escape(name), text)
@@ -271,8 +281,35 @@ def run_stops_tests(objs, log, report):
     return 1 if wrong else 0
 
 
+def set_vulkan_environment(env):
+    """Select the requested Vulkan device and keep any thread limit set by the caller."""
+    env.update(shape_vulkan_settings())
+    env.setdefault("LP_NUM_THREADS", "4")
+
+
+def counted(checks):
+    """(how many pass, how many fail)"""
+    good = sum(1 for state, _ in checks if state == "PASS")
+    return good, len(checks) - good
+
+
+def output_with_errors(output, errors):
+    """Append each diagnostic with a prefix so it cannot be mistaken for a check."""
+    return output + "".join("stderr: " + line + "\n" for line in errors.splitlines())
+
+
+def checks_in_output(output, status):
+    """Return the pass count, failures in order and whether the run exited cleanly with checks and a done 0 line."""
+    checks = re.findall(r"^(PASS|FAIL) (.*)$", output, re.M)
+    failed = [what for state, what in checks if state == "FAIL"]
+    complete = status == 0 and "\ndone 0" in output and bool(checks)
+    return len(checks) - len(failed), failed, complete
+
+
 def run_faults_test(objs, log, report):
-    """faults_test.cpp, a run for each of FAULTS_PARTS; returns 0 when every check of every part passes"""
+    """Run faults_test.cpp once for each part listed in FAULTS_PARTS.
+    Skip the Vulkan results if no part reports a Vulkan backend.
+    Return 0 if every remaining part finishes with all its checks passing."""
     exe = build_test(FAULTS_TEST, objs, log)
     if exe is None:
         report.append("%s: did not build" % FAULTS_TEST)
@@ -283,11 +320,9 @@ def run_faults_test(objs, log, report):
         env = test_settings.fresh()
         env["HALO2_PORT_RASTER_THREADS"] = "8"
         if mode == "vulkan":
-            env["HALO2_PORT_GRAPHICS"] = "vulkan"
-            env["HALO2_PORT_VULKAN_DEVICE"] = os.environ.get("HALO2_PORT_VULKAN_DEVICE", SOFTWARE_VULKAN_DEVICE)
-            env.setdefault("LP_NUM_THREADS", "4")
+            set_vulkan_environment(env)
         output, errors, status = run_test_program([exe, part], env)
-        output += "".join("stderr: " + line + "\n" for line in errors.splitlines())
+        output = output_with_errors(output, errors)
         (OUT / ("%s-%s-%s.out" % (exe.name, mode, part))).write_text(output)
         return output, status
 
@@ -296,43 +331,47 @@ def run_faults_test(objs, log, report):
         got = dict(zip(jobs, pool.map(one, jobs)))
     failed = 0
     for mode in FAULTS_PARTS:
-        lines, counts, bad = [], [0, 0], []
-        backends = [next((line[len("backend "):] for line in got[mode, part][0].splitlines()
-                          if line.startswith("backend ")), "none") for part in FAULTS_PARTS[mode]]
+        lines, bad = [], []
+        passed = failed_checks = 0
+        backends = [backend_name(got[mode, part][0].splitlines()) for part in FAULTS_PARTS[mode]]
         if mode == "vulkan" and not any(b.startswith("vulkan") for b in backends):
             report.append("single places in the drawing (%s, vulkan): NOT RUN: no Vulkan here" % FAULTS_TEST)
             continue
         for part in FAULTS_PARTS[mode]:
             output, status = got[mode, part]
-            checks = re.findall(r"^(PASS|FAIL) (.*)$", output, re.M)
-            good = sum(1 for state, _ in checks if state == "PASS")
-            counts[0] += good
-            counts[1] += len(checks) - good
-            lines += ["  FAIL %s" % what for state, what in checks if state != "PASS"]
-            if status != 0 or "\ndone 0" not in output or not checks or good != len(checks):
+            good, failures, complete = checks_in_output(output, status)
+            passed += good
+            failed_checks += len(failures)
+            lines += ["  FAIL %s" % what for what in failures]
+            if not complete or failures:
                 bad.append(part)
                 if status == "timeout" or "\ndone " not in output:
                     lines.append("  %s: stopped early or failed (exit %s)" % (part, status))
         report.append("single places in the drawing (%s, %s): %d parts, %d checks pass, %d fail%s" % (
-            FAULTS_TEST, mode, len(FAULTS_PARTS[mode]), counts[0], counts[1],
+            FAULTS_TEST, mode, len(FAULTS_PARTS[mode]), passed, failed_checks,
             "; parts failing: " + ", ".join(bad) if bad else ""))
         report += lines
         failed += len(bad)
     return 1 if failed else 0
 
 
-# what the game sets and the device passes over (passed_test.cpp, graphics_passed.c): the scene with the count on, on
-# the headless device and on the backend, each with the list in a file and on the standard error, and with the count off
-# (unset, and "0"); the two must draw the same pixels. Then the program ended without its exit-time functions, as a run
-# the port stops is: the list is in its file when it is written as the run goes, and (the control) not there when it is
-# written at the end alone. And the rules the count goes by, held against the other files: a state a rule calls read is
-# read from the tables by its name there, one it calls not read is not
+# Test the device's list of states the game sets and the device passes over
+# (passed_test.cpp and graphics_passed.c).
+# Run the same scene on the headless device and on Vulkan. Send the list to a file or to standard
+# error. Turn the count off by leaving the setting unset or setting it to "0". The pixels must agree.
+# Stop the program without running its exit handlers, as the port does when it stops a run.
+# A list written during the run must survive. As a control, a list written only at exit must be absent.
+# Check the rules against the other files. A state marked as read must appear by name in a read
+# from the state tables. A state marked as unread must have no such read.
+# Guard against an incomplete table or report even if the remaining entries agree.
+MIN_PASSED_RULES = 40
+MIN_PASSED_ROWS = 10
 PASSED_TEST = "passed_test.cpp"
 PASSED_FILE = "graphics_passed.c"
 PASSED_SETTING = "HALO2_PORT_PASSED_OVER"
 PASSED_BEFORE = "passed over\tthe list of the time before\n"
 PASSED_MODES = ("headless", "vulkan")
-PASSED_NOT_READ = ("HOW_FIXED", "HOW_OWN", "HOW_UNUSED", "HOW_NEVER")
+PASSED_NOT_READ = ("HOW_FIXED", "HOW_OWN", "HOW_UNUSED")
 PASSED_ROWS = (("render state", "D3DRS_FILLMODE", "not read", "0x1b01: 2 sets, 5 draws"),
                ("render state", "D3DRS_SRCBLEND", "read, but not with this value", "0x309: 2 sets, 2 draws"),
                ("render state", "a state the game's source does not name", "not read", "0x7: 1 sets, 1 draws"),
@@ -363,16 +402,14 @@ def check_passed_rules_match_reads(report):
     rules, differ = passed_rules()
     report.append("what the device passes over, its rules against the files that read the states (%s): %d rules, "
                   "differing: %s" % (PASSED_FILE, rules, ", ".join(differ) or "none"))
-    return 1 if differ or rules < 40 else 0
+    return 1 if differ or rules < MIN_PASSED_RULES else 0
 
 
 # Set up the count and its files, including the previous list for the full disk test.
 def prepare_passed_run(mode, word, setting, every):
     env = test_settings.fresh()
     if mode == "vulkan":
-        env["HALO2_PORT_GRAPHICS"] = "vulkan"
-        env["HALO2_PORT_VULKAN_DEVICE"] = os.environ.get("HALO2_PORT_VULKAN_DEVICE", SOFTWARE_VULKAN_DEVICE)
-        env.setdefault("LP_NUM_THREADS", "4")
+        set_vulkan_environment(env)
     if setting is not None:
         env[PASSED_SETTING] = setting
     if every is not None:
@@ -399,9 +436,9 @@ def run_passed_cases(exe, mode):
              ("nowhere", "on", str(OUT / "no-such-folder" / "passed.txt"), None))
     for name, word, setting, every in cases:
         env = prepare_passed_run(mode, word, setting, every)
-        runs[name] = run_test_program([exe, word], env)
-        (OUT / ("%s-%s-%s.out" % (exe.name, mode, name))).write_text(
-            runs[name][0] + "".join("stderr: " + line + "\n" for line in runs[name][1].splitlines()))
+        output, errors, status = run_test_program([exe, word], env)
+        runs[name] = output, errors, status
+        (OUT / ("%s-%s-%s.out" % (exe.name, mode, name))).write_text(output_with_errors(output, errors))
     return runs
 
 
@@ -409,11 +446,11 @@ def run_passed_cases(exe, mode):
 def count_passed_checks(runs, lines):
     good, bad = 0, 0
     for name, (out, _, status) in runs.items():
-        checks = re.findall(r"^(PASS|FAIL) (.*)$", out, re.M)
-        good += sum(1 for state, _ in checks if state == "PASS")
-        bad += sum(1 for state, _ in checks if state != "PASS")
-        lines += ["  FAIL (%s) %s" % (name, what) for state, what in checks if state != "PASS"]
-        if status != 0 or "\ndone 0" not in out or not checks:
+        passed, failures, complete = checks_in_output(out, status)
+        good += passed
+        bad += len(failures)
+        lines += ["  FAIL (%s) %s" % (name, what) for what in failures]
+        if not complete:
             lines.append("  %s: stopped early or failed (exit %s)" % (name, status))
     return good, bad
 
@@ -461,7 +498,7 @@ def check_passed_lists(mode, runs, lines):
     check_stop_skips_exit_write(at_end, lines)
     check_stop_leaves_no_partial_list(going, lines)
     for where, rows in (("the file", in_file), ("the standard error", on_error), ("a stopped program's file", stopped)):
-        if len(rows) < 10 or not passed_list_is_whole(rows):
+        if len(rows) < MIN_PASSED_ROWS or not passed_list_is_whole(rows):
             lines.append("  the list in %s is not whole (%d lines)" % (where, len(rows)))
         check_passed_rows_match_scene(where, rows, lines)
     check_passed_file_matches_stderr(in_file, on_error, lines)
@@ -533,7 +570,7 @@ def run_passed_test(objs, log, report):
         return 1
     for mode in PASSED_MODES:
         runs = run_passed_cases(exe, mode)
-        if mode == "vulkan" and not any("\nbackend vulkan" in "\n" + out for out, _, _ in runs.values()):
+        if mode == "vulkan" and not any(vulkan_line(out) for out, _, _ in runs.values()):
             report.append("what the device passes over (%s, vulkan): NOT RUN: no Vulkan here" % PASSED_TEST)
             continue
         if report_passed_runs(mode, runs, report):
@@ -549,19 +586,19 @@ def judged(test, result, checks, report):
     return whole and bool(checks) and all(state == "PASS" for state, _ in checks)
 
 
-def counted(checks):
-    """(how many pass, how many fail)"""
-    good = sum(1 for state, _ in checks if state == "PASS")
-    return good, len(checks) - good
-
-
 def failures(name, checks):
     return ["  FAIL %s: %s" % (name, what) for state, what in checks if state != "PASS"]
 
 
+def all_checks(calls):
+    """Return every check in call order, preserving the order within each call."""
+    return [check for checks in calls.values() for check in checks]
+
+
 def run_calls_test(objs, log, report):
-    """the screens of the device's names, and device_test.cpp, which must have a check for each; returns 0 when every
-    name is the game's and every check passes"""
+    """Check the device's exports against the game's source and declarations, then run device_test.cpp.
+    Return 0 if every name occurs in the game's source or headers, every symbol matches,
+    the test checks exactly the exported names and it finishes with all checks passing."""
     device = [str(OUT / "obj" / (src.stem + ".o")) for src in sorted(GRAPHICS.glob("*.c"))]
     exports, unused, mismatched = screen_exports(device, log)
     data = [name for name in exports if name in DATA_NAMES or "m_PushSegmentSize" in name]
@@ -574,7 +611,7 @@ def run_calls_test(objs, log, report):
         report.append("%s: did not build" % CALLS_TEST)
         return 1
     calls = result["calls"]
-    checks = [check for call in calls for check in calls[call]]
+    checks = all_checks(calls)
     fine = judged(CALLS_TEST, result, checks, report)
     failing = sorted(call for call in calls if counted(calls[call])[1])
     for call in failing:
@@ -638,7 +675,7 @@ def run_game_tests(objs, log, report):
             report.append("%s: did not build" % test)
             continue
         calls = result["calls"]
-        checks = [check for function in calls for check in calls[function]]
+        checks = all_checks(calls)
         good, bad = counted(checks)
         report.append("%s (the game's %s on the device): %d checks pass, %d fail; functions: %s" % (
             test, " and ".join(sources), good, bad, ", ".join(
@@ -650,23 +687,35 @@ def run_game_tests(objs, log, report):
     return status
 
 
+# A truncated settings table can still agree with a partial scan of the source.
+MIN_GRAPHICS_SETTINGS = 51
+
+
 def run_settings_screen(_objs, _log, report):
-    """port/docs/settings.md has each setting that the device's files read, and those under its groups of this folder's own are read
-    by them; returns 0 when both hold"""
+    """Check the device's setting names against port/docs/settings.md.
+
+    Return 0 if the source names at least one setting, the graphics groups document at least MIN_GRAPHICS_SETTINGS,
+    every source setting appears in the documentation and every setting in those groups appears
+    in the source. Count groups for graphics alone or for graphics and speed together.
+    """
     code = "".join(path.read_text() for path in sorted(GRAPHICS.glob("*.[ch]")) + sorted(GRAPHICS.glob("vulkan/*.h")))
     read = set(re.findall(r'"(HALO2_PORT_[A-Z0-9_]+)"', re.sub(r"/\*.*?\*/", "", code, flags=re.S)))
-    told, ours, own = set(), set(), False
+    documented, graphics_settings = set(), set()
+    in_graphics_group = False
     for line in (GRAPHICS.parent / "docs" / "settings.md").read_text().splitlines():
         group = re.match(r"\| \*\*.*\((`.*`)\)\*\* \|", line)
         if group or not line.startswith("|"):
             folders = set(re.findall(r"`(\w+)/`", group.group(1))) if group else set()
-            own = "graphics" in folders and folders <= {"graphics", "speed"}
+            in_graphics_group = "graphics" in folders and folders <= {"graphics", "speed"}
         names = set(re.findall(r"HALO2_PORT_[A-Z0-9_]+", line.split("|")[1])) if line.startswith("|") else set()
-        told |= names
-        ours |= names if own else set()
+        documented.update(names)
+        if in_graphics_group:
+            graphics_settings.update(names)
     report.append("settings: %d read; not in port/docs/settings.md: %s; there as this folder's and read by no file here: %s" % (
-        len(read), ", ".join(sorted(read - told)) or "none", ", ".join(sorted(ours - read)) or "none"))
-    return 0 if read and len(ours) > 50 and read <= told and ours <= read else 1
+        len(read), ", ".join(sorted(read - documented)) or "none", ", ".join(sorted(graphics_settings - read)) or "none"))
+    enough_settings = bool(read) and len(graphics_settings) >= MIN_GRAPHICS_SETTINGS
+    agree = read <= documented and graphics_settings <= read
+    return 0 if enough_settings and agree else 1
 
 
 # every part, in the report's order: a function of the objects to link, the log and the report that returns 0 when all of
@@ -680,8 +729,9 @@ PARTS = (run_calls_test, run_settings_screen, run_record_test, run_host_tests, r
 
 
 def build_all(log):
-    """what every test is linked with: the device, the runtime's files it calls and the window; or None, and why it was
-    printed"""
+    """Build the files the tests link and write the game's built-in vertex program to a header.
+    Return the device and runtime objects followed by the window archive.
+    On failure, print the reason and return None."""
     fine, objs = build_device(log)
     if not fine:
         print("device: build failed (build/port/graphics/test.log)")

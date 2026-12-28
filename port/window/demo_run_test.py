@@ -248,7 +248,7 @@ sys.exit(0)
 '''
 DEMO_STATE_NONE = "the window library %s is not there" % WINDOW_LIBRARY_NAME
 DEMO_STATE_OPEN = "640 x 480 (scale 1), the window library 2.30.0, video driver dummy; keyboard and mouse map " \
-                  "\"default\" (34 bindings) as a gamepad in port 0"
+                  "\"default\" (34 bindings) as a gamepad in port 1"
 
 
 def made_up_elf(path, bits, machine):
@@ -269,6 +269,7 @@ def demo_library_files(base):
                                                              "libnone"))
     made_up_elf(d32 / name, 32, 3)
     made_up_elf(d32 / "libother.so.1", 32, 3)
+    made_up_elf(d32 / demo_library.OPENGL_LIBRARY_NAME, 32, 3)
     made_up_elf(d64 / name, 64, 62)
     made_up_elf(darm / name, 32, 40)
     dtext.mkdir(parents=True, exist_ok=True)
@@ -320,6 +321,12 @@ def demo_library_found(d32, d64, darm, dtext, dlink, dnone):
                    "over a 64-bit one, another machine's and a text file, names a 64-bit one only once when a "
                    "link leads to it, and says why when there is none: %d cases%s" % (
                        len(cases), (" (wrong: " + "; ".join(wrong) + ")") if wrong else "")))
+    wayland = {"WAYLAND_DISPLAY": "wayland-0"}
+    told = [demo_library.opengl_note(environment, cache=[], dirs=[str(folder)]) for environment, folder in (
+        (wayland, d64), (wayland, d32), ({"DISPLAY": ":0"}, d64))]
+    checks.append(("PASS" if told[0] and "libegl1:i386" in told[0] and told[1:] == [None, None] else "FAIL", "demo",
+                   "demo.py tells a player on a Wayland desktop who has no 32-bit OpenGL how to install it, and "
+                   "nobody else"))
     listed = demo_library.loader_cache(name)
     checks.append(("PASS" if all(path.endswith("/" + name) for path in listed) else "FAIL", "demo",
                    "the loader's cache as ldconfig lists it on this host: %d files for %s (%s)" % (
@@ -331,14 +338,22 @@ def demo_state_words(base):
     """the window's state file, and what a player is told for each reason a window did not open"""
     checks = []
     state = base / "state.txt"
-    read = []
-    for text in ("none: %s\n" % DEMO_STATE_NONE, "open: %s\n" % DEMO_STATE_OPEN, "none: half a line", "maybe: x\n"):
+    cases = [
+        ("none: %s\n" % DEMO_STATE_NONE, {"kind": "none", "words": DEMO_STATE_NONE}),
+        ("open: %s\n" % DEMO_STATE_OPEN, {"kind": "open", "words": DEMO_STATE_OPEN}),
+        ("none: half a line", None),
+        ("maybe: x\n", None),
+        ("", None),
+        ("\n", None),
+        ("open: first\nnone: second\n", {"kind": "open", "words": "first"}),
+    ]
+    matches = []
+    for text, expected in cases:
         state.write_text(text)
-        read.append(demo_run.window_state(state))
+        matches.append(demo_run.window_state(state) == expected)
     state.unlink()
-    read.append(demo_run.window_state(state))
-    checks.append(("PASS" if read == [{"kind": "none", "words": DEMO_STATE_NONE},
-                                      {"kind": "open", "words": DEMO_STATE_OPEN}, None, None, None] else "FAIL",
+    matches.append(demo_run.window_state(state) is None)
+    checks.append(("PASS" if all(matches) else "FAIL",
                    "demo", "demo.py reads the window's state file: \"none: \" or \"open: \" and the words, only once "
                    "the line is whole; another word, or no file, is nothing yet"))
     advice = [demo_run.no_window_advice(words) for words in (

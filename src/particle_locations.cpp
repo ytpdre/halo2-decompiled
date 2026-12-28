@@ -1,7 +1,8 @@
 // @flags /O2 /Ob1 /arch:SSE /Gr
-/* The places where a particle system emits (g_particle_location_pool) and the emitters chained to each of
-   them (g_particle_emitter_pool): creating, linking, counting and deleting them, where their particles are
-   drawn, and how they fade with distance. */
+/* Creates and deletes the locations where a particle system emits (g_particle_location_pool).
+   Links locations to systems and emitters (g_particle_emitter_pool) to locations.
+   Counts and releases particles, finds their drawing transform and computes their fade with distance.
+   particle_location_emission.cpp creates the emitters. */
 
 #include "data_array.h"
 #include "frame_storage.h"
@@ -40,7 +41,9 @@ void particle_emitter_clear_particles(s_particle_emitter_datum *emitter)
 	emitter->first_particle_index = NONE;
 }
 
-/* Puts an emitter at the end of a list. Its index is made of the salt and its place in the pool. */
+/* Puts an emitter at the end of a list. Both append functions combine the slot number
+   in the low 16 bits of the index with a salt in the high 16 bits. The salt lets a lookup
+   detect an index left over from an earlier use of the slot. */
 PRIVATE __forceinline void particle_emitter_list_append(s_particle_emitter_datum *emitter,
 	long *first_index, long *last_index, s_record_pool *pool, long salt)
 {

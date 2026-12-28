@@ -9,14 +9,41 @@
 
 #define PORT_MAP_IDS_MAX 64
 
+/* The controller identifier (GUID) starts each map line, two hex digits per byte and a comma.
+   After the bus and name checksum it holds either a name including its final zero or
+   the vendor and product in four-byte slots, the version and two driver bytes. */
+enum
+{
+	PORT_GUID_BYTES = 16,
+	PORT_GUID_DIGITS = 2 * PORT_GUID_BYTES,
+	PORT_GUID_FIELD_LENGTH = PORT_GUID_DIGITS + 1,
+
+	PORT_GUID_BUS = 0,
+	PORT_GUID_CRC = 2,
+	PORT_GUID_VENDOR = 4,
+	PORT_GUID_PRODUCT = 8,
+	PORT_GUID_VERSION = 12,
+	PORT_GUID_DRIVER = 14,
+	PORT_GUID_IDS_BYTES = PORT_GUID_VERSION - PORT_GUID_VENDOR,
+	PORT_GUID_NAME = PORT_GUID_VENDOR,
+	PORT_GUID_NAME_BYTES = PORT_GUID_BYTES - PORT_GUID_NAME
+};
+
+/* Read a two-byte number in the GUID's little-endian order. */
+static inline unsigned short port_guid_read(const unsigned char *guid, int offset)
+{
+	return (unsigned short)(guid[offset] | guid[offset + 1] << 8);
+}
+
 static inline int port_hex(int c)
 {
 	return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
 }
 
-/* a field of a line, from text up to the next comma; the key and the
-   value around its first colon (key_length 0 when there is no colon). The
-   field's end. */
+/* Split the next mapping field at its first colon. Return a pointer to
+   the next comma or to END, the first byte outside the input.
+   KEY and VALUE point into the input. If the field has no colon,
+   both lengths are zero and VALUE points to the end of the field. */
 static inline const char *port_map_field(const char *text, const char *end, const char **key, size_t *key_length,
 	const char **value, size_t *value_length)
 {
@@ -37,9 +64,12 @@ static inline int port_same_word(const char *text, size_t length, const char *wo
 	return strlen(word) == length && memcmp(text, word, length) == 0;
 }
 
-/* a hint:[!]NAME:=DEFAULT condition: the environment's NAME as the
-   library reads a yes or no (unset or empty: DEFAULT; "0..." or "false":
-   no; anything else: yes), reversed by ! */
+/* Return 1 if a mapping's hint condition holds. The field has the form
+   hint:[!]NAME:=DEFAULT. Read NAME from the environment as the library
+   does. An unset or empty variable uses the numeric default, which is
+   zero if omitted. A value starting with '0' or equal to "false" in any
+   letter case means no. Any other nonempty value means yes.
+   A leading ! reverses the result. */
 static inline int port_map_condition(const char *value, size_t length)
 {
 	char name[128], setting[8];
@@ -73,10 +103,12 @@ static inline int port_map_condition(const char *value, size_t length)
 	return negate ? !holds : holds;
 }
 
-/* a file's text as plain letters, in its own room; its new length. Editors of
-   Windows put a mark in front, or save 16 bits a letter behind another one;
-   of those only a name in a line can have more than plain letters, and
-   the Linux backend prints it in the log */
+/* Converts the file text in place and returns its new length in bytes.
+   Windows editors may add a byte order mark. Remove a UTF-8 mark and
+   leave the remaining bytes alone. For UTF-16 with a mark in either byte
+   order, keep ASCII characters and replace each other 16-bit value with
+   '?'. Only a mapping's name can need those characters. The Linux backend
+   prints the name in the log. Leave unmarked text unchanged. */
 static inline size_t port_map_plain(char *text, size_t length)
 {
 	const unsigned char *from = (const unsigned char *)text;
@@ -120,9 +152,12 @@ enum port_map_kind
 	PORT_MAP_KINDS
 };
 
-/* a line from *LINE to END, for SYSTEM as the lines name it: its GUID, and
-   *LINE behind the spaces in front */
-static enum port_map_kind port_map_line(const char **line, const char *end, const char *system, unsigned char guid[16])
+/* Classifies the mapping line from *line up to END for the platform named
+   by SYSTEM. Returns PORT_MAP_GOOD if the line passes the checks, or the
+   reason it does not. Advances *line past leading spaces and tabs.
+   The 16 bytes of guid are complete unless the result is PORT_MAP_NOTHING
+   or PORT_MAP_UNREADABLE. */
+static enum port_map_kind port_map_line(const char **line, const char *end, const char *system, unsigned char guid[PORT_GUID_BYTES])
 {
 	const char *at = *line, *field;
 	int i;
@@ -131,16 +166,16 @@ static enum port_map_kind port_map_line(const char **line, const char *end, cons
 	*line = at;
 	if (at == end || *at == '#')
 		return PORT_MAP_NOTHING;
-	if (end - at < 33 || at[32] != ',')
+	if (end - at < PORT_GUID_FIELD_LENGTH || at[PORT_GUID_DIGITS] != ',')
 		return PORT_MAP_UNREADABLE;
-	for (i = 0; i < 16; i++)
+	for (i = 0; i < PORT_GUID_BYTES; i++)
 	{
 		const int high = port_hex(at[2 * i]), low = port_hex(at[2 * i + 1]);
 		if (high < 0 || low < 0)
 			return PORT_MAP_UNREADABLE;
 		guid[i] = (unsigned char)(high << 4 | low);
 	}
-	for (field = at + 33; field < end; field++)
+	for (field = at + PORT_GUID_FIELD_LENGTH; field < end; field++)
 	{
 		const char *key, *value;
 		size_t key_length, value_length;
@@ -150,17 +185,20 @@ static enum port_map_kind port_map_line(const char **line, const char *end, cons
 		if (port_same_word(key, key_length, "hint") && !port_map_condition(value, value_length))
 			return PORT_MAP_NOT_NOW;
 	}
-	/* (on Linux the mark stands in the GUID the pad is compared with) */
-	return guid[14] && strcmp(system, "Windows") == 0 ? PORT_MAP_OTHER_WAY : PORT_MAP_GOOD;
+	/* A nonzero byte 14 marks a different way of numbering the controls.
+	   Windows rejects it here. Linux compares this byte with the device's
+	   GUID in port_evdev_find_map. */
+	return guid[PORT_GUID_DRIVER] && strcmp(system, "Windows") == 0 ? PORT_MAP_OTHER_WAY : PORT_MAP_GOOD;
 }
 
-/* what the player is told of the text of one of the port's own settings,
-   NAME, that has no line for this system: without it the setting would do
-   nothing and nobody would know why */
+/* Warn the player when the port's mapping setting NAME has no usable
+   line for this system. Otherwise the setting could have no effect
+   without any explanation. Stay silent if a line passes the checks
+   or a hint condition prevents its use. */
 static inline void port_map_tell(const char *name, const char *text, size_t length, const char *system)
 {
 	const char *end = text + length, *line_end;
-	unsigned char guid[16];
+	unsigned char guid[PORT_GUID_BYTES];
 	int seen[PORT_MAP_KINDS] = {0};
 	for (; text < end; text = line_end + 1)
 	{

@@ -1,4 +1,6 @@
-// Host one game in the Android game process.
+// Host one game in the Android game process and return its report to the launcher.
+// Start at update to see when the game runs or pauses. Follow end to see
+// how it stops and returns the result.
 // The UI thread owns the surface and input. A separate thread runs the
 // control calls that can wait for a game frame.
 package io.github.kirklandsig.halo2port;
@@ -6,16 +8,24 @@ package io.github.kirklandsig.halo2port;
 import android.app.*;
 import android.content.Intent;
 import android.graphics.Insets;
+import android.hardware.SensorManager;
 import android.hardware.input.InputManager;
+import android.net.Uri;
 import android.os.*;
 import android.view.*;
 import android.widget.FrameLayout;
 import android.widget.TextView;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.*;
 
 public final class Play extends Activity implements SurfaceHolder.Callback {
-    static final int LOAD_FAILED = -2;
+    // Native game results from app.h and app_internal.h. LOAD_FAILED means Java could not load the library.
+    static final int SUCCESS = 0, ADDRESS_IN_USE = 2, APP_FAILURE = 125, DISPLAY_FAILURE = 126;
+    // IMAGE_LOST means the player's disc image could not be opened any more. HEAP_TOO_NEAR means that the app ended the
+    // game as a precaution, because the Java heap may have come close to the game's memory (Bridge.heapTooNear).
+    static final int STOP_FAILED = -1, LOAD_FAILED = -2, IMAGE_LOST = -3, HEAP_TOO_NEAR = -4;
+    private static final int POLL_MS = 50;
 
     // The library belongs to the process. A new activity must queue behind
     // the previous one's stop, even when Android replaces the activity.
@@ -26,9 +36,12 @@ public final class Play extends Activity implements SurfaceHolder.Callback {
     private Sound audio;
     private AlertDialog interrupted;
     private Pads pads;
+    private Tilt tilt;
+    private ParcelFileDescriptor image;     // the disc image that the game plays from, open until it has stopped
     private Surface surface;
     private boolean attached;
-    private boolean audible, playing, leaving, filmTouch;
+    private boolean audible, runRequested, leaving, filmTouch;
+    private boolean heapTooNear;
     // Only the control thread uses these. Even a failed start has a log to save.
     private boolean started, attempted;
     private final Runnable poll = this::tick;
@@ -63,7 +76,8 @@ public final class Play extends Activity implements SurfaceHolder.Callback {
         int wrap = FrameLayout.LayoutParams.WRAP_CONTENT;
         screen.addView(preparing, new FrameLayout.LayoutParams(wrap, wrap, Gravity.CENTER));
         setContentView(screen);
-        pads = new Pads(getSystemService(InputManager.class), overlay);
+        pads = new Pads(getSystemService(InputManager.class), overlay, ButtonChoice.read(getIntent().getStringExtra("buttons")));
+        tilt = new Tilt(getSystemService(SensorManager.class), () -> getDisplay().getRotation());
         audio = new Sound(this);
         lastRun = new LastRun(getFilesDir());
         try {
@@ -110,7 +124,7 @@ public final class Play extends Activity implements SurfaceHolder.Callback {
 
     public synchronized void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
         surface = holder.getSurface();
-        if (playing)
+        if (runRequested)
             control.execute(this::attach);
         else
             update();
@@ -139,19 +153,25 @@ public final class Play extends Activity implements SurfaceHolder.Callback {
         update();
     }
 
+    // Hide the preparation message and stop polling and input before queuing a pause or stop.
+    private void stopPollingAndInput() {
+        preparing.setVisibility(View.GONE);
+        ui.removeCallbacks(poll);
+        pads.pause();
+        tilt.pause();
+    }
+
     // The UI requests a running game only when both sound and a surface
     // are available. The control thread starts, resumes or pauses it.
     private void update() {
         boolean run = !leaving && audible && surface != null;
-        if (playing == run)
+        if (runRequested == run)
             return;
-        playing = run;
+        runRequested = run;
         if (run) {
             control.execute(this::start);
         } else {
-            preparing.setVisibility(View.GONE);
-            pads.pause();
-            ui.removeCallbacks(poll);
+            stopPollingAndInput();
             control.execute(() -> {
                 if (started && Bridge.pause() != 0)
                     ui.post(this::end);
@@ -163,8 +183,19 @@ public final class Play extends Activity implements SurfaceHolder.Callback {
         boolean resume = started;
         if (!started) {
             String drive = getIntent().getStringExtra("game");
+            Uri document = getIntent().getParcelableExtra("image");
+            if (document != null) {
+                try {
+                    image = ImageChoice.open(getContentResolver(), document);
+                } catch (IOException gone) {
+                    ui.post(this::imageLost);
+                    return;
+                }
+                drive = Bridge.openFile(image.getFd());
+            }
             attempted = true;
-            started = Bridge.start(drive, getFilesDir().getPath()) == 0;
+            String[] settings = getIntent().getStringArrayExtra("settings");
+            started = Bridge.start(drive, getFilesDir().getPath(), settings) == 0;
             if (!started) {
                 ui.post(this::end);
                 return;
@@ -177,37 +208,50 @@ public final class Play extends Activity implements SurfaceHolder.Callback {
             return;
         }
         ui.post(() -> {
-            if (playing && !ui.hasCallbacks(poll)) {
+            if (runRequested && !ui.hasCallbacks(poll)) {
                 pads.listen();
                 tick();
             }
         });
     }
 
-    // Poll the game and motors every 50 ms while the activity can play.
+    // The document was there when the player tapped Play and is gone, or its right to be read.
+    private void imageLost() {
+        if (leaving)
+            return;
+        leaving = true;
+        runRequested = false;
+        stopPollingAndInput();
+        finishGame(IMAGE_LOST, "", "");
+    }
+
+    // Poll the game, the motors and the gyroscope's use every 50 ms while the activity can play.
+    // End the game before the Java heap can reach its memory.
     private void tick() {
-        if (Bridge.stoppingOrEnded()) {
+        heapTooNear = Bridge.heapTooNear();
+        if (heapTooNear || Bridge.stoppingOrEnded()) {
             end();
             return;
         }
         preparing.setVisibility(Bridge.preparing() ? View.VISIBLE : View.GONE);
         pads.poll();
-        ui.postDelayed(poll, 50);
+        tilt.poll();
+        ui.postDelayed(poll, POLL_MS);
     }
 
     // A film takes the whole gesture, even with a controller connected.
     public boolean dispatchTouchEvent(MotionEvent event) {
         if (event.getActionMasked() == MotionEvent.ACTION_DOWN)
-            filmTouch = playing && Bridge.film(true);
+            filmTouch = runRequested && Bridge.film(true);
         return filmTouch || super.dispatchTouchEvent(event);
     }
 
     public boolean dispatchKeyEvent(KeyEvent event) {
-        return (playing && pads.key(event)) || super.dispatchKeyEvent(event);
+        return (runRequested && pads.key(event)) || super.dispatchKeyEvent(event);
     }
 
     public boolean dispatchGenericMotionEvent(MotionEvent event) {
-        return (playing && pads.motion(event)) || super.dispatchGenericMotionEvent(event);
+        return (runRequested && pads.motion(event)) || super.dispatchGenericMotionEvent(event);
     }
 
     // Requests a pause and asks whether to resume or leave the game.
@@ -227,32 +271,42 @@ public final class Play extends Activity implements SurfaceHolder.Callback {
 
     private void end() { end(false); }
 
-    private void end(boolean player) {
+    private void end(boolean playerRequestedExit) {
         if (leaving)
             return;
         leaving = true;
-        playing = false;
-        preparing.setVisibility(View.GONE);
-        ui.removeCallbacks(poll);
-        pads.pause();
+        runRequested = false;
+        stopPollingAndInput();
         control.execute(() -> {
             detach();
             if (!attempted) {
-                ui.post(() -> finishGame(0, "", ""));
+                ui.post(() -> finishGame(SUCCESS, "", ""));
                 return;
             }
 
             // Decide who ended the game before stop() changes its state.
             LastRun.Ending ending = LastRun.Ending.GAME;
-            if (started && !Bridge.stoppingOrEnded())
-                ending = player ? LastRun.Ending.PLAYER : LastRun.Ending.INTERRUPTED;
+            if (started && !heapTooNear && !Bridge.stoppingOrEnded())
+                ending = playerRequestedExit ? LastRun.Ending.PLAYER : LastRun.Ending.INTERRUPTED;
             int stopped = Bridge.stop();
-            int result = stopped == 0 ? Bridge.result() : -1;
+            int result = stopped != 0 ? STOP_FAILED : heapTooNear ? HEAP_TOO_NEAR : Bridge.result();
             started = false;
+            closeImage();
             String log = lastRun.finish(ending, result);
             String packs = Report.packFaults(new String(Bridge.last(), StandardCharsets.UTF_8));
             ui.post(() -> finishGame(result, log, packs));
         });
+    }
+
+    // Closes the disc image once the game has stopped. The control thread calls it.
+    private void closeImage() {
+        try {
+            if (image != null)
+                image.close();
+        } catch (IOException ignored) {
+            // It was only read.
+        }
+        image = null;
     }
 
     private void finishGame(int result, String log, String packs) {

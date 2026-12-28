@@ -128,7 +128,8 @@ void __stdcall object_remove_from_clusters(long object_index);
    outside all clusters. An endpoint inside a cluster gives true even if the move fails and requests deletion. */
 bool __stdcall object_move_out_of_wall(long object_index, point3f const *point, long ignore_unit_index);
 
-/* Sends a local client's melee hit to the host. Requires a replicated target object or a BSP surface. */
+/* Sends a local client's melee hit to the host. The hit must land on a replicated object or on a
+   surface of the level geometry. The level's binary space partition (BSP) identifies the surface. */
 void __stdcall simulation_event_request_melee_damage(
 	long unit_index, s_unit_melee_hit const *hit, long damage_definition_index);
 
@@ -161,8 +162,12 @@ long __fastcall object_create_from_scenario(
 	s_scenario_object_placement const *datum, long type, long placement_index, s_scenario_block *palette,
 	bool check_local_creation, bool start_at_rest);
 
-/* Copies the pose and velocities of the object's movable rigid bodies into the object and notes whether it
-   rests. The first inactive tick keeps the last pose and velocities. Without active physics the object
+/* Updates the object's pose, velocities and rest state from physics. A movable main body supplies
+   the pose. While the bodies are active, the first body supplies the velocities. A rotation lock
+   leaves the object's orientation and angular velocity alone during that update.
+   An immovable body or one controlled by animation leaves the object's pose alone and gives it
+   zero velocities. The first inactive tick keeps the last pose and velocities. Later inactive ticks
+   set both velocities to zero if the component has rigid bodies. Without active physics the object
    inherits its parent's rest state or rests if it has no parent. */
 void __stdcall object_copy_physics_motion(long object_index);
 
@@ -172,8 +177,9 @@ void __stdcall object_copy_physics_motion(long object_index);
 void __stdcall object_link_to_parent_node(long parent_index, long child_index, short node);
 
 /* Attaches the child at the parent's marker. A child_marker_name of zero or NONE places the child's
-   origin there. A named marker that cannot be found falls back to the object's first node. Even a rejected
-   parent link leaves the child moved and inactive. */
+   origin there. A missing named marker falls back to the object's first node. The function deactivates
+   the child, removes its cluster links and tries to move it before checking the parent link.
+   Rejection of the link does not undo these steps. */
 void __stdcall object_attach_by_markers(
 	long parent_index, long parent_marker_name, long child_index, long child_marker_name);
 

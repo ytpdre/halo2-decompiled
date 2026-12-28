@@ -31,9 +31,10 @@ int port_vulkan_read(struct port_target const *target, unsigned char *pixels)
 	return read;
 }
 
-/* At a present with the check: each image in use of a swizzled target is compared with the memory, once what the game
-   wrote there has gone to the image. port_target_counts has how many were compared, how many differed by a step in a byte
-   at most, and how many by more; the log names the first eight of these */
+/* Compares each active swizzled target's image with its pixels in memory.
+   This runs at present with the check enabled. It first copies the game's changes into the image.
+   port_target_counts counts the images compared, those that differ by at most one step in any byte
+   and those that differ by more. The log reports the first eight images in the last group. */
 void port_vulkan_check_swizzled(void)
 {
 	int i;
@@ -76,6 +77,13 @@ void port_vulkan_check_swizzled(void)
 	pthread_mutex_unlock(&port_vulkan_lock);
 }
 
+/* Drop the carried bytes for the whole image before freeing it. */
+static void port_vk_forget_image(struct port_vulkan_image *image)
+{
+	port_vk_carry_drop(image->physical, image->physical + image->pitch * image->height);
+	port_vk_image_destroy(image);
+}
+
 /* The resource is about to be freed. Drop every active or parked image
    covering physical and discard the carried bytes for each image. */
 void port_vulkan_forget(DWORD physical)
@@ -85,22 +93,15 @@ void port_vulkan_forget(DWORD physical)
 	pthread_mutex_lock(&port_vulkan_lock);
 	if (port_vulkan_state > 0)
 	{
+		/* Drop the active range first. A nearly full range table can write back
+		   bytes outside the range being dropped, and parked images can be smaller. */
 		while ((image = port_vk_image_at(physical)) != NULL)
-		{
-			port_vk_carry_drop(image->physical, image->physical + image->pitch * image->height);
-			port_vk_image_destroy(image);
-		}
-		/* and the parked images over that address, with what is
-		   carried for their memory */
+			port_vk_forget_image(image);
 		for (i = 0; i < PORT_VULKAN_IMAGES; i++)
 		{
 			image = &port_vulkan_images[i];
-			if (image->used && image->parked && physical >= image->physical &&
-				physical - image->physical < image->pitch * image->height)
-			{
-				port_vk_carry_drop(image->physical, image->physical + image->pitch * image->height);
-				port_vk_image_destroy(image);
-			}
+			if (image->used && image->parked && port_vk_image_covers(image, physical))
+				port_vk_forget_image(image);
 		}
 	}
 	pthread_mutex_unlock(&port_vulkan_lock);

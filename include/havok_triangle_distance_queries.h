@@ -1,4 +1,5 @@
-/* Sphere and capsule tests measure distances to a triangle. Box contacts use a table of corner masks. */
+/* Sphere and capsule tests use these functions to measure distances to a triangle or find the closest
+   point on a line segment. Box contacts use a table of corner masks. */
 
 #ifndef HAVOK_TRIANGLE_DISTANCE_QUERIES_H
 #define HAVOK_TRIANGLE_DISTANCE_QUERIES_H
@@ -25,21 +26,27 @@ struct s_havok_triangle_planes
 	s_havok_triangle_plane_column &column(int index) { return columns[index]; }
 };
 
-/* Box contact tests XOR these masks with a corner key. The zero mask includes the starting corner. */
+/* Box contact tests XOR these masks with a box corner key, where bits 4 to 6 select the x, y and z sides.
+   The zero mask includes the starting corner. */
 extern const unsigned short g_havok_box_corner_flip_table[k_havok_box_corner_flip_table_size];
 
-/* The closest point is the projection onto the line, clamped to the segment. The return value is 8 at the
-   start, 4 at the end and 0 between them. A segment of zero length always selects the start. */
+/* Writes to out the point on the segment closest to point, clamping the line projection to the segment.
+   Returns 8 at the start, 4 at the end and 0 between them. A segment of zero length always selects the start. */
 long __cdecl havok_segment_find_closest_point(
 	__m128 const &point, __m128 const &start, __m128 const &end, __m128 &out);
 
-/* For edges from corner 1 to corners 0 and 2, write their squared lengths and dot product, all
-   divided by the squared cross product length. The fourth float is the reciprocal of twice the
-   area. Supply a triangle of nonzero area. */
+/* Writes to out three terms for locating a projected point on the triangle and one for the unit face normal.
+   The point has three barycentric weights, one per corner. They sum to one.
+   A negative weight puts the point beyond the edge opposite that corner.
+   For the edges from corner 1 to corners 0 and 2, the first three floats are their squared
+   lengths and dot product, all divided by the squared cross product length.
+   The fourth float is the reciprocal of twice the area. It scales the cross product to unit length.
+   Supply a triangle of nonzero area. */
 void __cdecl havok_triangle_prepare_barycentric_terms(__m128 const *corners, float *out);
 
 /* Builds a matrix that converts an offset from corner 0 into four signed distances.
-   The first three measure distance to the edges opposite corners 0, 1 and 2. Positive means outside.
+   The first three measure distance to planes through the edges opposite corners 0, 1 and 2.
+   Each plane is perpendicular to the triangle's face. Positive means outside that edge.
    The fourth gives height along the unit face normal, which the function also writes to normal. */
 void __cdecl havok_triangle_build_plane_matrix(
 	__m128 const *corners, s_havok_triangle_measures const *measures, s_havok_triangle_planes *out,

@@ -1,10 +1,15 @@
-/* port/graphics/pixel_test_text.h: pixel_test.cpp's flat draws on the window: text as the game draws it, textures of a
-   few texels, blend modes, the alpha test, the cull mode and the pixel program's mappings, every pixel known; then text
-   off the pixel grid. */
+/* port/graphics/pixel_test_text.h tests flat drawing and text placement for pixel_test.cpp.
+   Start with draw_flat_frame near the end. It lists the tests for text on the pixel grid, small textures,
+   a point sprite, blending, alpha testing, culling, pixel program mappings and constants, and color rounding.
+   The test knows the expected color of every pixel in this frame.
+   Then read draw_text_off_the_grid for text drawn at fractional pixel positions. */
 #ifndef PORT_GRAPHICS_PIXEL_TEST_TEXT_H
 #define PORT_GRAPHICS_PIXEL_TEST_TEXT_H
 
 #include "pixel_test.h"
+#include "test_scenes.h"
+
+static DWORD const FLAT_BACKGROUND = 0x80102030u;
 
 /* Draw the framed glyph at (left, 100) with vertex colour color. Its opaque texels should give the RGB of expected
    after the material colour is applied. Transparent texels and all destination alpha bytes stay unchanged. */
@@ -57,16 +62,15 @@ static void test_text_filters(void)
 		{
 			DWORD got = read_pixel(180 + x, 100 + y);
 			float a = (float)(15 - 5 * x) / 15.0f;
-			DWORD background = 0x80102030;
 			for (int c = 0; c < 3; c++)
 			{
-				long d = (long)((background >> (16 - 8 * c)) & 0xff);
+				long d = (long)((FLAT_BACKGROUND >> (16 - 8 * c)) & 0xff);
 				long want = (long)(255.0f * a + (float)d * (1.0f - a) + 0.5f);
 				long have = (long)((got >> (16 - 8 * c)) & 0xff);
 				if (have < want - 1 || have > want + 1)
 					blended = false;
 			}
-			if ((got >> 24) != 0x80)
+			if ((got >> 24) != (FLAT_BACKGROUND >> 24))
 				blended = false;
 			g_expected[(100 + y) * g_width + 180 + x] = got;
 		}
@@ -94,11 +98,11 @@ static void test_swizzled_texture(void)
 			((DWORD *)locked.pBits)[swizzled(x, y, 8, 4)] = eight_by_four_texel(x, y);
 	D3DTexture_UnlockRect(texture, 0);
 	D3DDevice_SetRenderState(D3DRS_ALPHABLENDENABLE, 0);
-	D3DDevice_SetRenderState(D3DRS_COLORWRITEENABLE, 0x1010101);
+	D3DDevice_SetRenderState(D3DRS_COLORWRITEENABLE, WRITE_ALL);
 	set_text_registers(1.0f / 8.0f, 1.0f / 4.0f);
 	D3DDevice_SetTexture(0, (D3DBaseTexture *)texture);
 	sampler_states(0, D3DTEXF_POINT, D3DTADDRESS_CLAMP);
-	plain_program(1, 8);
+	plain_program(MODE_FLAT, FIRST_TEXTURE_REGISTER);
 	glyph(200, 100, 16, 8, 0, 0, 0xffffffff);
 	for (DWORD y = 0; y < 8; y++)
 		for (DWORD x = 0; x < 16; x++)
@@ -139,17 +143,23 @@ static void test_point_sprite(void)
 	set_text_registers(1.0f, 1.0f);
 	/* weather_particles_set_shader (points) */
 	memset(&g_program, 0, sizeof(g_program));
-	g_program.PSCombinerCount = 0x11101;
-	g_program.PSTextureModes = 1u << 15;
-	g_program.PSAlphaOutputs[0] = 0xc0;
-	g_program.PSRGBOutputs[0] = 0xc0;
-	g_program.PSRGBInputs[0] = 0xc4cb0000;
-	g_program.PSAlphaInputs[0] = 0xd4db1010;
-	g_program.PSC0Mapping = 0xffffffff;
-	g_program.PSC1Mapping = 0xffffffff;
-	g_program.PSFinalCombinerInputsABCD = 0x0c200000;
-	g_program.PSFinalCombinerInputsEFG = 0x1c80;
-	g_program.PSFinalCombinerConstants = 0x1ff;
+	g_program.PSCombinerCount = COMBINER_FLAGS | 1;
+	enum
+	{
+		UNUSED_CONSTANTS = 0xffffffffu, FINAL_CONSTANT_SETTINGS = 0x1ff,
+		CLAMP_V1_R0_SUM = 0x80, SPRITE_COLOR = SIGNED_INPUT | V0, SPRITE_TEXEL = SIGNED_INPUT | T3
+	};
+	g_program.PSTextureModes = pack_texture_modes(0, 0, 0, MODE_FLAT);
+	g_program.PSAlphaOutputs[0] = AB_TO_R0;
+	g_program.PSRGBOutputs[0] = AB_TO_R0;
+	g_program.PSRGBInputs[0] = combiner_inputs(SPRITE_COLOR, SPRITE_TEXEL);
+	g_program.PSAlphaInputs[0] = combiner_inputs(SPRITE_COLOR | ALPHA_INPUT, SPRITE_TEXEL | ALPHA_INPUT,
+		ALPHA_INPUT, ALPHA_INPUT);
+	g_program.PSC0Mapping = UNUSED_CONSTANTS;
+	g_program.PSC1Mapping = UNUSED_CONSTANTS;
+	g_program.PSFinalCombinerInputsABCD = combiner_inputs(R0, INPUT_ONE);
+	g_program.PSFinalCombinerInputsEFG = FINAL_ALPHA_FROM_R0 | CLAMP_V1_R0_SUM;
+	g_program.PSFinalCombinerConstants = FINAL_CONSTANT_SETTINGS;
 	D3DDevice_SetPixelShaderProgram(&g_program);
 	D3DDevice_SetTexture(3, (D3DBaseTexture *)sprite);
 	sampler_states(3, D3DTEXF_POINT);
@@ -168,9 +178,8 @@ static void test_point_sprite(void)
 	D3DDevice_SetTexture(3, NULL);
 	D3DResource_Release(sprite);
 	/* the vertex program and the pixel program the next test draws with */
-	D3DDevice_LoadVertexShaderProgram(game_program, 0);
-	D3DDevice_SelectVertexShaderDirect(NULL, 0);
-	plain_program(1, 8);
+	use_game_program(game_program);
+	plain_program(MODE_FLAT, FIRST_TEXTURE_REGISTER);
 }
 
 /* the palette's colour of an index below */
@@ -185,10 +194,10 @@ static void test_palette_and_block(void)
 {
 	D3DPalette *palette = D3DDevice_CreatePalette2(D3DPALETTE_256);
 	D3DCOLOR *colors = D3DPalette_Lock2(palette, 0);
-	for (DWORD i = 0; i < 256; i++)
+	for (DWORD i = 0; i < PORT_PALETTE_ENTRIES; i++)
 		colors[i] = palette_color(i);
 	D3DPalette_Unlock(palette);
-	D3DTexture *indexed = D3DDevice_CreateTexture2(4, 4, 1, 1, 0, (D3DFORMAT)0x0b, D3DRTYPE_TEXTURE);
+	D3DTexture *indexed = D3DDevice_CreateTexture2(4, 4, 1, 1, 0, (D3DFORMAT)FORMAT_P8, D3DRTYPE_TEXTURE);
 	D3DLOCKED_RECT locked;
 	D3DTexture_LockRect(indexed, 0, &locked, NULL, 0);
 	for (DWORD y = 0; y < 4; y++)
@@ -205,7 +214,7 @@ static void test_palette_and_block(void)
 			expect_pixel(250 + x, 100 + y, 0xffffffffu, palette_color(y * 60 + x * 13));
 	TEST_CHECK("pixel", "a palette texture's index reads the colour from the stage's palette",
 		drawn_as_expected("palette"));
-	D3DTexture *block = D3DDevice_CreateTexture2(4, 4, 1, 1, 0, (D3DFORMAT)0x0c, D3DRTYPE_TEXTURE);
+	D3DTexture *block = D3DDevice_CreateTexture2(4, 4, 1, 1, 0, (D3DFORMAT)FORMAT_DXT1, D3DRTYPE_TEXTURE);
 	D3DTexture_LockRect(block, 0, &locked, NULL, 0);
 	BYTE *bytes = (BYTE *)locked.pBits;
 	/* the first end, red, and the second, blue, 16 bits each; then a byte a row, its four texels 0, 1, 2 and 3 */
@@ -236,15 +245,15 @@ static void test_palette_and_block(void)
 static void test_blend_modes(void)
 {
 	static struct { int mode; DWORD source, destination, operation; } const blends[5] = {
-		{ 1, 0x306, 0, D3DBLENDOP_ADD },                   /* times the destination's colour, and zero of that */
+		{ 1, PORT_BLEND_DEST_COLOR, PORT_BLEND_ZERO, D3DBLENDOP_ADD },
 		{ 3, D3DBLEND_ONE, D3DBLEND_ONE, D3DBLENDOP_ADD },
-		{ 4, D3DBLEND_ONE, D3DBLEND_ONE, 0x800b },         /* the destination less the source */
-		{ 5, D3DBLEND_ONE, D3DBLEND_ONE, 0x8007 },         /* the smaller */
-		{ 6, D3DBLEND_ONE, D3DBLEND_ONE, 0x8008 } };       /* the larger */
+		{ 4, D3DBLEND_ONE, D3DBLEND_ONE, PORT_BLEND_OP_REVERSE_SUBTRACT },
+		{ 5, D3DBLEND_ONE, D3DBLEND_ONE, PORT_BLEND_OP_MIN },
+		{ 6, D3DBLEND_ONE, D3DBLEND_ONE, PORT_BLEND_OP_MAX } };
 	DWORD const ground = 0xff6040a0, color = 0xff30c0ff;
 	set_text_registers(1.0f, 1.0f);
-	plain_program(0, 4);
-	D3DDevice_SetRenderState(D3DRS_COLORWRITEENABLE, 0x10101);
+	plain_program(0, VERTEX_COLOR_REGISTER);
+	D3DDevice_SetRenderState(D3DRS_COLORWRITEENABLE, WRITE_COLORS);
 	for (int m = 0; m < 5; m++)
 	{
 		int const mode = blends[m].mode;
@@ -252,7 +261,6 @@ static void test_blend_modes(void)
 		DWORD result = 0;
 		D3DDevice_SetRenderState(D3DRS_ALPHABLENDENABLE, 0);
 		solid(x, 100, x + 10, 110, ground);
-		expect_rectangle((long)x, 100, (long)x + 10, 110, 0x00ffffffu, ground);
 		D3DDevice_SetRenderState(D3DRS_ALPHABLENDENABLE, 1);
 		D3DDevice_SetRenderState(D3DRS_SRCBLEND, blends[m].source);
 		D3DDevice_SetRenderState(D3DRS_DESTBLEND, blends[m].destination);
@@ -273,7 +281,14 @@ static void test_blend_modes(void)
 			for (int shift = 0; shift < 24; shift += 8)
 			{
 				long s = (long)((color >> shift) & 0xff), d = (long)((ground >> shift) & 0xff);
-				long v = mode == 3 ? s + d : mode == 4 ? d - s : mode == 5 ? (s < d ? s : d) : (s > d ? s : d);
+				long v;
+				switch (mode)
+				{
+				case 3: v = s + d; break;
+				case 4: v = d - s; break;
+				case 5: v = s < d ? s : d; break;
+				default: v = s > d ? s : d; break;  /* mode 6 */
+				}
 				result |= clamp_byte(v) << shift;
 			}
 		expect_rectangle((long)x, 100, (long)x + 10, 110, 0x00ffffffu, result);
@@ -318,34 +333,39 @@ static void test_cull_mode(void)
 		"anticlockwise; 0x900 the reverse; 0 keeps both", drawn_as_expected("cull"));
 }
 
+/* Pass R0's alpha through stage 1 and select the program with R0 as the final color and alpha. */
+static inline __attribute__((always_inline)) void select_program_with_r0_alpha(void)
+{
+	g_program.PSAlphaInputs[1] = combiner_inputs(R0_ALPHA, ALPHA_INPUT | INPUT_ONE);
+	g_program.PSAlphaOutputs[1] = AB_TO_R0;
+	set_final_r0();
+	D3DDevice_SetPixelShaderProgram(&g_program);
+}
+
 /* Tests the pixel program's input and output mappings, then the final combiner's choice of constants.
    The first program inverts the RGB input, multiplies it by C0, then doubles the result and clamps each RGB channel.
    The second uses the vertex alpha to select a final combiner constant. */
 static void test_program_mappings(void)
 {
 	memset(&g_program, 0, sizeof(g_program));
-	g_program.PSCombinerCount = 0x11102;
+	g_program.PSCombinerCount = COMBINER_FLAGS | 2;
 	g_program.PSConstant0[0] = 0xffffffffu;
-	g_program.PSRGBInputs[0] = (0x24u << 24) | (0x01u << 16);
-	g_program.PSRGBOutputs[0] = 0xc0;
-	g_program.PSAlphaInputs[0] = (0x14u << 24) | (0x11u << 16);
-	g_program.PSAlphaOutputs[0] = 0xc0;
-	g_program.PSRGBInputs[1] = (0x0cu << 24) | (0x20u << 16);   /* R0 times one (zero inverted) */
-	g_program.PSRGBOutputs[1] = 0x100c0;                          /* scaled by 2 */
-	g_program.PSAlphaInputs[1] = (0x1cu << 24) | (0x30u << 16);
-	g_program.PSAlphaOutputs[1] = 0xc0;
-	g_program.PSFinalCombinerInputsABCD = 0xc;
-	g_program.PSFinalCombinerInputsEFG = 0x1c00;
-	D3DDevice_SetPixelShaderProgram(&g_program);
+	g_program.PSRGBInputs[0] = combiner_inputs(INVERT_INPUT | V0, C0);
+	g_program.PSRGBOutputs[0] = AB_TO_R0;
+	g_program.PSAlphaInputs[0] = combiner_inputs(ALPHA_INPUT | V0, ALPHA_INPUT | C0);
+	g_program.PSAlphaOutputs[0] = AB_TO_R0;
+	g_program.PSRGBInputs[1] = combiner_inputs(R0, INPUT_ONE);
+	g_program.PSRGBOutputs[1] = AB_TO_R0 | DOUBLE_OUTPUT;
+	select_program_with_r0_alpha();
 	/* V0 = 0x30c0e0: 1 - V0 = 0xcf, 0x3f, 0x1f; doubled 0xff (top), 0x7e, 0x3e */
 	solid(470, 100, 480, 110, 0xff30c0e0);
 	expect_rectangle(470, 100, 480, 110, 0x00ffffffu, 0xffff7e3e);
 
 	/* In the second program, V0's alpha selects final combiner constant 0 at alpha 1 and constant 1 at alpha 0. */
 	memset(&g_program, 0, sizeof(g_program));
-	g_program.PSCombinerCount = 0x11100;
-	g_program.PSFinalCombinerInputsABCD = (0x14u << 24) | (0x01u << 16) | (0x02u << 8);
-	g_program.PSFinalCombinerInputsEFG = 0x1400;
+	g_program.PSCombinerCount = COMBINER_FLAGS;
+	g_program.PSFinalCombinerInputsABCD = combiner_inputs(ALPHA_INPUT | V0, C0, C1);
+	g_program.PSFinalCombinerInputsEFG = (ALPHA_INPUT | V0) << 8;
 	D3DDevice_SetPixelShaderProgram(&g_program);
 	D3DDevice_SetRenderState(D3DRS_PSFINALCOMBINERCONSTANT0, 0xff11aa33);
 	D3DDevice_SetRenderState(D3DRS_PSFINALCOMBINERCONSTANT1, 0xff2299cc);
@@ -370,21 +390,17 @@ static void test_stage_constants(void)
 		{ 25, 0xffffffff, 0xff405060 }, { 26, 0xc, 0xff405060 }
 	};
 	memset(&g_program, 0, sizeof(g_program));
-	g_program.PSCombinerCount = 0x11102;
+	g_program.PSCombinerCount = COMBINER_FLAGS | 2;
 	g_program.PSConstant0[0] = 0xff100000u;
 	g_program.PSConstant1[0] = 0xff001000u;
 	g_program.PSConstant0[1] = 0xff000010u;
-	g_program.PSRGBInputs[0] = 0x01200220;
-	g_program.PSRGBOutputs[0] = 0xc00;
-	g_program.PSRGBInputs[1] = 0x0c1c0120;
-	g_program.PSRGBOutputs[1] = 0xc00;
-	g_program.PSAlphaInputs[0] = 0x11300000;
-	g_program.PSAlphaOutputs[0] = 0xc0;
-	g_program.PSAlphaInputs[1] = 0x1c300000;
-	g_program.PSAlphaOutputs[1] = 0xc0;
-	g_program.PSFinalCombinerInputsABCD = 0xc;
-	g_program.PSFinalCombinerInputsEFG = 0x1c00;
-	D3DDevice_SetPixelShaderProgram(&g_program);
+	g_program.PSRGBInputs[0] = combiner_inputs(C0, INPUT_ONE, C1, INPUT_ONE);
+	g_program.PSRGBOutputs[0] = SUM_TO_R0;
+	g_program.PSRGBInputs[1] = combiner_inputs(R0, R0_ALPHA, C0, INPUT_ONE);
+	g_program.PSRGBOutputs[1] = SUM_TO_R0;
+	g_program.PSAlphaInputs[0] = combiner_inputs(ALPHA_INPUT | C0, ALPHA_INPUT | INPUT_ONE);
+	g_program.PSAlphaOutputs[0] = AB_TO_R0;
+	select_program_with_r0_alpha();
 	solid(520, 100, 524, 110, 0xffffffff);
 	expect_rectangle(520, 100, 524, 110, 0x00ffffffu, 0xff101010);
 	for (int i = 0; i < 5; i++)
@@ -404,13 +420,17 @@ static void test_stage_constants(void)
 
 /* A color halfway between two bytes becomes the lower one, for each of the 255 halves: a quad of 2 x 4 pixels each. The
    game's glow averages a picture several times, and with halves rounded up each pass would make it brighter. The lighter
-   way has to do the same, so its pixels are compared here without the steps that it is allowed elsewhere */
+   way has to do the same, so its pixels are compared here without the steps that it is allowed elsewhere. Only a chip
+   that keeps marked numbers in 16-bit floats (WATCH_HALF=1) may give either of the two bytes, as nothing adds up here:
+   test_picture_averaged_often has the program that averages */
 static void test_halves_go_down(void)
 {
+	char const *half_chip = getenv("WATCH_HALF");
+	DWORD const either = half_chip && *half_chip == '1' ? 1 : 0;
 	DWORD wrong = 0;
 	D3DDevice_SetRenderState(D3DRS_ALPHABLENDENABLE, 0);
 	D3DDevice_SetRenderState(D3DRS_COLORWRITEENABLE, WRITE_ALL);
-	plain_program(0, SHOW_VERTEX_COLOR);
+	plain_program(0, VERTEX_COLOR_REGISTER);
 	D3DDevice::Begin(D3DPT_QUADLIST);
 	for (DWORD byte = 0; byte < 255; byte++)
 	{
@@ -428,15 +448,19 @@ static void test_halves_go_down(void)
 	for (DWORD byte = 0; byte < 255; byte++)
 		for (long y = 440; y < 444; y++)
 			for (long x = 0; x < 2; x++)
-				wrong += read_pixel(64 + 2 * byte + x, y) != byte * 0x01010101u;
-	TEST_CHECK("pixel", "a color halfway between two bytes becomes the lower one, for each of the 255 halves, also in "
+			{
+				DWORD const got = read_pixel(64 + 2 * byte + x, y);
+				wrong += got != byte * 0x01010101u && got != (byte + either) * 0x01010101u;
+			}
+	TEST_CHECK("pixel", either ? "a color halfway between two bytes becomes one of the two on a chip that works in half "
+		"precision" : "a color halfway between two bytes becomes the lower one, for each of the 255 halves, also in "
 		"the lighter way", same && !wrong);
 }
 
 /* The frame whose every pixel is known: frame_tests.py holds the frame file against it */
 static void draw_flat_frame(void)
 {
-	clear(0x80102030);
+	clear(FLAT_BACKGROUND);
 	set_text_registers(1.0f, 1.0f);
 	text_states();
 	D3DDevice_SetTexture(0, (D3DBaseTexture *)g_font);

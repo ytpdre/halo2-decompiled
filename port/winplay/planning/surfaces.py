@@ -2,21 +2,26 @@
 
 crosses() takes a five-element surface (low corner, high corner, plane normal, plane distance, vertices)."""
 
+import itertools
 import math
 import struct
 
 from winplay.carriers import CARRIER_MATRICES, CARRIER_MATRIX, CARRIER_MODEL
-from winplay.geometry import to_node
+from winplay.geometry import from_node, to_node
+from winplay.memory import TAG_DEFINITION, TAG_ENTRY_SIZE
 
 INSTANCES_MOST = 4096   # maximum number of instances to read per structure
 SIGHT_FAR = 16.0        # half-width of the cube of level surfaces cached around the eye
 SIGHT_MOVED = 4.0       # refresh the cache when the eye moves farther than this from the cube's centre
 SIGHT_ENDS = (0.05, 0.25)       # distances to trim from the eye and target ends of a sight line
-# Follow the object definition to its model. Search the first SHAPE_IN bytes for SHAPE_GROUP
-# followed by the collision model's handle. Read the first look of each region.
-# Each mesh names the node whose matrix places it in the world (see carriers.py).
+# Find the object's collision meshes through its model.
+# Search the first SHAPE_IN bytes of the model for SHAPE_GROUP followed by
+# the collision model's handle. Each region lists alternate sets of meshes.
+# Read the first set. Each mesh names the node whose matrix places it in
+# the world (see carriers.py).
 SHAPE_GROUP, SHAPE_IN = 0x636f6c6c, 0x100
-SHAPE_REGIONS, SHAPE_REGION, SHAPE_LOOKS, SHAPE_MESHES, SHAPE_MESH, SHAPE_POLYGONS = 0x1c, 0xc, 4, 4, 0x44, 4
+SHAPE_REGION_BYTES, SHAPE_MESH_BYTES = 0xc, 0x44
+SHAPE_REGIONS_AT, SHAPE_LOOKS_AT, SHAPE_MESHES_AT, SHAPE_POLYGONS_AT = 0x1c, 4, 4, 4
 SHAPE_MOST = 256
 
 
@@ -24,16 +29,33 @@ def moved(points, matrix):
     """POINTS as an instance's or a node's matrix places them in the world; as they are for None."""
     if matrix is None:
         return points
-    scale, f, l, u, p = matrix[0], matrix[1:4], matrix[4:7], matrix[7:10], matrix[10:13]
-    return [[p[k] + scale * (f[k] * c[0] + l[k] * c[1] + u[k] * c[2]) for k in range(3)] for c in points]
+    return [from_node(matrix, point) for point in points]
+
+
+def bounds_of_points(points):
+    """Return the low and high corners of the axis-aligned box enclosing the given vertices."""
+    # A whole mesh can be large. Consume its vertices once without making a flat copy.
+    points = iter(points)
+    first = next(points, None)
+    if first is None:
+        raise ValueError("no vertices, so no box around them")
+    low = [first[k] for k in range(3)]
+    high = low.copy()
+    for point in points:
+        for k in (0, 1, 2):
+            if point[k] < low[k]:
+                low[k] = point[k]
+            elif point[k] > high[k]:
+                high[k] = point[k]
+    return low, high
 
 
 def bounds(polygons, matrix):
     """Return the world-axis bounds of the polygons' local bounding box after applying MATRIX."""
-    low = [min(c[k] for corners, _ in polygons for c in corners) for k in range(3)]
-    high = [max(c[k] for corners, _ in polygons for c in corners) for k in range(3)]
-    ends = moved([[(low, high)[(i >> k) & 1][k] for k in range(3)] for i in range(8)], matrix)
-    return [min(c[k] for c in ends) for k in range(3)], [max(c[k] for c in ends) for k in range(3)]
+    vertices = itertools.chain.from_iterable(points for points, _ in polygons)
+    low, high = bounds_of_points(vertices)
+    corners = itertools.product(*zip(low, high))
+    return bounds_of_points(moved(corners, matrix))
 
 
 def flat_of(p):
@@ -45,8 +67,8 @@ def flat_of(p):
     if size <= 1e-9:
         return None
     n = [x / size for x in n]
-    return [min(c[k] for c in p) for k in range(3)], [max(c[k] for c in p) for k in range(3)], n, \
-        sum(n[k] * p[0][k] for k in range(3)), p
+    low, high = bounds_of_points(p)
+    return low, high, n, sum(n[k] * p[0][k] for k in range(3)), p
 
 
 def crosses(a, b, surface):
@@ -129,6 +151,11 @@ class Surfaces:
         self.key, self.lots = key, [(p, m, bounds(p, m)) for p, m in lots if p]
         return None
 
+    def definition_address(self, tags, handle):
+        """Read the definition pointer for a handle whose low half indexes the tag table."""
+        index = handle & 0xffff
+        return self.memory.word(tags + TAG_ENTRY_SIZE * index + TAG_DEFINITION)
+
     def shape(self, data, tags):
         """The collision meshes of the object whose definition's data is at DATA: [(node, polygons, their surfaces in the
         node's frame)]."""
@@ -139,30 +166,32 @@ class Surfaces:
             return max(0, min(count, SHAPE_MOST)) if first else 0, first
 
         def tag(handle):
-            return memory.word(tags + 16 * (handle & 0xffff) + 8) if handle not in (0, 0xffffffff) else 0
+            return self.definition_address(tags, handle) if handle not in (0, 0xffffffff) else 0
         model = tag(memory.word(data + CARRIER_MODEL))
         head, got = memory.bytes(model, SHAPE_IN) if model else None, []
         words = struct.unpack("<%dI" % (SHAPE_IN // 4), head) if head else ()
         at = next((tag(b) for a, b in zip(words, words[1:]) if a == SHAPE_GROUP and b != 0xffffffff), 0)
         if not at:
             return got
-        regions, first = list_at(at + SHAPE_REGIONS)
+        regions, first = list_at(at + SHAPE_REGIONS_AT)
         for r in range(regions):
-            looks, look = list_at(first + r * SHAPE_REGION + SHAPE_LOOKS)
-            meshes, mesh = list_at(look + SHAPE_MESHES) if looks else (0, 0)
+            looks, look = list_at(first + r * SHAPE_REGION_BYTES + SHAPE_LOOKS_AT)
+            meshes, mesh = list_at(look + SHAPE_MESHES_AT) if looks else (0, 0)
             for k in range(meshes):
-                node = memory.get(mesh + k * SHAPE_MESH, "<h")
-                polygons = self.source.Mesh.polygons(memory, mesh + k * SHAPE_MESH + SHAPE_POLYGONS)
+                record = mesh + k * SHAPE_MESH_BYTES
+                node = memory.get(record, "<h")
+                polygons = self.source.Mesh.polygons(memory, record + SHAPE_POLYGONS_AT)
                 if node and node[0] >= 0 and polygons:
                     got.append((node[0], polygons, [q for q in (flat_of(c) for c, _ in polygons) if q]))
         return got
 
     def carried(self, on):
-        """The meshes of the object ON (its address, the definitions') as it stands now: [(polygons, its node's matrix,
-        surfaces in the node's frame)]."""
+        """Return the meshes of one moving object at its current position.
+        ON is a pair of addresses for the object and the definition table.
+        Each result is (polygons, current node matrix, surfaces in node coordinates)."""
         memory, (obj, tags) = self.memory, on
         handle = memory.word(obj)
-        data = memory.word(tags + 16 * (handle & 0xffff) + 8) if handle else 0
+        data = self.definition_address(tags, handle) if handle else 0
         if not data:
             return []
         if data not in self.shapes:
@@ -175,8 +204,13 @@ class Surfaces:
         return got
 
     def all_carried(self, on):
-        """The same of all the objects of ON: one such pair, or a list of them; none for None."""
-        return [m for one in (on if on and isinstance(on[0], list) else [on] if on else []) for m in self.carried(one)]
+        """Return one list of the meshes from carried() for all objects in ON.
+        ON accepts one address pair or a list of pairs. None gives an empty list."""
+        if not on:
+            return []
+        if not isinstance(on[0], list):
+            on = [on]
+        return [mesh for pair in on for mesh in self.carried(pair)]
 
     @staticmethod
     def faces(lots, low, high):
@@ -201,7 +235,8 @@ class Surfaces:
         return self.near
 
     def sees(self, req):
-        """Which of the places AT can be seen from the EYE. Only nearby level surfaces are tested."""
+        """Return which points in AT are visible from EYE.
+        Test nearby level surfaces and the moving objects listed in ON."""
         why = self.level()
         if why is not None:
             return {"id": req.get("id"), "sees": None, "why": why}

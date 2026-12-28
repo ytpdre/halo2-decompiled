@@ -7,6 +7,21 @@ import subprocess
 from .common import environment, find_tool
 
 
+def parameter_start(text):
+    """Find the opening parenthesis of the final parameter list, or None if it has no match."""
+    if not text.endswith(")"):
+        return None
+    depth = 0
+    for i in range(len(text) - 1, -1, -1):
+        if text[i] == ")":
+            depth += 1
+        elif text[i] == "(":
+            depth -= 1
+            if depth == 0:
+                return i
+    return None
+
+
 def bare_name(text):
     """Extract a qualified name from a demangled declaration, keeping any class or namespace.
     For example, 'void __fastcall unit_begin_wandering(long)' gives 'unit_begin_wandering'.
@@ -15,12 +30,8 @@ def bare_name(text):
     for tail in (" const", " volatile"):
         while t.endswith(tail):
             t = t[:-len(tail)].rstrip()
-    if t.endswith(")"):
-        depth, i = 0, len(t) - 1
-        for i in range(len(t) - 1, -1, -1):
-            depth += {")": 1, "(": -1}.get(t[i], 0)
-            if depth == 0:
-                break
+    i = parameter_start(t)
+    if i is not None:
         t = t[:i].rstrip()
         if t.endswith(")"):             # a pointer to a function: its name is in the first group
             t = t[t.rfind("(") + 1:-1]
@@ -65,30 +76,32 @@ SPECIAL_RE = re.compile(r"^(vtable for|typeinfo for|typeinfo name for|VTT for|co
                         r"covariant return thunk to|reference temporary #\d+ for) (.*)$")
 
 
+def nonstatic_member(head):
+    """Recognise an access specifier without static in a Microsoft function declaration."""
+    return bool(re.match(r"\s*(public|private|protected):", head)) and not re.search(r"\bstatic\b", head)
+
+
+def final_parameters(text):
+    """Return the text without a trailing const, the opening parenthesis index or None, and the qualifier."""
+    qualifier = " const" if text.endswith(" const") else ""
+    if qualifier:
+        text = text[:-len(qualifier)]
+    return text, parameter_start(text), qualifier
+
+
 def strip_params(d):
     """'a::b(int, c*) const' -> 'a::b'; data names pass through."""
-    d = d.strip()
-    if d.endswith(" const"):
-        d = d[:-6]
-    if not d.endswith(")"):
+    d, i, _ = final_parameters(d.strip())
+    if i is None:
         return d
-    depth = 0
-    for i in range(len(d) - 1, -1, -1):
-        if d[i] == ")":
-            depth += 1
-        elif d[i] == "(":
-            depth -= 1
-            if depth == 0:
-                base = d[:i]
-                # a template function's demangled name starts with its return type
-                if " " in base and "operator" not in base:
-                    base = base.rsplit(" ", 1)[-1]
-                return base
-    return d
+    base = d[:i]
+    # A template function's demangled name starts with its return type.
+    if " " in base and "operator" not in base:
+        base = base.rsplit(" ", 1)[-1]
+    return base
 
 
-MS_DATA_RE = re.compile(r"^\?[A-Za-z_]\w*@(?:[A-Za-z_]\w*@)*@[0-3]")
-MS_DATA_QUAL_RE = re.compile(r"^\?([A-Za-z_]\w*(?:@[A-Za-z_]\w*)*)@@[0-3]")
+MS_DATA_RE = re.compile(r"^\?([A-Za-z_]\w*(?:@[A-Za-z_]\w*)*)@@[0-3]")
 
 
 @functools.lru_cache(maxsize=None)
@@ -109,7 +122,9 @@ def ms_name_parts(d):
         return q, q.split("::")[-1], None
     else:
         q = strip_params(d)
-        q = q.split()[-1] if q.split() else q
+        words = q.split()
+        if words:
+            q = words[-1]
     q = re.sub(r"<.*>", "", q).lstrip("*&")
     return q, q.split("::")[-1], None
 
@@ -124,39 +139,38 @@ def linux_key(d):
     cannot be identified."""
     d = re.sub(r"^(?:\[thunk\]:)?\s*(?:public|private|protected): ", "", d)
     d = re.sub(r"\b(?:virtual|static) ", "", d)
-    tail = ""
-    if d.endswith(" const"):
-        d, tail = d[:-6], " const"
-    if not d.endswith(")"):
+    d, i, tail = final_parameters(d)
+    if i is None:
         return None
-    depth = 0
-    for i in range(len(d) - 1, -1, -1):
-        if d[i] == ")":
-            depth += 1
-        elif d[i] == "(":
-            depth -= 1
-            if depth == 0:
-                op = re.search(r"[\w:]*\boperator\b.*$", d[:i])
-                q = op.group(0).strip() if op else ms_name_parts(d)[0]
-                return q + CC_RE.sub("", d[i:]) + tail
-    return None
+    op = re.search(r"[\w:]*\boperator\b.*$", d[:i])
+    q = op.group(0).strip() if op else ms_name_parts(d)[0]
+    return q + CC_RE.sub("", d[i:]) + tail
 
 
 ADDR_NAME_RE = re.compile(r"_([0-9a-f]{5,8})$")          # a name with its retail address at its end
-C_DECORATED_RE = re.compile(r"^[_@]([A-Za-z_]\w*)@\d+$")
+C_DECORATED_RE = re.compile(r"^[_@]([A-Za-z_]\w*)@(\d+)$")
+
+
+def decorated_c_name(name):
+    """Return the C identifier, calling convention and argument byte count as written, or None."""
+    match = C_DECORATED_RE.match(name)
+    if match:
+        return match.group(1), "__fastcall" if name.startswith("@") else "__stdcall", match.group(2)
+    return None
 
 
 def c_name(name):
     """A C name without the Microsoft target's decoration: _name@N for a standard call, @name@N for a fast call (a plain C
     call has none)."""
-    m = C_DECORATED_RE.match(name)
-    return m.group(1) if m else name
+    decorated = decorated_c_name(name)
+    return decorated[0] if decorated else name
 
 
 def c_convention(name):
     """The calling convention a Microsoft-target C name records."""
-    if C_DECORATED_RE.match(name):
-        return "__fastcall" if name.startswith("@") else "__stdcall"
+    decorated = decorated_c_name(name)
+    if decorated:
+        return decorated[1]
     return "__cdecl" if not name.startswith("?") else ""
 
 
@@ -166,7 +180,7 @@ def name_parts(demangled, mangled=None):
     Virtual tables and type information identify a class. Supply the original mangled name
     to recognize Microsoft symbols and recover the scopes of data names."""
     if mangled is not None and mangled.startswith("?"):
-        m = MS_DATA_QUAL_RE.match(mangled)
+        m = MS_DATA_RE.match(mangled)
         if m:
             # a global's Microsoft name spells its scopes innermost first: ?name@class@space@@3... is space::class::name
             q = "::".join(reversed(m.group(1).split("@")))
@@ -188,21 +202,10 @@ def name_parts(demangled, mangled=None):
 def split_signature(d):
     """Split a demangled signature into (text before the parameter list, parameters, trailing qualifier).
     Omit the outer parentheses. The qualifier is ' const' or ''. Return None if no matching list is found."""
-    d = d.strip()
-    tail = ""
-    if d.endswith(" const"):
-        d, tail = d[:-6], " const"
-    if not d.endswith(")"):
+    d, i, tail = final_parameters(d.strip())
+    if i is None:
         return None
-    depth = 0
-    for i in range(len(d) - 1, -1, -1):
-        if d[i] == ")":
-            depth += 1
-        elif d[i] == "(":
-            depth -= 1
-            if depth == 0:
-                return d[:i].rstrip(), d[i + 1:-1], tail
-    return None
+    return d[:i].rstrip(), d[i + 1:-1], tail
 
 
 def other_variant(name):

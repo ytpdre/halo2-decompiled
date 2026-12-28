@@ -1,10 +1,15 @@
-/* port/runtime/gamepad_evdev_maps.c: which line a gamepad on Linux is read by.
+/* port/runtime/gamepad_evdev_maps.c: identifies Linux gamepads and chooses
+   how to read their buttons and axes. Each SDL controller mapping is one
+   line that assigns the device's controls to positions on a gamepad.
 
-   A line, in the form of SDL's game controller mappings, says which button and
-   axis of a device is which on a gamepad. The player's own, a launcher's and
-   those of the window library are kept here, and the few of the port. For
-   each device the one that fits is chosen, or none where the kernel's names
-   are right. gamepad_evdev_binds.c reads the line itself. */
+   Start with port_evdev_choose_map for the order of preference. It chooses
+   a line from the player, a launcher, the window library or the port, or
+   returns NULL to use the kernel's names. gamepad_evdev_binds.c reads the
+   chosen line.
+
+   port_evdev_describe reads a device's identity and controls.
+   port_evdev_load_maps loads the player's and launcher's mappings and
+   the lists of devices to include or ignore. */
 
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -22,7 +27,7 @@
 /* lines (their GUIDs, parsed), in the order read */
 struct port_evdev_map
 {
-	unsigned char guid[16];
+	unsigned char guid[PORT_GUID_BYTES];
 	unsigned short check; /* its crc field: for pads with this check of their name alone; 0: none */
 	int own; /* the player's, by a setting of the port's; else a launcher's or the window library's */
 	char *line;
@@ -71,7 +76,7 @@ static unsigned short port_evdev_line_check(const char *line)
    comma, with no platform other than Linux and every condition holding */
 static void port_evdev_maps_add_line(struct port_evdev_maps *maps, const char *line, const char *end, int own)
 {
-	unsigned char guid[16];
+	unsigned char guid[PORT_GUID_BYTES];
 	if (port_map_line(&line, end, "Linux", guid) != PORT_MAP_GOOD)
 		return;
 	if (maps->count == maps->capacity)
@@ -92,8 +97,9 @@ static void port_evdev_maps_add_line(struct port_evdev_maps *maps, const char *l
 	maps->count++;
 }
 
-/* Every line of a TEXT: the value of the variable NAME, or what the file has that
-   it names. Of the port's own settings the player hears when no line is right */
+/* Adds the Linux mappings in TEXT from the variable NAME or the file it
+   names. For the port's own settings, warn the player unless at least one
+   line passes the checks or has an unmet condition. */
 static void port_evdev_maps_add_text(const char *name, const char *text)
 {
 	const int own = strncmp(name, "HALO2_", 6) == 0;
@@ -157,7 +163,9 @@ static void port_evdev_library_line(const char *line, const char *end)
 		port_evdev_maps_add_line(&port_evdev_known_pads, line, places ? places : end, 0);
 }
 
-/* the lines in one loaded library, when it is SDL */
+/* Collects possible controller mappings from the readable, nonwritable
+   segments of a loaded SDL library. Returns 0 so dl_iterate_phdr continues
+   with the next library. */
 static int port_evdev_library_text(struct dl_phdr_info *library, size_t size, void *unused)
 {
 	int i;
@@ -170,13 +178,14 @@ static int port_evdev_library_text(struct dl_phdr_info *library, size_t size, vo
 		if (part->p_type != PT_LOAD || !(part->p_flags & PF_R) || (part->p_flags & PF_W))
 			continue;
 		for (; text < end && (stop = memchr(text, 0, (size_t)(end - text))) != NULL; text = stop + 1)
-			if (stop - text > 33 && text[32] == ',')
+			if (stop - text > PORT_GUID_FIELD_LENGTH && text[PORT_GUID_DIGITS] == ',')
 				port_evdev_library_line(text, stop);
 	}
 	return 0;
 }
 
-/* The library stays loaded: the window has it open too */
+/* Opens the window library and collects mappings from the loaded SDL
+   libraries. The library stays open because the window uses it too. */
 static void port_evdev_load_known_pads(void)
 {
 	const char *file = port_setting("HALO2_PORT_WINDOW_LIBRARY");
@@ -214,12 +223,19 @@ static unsigned char port_evdev_slides(int fd, const unsigned char *axes)
 	return slides;
 }
 
+/* Write a two-byte number in the GUID's little-endian order. */
+static void port_guid_write(unsigned char *guid, int offset, unsigned short value)
+{
+	guid[offset] = (unsigned char)value;
+	guid[offset + 1] = (unsigned char)(value >> 8);
+}
+
 /* reads a device's identity, name and codes; 0 when it is not an event
    device (a pipe in a test) */
 int port_evdev_describe(int fd, struct port_evdev_description *description)
 {
 	struct input_id id;
-	unsigned short crc;
+	unsigned char *guid = description->guid;
 	memset(description, 0, sizeof(*description));
 	if (ioctl(fd, EVIOCGID, &id) < 0)
 		return 0;
@@ -237,23 +253,17 @@ int port_evdev_describe(int fd, struct port_evdev_description *description)
 		memset(description->who.number, 0, sizeof(description->who.number));
 	if (ioctl(fd, EVIOCGPHYS(sizeof(description->who.where) - 1), description->who.where) < 0)
 		memset(description->who.where, 0, sizeof(description->who.where));
-	crc = port_crc16(description->name);
-	description->guid[0] = (unsigned char)id.bustype;
-	description->guid[1] = (unsigned char)(id.bustype >> 8);
-	description->guid[2] = (unsigned char)crc;
-	description->guid[3] = (unsigned char)(crc >> 8);
+	port_guid_write(guid, PORT_GUID_BUS, id.bustype);
+	port_guid_write(guid, PORT_GUID_CRC, port_crc16(description->name));
 	description->by_ids = id.vendor && id.product;
 	if (description->by_ids)
 	{
-		description->guid[4] = (unsigned char)id.vendor;
-		description->guid[5] = (unsigned char)(id.vendor >> 8);
-		description->guid[8] = (unsigned char)id.product;
-		description->guid[9] = (unsigned char)(id.product >> 8);
-		description->guid[12] = (unsigned char)id.version;
-		description->guid[13] = (unsigned char)(id.version >> 8);
+		port_guid_write(guid, PORT_GUID_VENDOR, id.vendor);
+		port_guid_write(guid, PORT_GUID_PRODUCT, id.product);
+		port_guid_write(guid, PORT_GUID_VERSION, id.version);
 	}
 	else
-		strncpy((char *)description->guid + 4, description->name, 11);
+		strncpy((char *)guid + PORT_GUID_NAME, description->name, PORT_GUID_NAME_BYTES - 1);
 	return 1;
 }
 
@@ -272,40 +282,49 @@ int port_evdev_ignored_device(const struct port_evdev_description *description)
 	return 1;
 }
 
-/* the line for a device, or NULL: the bus, vendor and product (or name) must
-   agree, and the name's check where the line gives one other than 0. The version
-   agreeing or a match by name counts 4, a nonzero check field 2, and in the GUID a check of 0 or the
-   name's 1; the best, and of equals the last read. For a half of a gamepad
-   (gamepad_evdev_halves.c) the player's own lines alone count: by one of the
-   lists that launchers hand on it would play by itself, with one stick */
+/* Returns the highest scoring mapping for the device, or NULL if none fits.
+   The last line read wins a tie. The bus and the vendor and product must
+   match. Without vendor and product numbers, the name in the GUID must
+   match instead. A nonzero crc field must match the device name's checksum.
+
+   A matching version or a match by name earns 4 points. A nonzero crc
+   field earns 2. The checksum inside the GUID earns 1 if it is zero or
+   matches the device name's checksum.
+
+   For half a gamepad (gamepad_evdev_halves.c), only the player's own lines
+   count. A launcher's list could make the half play alone with one stick. */
 static const char *port_evdev_find_map(const struct port_evdev_maps *maps, const struct port_evdev_description *description)
 {
 	const int is_half = port_evdev_which_half(description) != PORT_EVDEV_WHOLE;
+	const unsigned char *device = description->guid;
+	const unsigned short crc = port_guid_read(device, PORT_GUID_CRC);
 	const char *best = NULL;
 	int best_score = -1, i;
 	for (i = 0; i < maps->count; i++)
 	{
 		const unsigned char *guid = maps->map[i].guid;
+		const unsigned short map_crc = port_guid_read(guid, PORT_GUID_CRC);
 		const int check = maps->map[i].check;
 		int score = check ? 2 : 0;
 		if (is_half && !maps->map[i].own)
 			continue;
-		if (memcmp(guid, description->guid, 2) != 0 || (check && check != (description->guid[2] | description->guid[3] << 8)))
+		if (port_guid_read(guid, PORT_GUID_BUS) != port_guid_read(device, PORT_GUID_BUS) || (check && check != crc))
 			continue;
 		if (description->by_ids)
 		{
-			if (memcmp(guid + 4, description->guid + 4, 8) != 0 || memcmp(guid + 14, description->guid + 14, 2) != 0)
+			if (memcmp(guid + PORT_GUID_VENDOR, device + PORT_GUID_VENDOR, PORT_GUID_IDS_BYTES) != 0 ||
+				port_guid_read(guid, PORT_GUID_DRIVER) != port_guid_read(device, PORT_GUID_DRIVER))
 				continue;
-			if (memcmp(guid + 12, description->guid + 12, 2) == 0)
+			if (port_guid_read(guid, PORT_GUID_VERSION) == port_guid_read(device, PORT_GUID_VERSION))
 				score += 4;
 		}
 		else
 		{
-			if (memcmp(guid + 4, description->guid + 4, 12) != 0)
+			if (memcmp(guid + PORT_GUID_NAME, device + PORT_GUID_NAME, PORT_GUID_NAME_BYTES) != 0)
 				continue;
 			score += 4;
 		}
-		if ((guid[2] == 0 && guid[3] == 0) || memcmp(guid + 2, description->guid + 2, 2) == 0)
+		if (!map_crc || map_crc == crc)
 			score += 1;
 		if (score >= best_score)
 		{
@@ -316,13 +335,14 @@ static const char *port_evdev_find_map(const struct port_evdev_maps *maps, const
 	return best;
 }
 
-/* The kernel has drivers for the pads of a few makers. For all others it only
-   counts: button n is BTN_A + n - 1, whatever is written on it, or
-   BTN_JOYSTICK + n - 1 where the device calls itself a joystick. So a pad with
-   BTN_A may still have its buttons in an order of its own. It shows in the
-   codes it reports: they begin with BTN_A and none is left out. The last of
-   them, or 0 when the kernel's names are right. (A pad with ABS_GAS or
-   ABS_BRAKE follows Android's order, which is the kernel's.) */
+/* Returns the last button code if the codes run from BTN_A without a gap.
+   Returns 0 otherwise. Also returns 0 for a pad with ABS_GAS or ABS_BRAKE.
+   Those pads follow Android's button order, which agrees with the kernel's.
+
+   The kernel has drivers for a few makers' pads. For other pads it simply
+   numbers the buttons. Button n gets BTN_A + n - 1, or BTN_JOYSTICK + n - 1
+   if the device calls itself a joystick. A pad can therefore report BTN_A
+   even when its buttons follow an order of its own. */
 static int port_evdev_last_counted(const struct port_evdev_description *description)
 {
 	const unsigned char *keys = description->keys, *axes = description->axes;
@@ -353,6 +373,9 @@ int port_evdev_first_button(const struct port_evdev_description *description)
 #define PORT_EVDEV_OWN_PLAYSTATION PORT_EVDEV_OWN "pads with the order of PlayStation's," PORT_EVDEV_OWN_PLACES \
 	"a:b1,b:b2,x:b0,y:b3,back:b8,start:b9,leftstick:b10,rightstick:b11,rightx:a2,"
 
+#define PORT_EVDEV_MICROSOFT 0x045e
+#define PORT_EVDEV_ALL_STICK_AXES 0x3f /* all six codes from ABS_X through ABS_RZ */
+
 /* the axes from ABS_X to ABS_RZ, a bit each */
 static int port_evdev_stick_axes(const struct port_evdev_description *description)
 {
@@ -362,15 +385,18 @@ static int port_evdev_stick_axes(const struct port_evdev_description *descriptio
 	return axes;
 }
 
-/* by the maker: the Switch Pro Controller by radio, where the kernel is older
-   than its driver, and an Xbox One pad's first program by radio */
+/* Returns a built-in mapping for a recognized vendor and control layout,
+   or NULL if neither layout fits. The two wireless layouts cover a Switch
+   Pro Controller on a kernel that predates its driver and an Xbox One
+   controller with its original firmware. */
 static const char *port_evdev_maker_map(const struct port_evdev_description *description, int last)
 {
 	const unsigned vendor = description->who.id.vendor;
 	if (vendor == PORT_EVDEV_NINTENDO && (last == BTN_MODE || last == BTN_THUMBL))
 		return PORT_EVDEV_OWN "a Switch Pro Controller," PORT_EVDEV_OWN_PLACES "a:b0,b:b1,x:b2,y:b3,back:b8,start:b9,"
 			"leftstick:b10,rightstick:b11,rightx:a2,righty:a3,lefttrigger:b6,righttrigger:b7,";
-	if (vendor == 0x045e && (last == BTN_TR2 || last == BTN_SELECT) && port_evdev_stick_axes(description) == 0x3f)
+	if (vendor == PORT_EVDEV_MICROSOFT && (last == BTN_TR2 || last == BTN_SELECT) &&
+		port_evdev_stick_axes(description) == PORT_EVDEV_ALL_STICK_AXES)
 		return PORT_EVDEV_OWN "an Xbox One pad's first program," PORT_EVDEV_OWN_PLACES "a:b0,b:b1,x:b2,y:b3,back:b6,start:b7,"
 			"leftstick:b8,rightstick:b9,rightx:a3,righty:a4,lefttrigger:a2,righttrigger:a5,";
 	return NULL;
@@ -387,17 +413,21 @@ static const char *port_evdev_likely_map(const struct port_evdev_description *de
 	const int axes = port_evdev_stick_axes(description);
 	if (last != BTN_MODE && last != BTN_THUMBL)
 		return NULL;
-	if (axes == 0x3f)
+	if (axes == PORT_EVDEV_ALL_STICK_AXES)
 		return PORT_EVDEV_OWN_PLAYSTATION "righty:a5,lefttrigger:a3,righttrigger:a4,";
 	if (axes == (1 << ABS_X | 1 << ABS_Y | 1 << ABS_Z | 1 << ABS_RZ))
 		return PORT_EVDEV_OWN_PLAYSTATION "righty:a3,lefttrigger:b6,righttrigger:b7,";
 	return NULL;
 }
 
-/* the line a device is read by, or NULL for the kernel's layout. The
-   player's and a launcher's go first (GIVEN: it is one). One for a pad whose buttons are
-   only counted comes from its maker's habit, from the window library's list,
-   or from the order that is most likely */
+/* Returns the mapping to use for this device, or NULL for the kernel's
+   layout. Sets *given to 1 if the mapping comes from the player or a
+   launcher, and to 0 otherwise.
+
+   Try the player's and launcher's mappings first. If none fits, look
+   further only if port_evdev_last_counted finds a run of buttons or the
+   first button code is below BTN_A. Try the maker's layout, the window
+   library's list and finally the most likely layout, in that order. */
 const char *port_evdev_choose_map(const struct port_evdev_description *description, int *given)
 {
 	static pthread_once_t once = PTHREAD_ONCE_INIT;

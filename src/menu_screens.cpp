@@ -295,6 +295,7 @@ screen_load_proc c_xbox_live_menu_screen::get_load_proc()
 	return xbox_live_menu_screen_load;
 }
 
+// Creates a row for each Xbox Live choice and connects selections to handle_item.
 // @retail 0x230ea2
 c_xbox_live_menu_list::c_xbox_live_menu_list(word user_flags) :
 	c_ui_item_list(user_flags),
@@ -314,6 +315,7 @@ c_xbox_live_menu_list::c_xbox_live_menu_list(word user_flags) :
 // @retail 0x230f36
 void c_xbox_live_menu_list::bind_item_row(c_ui_widget *item, long unused)
 {
+	// The list supplies a row widget. The cast stays inline here for the original compiler.
 	long datum = ((c_ui_list_entry *)item)->datum_index;
 
 	if (datum != NONE)
@@ -409,7 +411,8 @@ void c_xbox_live_menu_list::handle_item(s_controller_reference **controller, lon
 			{
 				long hopper_index = player_slot_get_last_playlist((*controller)->controller_index);
 
-				// The player stays in the current sessions if the map block cannot be read.
+				// Read the playlist's maps and game variants from disk before leaving either session.
+// If the read fails, the player stays in both sessions.
 				if (matchmaking_hopper_read_map_block(hopper_index, &block))
 				{
 					session_lobby_leave_both(true);
@@ -455,8 +458,8 @@ void c_xbox_live_menu_list::handle_item(s_controller_reference **controller, lon
 	}
 }
 
-// Prepares the menu when it opens: clears the selected playlist, lets all signed-in controllers use the menu and
-// puts the focus on the row chosen last.
+// Prepares the menu when it opens. It clears the selected playlist and lets all signed-in controllers use the menu.
+// It restores the last saved choice if the row is valid. Choosing downloads leaves the saved choice unchanged.
 // @retail 0x231170
 void c_xbox_live_menu_screen::on_loaded()
 {
@@ -553,6 +556,7 @@ bool c_pause_game_list_item::handle_event(s_widget_event *event)
 	return c_ui_list_entry::handle_event(event);
 }
 
+// Creates the campaign pause menu rows and connects selections to handle_item in pause_game.cpp.
 // @retail 0x231e88
 c_pause_game_list::c_pause_game_list(word user_flags) :
 	c_ui_item_list(user_flags),
@@ -718,7 +722,8 @@ screen_load_proc c_squad_privacy_screen::get_load_proc()
 	return squad_privacy_screen_load;
 }
 
-// Creates and queues the screen where a player chooses a handicap.
+// Creates and queues the screen where a player chooses a handicap. Each step takes a quarter off the player's
+// shield limit and the damage the player deals to others.
 // @retail 0x2323c3
 c_ui_screen *__stdcall handicap_settings_screen_load(s_screen_parameters *parameters)
 {
@@ -836,8 +841,9 @@ c_profile_edit_menu_screen::c_profile_edit_menu_screen(long channel, long window
 }
 
 /* Handles editor input and returns true if the event is handled. B or Back ends editing and
-   returns to the previous screen. For a new profile, the controller that closes the editor
-   switches to the profile if already signed in, or starts signing in with it otherwise.
+   returns to the previous screen. If the new profile loader opened the editor, the controller
+   that closes it switches to the profile if already signed in, or starts signing in with it otherwise.
+   This also happens when window history reopens an existing profile through that loader.
    The base screen handles other events. */
 // @retail 0x2b7abe
 bool c_profile_edit_menu_screen::handle_event(s_widget_event *event)
@@ -1017,8 +1023,9 @@ void c_pause_game_screen::update_tree()
 	pause_game_screen_update_objectives(this);
 }
 
-/* Handles pause screen input and returns true if the event is handled. B or Back starts
-   the closing animation on both pause screens. The base screen handles other events. */
+/* Handles campaign pause screen input and returns true if the event is handled.
+   B or Back starts this screen's closing animation. The multiplayer pause screen
+   handles those buttons the same way. The base screen handles other events. */
 // @retail 0x232102
 bool c_pause_game_screen::handle_event(s_widget_event *event)
 {
@@ -1046,6 +1053,7 @@ void c_handicap_settings_screen::on_loaded()
 
 	if (controller != NONE)
 	{
+		// The full controller slot includes the team and handicap after the profile.
 		handicap = ((s_player_slot_view *)g_player_slots)[controller].handicap;
 	}
 	list.select_item((short)handicap);

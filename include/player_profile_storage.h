@@ -1,4 +1,5 @@
-/* A saved profile holds the player's controls, appearance, voice settings, campaign progress and hints.
+/* Creates, finds, loads and saves player profiles, and looks up player colors in the globals tag.
+   A saved profile holds the player's controls, appearance, voice settings, campaign progress and hints.
    Guest profiles can use the same settings without a file. */
 
 #ifndef PLAYER_PROFILE_STORAGE_H
@@ -54,7 +55,7 @@ struct s_player_profile
 			byte unknown0e8[0xec - 0xe8];
 			/* Furthest campaign map ID at each difficulty, NONE in a new saved profile. */
 			long furthest_levels[k_game_difficulty_count];
-			dword type_flags;        /* k_profile_invert_look_flag reverses vertical look. */
+			dword controller_flags;        /* k_profile_invert_look_flag reverses vertical look. */
 			byte button_layout;
 			byte thumbstick_layout;
 			byte look_sensitivity;  /* 1 to 10, 3 by default. */
@@ -68,14 +69,14 @@ struct s_player_profile
 			dword hint_progress[k_hint_progress_word_count];
 			byte voice_settings[0x150 - 0x148];  /* Voice mask followed by voice_output. */
 			bool appear_offline;
-			byte subtitles;           /* 0 to 2. A larger value becomes 0 on load. */
+			byte subtitles;           /* 0 uses the default, 1 turns subtitles on and 2 turns them off. A larger value becomes 0 on load. */
 			byte unknown152[k_saved_profile_size - 0x152];
 		};
 	};
 };
 CHECK_OFFSET(s_player_profile, name, 0x8);
 CHECK_OFFSET(s_player_profile, furthest_levels, 0xec);
-CHECK_OFFSET(s_player_profile, type_flags, 0xfc);
+CHECK_OFFSET(s_player_profile, controller_flags, 0xfc);
 CHECK_OFFSET(s_player_profile, appearance, 0x118);
 CHECK_OFFSET(s_player_profile, hint_progress, 0x128);
 CHECK_OFFSET(s_player_profile, subtitles, 0x151);
@@ -92,16 +93,19 @@ color3f __fastcall player_color_from_index(long index);
 /* Resets the profile to default controls and colors with an empty name. */
 void __fastcall player_profile_clear_to_defaults(s_player_profile *profile);
 
-/* Loads the file or supplies a guest profile for NONE. A failed read returns false but still
-   terminates the existing name and checks subtitles and appearance in settings. */
+/* Returns true if it loads the file or supplies a guest profile for NONE.
+   A failed read returns false but still terminates the existing name and checks subtitles
+   and appearance in settings. */
 bool __fastcall player_profile_load(long file_index, s_player_profile_settings *settings);
 
-/* Waits for the write under the profile's name. Returns false for NONE or a failed write. */
+/* Writes the profile under its own name, waits for the write to finish and returns true on success.
+   Returns false for NONE or a failed write. */
 bool __fastcall player_profile_store(long file_index, s_player_profile *profile);
 
-/* Finds the profile file with a name, ignoring case, and loads it if the caller wants the settings. An
-   empty name succeeds only when settings are requested and gives the guest's profile without a file.
-   If supplied, file_index receives NONE unless a file was found and any requested load succeeded. */
+/* Returns true if it finds the named profile and any requested load succeeds.
+   The search ignores case. An empty name succeeds only when settings are requested and gives
+   the guest's profile without a file. If supplied, file_index receives NONE unless a file
+   was found and any requested load succeeded. */
 bool __fastcall player_profile_find_by_name(
 	wchar_t const *name, s_player_profile_settings *settings, long *file_index);
 
@@ -109,8 +113,9 @@ bool __fastcall player_profile_find_by_name(
    NONE on failure. The controller index is not used. */
 long __stdcall player_profile_make(long controller_index, word *name);
 
-/* Starts writing the profile to its saved game file and does not wait. Returns false for NONE or if the write
-   cannot start. On success task tracks completion, and both profile and task must stay valid until then. */
+/* Returns true if it starts writing the profile to its saved game file. It does not wait.
+   Returns false for NONE or if the write cannot start. On success task tracks completion,
+   and both profile and task must stay valid until then. */
 bool __fastcall player_profile_store_async(
 	s_player_profile *profile, long file_index, s_saved_game_file_task *task);
 

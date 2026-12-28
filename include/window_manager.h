@@ -1,6 +1,8 @@
 /* The window manager opens and draws menu screens, routes controller input and keeps the player's
    selections and edits as the player moves between screens. Every screen opens in a window of a channel
-   (e_window_channel in screen_widgets.h), and a function that takes channel and index means one such window. */
+   (e_window_channel in screen_widgets.h), and a function that takes channel and index means one such window.
+   window_manager_update advances the menus once per frame. The profile and variant functions
+   handle storage space, saving and deletion. */
 
 #ifndef WINDOW_MANAGER_H
 #define WINDOW_MANAGER_H
@@ -53,13 +55,14 @@ c_window_channel *__fastcall window_manager_get_channel_window(long channel, lon
 bool __fastcall window_manager_has_any_screen();
 
 /* Starts closing the current keyboard. If the online menu is open or queued, plays the back sound
-   and starts closing the current online menu, submenus and dialogs whose current or queued screen
-   matches a related dialog ID. Queued screens stay queued. */
+   and starts closing the current online menu and every current submenu. It also starts closing the
+   current screen in each dialog window whose current or queued screen matches a related dialog ID.
+   Queued screens stay queued. */
 void __fastcall window_manager_online_menu_close();
 
-/* Shows the dialog for a failed logon, unless it is open already, and leaves both sessions. keep_sessions
-   prevents leaving for an invalid user or an account needing attention. Does nothing while connecting
-   or connected. */
+/* Shows the dialog for a failed logon and leaves both sessions. It skips the dialog if the shared
+   dialog window already shows it or has it queued. keep_sessions prevents leaving for an invalid
+   user or an account needing attention. Does nothing while connecting or connected. */
 void __fastcall dialog_show_online_logon_error(long error, bool keep_sessions);
 
 /* Copies the selected online player record to the caller if a destination is supplied. */
@@ -72,9 +75,9 @@ c_ui_widget *__fastcall window_manager_get_focused_widget(long channel, long ind
    The submenu and keyboard channels require a current screen. Plays the back sound even on other channels. */
 void __fastcall window_manager_go_back(long channel, long index);
 
-/* Goes back to screen_id if the menu history contains it. Only then does it return true and play the back
-   sound. A submenu or keyboard requires a current screen. It starts closing that screen and returns false
-   regardless of the ID. */
+/* Returns true if the menu finds screen_id in its history and goes back to it. Only then does it play
+   the back sound. A submenu or keyboard requires a current screen. It starts closing that screen and
+   returns false regardless of the ID. */
 bool __fastcall window_manager_return_to_screen(long channel, long index, long screen_id);
 
 /* Tells whether the current interface has a definition for a screen ID. */
@@ -117,10 +120,12 @@ long __fastcall saved_film_size_in_blocks();
 /* Returns the blocks that a player profile, a game variant and a saved film take together, and one more. */
 long __fastcall minimal_storage_size_in_blocks();
 
-/* Deletes the edited game variant's file, or only plays a sound for a built-in one, and stops editing it. */
+/* Tries to delete the edited game variant's file. For a built-in variant it only plays an error sound.
+   Editing ends and the file index clears even if deletion fails. */
 void __fastcall game_variant_remove_custom();
 
-/* Clears the profile index after deleting a custom profile or playing a sound for a built-in one. */
+/* Tries to delete the edited profile's file. For a built-in profile it only plays an error sound.
+   The profile index clears even if deletion fails. */
 void __fastcall profile_edit_delete();
 
 /* Stores the chosen playlist index. NONE leaves the saved preference alone. */
@@ -150,10 +155,10 @@ void __fastcall window_manager_sign_out();
 void __fastcall online_task_screen_open(
 	long controller_index, long task_index, long poll_task, long cancelled, long callback_argument);
 
-/* Copies the selection or clears it for a null request. Unless clan is _target_player_clan_keep,
-   drops the previous lookups and results. A new lookup requires a valid user or friend ID
-   and a signed-in controller. Neither may be a guest. */
-void __stdcall window_manager_set_target_player(s_target_player_selection *request, long clan);
+/* Copies the selection or clears it for a null request. clan_lookup_action selects an e_target_player_clan
+   action. Only _target_player_clan_keep preserves the previous lookups and results.
+   A new lookup requires a valid user or friend ID and a signed-in controller. Neither may be a guest. */
+void __stdcall window_manager_set_target_player(s_target_player_selection *request, long clan_lookup_action);
 
 /* Stops tracking the lobby, closes every window and releases the interface memory pool. */
 void window_manager_dispose(void);
@@ -176,11 +181,15 @@ void __fastcall window_manager_open_postgame_statistics(void);
 /* Frees each window's previous screen without waiting for its closing animation. */
 void __fastcall window_manager_release_previous_screens(void);
 
-/* Clears focus for null or sets it to a screen or a widget in the current or queued screen. */
+/* Sets the focus of a window or clears it for null. A screen can take focus directly.
+   Any other widget must belong to the current or queued screen. Otherwise the focus stays unchanged.
+   Requires a valid window. Use the shared slot for the priority dialog, keyboard and online menu. */
 void __fastcall window_manager_set_focused_widget(long channel, long index, c_ui_widget *widget);
 
-/* Tells whether the menus accept this controller's input now. Checks the frontmost window ready for input
-   in the controller's own slot and, if that does not accept it, in the shared slot. */
+/* Returns true if the focused widget in a ready window accepts this controller's input.
+   A window is ready when the focus is in its current screen and that screen is neither opening
+   nor closing. Checks the frontmost ready window in the controller's own slot and, if that
+   fails, in the shared slot. Event dispatch also checks the focused widget's ancestors. */
 bool __stdcall window_manager_can_accept_input(long controller_index);
 
 /* Tells whether a focused widget requires this controller to stay connected. Uses the same search as
@@ -188,9 +197,9 @@ bool __stdcall window_manager_can_accept_input(long controller_index);
    controller whose bit is set, even if all four bits are set. */
 bool __stdcall window_manager_is_controller_required(long controller);
 
-/* Tells whether the menus hold this controller's input, even while a screen opens or closes. Checks the
-   focused widget in the frontmost window with a current or queued screen in the personal slot, then in the
-   shared slot if needed. */
+/* Returns true if the menus block normal gameplay input from this controller, even while a screen opens or closes.
+   Checks whether the focused widget accepts this controller in the frontmost window with a current or queued
+   screen in the personal slot, then in the shared slot if needed. */
 bool __stdcall window_manager_is_input_captured(long controller_index);
 
 /* True if the menus accept input from the signed-in controller for this session user. */
@@ -199,7 +208,9 @@ bool __fastcall session_user_has_ui_focus(long session_user_index);
 /* Sends input to the first shared window with a current or queued screen. If that leaves the event
    unhandled, the first such window of the controller's own slot gets it. A window that is not ready for
    input counts the event as handled. Unhandled input, or all input while a movie plays, goes to the
-   handler of the game mode (window_manager_handle_event). */
+   handler of the game mode (window_manager_handle_event).
+   The event must name controller 0 through 3. Any other index can cause an unhandled event to repeat
+   the shared window search forever. */
 void __fastcall window_manager_dispatch_controller_event(s_controller_event *event);
 
 /* Opens the first screen of the menus for an e_menu_open_reason.
@@ -215,8 +226,9 @@ void window_manager_initialize();
 /* Fills a rectangle of the screen with a packed ARGB color. */
 void __fastcall window_fill_rectangle(short_rectangle2d const *rectangle, dword color);
 
-/* Tries to delete the saved file. Even if that fails, it lowers the profile index of each signed-in player
-   whose profile comes later on the same storage unit. */
+/* Tries to delete the saved file and updates the profile indices of signed-in players even if deletion fails.
+   With a storage cache, each custom profile that comes later on the same storage unit moves down one slot
+   and takes the cache's current generation. Built-in indices and indices without a cache stay unchanged. */
 void __stdcall saved_game_delete_and_reindex(long index);
 
 /* Updates the menus once a frame. Adds elapsed seconds to the UI clock in milliseconds, frees the screens

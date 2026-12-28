@@ -1,7 +1,8 @@
 // @flags /O1 /Oi /arch:SSE /Gr
 
-// Each update checks for menu input, tracks connected devices and checks for changes
-// to friends status and clan details for the four local player slots.
+// Updates the four local player slots. Start at player_slots_update. It handles queued menu
+// events or fresh controller input first. Then it checks each controller, tracks reconnect
+// requests, updates what friends see and collects clan lookup results.
 
 #include "base_definitions.h"
 #include "globals.h"
@@ -10,6 +11,7 @@
 #include <string.h>
 #include "player_slots_update.h"
 #include "player_slots.h"
+#include "layout_checks.h"
 #include "window_manager.h"
 #include "player_slot_state.h"
 #include "input_gamepads.h"
@@ -18,37 +20,31 @@
 #include "online_teams.h"
 #include "online_clan_name_cache.h"
 #include "session_local_users.h"
+#include "window_manager_variables.h"
 
-#if !GAME_BUILD // The PC build reads the time from the window manager in globals.h.
-extern dword g_window_manager_time_ms;
-#endif
+// This file also uses the storage that follows the four slots.
+#undef g_player_slots
 
 // The online lookups write XONLINE_TEAM and XONLINE_TEAM_MEMBER directly into the slot.
 // s_player_slot_view in player_slots.h uses the menu's views of those records.
 struct s_slot_update_view
 {
-	union
-	{
-		dword flags;
-		struct
-		{
-			dword : 5;
-			dword live : 1;
-		};
-	};
-	byte unknown004[0x470 - 0x4];
+	dword flags;
+	byte session_user_through_message_flags[offsetof(s_player_slot_view, user) -
+		offsetof(s_player_slot_view, session_user_index)];
 	XONLINE_USER user;
 	XONLINE_TEAM clan;
 	XONLINE_TEAM_MEMBER clan_roster_entry;
 	long clan_task;
 	long clan_member_task;
-	byte unknownc1c[sizeof(s_player_slot) - 0xc1c];
+	byte name_and_friends_status[sizeof(s_player_slot) - offsetof(s_player_slot_view, name)];
 };
 C_ASSERT(sizeof(s_slot_update_view) == sizeof(s_player_slot));
 
 void online_team_get_details(long task_index, XUID const *team, XONLINE_TEAM *details);
 void online_team_member_get_details(long task_index, XUID const *id, XONLINE_TEAM_MEMBER *member);
 
+// Returns the next controller or NONE. A starting index of NONE also gives NONE.
 PRIVATE inline long slot_update_next(long index)
 {
 	long next = NONE;
@@ -60,6 +56,7 @@ PRIVATE inline long slot_update_next(long index)
 	return next;
 }
 
+// Returns the Xbox Live user identifier (XUID) or NULL for a missing user.
 PRIVATE inline XUID const *slot_update_id(XONLINE_USER const *user)
 {
 	XUID const *result = 0;
@@ -71,11 +68,13 @@ PRIVATE inline XUID const *slot_update_id(XONLINE_USER const *user)
 	return result;
 }
 
+// Returns the controller slot with the online service's clan records.
 PRIVATE inline s_slot_update_view *slot_update_get(long index)
 {
-	return &((s_slot_update_view *)g_player_slots)[index];
+	return &((s_slot_update_view *)g_player_slots.slots)[index];
 }
 
+// Returns true when the input system has an open gamepad on this port.
 PRIVATE inline bool slot_update_connected(short index)
 {
 	return g_input_globals.gamepads[index] != 0;
@@ -92,24 +91,24 @@ void player_slots_update()
 	long memory_units[k_player_slot_count][2] = { { 1, 2 }, { 3, 4 }, { 5, 6 }, { 7, 8 } };
 
 	/* the menus: the next event that waits, or what the players press now */
-	if (((s_player_slots_storage *)g_player_slots)->events[0].type)
+	if (g_player_slots.events[0].type)
 	{
-		s_controller_event *event = ((s_player_slots_storage *)g_player_slots)->events;
+		s_controller_event *event = g_player_slots.events;
 
 		window_manager_dispatch_controller_event(event);
 		for (long i = 0; i < (long)k_controller_event_capacity - 1; i++)
 		{
 			event[i] = event[i + 1];
 		}
-		memset(((s_player_slots_storage *)g_player_slots)->events + ((long)k_controller_event_capacity - 1),
+		memset(g_player_slots.events + ((long)k_controller_event_capacity - 1),
 			0, sizeof(s_controller_event));
 	}
-	else if (!((s_player_slots_storage *)g_player_slots)->menu_input_blocked)
+	else if (!g_player_slots.menu_input_blocked)
 	{
 		controllers_update_menu_input(g_window_manager_time_ms);
 	}
 
-	bool *reconnect_flags = ((s_player_slots_storage *)g_player_slots)->reconnect;
+	bool *reconnect_flags = g_player_slots.reconnect;
 	long index = 0;
 
 	do
@@ -173,7 +172,7 @@ void player_slots_update()
 		}
 
 		/* what the friends of an online user see */
-		if (TEST_FIELD_BIT(slot_update_get(index)->live))
+		if (TEST_FIELD_BIT(g_player_slots.slots[index].live))
 		{
 			player_slot_update_friends_status(index);
 		}

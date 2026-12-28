@@ -4,19 +4,23 @@ and the lines added to it."""
 import json
 import os
 
-from winplay import follow_pad, pad_scripts, paths, watched
+from winplay import follow_pad, pad_scripts, paths, report, watched
+from winplay.player.view import ANSWER_LINE
 from winplay.tests.support import capture, check, scratch_folder
 from winplay.tests.stage import Stage
+from winplay.tests.test_pad_scripts import write_follow_source, written
 
 
 @check
 def pad_events_in_order():
     """A script's steps in the runtime's order, a press as a down and an up."""
     with scratch_folder() as d:
-        script = os.path.join(d, "s.txt")
-        with open(script, "w") as f:
-            f.write("1 press start-button\n1 stick right 0 1\n2 press a-button 3\n2 down left-trigger 0.5\n3 release\n")
-        events = pad_scripts.pad_events(paths.load_play().read_script(script)[0])
+        script = written(d, "s.txt", "1 press start-button\n1 stick right 0 1\n2 press a-button 3\n"
+                                    "2 down left-trigger 0.5\n3 release\n")
+        steps = paths.load_play().read_script(script)[0]
+        events = pad_scripts.pad_events(steps)
+    assert pad_scripts.script_end(steps[:1]) == 1.5 and pad_scripts.script_end(steps[:1], hold=2) == 3
+    assert pad_scripts.script_end(steps) == 5 and pad_scripts.script_end(steps, hold=4) == 6
     assert [(e[0], e[3], e[4][:1]) for e in events] == [
         (1.0, "down", ["start-button"]), (1.0, "stick", ["right"]), (1.5, "up", ["start-button"]),
         (2.0, "down", ["a-button"]), (2.0, "down", ["left-trigger"]), (3.0, "release", []), (5.0, "up", ["a-button"])], events
@@ -28,9 +32,7 @@ def followed_pieces():
     Each round keeps relative times and only the first keeps comment lines. The pad returns the line numbers of
     the steps it adds and reports when the runtime reads the copy without saying it follows it."""
     with scratch_folder() as d:
-        source = os.path.join(d, "gamepad_script.c")
-        with open(source, "w") as f:
-            f.write("/* reads HALO2_PORT_GAMEPAD_SCRIPT */\n")
+        source = written(d, "gamepad_script.c", "/* reads HALO2_PORT_GAMEPAD_SCRIPT */\n")
         assert not follow_pad.follow_known(source) and not follow_pad.follow_known(os.path.join(d, "none.c"))
         with open(source, "a") as f:
             f.write('/* getenv("%s") */\n' % follow_pad.FOLLOW_SETTING)
@@ -43,18 +45,16 @@ def followed_pieces():
         assert two == ["# the second script, round 2, from script second 46", "46 stick left 0 1 # forward",
                        "+2 stick left 0 0", "49.5 press a-button 0.5"], two
         assert watched.THEN_HEAD_RE.match(one[0]) and watched.THEN_HEAD_RE.match(two[0]).group(1) == "2"
-        copy = os.path.join(d, "copy.txt")
-        with open(copy, "w") as f:
-            f.write("0.5 press start-button 8\n")
+        copy = written(d, "copy.txt", "0.5 press start-button 8\n")
         lines = []
         pad = follow_pad.FollowPad(copy, lines, pad_scripts.pad_events([{"time": 0.5, "line": 1, "action": "press",
                                                           "words": ["start-button", "8"]}]))
-        assert not pad.ready and not pad.attach(None, 10.0, 1.0)
+        assert not pad.ready and not pad.read_script_header(10.0, 1.0)
         lines.append((10.0, "port runtime: gamepad script: Z:%s: 1 lines, 1 steps; a gamepad in the first port; "
                             "the file is followed" % copy))
-        assert pad.attach(None, 10.5, 1.5) and pad.ready and pad.followed and pad.found_at == 1.0
-        got = pad.play(11.0, [(100001, "stick", ["right", "0", "-1"], "look test 1: the view down"),
-                              (100002, "stick", ["left", "0", "0"], "look test 1: the view down")])
+        assert pad.read_script_header(10.5, 1.5) and pad.ready and pad.followed and pad.found_at == 1.0
+        got = pad.play(11.0, [(ANSWER_LINE + 1, "stick", ["right", "0", "-1"], "look test 1: the view down"),
+                              (ANSWER_LINE + 2, "stick", ["left", "0", "0"], "look test 1: the view down")])
         assert got == [2, 3] and pad.where()["lines added"] == 2, (got, pad.where())
         with open(copy) as f:
             text = f.read().splitlines()
@@ -64,24 +64,39 @@ def followed_pieces():
         for by_hand, first, others in (("+0 stick left 0 1  # by hand\n+9 stick left 0 0  # by hand\n", 6, 2), ("+0 tap a-button", 8, 3)):
             with open(copy, "a") as f:
                 f.write(by_hand)
-            assert pad.play(12.0, [(100003, "tap", ["b-button"], "after it")]) == [first] and pad.by_others == others, pad.count
+            got = pad.play(12.0, [(ANSWER_LINE + 3, "tap", ["b-button"], "after it")])
+            assert got == [first] and pad.by_others == others, pad.count
         with open(copy) as f:
             text = f.read().splitlines()
         assert len(text) == 8 and text[5] == text[7] == "+0 tap b-button  # after it" and text[6] == "+0 tap a-button", text
         other = follow_pad.FollowPad(copy, [(1.0, "port runtime: gamepad script: Z:x: 1 lines, 1 steps; a gamepad in "
                                            "the first port")], [])
-        assert other.attach(None, 2.0, 1.0) and other.followed is False and "does not say it follows" in \
+        assert other.read_script_header(2.0, 1.0) and other.followed is False and "does not say it follows" in \
             other.problem, other.where()
     return "2 rounds on the script's clock, 2 answer lines added, a reader that does not follow it named"
 
 
+@check
+def followed_actions():
+    """One press adds one action and produces two step notes, including in reports with the old key."""
+    with scratch_folder() as folder:
+        pad = follow_pad.FollowPad(written(folder, "pad.txt", ""), [], [])
+        pad.found_at, pad.followed = 0, True
+        pad.play(0, [(1, "press", ["a-button"], "")])
+        pad.notes_seen = 2
+        counts = pad.where()
+    assert counts["actions added"] == 1 and "steps added" not in counts
+    for key in ("actions added", "steps added"):
+        saved = counts.copy()
+        saved[key] = saved.pop("actions added")
+        line, = report.pad_text({"pad": "follow"}, {"followed script": saved})
+        assert "1 line (1 action)" in line and "2 notes of steps" in line
+
+
 def follow_stage(stage):
     """For a run with --pad follow in STAGE: (a script source naming the follow setting, a first script of one press)."""
-    source, script = os.path.join(stage.dir, "gamepad_script.c"), os.path.join(stage.dir, "first.txt")
-    for path, text in ((source, '/* getenv("%s") */\n' % follow_pad.FOLLOW_SETTING),
-                       (script, "0.5 press start-button 0.5 # title screen: start\n")):
-        with open(path, "w") as f:
-            f.write(text)
+    source = write_follow_source(stage.dir)
+    script = written(stage.dir, "first.txt", "0.5 press start-button 0.5 # title screen: start\n")
     return source, script
 
 
@@ -131,9 +146,7 @@ def follow_rounds():
     """A repeated second script is added to the copy a round at a time, each once the round before was made, on the runtime's
     clock: the rounds do not drift, however late one was added."""
     with Stage() as stage:
-        second = os.path.join(stage.dir, "second.txt")
-        with open(second, "w") as f:
-            f.write("# a step forward\n0 stick left 0 1 # forward\n1 stick left 0 0 # stop\n")
+        second = written(stage.dir, "second.txt", "# a step forward\n0 stick left 0 1 # forward\n1 stick left 0 0 # stop\n")
         report, text, copy, game = followed_run(stage, "rounds", "100", "--then", second, "--then-at", "2", "--then-repeat",
                                                 "--seconds", "9")
     rounds, then = report["summary"]["followed script"]["rounds added"], report["settings"]["then"]
@@ -151,9 +164,8 @@ def follow_rounds():
 def follow_source():
     """--pad follow is refused when port/runtime's reader does not follow its file."""
     with Stage() as stage:
-        source, plain = follow_stage(stage)[0], os.path.join(stage.dir, "plain.c")
-        with open(plain, "w") as f:
-            f.write("/* no following */\n")
+        source, _ = follow_stage(stage)
+        plain = written(stage.dir, "plain.c", "/* no following */\n")
         dry = ("--dry-run", "--no-data", "--pad", "follow", "--script-source")
         status, _, err = capture(stage.argv(*dry, plain), stage.env())
         assert status != 0 and "does not follow its file" in err, err

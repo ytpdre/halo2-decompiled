@@ -12,6 +12,7 @@
 
    On Linux time_limit.c has the ways to end a run from outside, and an exit of its
    own that lets one thread alone end the program. thread_start.c lists the threads.
+   standstill.c looks whether the game still shows pictures.
    Their functions are weak names here, as the runtime's and the map watcher's are: a
    test's program links without those files, and the part is left out.
 
@@ -21,17 +22,26 @@
 #include <stddef.h>
 #include <stdio.h>
 
-/* The game's table of its map files, of which only the failed copies are read
-   here. It comes from the game's own header, so that a table with another name or
-   form there stops the build: a weak name alone would only be missing. */
+/* Read the failed copy records from the game's map file table.
+   Each file slot before those records takes 0x804 bytes for a handle and a
+   map header (include/cache_file_record.h). We need the size to locate the
+   records but never read the slots.
+   Use the game's table header so a change to its name or layout stops the
+   build. A weak declaration alone could leave the table missing. */
 struct s_cache_file
 {
 	unsigned char unread[0x804];
 };
 #include "cache_file_table.h"
+#include "cache_copy_requests.h"
 extern __typeof__(g_cache_file_table) g_cache_file_table __attribute__((weak));
 extern "C" void __cdecl port_link_map_given_up(char const *path, int ends) __attribute__((weak));
 extern "C" void __cdecl port_link_maps_watch(void (__cdecl *look)(void)) __attribute__((weak));
+
+/* standstill.c: is told once a second how many pictures the game has finished */
+#include "shader_pass_parameters.h"
+extern __typeof__(g_render_frame_count) g_render_frame_count __attribute__((weak));
+extern "C" void __cdecl port_link_pictures(unsigned long drawn) __attribute__((weak));
 
 #include "program_lifecycle.h"
 
@@ -57,8 +67,10 @@ extern "C" void __cdecl port_link_time_ready(void) __asm__("port_link_time_ready
 extern "C" void __cdecl port_link_signal_end(void) __asm__("port_link_signal_end") __attribute__((weak));
 /* thread_start.c: writes the main thread into the threads' table */
 extern "C" void __cdecl port_link_thread_main(void) __asm__("port_link_thread_main") __attribute__((weak));
-/* the runtime's count of the misaligned moves it made for the game (host_faults.h).
-   The line about it goes out by write: the game's headers have no standard error */
+/* Return the number of SSE instructions the runtime completes for the game,
+   including moves and packed arithmetic (host_faults.h). Store the number of
+   distinct instruction addresses in *places, up to 64.
+   Use write for the report because the game's headers have no standard error. */
 extern "C" unsigned long __cdecl port_link_fixup_count(unsigned long *places) __asm__("port_sse_fixup_count")
 	__attribute__((weak));
 extern "C" int __cdecl write(int fd, const void *data, unsigned long size);
@@ -82,12 +94,9 @@ static void port_link_put_number(char **at, unsigned long value)
 }
 #endif
 
-/* The game plays a map from a copy on its own drive. After so many copies that
-   failed it gives the map up (map_location_get, src/cache_copy_requests.cpp) and does
-   not say which file it was. */
-#define COPIES_TRIED 3
-
-/* names each map given up to port_link_map_given_up; ends: whether the program ends */
+/* Report each map the game gave up copying. The game plays from its own
+   copy and stops retrying at the limit in map_location_get without naming
+   the file. Pass ends through so the report can distinguish shutdown. */
 static void look_at_maps(int ends)
 {
 	if (!&g_cache_file_table || !port_link_map_given_up)
@@ -95,15 +104,17 @@ static void look_at_maps(int ends)
 	for (int i = 0; i < k_cache_copy_failure_record_count; i++)
 	{
 		s_cache_copy const *copy = &g_cache_file_table.copies[i];
-		if (copy->path[0] && copy->failure_count >= COPIES_TRIED)
+		if (copy->path[0] && copy->failure_count >= k_maximum_map_copy_failures)
 			port_link_map_given_up(copy->path, ends);
 	}
 }
 
-/* called by the map watcher while the program runs */
+/* called by the map watcher once a second while the program runs */
 static void __cdecl look_while_it_runs(void)
 {
 	look_at_maps(0);
+	if (&g_render_frame_count && port_link_pictures)
+		port_link_pictures((unsigned long)g_render_frame_count);
 }
 
 /* the end of the run, after what the port registered for it (the head of this file) */

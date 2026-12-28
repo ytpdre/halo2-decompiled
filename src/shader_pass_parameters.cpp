@@ -1,8 +1,11 @@
 // @flags /O2 /arch:SSE /Gr
 // Each shader pass combines fixed material values, inputs from the scene and animated parameters.
+// A pass sets up one draw. Its variant selects the programs that process vertices and color pixels.
 // Change masks track which inputs need a fresh value and which constants to send to the graphics device.
 // Start at shader_pass_apply, whose calls give the order of the work.
 // The renderer also sets its clip distances, screen rectangle, safe area and split-screen view bounds here.
+// render_is_widescreen and frame_mode_omits_screen_effects answer display and frame-mode questions.
+// real_floored_to_long rounds a real down to an integer.
 
 #include "tag_groups.h"
 #include "angles.h"
@@ -13,6 +16,7 @@
 #include "shader_input_state.h"
 #include "timed_effect.h"
 #include "base_definitions.h"
+#include "bit_vector.h"
 #include "packed_shader_alpha.h"
 #include "globals.h"
 #include "game_loop.h"
@@ -28,12 +32,16 @@
 #include "tag_function.h"
 #include "color_conversion.h"
 #include "color_packing.h"
+#include "bitmap_pixels.h"
 #include "render_lights_shadows_sky.h"
 #include "render_visibility_lists.h"
 #include "view_projection_and_weather.h"
 #include "camera_storage.h"
 #include "value_limits.h"
 #include "particle_tag_interface.h"
+
+#define k_shader_default_inverse_scale 100000.0f /* for a nonpositive screen scale */
+#define k_shader_minimum_rotation 0.0001f /* turns */
 
 // A range of a shader table (SHADER_RANGE_FIRST in shader_pass_records.h). Some of the functions below read it
 // through this struct, whose types match the original's code.
@@ -46,7 +54,7 @@ struct s_packed_shader_range
 
 // Tells which changes make a shader input out of date. Scalars, vectors and switches each number their keys from zero.
 // Each dependency sets a bit for that key in the corresponding change mask.
-struct input_mapping_entry
+struct s_shader_input_dependency
 {
 	byte type;  /* e_shader_input_type */
 	signed char key;
@@ -63,117 +71,131 @@ struct input_mapping_entry
 
 enum { k_shader_input_dependency_count = 0x5e };
 
-// The first number of a row is the type (1 scalar, 2 vector, 3 switch) and the second the key. The numbers after the
-// first braces are the flags in the order of the record: shader, object, light, object lighting, view, then padding
-// and extra. Nothing reads the bytes in braces. The first row has key -1 and sets no bits.
-input_mapping_entry g_shader_input_dependency_table[k_shader_input_dependency_count] =
+// Each row starts with the input type and its key within that type.
+// Look up scalar keys in shader_input_get_scalar in render_lights_shadows_sky.cpp,
+// vector keys in e_shader_external_vector in shader_external_vector.cpp,
+// and switch keys in shader_external_index_get in render_visibility_lists.cpp.
+// The table includes keys that the input readers do not handle.
+// The numbers after the first braces give the flags for shader, object, light,
+// object lighting and view, followed by padding and extra.
+// Nothing reads the bytes in braces. The first row has key -1 and sets no bits.
+s_shader_input_dependency g_shader_input_dependency_table[k_shader_input_dependency_count] =
 {
-	{ 1, -1, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 0, 0, 0, { 0x00, 0x00, 0x01 } },
-	{ 2, 0, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 1, { 0x00, 0x00, 0x02 } },
-	{ 2, 1, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 1, { 0x00, 0x00, 0x03 } },
-	{ 2, 2, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 1, { 0x00, 0x00, 0x04 } },
-	{ 2, 3, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 1, 0, 0, 0, 0, 0, { 0x00, 0x00, 0x05 } },
-	{ 2, 4, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 1, 0, 0, 0, 0, 0, { 0x00, 0x00, 0x06 } },
-	{ 1, 0, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 1, 0, 0, 0, 0, 0, { 0x00, 0x00, 0x07 } },
-	{ 2, 5, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x08 } },
-	{ 2, 6, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x09 } },
-	{ 2, 7, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 1, { 0x00, 0x00, 0x0a } },
-	{ 2, 8, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 1, { 0x00, 0x00, 0x0b } },
-	{ 2, 9, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 1, { 0x00, 0x00, 0x0c } },
-	{ 2, 10, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 1, { 0x00, 0x00, 0x0d } },
-	{ 2, 11, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 1, { 0x00, 0x00, 0x0e } },
-	{ 2, 12, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 1, { 0x00, 0x00, 0x0f } },
-	{ 1, 1, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x10 } },
-	{ 2, 13, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x11 } },
-	{ 1, 2, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 0, 1, 0, 0, 0, { 0x00, 0x00, 0x12 } },
-	{ 2, 14, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 0, 1, 0, 0, 1, { 0x00, 0x00, 0x13 } },
-	{ 2, 15, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 0, 1, 0, 0, 0, { 0x00, 0x00, 0x14 } },
-	{ 2, 16, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 0, 1, 0, 0, 1, { 0x00, 0x00, 0x15 } },
-	{ 2, 17, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 0, 1, 0, 0, 0, { 0x00, 0x00, 0x16 } },
-	{ 2, 18, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x17 } },
-	{ 1, 10, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x18 } },
-	{ 2, 19, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x19 } },
-	{ 1, 3, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x1a } },
-	{ 1, 4, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x1b } },
-	{ 1, 5, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x1c } },
-	{ 1, 6, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x1d } },
-	{ 2, 20, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x1e } },
-	{ 1, 7, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x1f } },
-	{ 1, 8, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 1, 0, 0, 0, 0, 0, { 0x00, 0x00, 0x20 } },
-	{ 1, 9, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 1, 0, 0, 0, 0, 0, { 0x00, 0x00, 0x21 } },
-	{ 3, 0, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x22 } },
-	{ 3, 1, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x23 } },
-	{ 3, 2, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x24 } },
-	{ 3, 3, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x25 } },
-	{ 3, 4, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 1, 0, 0, 0, 0, 0, 0, { 0x00, 0x00, 0x26 } },
-	{ 1, 11, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 0, 0, 0, { 0x00, 0x00, 0x27 } },
-	{ 1, 12, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 0, 0, 0, { 0x00, 0x00, 0x28 } },
-	{ 1, 13, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 0, 0, 0, { 0x00, 0x00, 0x29 } },
-	{ 1, 14, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 0, 0, 0, { 0x00, 0x00, 0x2a } },
-	{ 1, 15, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 0, 0, 0, { 0x00, 0x00, 0x2b } },
-	{ 1, 16, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 1, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x2c } },
-	{ 1, 17, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x2d } },
-	{ 1, 18, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x2e } },
-	{ 1, 19, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x2f } },
-	{ 1, 20, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x30 } },
-	{ 2, 21, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 1, 0, 0, 0, 0, 0, { 0x00, 0x00, 0x31 } },
-	{ 2, 22, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 1, 0, 0, 0, 0, 0, { 0x00, 0x00, 0x32 } },
-	{ 2, 23, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 1, 0, 0, 1, 0, 0, 0, { 0x00, 0x00, 0x33 } },
-	{ 3, 5, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 1, 0, 0, 0, 0, 0, 0, { 0x00, 0x00, 0x34 } },
-	{ 2, 24, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 1, 0, 0, 1, 0, 0, 0, { 0x00, 0x00, 0x35 } },
-	{ 1, 21, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 1, 0, 0, 0, 0, 0, 0, { 0x00, 0x00, 0x36 } },
-	{ 1, 22, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 1, 0, 0, 0, { 0x00, 0x00, 0x37 } },
-	{ 1, 23, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 0, 1, 0, 0, 0, { 0x00, 0x00, 0x38 } },
-	{ 1, 24, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x39 } },
-	{ 2, 25, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x3a } },
-	{ 2, 26, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x3b } },
-	{ 1, 25, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x3c } },
-	{ 1, 26, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x3d } },
-	{ 1, 27, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x3e } },
-	{ 1, 28, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x3f } },
-	{ 2, 27, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x40 } },
-	{ 2, 28, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x41 } },
-	{ 1, 29, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x42 } },
-	{ 1, 30, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x43 } },
-	{ 1, 31, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x44 } },
-	{ 1, 32, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x45 } },
-	{ 2, 29, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x46 } },
-	{ 2, 30, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x47 } },
-	{ 1, 33, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x48 } },
-	{ 2, 31, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x49 } },
-	{ 2, 32, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x4a } },
-	{ 1, 34, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x4b } },
-	{ 1, 35, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x4c } },
-	{ 1, 36, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x4d } },
-	{ 2, 33, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x4e } },
-	{ 2, 34, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x4f } },
-	{ 2, 35, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 1, 0, 0, 1, 0, 0, 0, { 0x00, 0x00, 0x50 } },
-	{ 3, 6, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x51 } },
-	{ 3, 7, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x52 } },
-	{ 1, 37, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 1, 0, 0, 0, 0, 0, { 0x00, 0x00, 0x53 } },
-	{ 1, 38, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 1, 0, 0, 0, 0, 0, { 0x00, 0x00, 0x54 } },
-	{ 2, 36, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x55 } },
-	{ 2, 37, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x56 } },
-	{ 2, 38, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x57 } },
-	{ 2, 39, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x58 } },
-	{ 2, 40, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 1, 0, 0, 0, 0, 0, { 0x00, 0x00, 0x59 } },
-	{ 2, 41, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 1, { 0x00, 0x00, 0x5a } },
-	{ 1, 39, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x5b } },
-	{ 1, 40, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x5c } },
-	{ 1, 41, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x5d } },
-	{ 1, 42, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x00 } }
+	{ _shader_input_scalar, -1, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 0, 0, 0, { 0x00, 0x00, 0x01 } },
+	{ _shader_input_vector, 0, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 1, { 0x00, 0x00, 0x02 } },
+	{ _shader_input_vector, 1, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 1, { 0x00, 0x00, 0x03 } },
+	{ _shader_input_vector, 2, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 1, { 0x00, 0x00, 0x04 } },
+	{ _shader_input_vector, 3, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 1, 0, 0, 0, 0, 0, { 0x00, 0x00, 0x05 } },
+	{ _shader_input_vector, 4, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 1, 0, 0, 0, 0, 0, { 0x00, 0x00, 0x06 } },
+	{ _shader_input_scalar, 0, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 1, 0, 0, 0, 0, 0, { 0x00, 0x00, 0x07 } },
+	{ _shader_input_vector, 5, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x08 } },
+	{ _shader_input_vector, 6, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x09 } },
+	{ _shader_input_vector, 7, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 1, { 0x00, 0x00, 0x0a } },
+	{ _shader_input_vector, 8, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 1, { 0x00, 0x00, 0x0b } },
+	{ _shader_input_vector, 9, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 1, { 0x00, 0x00, 0x0c } },
+	{ _shader_input_vector, 10, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 1, { 0x00, 0x00, 0x0d } },
+	{ _shader_input_vector, 11, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 1, { 0x00, 0x00, 0x0e } },
+	{ _shader_input_vector, 12, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 1, { 0x00, 0x00, 0x0f } },
+	{ _shader_input_scalar, 1, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x10 } },
+	{ _shader_input_vector, 13, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x11 } },
+	{ _shader_input_scalar, 2, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 0, 1, 0, 0, 0, { 0x00, 0x00, 0x12 } },
+	{ _shader_input_vector, 14, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 0, 1, 0, 0, 1, { 0x00, 0x00, 0x13 } },
+	{ _shader_input_vector, 15, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 0, 1, 0, 0, 0, { 0x00, 0x00, 0x14 } },
+	{ _shader_input_vector, 16, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 0, 1, 0, 0, 1, { 0x00, 0x00, 0x15 } },
+	{ _shader_input_vector, 17, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 0, 1, 0, 0, 0, { 0x00, 0x00, 0x16 } },
+	{ _shader_input_vector, 18, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x17 } },
+	{ _shader_input_scalar, 10, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x18 } },
+	{ _shader_input_vector, 19, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x19 } },
+	{ _shader_input_scalar, 3, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x1a } },
+	{ _shader_input_scalar, 4, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x1b } },
+	{ _shader_input_scalar, 5, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x1c } },
+	{ _shader_input_scalar, 6, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x1d } },
+	{ _shader_input_vector, 20, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x1e } },
+	{ _shader_input_scalar, 7, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x1f } },
+	{ _shader_input_scalar, 8, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 1, 0, 0, 0, 0, 0, { 0x00, 0x00, 0x20 } },
+	{ _shader_input_scalar, 9, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 1, 0, 0, 0, 0, 0, { 0x00, 0x00, 0x21 } },
+	{ _shader_input_switch, 0, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x22 } },
+	{ _shader_input_switch, 1, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x23 } },
+	{ _shader_input_switch, 2, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x24 } },
+	{ _shader_input_switch, 3, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x25 } },
+	{ _shader_input_switch, 4, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 1, 0, 0, 0, 0, 0, 0, { 0x00, 0x00, 0x26 } },
+	{ _shader_input_scalar, 11, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 0, 0, 0, { 0x00, 0x00, 0x27 } },
+	{ _shader_input_scalar, 12, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 0, 0, 0, { 0x00, 0x00, 0x28 } },
+	{ _shader_input_scalar, 13, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 0, 0, 0, { 0x00, 0x00, 0x29 } },
+	{ _shader_input_scalar, 14, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 0, 0, 0, { 0x00, 0x00, 0x2a } },
+	{ _shader_input_scalar, 15, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 0, 0, 0, { 0x00, 0x00, 0x2b } },
+	{ _shader_input_scalar, 16, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 1, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x2c } },
+	{ _shader_input_scalar, 17, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x2d } },
+	{ _shader_input_scalar, 18, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x2e } },
+	{ _shader_input_scalar, 19, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x2f } },
+	{ _shader_input_scalar, 20, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x30 } },
+	{ _shader_input_vector, 21, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 1, 0, 0, 0, 0, 0, { 0x00, 0x00, 0x31 } },
+	{ _shader_input_vector, 22, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 1, 0, 0, 0, 0, 0, { 0x00, 0x00, 0x32 } },
+	{ _shader_input_vector, 23, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 1, 0, 0, 1, 0, 0, 0, { 0x00, 0x00, 0x33 } },
+	{ _shader_input_switch, 5, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 1, 0, 0, 0, 0, 0, 0, { 0x00, 0x00, 0x34 } },
+	{ _shader_input_vector, 24, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 1, 0, 0, 1, 0, 0, 0, { 0x00, 0x00, 0x35 } },
+	{ _shader_input_scalar, 21, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 1, 0, 0, 0, 0, 0, 0, { 0x00, 0x00, 0x36 } },
+	{ _shader_input_scalar, 22, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 1, 0, 0, 0, { 0x00, 0x00, 0x37 } },
+	{ _shader_input_scalar, 23, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 0, 1, 0, 0, 0, { 0x00, 0x00, 0x38 } },
+	{ _shader_input_scalar, 24, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x39 } },
+	{ _shader_input_vector, 25, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x3a } },
+	{ _shader_input_vector, 26, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x3b } },
+	{ _shader_input_scalar, 25, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x3c } },
+	{ _shader_input_scalar, 26, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x3d } },
+	{ _shader_input_scalar, 27, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x3e } },
+	{ _shader_input_scalar, 28, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x3f } },
+	{ _shader_input_vector, 27, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x40 } },
+	{ _shader_input_vector, 28, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x41 } },
+	{ _shader_input_scalar, 29, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x42 } },
+	{ _shader_input_scalar, 30, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x43 } },
+	{ _shader_input_scalar, 31, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x44 } },
+	{ _shader_input_scalar, 32, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x45 } },
+	{ _shader_input_vector, 29, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x46 } },
+	{ _shader_input_vector, 30, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x47 } },
+	{ _shader_input_scalar, 33, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x48 } },
+	{ _shader_input_vector, 31, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x49 } },
+	{ _shader_input_vector, 32, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x4a } },
+	{ _shader_input_scalar, 34, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x4b } },
+	{ _shader_input_scalar, 35, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x4c } },
+	{ _shader_input_scalar, 36, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x4d } },
+	{ _shader_input_vector, 33, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x4e } },
+	{ _shader_input_vector, 34, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x4f } },
+	{ _shader_input_vector, 35, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 1, 0, 0, 1, 0, 0, 0, { 0x00, 0x00, 0x50 } },
+	{ _shader_input_switch, 6, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x51 } },
+	{ _shader_input_switch, 7, { 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x52 } },
+	{ _shader_input_scalar, 37, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 1, 0, 0, 0, 0, 0, { 0x00, 0x00, 0x53 } },
+	{ _shader_input_scalar, 38, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 1, 0, 0, 0, 0, 0, { 0x00, 0x00, 0x54 } },
+	{ _shader_input_vector, 36, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x55 } },
+	{ _shader_input_vector, 37, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x56 } },
+	{ _shader_input_vector, 38, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x57 } },
+	{ _shader_input_vector, 39, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x58 } },
+	{ _shader_input_vector, 40, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 1, 0, 0, 0, 0, 0, { 0x00, 0x00, 0x59 } },
+	{ _shader_input_vector, 41, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 1, { 0x00, 0x00, 0x5a } },
+	{ _shader_input_scalar, 39, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 0, 0, 1, 0, 0, { 0x00, 0x00, 0x5b } },
+	{ _shader_input_scalar, 40, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x5c } },
+	{ _shader_input_scalar, 41, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x5d } },
+	{ _shader_input_scalar, 42, { 0x00, 0x01, 0x00, 0x00, 0x00 }, 0, 0, 1, 0, 0, 0, 0, { 0x00, 0x00, 0x00 } }
 };
 
 // Each bit selects an input key. extra_vector_mask marks the vector keys with extra set in the table, and
 // nothing reads it.
-struct input_bit_vectors
+struct s_shader_input_change_masks
 {
 	dword view_switch_mask, shader_switch_mask, object_lighting_switch_mask, light_switch_mask, object_switch_mask;
-	dword shader_scalar_mask[2], view_scalar_mask[2], object_lighting_scalar_mask[2], light_scalar_mask[2], object_scalar_mask[2], extra_vector_mask[2];
-	dword shader_vector_mask[2], view_vector_mask[2], object_lighting_vector_mask[2], light_vector_mask[2], object_vector_mask[2];
+	dword shader_scalar_mask[k_shader_input_mask_words];
+	dword view_scalar_mask[k_shader_input_mask_words];
+	dword object_lighting_scalar_mask[k_shader_input_mask_words];
+	dword light_scalar_mask[k_shader_input_mask_words];
+	dword object_scalar_mask[k_shader_input_mask_words];
+	dword extra_vector_mask[k_shader_input_mask_words];
+	dword shader_vector_mask[k_shader_input_mask_words];
+	dword view_vector_mask[k_shader_input_mask_words];
+	dword object_lighting_vector_mask[k_shader_input_mask_words];
+	dword light_vector_mask[k_shader_input_mask_words];
+	dword object_vector_mask[k_shader_input_mask_words];
 };
 
-input_bit_vectors g_shader_input_change_masks;
+s_shader_input_change_masks g_shader_input_change_masks;
 
 void shader_load_fixed_vertex_values(s_render_reset_state *shader, word const *range);
 void shader_load_fixed_pixel_colors(s_render_reset_state *shader, word const *range);
@@ -196,10 +218,10 @@ PRIVATE inline s_material_shader_data const *material_get_data(long tag)
 	return ((s_material_shader *)g_tag_instances[tag & k_tag_index_mask].bytes)->data;
 }
 
-// Prepares a draw: brings the shader's values, textures and device states up to date and sends them to the device.
-// The four indices select a detail group of the material, a stage, a pass and a variant in that order. A new material
-// tag or a different pass record reloads the fixed values. A switch can change the pixel program
-// within the same pass.
+// Prepares a draw by updating the shader's values, textures and device states and sending them to the device.
+// The four indices select a detail group of the material, a stage, a pass and a variant in that order.
+// A change of material tag, pass definition or variant reloads the fixed values.
+// A switch can change the pixel program within the same pass.
 // @retail 0x16b90
 void __stdcall shader_pass_apply(s_render_reset_state *shader, long tag, long group, long stage,
 	long pass_index, long variant, real scale)
@@ -225,14 +247,14 @@ void __stdcall shader_pass_apply(s_render_reset_state *shader, long tag, long gr
 	if (scale > 0.0f)
 		inverse = 1.0f / scale;
 	else
-		inverse = 100000.0f;
+		inverse = k_shader_default_inverse_scale;
 	shader->inverse_scale = inverse;
 	shader->scale_bias = (real)log((double)inverse) * k_natural_log_of_two;
 	memset(&shader->changed_switches, 0, sizeof(dword));
 	shader->program_changed = false;
 	shader->changed_constants0 = 0;
 	shader->changed_constants1 = 0;
-	// Load what stays the same as long as the material and the pass do.
+	// Reload the fixed values when the material tag, pass definition or variant changes.
 	if (changed || different_tag)
 	{
 		material = material_get_data(tag);
@@ -248,9 +270,9 @@ void __stdcall shader_pass_apply(s_render_reset_state *shader, long tag, long gr
 		shader->pass = pass;
 		s_shader_fixed_value_ranges *&range = shader->fixed_values;
 		range = TABLE_ENTRY(s_shader_fixed_value_ranges, shader->tables->variants, SHADER_RANGE_FIRST(pass->variant_range) + variant);
-		for (long word_index = 0; word_index < 2; ++word_index)
+		for (long word_index = 0; word_index < k_shader_input_mask_words; ++word_index)
 			shader->dirty_scalar_mask[word_index] |= g_shader_input_change_masks.shader_scalar_mask[word_index];
-		for (long mask_index = 0; mask_index < 2; ++mask_index)
+		for (long mask_index = 0; mask_index < k_shader_input_mask_words; ++mask_index)
 			shader->dirty_vector_mask[mask_index] |= g_shader_input_change_masks.shader_vector_mask[mask_index];
 		shader->dirty_switch_mask |= g_shader_input_change_masks.shader_switch_mask;
 		shader_state_load_bitmaps(shader, &range->texture_range);
@@ -280,7 +302,7 @@ void __stdcall shader_pass_apply(s_render_reset_state *shader, long tag, long gr
 		shader->program_changed = true;
 		// Build the program from parts if the count is nonzero.
 		// The upper seven bits of the high byte hold the count. Its low bit belongs to the first index.
-		if (!(((byte const *)&record->combiner_range)[1] & 0xfe))
+		if (!(((byte const *)&record->combiner_part_range)[k_shader_range_high_byte] & k_shader_range_count_high_byte_mask))
 			memcpy(&shader->program, record->pixel_program, sizeof(shader->program));
 		else
 			shader_state_build_combiners(shader);
@@ -308,17 +330,46 @@ void __stdcall shader_pass_apply(s_render_reset_state *shader, long tag, long gr
 		shader_submit_changed_pixel_constants(shader);
 }
 
+// Columns of the dependency table built below, in the order of the flags in s_shader_input_dependency.
+enum
+{
+	_shader_column_shader,
+	_shader_column_object,
+	_shader_column_light,
+	_shader_column_object_lighting,
+	_shader_column_view,
+	k_shader_dependency_column_count
+};
+
 // Collects the inputs that depend on the shader, view, light, object or object lighting in a mask for each.
 // A change of one of these can then mark all affected inputs without walking the table again.
 // @retail 0x167a0
 void shader_inputs_build_change_masks()
 {
 	// A row for each type of input, a column for each source that an input can depend on.
-	dword *tables[4][5] = {
+	dword *tables[_shader_input_switch + 1][k_shader_dependency_column_count] = {
 		{ 0, 0, 0, 0, 0 },
-		{ g_shader_input_change_masks.shader_scalar_mask, g_shader_input_change_masks.object_scalar_mask, g_shader_input_change_masks.light_scalar_mask, g_shader_input_change_masks.object_lighting_scalar_mask, g_shader_input_change_masks.view_scalar_mask },
-		{ g_shader_input_change_masks.shader_vector_mask, g_shader_input_change_masks.object_vector_mask, g_shader_input_change_masks.light_vector_mask, g_shader_input_change_masks.object_lighting_vector_mask, g_shader_input_change_masks.view_vector_mask },
-		{ &g_shader_input_change_masks.shader_switch_mask, &g_shader_input_change_masks.object_switch_mask, &g_shader_input_change_masks.light_switch_mask, &g_shader_input_change_masks.object_lighting_switch_mask, &g_shader_input_change_masks.view_switch_mask },
+		{
+			g_shader_input_change_masks.shader_scalar_mask,
+			g_shader_input_change_masks.object_scalar_mask,
+			g_shader_input_change_masks.light_scalar_mask,
+			g_shader_input_change_masks.object_lighting_scalar_mask,
+			g_shader_input_change_masks.view_scalar_mask
+		},
+		{
+			g_shader_input_change_masks.shader_vector_mask,
+			g_shader_input_change_masks.object_vector_mask,
+			g_shader_input_change_masks.light_vector_mask,
+			g_shader_input_change_masks.object_lighting_vector_mask,
+			g_shader_input_change_masks.view_vector_mask
+		},
+		{
+			&g_shader_input_change_masks.shader_switch_mask,
+			&g_shader_input_change_masks.object_switch_mask,
+			&g_shader_input_change_masks.light_switch_mask,
+			&g_shader_input_change_masks.object_lighting_switch_mask,
+			&g_shader_input_change_masks.view_switch_mask
+		},
 	};
 
 	memset(g_shader_input_change_masks.object_vector_mask, 0, sizeof(g_shader_input_change_masks.object_vector_mask));
@@ -338,21 +389,27 @@ void shader_inputs_build_change_masks()
 	g_shader_input_change_masks.view_switch_mask = 0;
 	g_shader_input_change_masks.shader_switch_mask = 0;
 
-	input_mapping_entry *entry = g_shader_input_dependency_table;
+	// Each dependency sets the input's bit in every column that can change its value.
+	s_shader_input_dependency *entry = g_shader_input_dependency_table;
 	for (long i = k_shader_input_dependency_count; i > 0; i--, entry++)
 	{
 		if (entry->depends_on_shader)
-			tables[entry->type][0][entry->key >> 5] |= 1 << (entry->key & 0x1f);
+			tables[entry->type][_shader_column_shader][entry->key >> k_bit_vector_dword_shift] |=
+				1 << (entry->key & k_bit_vector_dword_mask);
 		if (entry->depends_on_object)
-			tables[entry->type][1][entry->key >> 5] |= 1 << (entry->key & 0x1f);
+			tables[entry->type][_shader_column_object][entry->key >> k_bit_vector_dword_shift] |=
+				1 << (entry->key & k_bit_vector_dword_mask);
 		if (entry->depends_on_light)
-			tables[entry->type][2][entry->key >> 5] |= 1 << (entry->key & 0x1f);
+			tables[entry->type][_shader_column_light][entry->key >> k_bit_vector_dword_shift] |=
+				1 << (entry->key & k_bit_vector_dword_mask);
 		if (entry->uses_object_lighting)
-			tables[entry->type][3][entry->key >> 5] |= 1 << (entry->key & 0x1f);
+			tables[entry->type][_shader_column_object_lighting][entry->key >> k_bit_vector_dword_shift] |=
+				1 << (entry->key & k_bit_vector_dword_mask);
 		if (entry->depends_on_view)
-			tables[entry->type][4][entry->key >> 5] |= 1 << (entry->key & 0x1f);
+			tables[entry->type][_shader_column_view][entry->key >> k_bit_vector_dword_shift] |=
+				1 << (entry->key & k_bit_vector_dword_mask);
 		if (entry->extra && entry->type == _shader_input_vector)
-			g_shader_input_change_masks.extra_vector_mask[entry->key >> 5] |= 1 << (entry->key & 0x1f);
+			g_shader_input_change_masks.extra_vector_mask[entry->key >> k_bit_vector_dword_shift] |= 1 << (entry->key & k_bit_vector_dword_mask);
 	}
 }
 
@@ -396,13 +453,14 @@ void shader_load_fixed_vertex_values(s_render_reset_state *shader, word const *r
 	for (long i = 0; i < SHADER_RANGE_COUNT(*range); ++target, ++i)
 	{
 		word packed = target->destination;
-		long bank = packed >> k_shader_vertex_value_constant_bit;
+		// Bit zero now selects the bank. The component and texture bits remain above it.
+		long destination_from_bank_bit = packed >> k_shader_vertex_value_constant_bit;
 		long slot = SHADER_VERTEX_VALUE_INDEX(packed);
-		dword *base = outputs.banks[bank & 1];
-		dword *out = base + slot * 4;
-		dword *source = values + target->source * 4;
+		dword *base = outputs.banks[destination_from_bank_bit & 1];
+		dword *out = base + slot * (long)k_shader_vertex_slot_components;
+		dword *source = values + target->source * (long)k_shader_vertex_slot_components;
 		// Even a single component marks the whole slot for upload.
-		dword *mask = outputs.masks[bank & 1];
+		dword *mask = outputs.masks[destination_from_bank_bit & 1];
 		*mask |= 1 << slot;
 		switch (SHADER_VERTEX_VALUE_COMPONENT((dword)target->destination))
 		{
@@ -518,6 +576,8 @@ bool frame_mode_omits_screen_effects()
 	return g_frame_parameters.mode >= k_first_frame_mode_without_screen_effects && g_frame_parameters.mode <= k_last_unused_frame_mode;
 }
 
+// Returns the greatest integer that does not exceed the value.
+// This declaration keeps the rounding operation out of line to match the original code.
 inline __declspec(noinline) long real_floored_to_long(real value);
 
 // Returns the greatest integer that is not above the value.
@@ -543,11 +603,11 @@ long real_floored_to_long(real value)
 // @retail 0x1bdf0
 void shader_inputs_mark_view_changed(void)
 {
-	g_shader_input_state.input_masks[0] |= g_shader_input_change_masks.view_scalar_mask[0];
-	g_shader_input_state.input_masks[1] |= g_shader_input_change_masks.view_scalar_mask[1];
-	g_shader_input_state.input_masks[2] |= g_shader_input_change_masks.view_vector_mask[0];
-	g_shader_input_state.input_masks[3] |= g_shader_input_change_masks.view_vector_mask[1];
-	g_shader_input_state.input_masks[4] |= g_shader_input_change_masks.view_switch_mask;
+	g_shader_input_state.input_masks[_shader_input_mask_scalar_low] |= g_shader_input_change_masks.view_scalar_mask[0];
+	g_shader_input_state.input_masks[_shader_input_mask_scalar_high] |= g_shader_input_change_masks.view_scalar_mask[1];
+	g_shader_input_state.input_masks[_shader_input_mask_vector_low] |= g_shader_input_change_masks.view_vector_mask[0];
+	g_shader_input_state.input_masks[_shader_input_mask_vector_high] |= g_shader_input_change_masks.view_vector_mask[1];
+	g_shader_input_state.input_masks[_shader_input_mask_switches] |= g_shader_input_change_masks.view_switch_mask;
 }
 
 // Marks the shader inputs that need fresh values for the new light. A pass reads them again when it next uses them.
@@ -555,52 +615,55 @@ void shader_inputs_mark_view_changed(void)
 // @retail 0x1be50
 void shader_inputs_mark_light_changed(void)
 {
-	g_shader_input_state.input_masks[0] |= g_shader_input_change_masks.light_scalar_mask[0];
-	g_shader_input_state.input_masks[1] |= g_shader_input_change_masks.light_scalar_mask[1];
-	g_shader_input_state.input_masks[2] |= g_shader_input_change_masks.light_vector_mask[0];
-	g_shader_input_state.input_masks[3] |= g_shader_input_change_masks.light_vector_mask[1];
-	g_shader_input_state.input_masks[4] |= g_shader_input_change_masks.light_switch_mask;
+	g_shader_input_state.input_masks[_shader_input_mask_scalar_low] |= g_shader_input_change_masks.light_scalar_mask[0];
+	g_shader_input_state.input_masks[_shader_input_mask_scalar_high] |= g_shader_input_change_masks.light_scalar_mask[1];
+	g_shader_input_state.input_masks[_shader_input_mask_vector_low] |= g_shader_input_change_masks.light_vector_mask[0];
+	g_shader_input_state.input_masks[_shader_input_mask_vector_high] |= g_shader_input_change_masks.light_vector_mask[1];
+	g_shader_input_state.input_masks[_shader_input_mask_switches] |= g_shader_input_change_masks.light_switch_mask;
 }
 
-// Selects the object that is drawn. Its context supplies the function values and lighting of the shader inputs, and a
-// change marks both for refresh. Clearing it always marks them, even when the context was already empty.
+// Selects the context that supplies function values and lighting to the shader.
+// The HUD and particles can supply their own contexts. Changing the context marks both sets of inputs
+// for refresh. Clearing it always marks them, even when the context was already empty.
 // @retail 0x1bd50
 void shader_inputs_set_context(void *context)
 {
 	if (g_shader_input_context != context || !context)
 	{
 		g_shader_input_context = (s_shader_input_context *)context;
-		g_shader_input_state.input_masks[0] |= g_shader_input_change_masks.object_scalar_mask[0];
-		g_shader_input_state.input_masks[1] |= g_shader_input_change_masks.object_scalar_mask[1];
-		g_shader_input_state.input_masks[2] |= g_shader_input_change_masks.object_vector_mask[0];
-		g_shader_input_state.input_masks[3] |= g_shader_input_change_masks.object_vector_mask[1];
-		g_shader_input_state.input_masks[4] |= g_shader_input_change_masks.object_switch_mask;
-		g_shader_input_state.input_masks[0] |= g_shader_input_change_masks.object_lighting_scalar_mask[0];
-		g_shader_input_state.input_masks[1] |= g_shader_input_change_masks.object_lighting_scalar_mask[1];
-		g_shader_input_state.input_masks[2] |= g_shader_input_change_masks.object_lighting_vector_mask[0];
-		g_shader_input_state.input_masks[3] |= g_shader_input_change_masks.object_lighting_vector_mask[1];
-		g_shader_input_state.input_masks[4] |= g_shader_input_change_masks.object_lighting_switch_mask;
+		g_shader_input_state.input_masks[_shader_input_mask_scalar_low] |= g_shader_input_change_masks.object_scalar_mask[0];
+		g_shader_input_state.input_masks[_shader_input_mask_scalar_high] |= g_shader_input_change_masks.object_scalar_mask[1];
+		g_shader_input_state.input_masks[_shader_input_mask_vector_low] |= g_shader_input_change_masks.object_vector_mask[0];
+		g_shader_input_state.input_masks[_shader_input_mask_vector_high] |= g_shader_input_change_masks.object_vector_mask[1];
+		g_shader_input_state.input_masks[_shader_input_mask_switches] |= g_shader_input_change_masks.object_switch_mask;
+		g_shader_input_state.input_masks[_shader_input_mask_scalar_low] |= g_shader_input_change_masks.object_lighting_scalar_mask[0];
+		g_shader_input_state.input_masks[_shader_input_mask_scalar_high] |= g_shader_input_change_masks.object_lighting_scalar_mask[1];
+		g_shader_input_state.input_masks[_shader_input_mask_vector_low] |= g_shader_input_change_masks.object_lighting_vector_mask[0];
+		g_shader_input_state.input_masks[_shader_input_mask_vector_high] |= g_shader_input_change_masks.object_lighting_vector_mask[1];
+		g_shader_input_state.input_masks[_shader_input_mask_switches] |= g_shader_input_change_masks.object_lighting_switch_mask;
 	}
 }
 
-// Evaluates a shader animation curve using an input from the context or frame time divided by the period.
-// For curves with two ranges, the context supplies the blend between them. Time inputs need a curve header.
-// Only periodic curves keep the whole cycles of the time input.
+// Returns the animation curve's fraction from 0 to 1. The caller maps it to a scalar range or selects a color.
+// The two names are string handles. input_name selects an input from the context.
+// With input_name zero, frame time divided by the period replaces the sampled input.
+// range_name selects the blend between the two ranges of a curve that has both.
+// Time inputs need a curve header. Only periodic curves keep the whole cycles of the time input.
 // @retail 0x1b230
-real shader_function_evaluate(s_function_data const *definition, long input_index, long range_index, real period)
+real shader_function_evaluate(s_function_data const *definition, long input_name, long range_name, real period)
 {
 	// Taking the parameter addresses here and below matches the original's code.
-	(void)&range_index;
+	(void)&range_name;
 	(void)&period;
 	real input = 0.0f;
 	real range = 0.0f;
 	s_shader_input_context *state = g_shader_input_context;
 	if (state && state->read_function_value)
 	{
-		input = state->read_function_value(state->object_index, input_index);
-		range = g_shader_input_context->read_function_value(g_shader_input_context->object_index, range_index);
+		input = state->read_function_value(state->object_index, input_name);
+		range = g_shader_input_context->read_function_value(g_shader_input_context->object_index, range_name);
 	}
-	if (!input_index)
+	if (!input_name)
 	{
 		input = (real)(g_frame_parameters.time / period);
 		if (definition->header->type != _function_periodic)
@@ -608,6 +671,8 @@ real shader_function_evaluate(s_function_data const *definition, long input_inde
 	}
 	return tag_function_evaluate_fraction(definition, input, range);
 }
+
+CHECK_LAYOUT(k_shader_texture_value_count == _shader_texture_rotation + 1);
 
 // Writes the present values of the texture animations: the bitmap frame, scale, offset and rotation of each texture.
 // Separate curves can drive several of these values for one texture.
@@ -628,7 +693,7 @@ void shader_animate_texture_values(s_render_reset_state *shader, word const *ran
 			{
 				s_shader_animated_parameter *parameter = TABLE_ENTRY(s_shader_animated_parameter, shader->material->animated_parameters, reference->parameter_index);
 				s_function_data const *curve = &parameter->function;
-				real value = shader_function_evaluate(curve, parameter->input_index, parameter->range_index, parameter->period);
+				real value = shader_function_evaluate(curve, parameter->input_name, parameter->range_name, parameter->period);
 				s_function_header *header = curve->header;
 				if (!(header->flags & k_function_output_kind_mask))
 				{
@@ -640,7 +705,11 @@ void shader_animate_texture_values(s_render_reset_state *shader, word const *ran
 						value = 1.0f;
 					value = (upper - lower) * value + lower;
 				}
-				(&shader->textures[0].frame)[target->texture * k_shader_texture_slot_reals + reference->texture_value] = value;
+				// This sets textures[target->texture].animated_values[reference->texture_value].
+				// The original counts in reals from the first frame. Selecting the texture first
+				// changes the address calculation.
+				((real *)((byte *)shader->textures + (long)offsetof(s_shader_texture_slot, animated_values)))
+					[target->texture * k_shader_texture_slot_reals + reference->texture_value] = value;
 			}
 		}
 	}
@@ -685,9 +754,9 @@ void shader_pass_animate_textures(s_render_reset_state *shader, long group, long
 // Writes the requested parts of the texture coordinate transform into a vertex value and always returns true.
 // Rotation is in turns about the center of the texture.
 // @retail 0x1b790
-bool shader_texture_transform_get_components(s_render_reset_state const *shader, long index, real *out, long component)
+bool shader_texture_transform_get_components(s_render_reset_state const *shader, long material_texture_index, real *out, long component)
 {
-	s_shader_texture_slot const *texture = SHADER_STATE_TEXTURE_SLOT(shader, index);
+	s_shader_texture_slot const *texture = SHADER_STATE_TEXTURE_SLOT(shader, material_texture_index);
 	real sine = 0.0f;
 	real cosine = 1.0f;
 	real scale_u = texture->scale_u;
@@ -695,7 +764,7 @@ bool shader_texture_transform_get_components(s_render_reset_state const *shader,
 	transform4x3f matrix;
 	memset(&matrix, 0, sizeof(matrix));
 	// The shader ignores rotations under 0.0001 turns.
-	if (!(fabs(texture->rotation) < 0.0001f))
+	if (!(fabs(texture->rotation) < k_shader_minimum_rotation))
 	{
 		sine = sinf(texture->rotation * k_radians_per_turn);
 		cosine = cosf(texture->rotation * k_radians_per_turn);
@@ -800,15 +869,19 @@ PRIVATE __forceinline real shader_curve_remap(s_function_data const *curve, real
 }
 
 // Writes the current value of an animation curve to out and always returns true.
-// A color target fills RGB. A scalar target fills one component after the selected wave is applied.
+// The caller supplies four components. For a scalar, component must be 0 through 3.
+// The selected wave applies to the scalar before it goes into out[component].
+// A component of _shader_value_color fills RGB.
 // The color lookup defaults to white for missing data. Scalar targets and time inputs need a curve header.
 // @retail 0x1b580
-bool shader_animated_parameter_evaluate(long unused, s_shader_animated_parameter const *parameter, long component, long wave, real *out)
+bool shader_animated_parameter_evaluate(long unused_shader_address, s_shader_animated_parameter const *parameter,
+	long component, long wave, real *out)
 {
-	long const *unused_reference = &unused;
+	// Taking the address of the unused argument matches the original's code.
+	long const *unused_reference = &unused_shader_address;
 	(void)unused_reference;
 	s_function_data const *curve = &parameter->function;
-	real sample = shader_function_evaluate(curve, parameter->input_index, parameter->range_index, parameter->period);
+	real sample = shader_function_evaluate(curve, parameter->input_name, parameter->range_name, parameter->period);
 	if (component != _shader_value_color)
 	{
 		real value = shader_curve_remap(curve, sample);
@@ -851,11 +924,14 @@ struct s_shader_value_entry
 	word output : 4;
 	word is_constant : 1;
 	word component : 5;
-	word texture : 3;
+	word material_texture_index : 3;
 	word unused : 3;
-	byte unknown2;
+	byte unused_channels;
 	byte curve_range;
 };
+CHECK_SIZE(s_shader_value_entry, sizeof(s_shader_value_target));
+CHECK_OFFSET(s_shader_value_entry, unused_channels, offsetof(s_shader_value_target, channels));
+CHECK_OFFSET(s_shader_value_entry, curve_range, offsetof(s_shader_value_target, source));
 
 // Fills vertex attributes and constants from animation curves or animated texture transforms.
 // Components from x through _shader_value_color sample a curve. The others use the texture transform.
@@ -877,14 +953,14 @@ void __stdcall shader_load_animated_vertex_values(s_render_reset_state *shader, 
 			long curve_index = SHADER_RANGE_FIRST(((word const *)material->curve_ranges)[entry->curve_range]);
 			long index = material->curves[curve_index].parameter_index;
 			s_shader_animated_parameter const *parameter = TABLE_ENTRY(s_shader_animated_parameter, material->animated_parameters, index);
-			real *out = outputs[entry->is_constant] + entry->output * 4;
+			real *out = outputs[entry->is_constant] + entry->output * (long)k_shader_vertex_slot_components;
 			// The bound is written this way to match the original's code.
 			if (entry->component < (long)_shader_value_color + 1)
 			{
 				s_function_data const *curve = &parameter->function;
 				long component = entry->component;
-				real value = shader_function_evaluate(curve, parameter->input_index,
-					parameter->range_index, parameter->period);
+				real value = shader_function_evaluate(curve, parameter->input_name,
+					parameter->range_name, parameter->period);
 				if (component != _shader_value_color)
 				{
 					out[component] = shader_curve_remap(curve, value);
@@ -902,7 +978,7 @@ void __stdcall shader_load_animated_vertex_values(s_render_reset_state *shader, 
 				}
 			}
 			else
-				shader_texture_transform_get_components(shader, entry->texture, out, entry->component);
+				shader_texture_transform_get_components(shader, entry->material_texture_index, out, entry->component);
 			*changed[entry->is_constant] |= 1 << entry->output;
 			++entry;
 		}
@@ -919,14 +995,14 @@ enum e_shader_state_value_type
 
 // A state of the graphics device or of a texture stage that shaders can set. value_type is for numbers. A
 // color always leaves the alpha byte as it is.
-struct s_texture_stage_parameter
+struct s_shader_device_state_parameter
 {
 	word state;
 	byte index;
 	byte value_type;
 };
 
-s_texture_stage_parameter g_shader_render_state_parameter_table[7] = {
+s_shader_device_state_parameter g_shader_render_state_parameter_table[7] = {
 	{ D3DRS_BLENDCOLOR, 0, _shader_state_value_alpha },
 	{ D3DRS_BLENDCOLOR, 1, _shader_state_value_alpha },
 	{ D3DRS_ALPHAREF, 2, _shader_state_value_integer },
@@ -936,8 +1012,9 @@ s_texture_stage_parameter g_shader_render_state_parameter_table[7] = {
 	{ D3DRS_FOGCOLOR, 6, _shader_state_value_alpha }
 };
 
-// The code does not show what the states 26 and 27 are. They follow the four bump factors.
-s_texture_stage_parameter g_shader_texture_stage_parameter_table[11] = {
+// The states of a texture stage that a shader can set. The six from D3DTSS_BUMPENVMAT00 on are the stage's bump
+// environment: a matrix for the offsets of the coordinates, then a scale and an offset for the brightness.
+s_shader_device_state_parameter g_shader_texture_stage_parameter_table[11] = {
 	{ D3DTSS_MIPMAPLODBIAS, 0, _shader_state_value_real },
 	{ D3DTSS_COLORKEYCOLOR, 1, _shader_state_value_alpha },
 	{ D3DTSS_BORDERCOLOR, 2, _shader_state_value_alpha },
@@ -946,40 +1023,46 @@ s_texture_stage_parameter g_shader_texture_stage_parameter_table[11] = {
 	{ D3DTSS_BUMPENVMAT01, 5, _shader_state_value_real },
 	{ D3DTSS_BUMPENVMAT10, 6, _shader_state_value_real },
 	{ D3DTSS_BUMPENVMAT11, 7, _shader_state_value_real },
-	{ 26, 8, _shader_state_value_real },
-	{ 27, 9, _shader_state_value_real },
+	{ D3DTSS_BUMPENVLSCALE, 8, _shader_state_value_real },
+	{ D3DTSS_BUMPENVLOFFSET, 9, _shader_state_value_real },
 	{ 0, 0, 0 }
 };
 
-// The channels that a pixel constant takes from a packed color, by bits 0 to 2 of s_shader_value_target::channels
-// and in the order of e_shader_value_component: red, green, blue, alpha, all three colors.
-dword g_shader_color_channel_mask_table[8] = { 0x00ff0000, 0x0000ff00, 0x000000ff, 0xff000000,
-	0x00ffffff, 0x00ff0000, 0x0000ff00, 0x000000ff };
+#define k_packed_red_mask 0x00ff0000
+#define k_packed_green_mask 0x0000ff00
+#define k_packed_blue_mask 0x000000ff
+#define k_packed_alpha_mask 0xff000000
+
+// Bits 0 to 2 of s_shader_value_target::channels select which channels to copy from a packed color.
+// Entries 0 through 4 select red, green, blue, alpha and RGB. Entries 5 through 7 repeat the first three masks.
+// Only the masks repeat. The input and animation evaluators receive the original component number.
+// In shader_input_get_components, numbers 5 through 7 select texture scale components.
+// In shader_animated_parameter_evaluate, a scalar component must be 0 through 3.
+dword g_shader_color_channel_mask_table[8] = {
+	k_packed_red_mask, k_packed_green_mask, k_packed_blue_mask, k_packed_alpha_mask,
+	k_pixel32_rgb_mask, k_packed_red_mask, k_packed_green_mask, k_packed_blue_mask };
 
 /* The two three-bit fields of s_shader_value_target::channels */
 #define SHADER_CHANNELS_COMPONENT(channels) ((channels) & 7)
 #define SHADER_CHANNELS_WAVE(channels) (((channels) >> 3) & 7)
 
-/* The three color bytes of a packed color, without its alpha */
-enum { k_packed_color_mask = 0xffffff };
-#define k_packed_alpha_mask 0xff000000
-
 /* Gives the range of parts that the pixel program is put together from. An empty range means the pass uses fixed
    combiner stages (the steps of a pixel program, shader_pass_records.h). Otherwise
    shader_state_build_combiners records the starting stage of each selected block. */
-static inline s_packed_shader_range const *shader_remapping(s_render_reset_state const *shader)
+static inline s_packed_shader_range const *shader_combiner_part_range(s_render_reset_state const *shader)
 {
-	return (s_packed_shader_range const *)&shader->variant->combiner_range;
+	return (s_packed_shader_range const *)&shader->variant->combiner_part_range;
 }
 
 /* A dword of the shader state and one of an array there. The offsets are added up in bytes to match the
    original's code. */
 #define SHADER_STATE_DWORD(state, member) (*(dword *)((byte *)(state) + offsetof(s_render_reset_state, member)))
-#define SHADER_STATE_DWORD_AT(state, member, index) (*(dword *)((byte *)(state) + offsetof(s_render_reset_state, member) + (index) * 4))
+#define SHADER_STATE_DWORD_AT(state, member, index) (*(dword *)((byte *)(state) + \
+	offsetof(s_render_reset_state, member) + (index) * (long)sizeof(dword)))
 
 // Changes the masked channels of a pixel constant and marks it for upload. packed tells whether the constant
 // belongs to the final stage and which of the stage's two constants it is; index is the stage.
-PRIVATE __forceinline void store_shader_mask(s_render_reset_state *shader, word packed, long index, dword mask, dword value)
+PRIVATE __forceinline void store_pixel_constant_at_stage(s_render_reset_state *shader, word packed, long index, dword mask, dword value)
 {
 	if ((packed & k_shader_pixel_constant_stage_mask) != k_shader_pixel_constant_final_stage)
 	{
@@ -1006,9 +1089,10 @@ PRIVATE __forceinline void store_shader_mask(s_render_reset_state *shader, word 
 	}
 }
 
-/* Changes the masked channels of a pixel constant and marks it for upload, as store_shader_mask does, but for a
-   program with fixed stages, where the target itself holds the stage. The repeated reads match the original's code. */
-PRIVATE __forceinline void store_descriptor_mask(s_render_reset_state *shader, word const &packed, dword mask, dword value)
+/* Changes the masked channels of a pixel constant and marks it for upload.
+   In a program with fixed stages the target itself holds the stage.
+   The repeated reads match the original's code. */
+PRIVATE __forceinline void store_pixel_constant_at_target_stage(s_render_reset_state *shader, word const &packed, dword mask, dword value)
 {
 	if ((packed & k_shader_pixel_constant_stage_mask) != k_shader_pixel_constant_final_stage)
 	{
@@ -1042,19 +1126,19 @@ void shader_load_fixed_pixel_colors(s_render_reset_state *shader, word const *ra
 {
 	dword const *values = shader->material->colors;
 	s_shader_value_target const *target = TABLE_ENTRY(s_shader_value_target, shader->tables->fixed_value_targets, SHADER_RANGE_FIRST(*range));
-	word remapping = shader_remapping(shader)->packed;
-	if (!(remapping & k_shader_range_count_mask))
+	word part_range = shader_combiner_part_range(shader)->packed;
+	if (!(part_range & k_shader_range_count_mask))
 	{
 		for (long i = 0; i < SHADER_RANGE_COUNT(*range); ++target, ++i)
 		{
 			dword mask = g_shader_color_channel_mask_table[SHADER_CHANNELS_COMPONENT(target->channels)];
 			dword value = values[target->source];
-			store_descriptor_mask(shader, target->destination, mask, value);
+			store_pixel_constant_at_target_stage(shader, target->destination, mask, value);
 		}
 	}
 	else
 	{
-		s_shader_combiner_part const *parts = TABLE_ENTRY(s_shader_combiner_part, shader->pass_definition->combiner_parts, SHADER_RANGE_FIRST(remapping));
+		s_shader_combiner_part const *parts = TABLE_ENTRY(s_shader_combiner_part, shader->pass_definition->combiner_parts, SHADER_RANGE_FIRST(part_range));
 		for (long i = 0; i < SHADER_RANGE_COUNT(*range); ++target, ++i)
 		{
 			word packed = target->destination;
@@ -1066,11 +1150,11 @@ void shader_load_fixed_pixel_colors(s_render_reset_state *shader, word const *ra
 				if ((packed & k_shader_pixel_constant_stage_mask) != k_shader_pixel_constant_final_stage)
 				{
 					long index = shader->remapping[SHADER_PIXEL_CONSTANT_PART(packed)] + SHADER_PIXEL_CONSTANT_STAGE(packed);
-					store_shader_mask(shader, packed, index, mask, value);
+					store_pixel_constant_at_stage(shader, packed, index, mask, value);
 				}
 				else
 				{
-					store_shader_mask(shader, packed, SHADER_PIXEL_CONSTANT_STAGE(packed), mask, value);
+					store_pixel_constant_at_stage(shader, packed, SHADER_PIXEL_CONSTANT_STAGE(packed), mask, value);
 				}
 			}
 		}
@@ -1086,9 +1170,12 @@ static inline void shader_clamp_color_channel(real &value)
 		value = 1.0f;
 }
 
-// Evaluates animation curves and writes them to the selected channels of the pixel constants.
-// Each channel is clamped to the range 0 to 1 before packing. A switch can exclude
-// the resulting color from the current combiner program.
+// Writes animated colors to the selected channels of the pixel constants.
+// The first curve in each target's range supplies one channel or all three color channels.
+// Each channel is clamped to the range 0 to 1 before packing.
+// In a program built from parts, a switch can exclude the target.
+// For a regular stage, add the part's starting stage to the stage within the part.
+// The final stage has its own constants and needs no adjustment.
 // @retail 0x176a0
 void shader_load_animated_pixel_colors(s_render_reset_state *shader, s_packed_shader_range const *range)
 {
@@ -1117,21 +1204,21 @@ void shader_load_animated_pixel_colors(s_render_reset_state *shader, s_packed_sh
 			word packed = target->destination;
 			long slot = SHADER_PIXEL_CONSTANT_PART(packed);
 			s_shader_combiner_part const *part = TABLE_ENTRY(s_shader_combiner_part,
-				shader->pass_definition->combiner_parts, shader_remapping(shader)->index() + slot);
-			if (shader_remapping(shader)->count() == 0 || part->switch_index == NONE ||
+				shader->pass_definition->combiner_parts, shader_combiner_part_range(shader)->index() + slot);
+			if (shader_combiner_part_range(shader)->count() == 0 || part->switch_index == NONE ||
 				SHADER_PIXEL_CONSTANT_SWITCH(packed) == shader->switches[part->switch_index])
 			{
 				dword mask = g_shader_color_channel_mask_table[SHADER_CHANNELS_COMPONENT(target->channels)];
 				if ((packed & k_shader_pixel_constant_stage_mask) != k_shader_pixel_constant_final_stage)
 				{
 					long output_index = SHADER_PIXEL_CONSTANT_STAGE(packed);
-					if (shader_remapping(shader)->count() > 0)
+					if (shader_combiner_part_range(shader)->count() > 0)
 						output_index += shader->remapping[slot];
-					store_shader_mask(shader, packed, output_index, mask, value);
+					store_pixel_constant_at_stage(shader, packed, output_index, mask, value);
 				}
 				else
 				{
-					store_shader_mask(shader, packed, SHADER_PIXEL_CONSTANT_STAGE(packed), mask, value);
+					store_pixel_constant_at_stage(shader, packed, SHADER_PIXEL_CONSTANT_STAGE(packed), mask, value);
 				}
 			}
 		}
@@ -1264,7 +1351,7 @@ void __stdcall shader_apply_input_render_states(s_render_reset_state *shader, s_
 	s_shader_value_target const *target = TABLE_ENTRY(s_shader_value_target, shader->pass_definition->input_targets, range->index());
 	for (long i = 0; i < (long)range->count(); ++target, ++i)
 	{
-		s_texture_stage_parameter const *parameter = &g_shader_render_state_parameter_table[target->render_state];
+		s_shader_device_state_parameter const *parameter = &g_shader_render_state_parameter_table[target->render_state];
 		if (target->render_state_type == _shader_input_scalar)
 		{
 			real value = shader->scalars[target->source];
@@ -1275,7 +1362,7 @@ void __stdcall shader_apply_input_render_states(s_render_reset_state *shader, s_
 					dword alpha = packed_shader_alpha(value);
 					dword old = 0;
 					D3DDevice_GetRenderState((D3DRENDERSTATETYPE)parameter->state, &old);
-					D3DDevice_SetRenderState((D3DRENDERSTATETYPE)parameter->state, alpha ^ ((old ^ alpha) & k_packed_color_mask));
+					D3DDevice_SetRenderState((D3DRENDERSTATETYPE)parameter->state, alpha ^ ((old ^ alpha) & k_pixel32_rgb_mask));
 				}
 				break;
 			case _shader_state_value_real: D3DDevice_SetRenderState((D3DRENDERSTATETYPE)parameter->state, *(dword *)&value); break;
@@ -1292,7 +1379,7 @@ void __stdcall shader_apply_input_render_states(s_render_reset_state *shader, s_
 			dword color = pack_color3f(shader->vectors + target->source);
 			dword old = 0;
 			D3DDevice_GetRenderState((D3DRENDERSTATETYPE)parameter->state, &old);
-			D3DDevice_SetRenderState((D3DRENDERSTATETYPE)parameter->state, (old & k_packed_alpha_mask) | (color & k_packed_color_mask));
+			D3DDevice_SetRenderState((D3DRENDERSTATETYPE)parameter->state, (old & k_packed_alpha_mask) | (color & k_pixel32_rgb_mask));
 		}
 	}
 }
@@ -1313,12 +1400,12 @@ void __stdcall shader_apply_animated_render_states(s_render_reset_state *shader,
 		word selection = material->curve_ranges[target->source];
 		short index = material->curves[SHADER_RANGE_FIRST(selection)].parameter_index;
 		s_shader_animated_parameter *parameter = TABLE_ENTRY(s_shader_animated_parameter, material->animated_parameters, index);
-		s_texture_stage_parameter const *setting = &g_shader_render_state_parameter_table[target->render_state];
+		s_shader_device_state_parameter const *setting = &g_shader_render_state_parameter_table[target->render_state];
 		if (target->render_state_type == _shader_input_scalar)
 		{
 			// A scalar curve maps the fraction between its limits.
 			s_function_data const *curve = &parameter->function;
-			real value = shader_function_evaluate(curve, parameter->input_index, parameter->range_index, parameter->period);
+			real value = shader_function_evaluate(curve, parameter->input_name, parameter->range_name, parameter->period);
 			s_function_header *header = curve->header;
 			if (!(header->flags & k_function_output_kind_mask))
 			{
@@ -1337,7 +1424,7 @@ void __stdcall shader_apply_animated_render_states(s_render_reset_state *shader,
 					dword alpha = packed_shader_alpha(value);
 					dword previous;
 					D3DDevice_GetRenderState((D3DRENDERSTATETYPE)setting->state, &previous);
-					D3DDevice_SetRenderState((D3DRENDERSTATETYPE)setting->state, alpha ^ ((previous ^ alpha) & k_packed_color_mask));
+					D3DDevice_SetRenderState((D3DRENDERSTATETYPE)setting->state, alpha ^ ((previous ^ alpha) & k_pixel32_rgb_mask));
 				}
 				break;
 			case _shader_state_value_real: D3DDevice_SetRenderState((D3DRENDERSTATETYPE)setting->state, *(dword *)&value); break;
@@ -1353,11 +1440,11 @@ void __stdcall shader_apply_animated_render_states(s_render_reset_state *shader,
 		{
 			// The fraction selects a color without changing opacity.
 			s_function_data const *curve = &parameter->function;
-			real value = shader_function_evaluate(curve, parameter->input_index, parameter->range_index, parameter->period);
+			real value = shader_function_evaluate(curve, parameter->input_name, parameter->range_name, parameter->period);
 			dword color = tag_function_get_packed_color((s_tag_data const *)curve, value);
 			dword previous;
 			D3DDevice_GetRenderState((D3DRENDERSTATETYPE)setting->state, &previous);
-			D3DDevice_SetRenderState((D3DRENDERSTATETYPE)setting->state, (previous & k_packed_alpha_mask) | (color & k_packed_color_mask));
+			D3DDevice_SetRenderState((D3DRENDERSTATETYPE)setting->state, (previous & k_packed_alpha_mask) | (color & k_pixel32_rgb_mask));
 		}
 		++target;
 	}
@@ -1373,7 +1460,7 @@ void __stdcall shader_apply_input_sampler_states(s_render_reset_state *shader, s
 	s_shader_value_target *target = TABLE_ENTRY(s_shader_value_target, shader->pass_definition->input_targets, range->index());
 	for (long i = 0; i < (long)range->count(); ++i)
 	{
-		s_texture_stage_parameter const *parameter = &g_shader_texture_stage_parameter_table[target->sampler_state];
+		s_shader_device_state_parameter const *parameter = &g_shader_texture_stage_parameter_table[target->sampler_state];
 		if (target->sampler_state_type == _shader_input_scalar)
 		{
 			real value = shader->scalars[target->source];
@@ -1384,7 +1471,7 @@ void __stdcall shader_apply_input_sampler_states(s_render_reset_state *shader, s
 					dword alpha = packed_shader_alpha(value);
 					dword old;
 					D3DDevice_GetTextureStageState(target->stage, (D3DTEXTURESTAGESTATETYPE)parameter->state, &old);
-					sampler_state_write(target->stage, (D3DTEXTURESTAGESTATETYPE)parameter->state, alpha ^ ((old ^ alpha) & k_packed_color_mask));
+					sampler_state_write(target->stage, (D3DTEXTURESTAGESTATETYPE)parameter->state, alpha ^ ((old ^ alpha) & k_pixel32_rgb_mask));
 				}
 				break;
 			case _shader_state_value_real:
@@ -1403,7 +1490,7 @@ void __stdcall shader_apply_input_sampler_states(s_render_reset_state *shader, s
 			dword color = pack_color3f(shader->vectors + target->source);
 			dword old;
 			D3DDevice_GetTextureStageState(target->stage, (D3DTEXTURESTAGESTATETYPE)parameter->state, &old);
-			sampler_state_write(target->stage, (D3DTEXTURESTAGESTATETYPE)parameter->state, (old & k_packed_alpha_mask) | (color & k_packed_color_mask));
+			sampler_state_write(target->stage, (D3DTEXTURESTAGESTATETYPE)parameter->state, (old & k_packed_alpha_mask) | (color & k_pixel32_rgb_mask));
 		}
 		++target;
 	}
@@ -1421,7 +1508,8 @@ void __stdcall shader_load_input_vertex_values(s_render_reset_state *shader, wor
 	for (long i = 0; i < SHADER_RANGE_COUNT(*range); ++i)
 	{
 		word packed = target->destination;
-		shader_input_get_components(shader, values[SHADER_VERTEX_VALUE_IS_CONSTANT(packed)] + SHADER_VERTEX_VALUE_INDEX(packed) * 4, target->source,
+		shader_input_get_components(shader, values[SHADER_VERTEX_VALUE_IS_CONSTANT(packed)] +
+			SHADER_VERTEX_VALUE_INDEX(packed) * (long)k_shader_vertex_slot_components, target->source,
 			SHADER_VERTEX_VALUE_COMPONENT(packed), packed >> k_shader_vertex_value_texture_shift, _shader_wave_none);
 		packed = target->destination;
 		*masks[SHADER_VERTEX_VALUE_IS_CONSTANT(packed)] |= 1 << SHADER_VERTEX_VALUE_INDEX(packed);
@@ -1445,12 +1533,12 @@ void __stdcall shader_apply_animated_sampler_states(s_render_reset_state *shader
 		word selection = material->curve_ranges[target->source];
 		short index = material->curves[SHADER_RANGE_FIRST(selection)].parameter_index;
 		s_shader_animated_parameter *parameter = TABLE_ENTRY(s_shader_animated_parameter, material->animated_parameters, index);
-		s_texture_stage_parameter const *setting = &g_shader_texture_stage_parameter_table[target->sampler_state];
+		s_shader_device_state_parameter const *setting = &g_shader_texture_stage_parameter_table[target->sampler_state];
 		s_function_data const *curve = &parameter->function;
 		if (target->sampler_state_type == _shader_input_scalar)
 		{
 			// The curve's limits turn a fraction into a sampler value.
-			real value = shader_function_evaluate(curve, parameter->input_index, parameter->range_index, parameter->period);
+			real value = shader_function_evaluate(curve, parameter->input_name, parameter->range_name, parameter->period);
 			s_function_header *header = curve->header;
 			if (!(header->flags & k_function_output_kind_mask))
 			{
@@ -1468,7 +1556,7 @@ void __stdcall shader_apply_animated_sampler_states(s_render_reset_state *shader
 					dword alpha = packed_shader_alpha(value);
 					dword previous;
 					D3DDevice_GetTextureStageState(target->stage, (D3DTEXTURESTAGESTATETYPE)setting->state, &previous);
-					sampler_state_write(target->stage, (D3DTEXTURESTAGESTATETYPE)setting->state, alpha ^ ((previous ^ alpha) & k_packed_color_mask));
+					sampler_state_write(target->stage, (D3DTEXTURESTAGESTATETYPE)setting->state, alpha ^ ((previous ^ alpha) & k_pixel32_rgb_mask));
 				}
 				break;
 			case _shader_state_value_real: sampler_state_write(target->stage, (D3DTEXTURESTAGESTATETYPE)setting->state, *(dword *)&value); break;
@@ -1483,11 +1571,11 @@ void __stdcall shader_apply_animated_sampler_states(s_render_reset_state *shader
 		else
 		{
 			// The texture stage keeps its opacity when the color changes.
-			real value = shader_function_evaluate(curve, parameter->input_index, parameter->range_index, parameter->period);
+			real value = shader_function_evaluate(curve, parameter->input_name, parameter->range_name, parameter->period);
 			dword color = tag_function_get_packed_color((s_tag_data const *)curve, value);
 			dword previous;
 			D3DDevice_GetTextureStageState(target->stage, (D3DTEXTURESTAGESTATETYPE)setting->state, &previous);
-			sampler_state_write(target->stage, (D3DTEXTURESTAGESTATETYPE)setting->state, (previous & k_packed_alpha_mask) | (color & k_packed_color_mask));
+			sampler_state_write(target->stage, (D3DTEXTURESTAGESTATETYPE)setting->state, (previous & k_packed_alpha_mask) | (color & k_pixel32_rgb_mask));
 		}
 		++target;
 	}
@@ -1501,9 +1589,9 @@ void shader_load_input_pixel_colors(s_render_reset_state *shader, word const *ra
 {
 	s_shader_pass_definition const *definition = shader->pass_definition;
 	s_shader_value_target const *target = TABLE_ENTRY(s_shader_value_target, definition->input_targets, SHADER_RANGE_FIRST(*range));
-	word remapping = shader_remapping(shader)->packed;
+	word part_range = shader_combiner_part_range(shader)->packed;
 	real values[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-	if (!(remapping & k_shader_range_count_mask))
+	if (!(part_range & k_shader_range_count_mask))
 	{
 		// The pixel program is whole: the stages are where the target says.
 		for (long i = 0; i < SHADER_RANGE_COUNT(*range); ++i)
@@ -1516,7 +1604,7 @@ void shader_load_input_pixel_colors(s_render_reset_state *shader, word const *ra
 			{
 				// Both loops use this form to keep the call to pack_color4f as in the original's code.
 				long j = 0;
-				while (j < 4)
+				while (j < (long)NUMBEROF(values))
 				{
 					values[j] = (values[j] + 1.0f) * 0.5f;
 					++j;
@@ -1532,15 +1620,17 @@ void shader_load_input_pixel_colors(s_render_reset_state *shader, word const *ra
 			color.blue = values[2];
 			color.alpha = values[3];
 			dword value = pack_color4f(&color);
-			store_descriptor_mask(shader, target->destination, mask, value);
+			store_pixel_constant_at_target_stage(shader, target->destination, mask, value);
 			++target;
 		}
 	}
 	else
 	{
-		// The program was put together from parts: only the chosen form of a part takes its colors, and its stages
-		// follow the ones before it.
-		s_shader_combiner_part const *parts = TABLE_ENTRY(s_shader_combiner_part, definition->combiner_parts, SHADER_RANGE_FIRST(remapping));
+		// The program consists of parts. Skip colors for blocks that the part's switch does not select.
+		// Each part follows the preceding parts. remapping gives its first stage in the program.
+		// Add that first stage to the target's stage within the part. The final stage has its own
+		// constants and needs no adjustment.
+		s_shader_combiner_part const *parts = TABLE_ENTRY(s_shader_combiner_part, definition->combiner_parts, SHADER_RANGE_FIRST(part_range));
 		for (long i = 0; i < SHADER_RANGE_COUNT(*range); ++i)
 		{
 			word packed = target->destination;
@@ -1558,7 +1648,7 @@ void shader_load_input_pixel_colors(s_render_reset_state *shader, word const *ra
 			if (target->destination & k_shader_pixel_constant_signed_flag)
 			{
 				long j = 0;
-				while (j < 4)
+				while (j < (long)NUMBEROF(values))
 				{
 					values[j] = (values[j] + 1.0f) * 0.5f;
 					++j;
@@ -1577,20 +1667,22 @@ void shader_load_input_pixel_colors(s_render_reset_state *shader, word const *ra
 			packed = target->destination;
 			if ((packed & k_shader_pixel_constant_stage_mask) != k_shader_pixel_constant_final_stage)
 			{
-				store_shader_mask(shader, packed,
+				store_pixel_constant_at_stage(shader, packed,
 					shader->remapping[SHADER_PIXEL_CONSTANT_PART(packed)] + SHADER_PIXEL_CONSTANT_STAGE(packed),
 					mask, value);
 			}
 			else
 			{
-				store_shader_mask(shader, packed, SHADER_PIXEL_CONSTANT_STAGE(packed), mask, value);
+				store_pixel_constant_at_stage(shader, packed, SHADER_PIXEL_CONSTANT_STAGE(packed), mask, value);
 			}
 			++target;
 		}
 	}
 }
 
-/* The render states that hold the pixel constants of the eight regular stages, one state for each */
+/* Each of the eight regular stages has two pixel constants.
+   Render states 10 through 17 hold constant 0 for stages 0 through 7.
+   Render states 18 through 25 hold constant 1 for the same stages. */
 enum
 {
 	k_render_state_pixel_constant0 = 10,
@@ -1603,8 +1695,8 @@ enum
 // @retail 0x18ee0
 void __stdcall shader_submit_changed_pixel_constants(s_render_reset_state *shader)
 {
-	bool first_constant = (shader->changed_constants0 & k_shader_final_stage_changed_flag) != 0;
-	bool second_constant = (shader->changed_constants1 & k_shader_final_stage_changed_flag) != 0;
+	bool final_constant0_changed = (shader->changed_constants0 & k_shader_final_stage_changed_flag) != 0;
+	bool final_constant1_changed = (shader->changed_constants1 & k_shader_final_stage_changed_flag) != 0;
 	shader->changed_constants0 &= ~k_shader_final_stage_changed_flag;
 	shader->changed_constants1 &= ~k_shader_final_stage_changed_flag;
 	while (shader->changed_constants0)
@@ -1625,9 +1717,9 @@ void __stdcall shader_submit_changed_pixel_constants(s_render_reset_state *shade
 		shader->changed_constants1 &= ~(1 << index);
 		D3DDevice_SetRenderState((D3DRENDERSTATETYPE)(index + k_render_state_pixel_constant1), shader->program.PSConstant1[index]);
 	}
-	if (first_constant)
+	if (final_constant0_changed)
 		D3DDevice_SetRenderState(D3DRS_PSFINALCOMBINERCONSTANT0, shader->program.PSFinalCombinerConstant0);
-	if (second_constant)
+	if (final_constant1_changed)
 		D3DDevice_SetRenderState(D3DRS_PSFINALCOMBINERCONSTANT1, shader->program.PSFinalCombinerConstant1);
 }
 
@@ -1670,45 +1762,46 @@ void shader_pass_apply_animations(s_render_reset_state *shader, long group, long
 void shader_inputs_refresh(s_render_reset_state *shader)
 {
 	shader->changed_switches = 0;
-	dword scalar_pending[2];
-	dword vector_pending[2];
+	dword scalar_pending[k_shader_input_mask_words];
+	dword vector_pending[k_shader_input_mask_words];
 	dword switches_pending;
-	for (long mask = 0; mask < 2; ++mask)
-		scalar_pending[mask] = shader->dirty_scalar_mask[mask] & shader->scalar_mask[mask];
-	for (long mask = 0; mask < 2; ++mask)
-		vector_pending[mask] = shader->dirty_vector_mask[mask] & shader->vector_mask[mask];
+	for (long word_index = 0; word_index < (long)k_shader_input_mask_words; ++word_index)
+		scalar_pending[word_index] = shader->dirty_scalar_mask[word_index] & shader->scalar_mask[word_index];
+	for (long word_index = 0; word_index < (long)k_shader_input_mask_words; ++word_index)
+		vector_pending[word_index] = shader->dirty_vector_mask[word_index] & shader->vector_mask[word_index];
 	switches_pending = shader->dirty_switch_mask & shader->switch_mask;
 	// Each scalar bit selects one value, such as shadow opacity.
-	for (long mask = 0; mask < 2; ++mask)
+	for (long word_index = 0; word_index < (long)k_shader_input_mask_words; ++word_index)
 	{
-		dword remaining = scalar_pending[mask];
+		dword remaining = scalar_pending[word_index];
 		while (remaining)
 		{
 			long bit;
 			__asm { bsf ecx, remaining }
 			__asm { mov bit, ecx }
-			long index = mask * 32 + bit;
+			long index = word_index * k_bit_vector_dword_bits + bit;
 			shader->scalars[index] = shader_input_get_scalar(index);
 			remaining &= ~(1 << bit);
-			shader->dirty_scalar_mask[index >> 5] &= ~(1 << (index & 31));
+			shader->dirty_scalar_mask[index >> k_bit_vector_dword_shift] &= ~(1 << (index & k_bit_vector_dword_mask));
 		}
 	}
 	// A single bit refreshes all three components of a vector.
-	for (long mask = 0; mask < 2; ++mask)
+	for (long word_index = 0; word_index < (long)k_shader_input_mask_words; ++word_index)
 	{
-		dword remaining = vector_pending[mask];
+		dword remaining = vector_pending[word_index];
 		while (remaining)
 		{
 			long bit;
 			__asm { bsf ecx, remaining }
 			__asm { mov bit, ecx }
-			long index = mask * 32 + bit;
+			long index = word_index * k_bit_vector_dword_bits + bit;
+			// The same three reals hold a direction or a color.
 			shader_external_vector_get(index, (vector3f *)(shader->vectors + index));
 			remaining &= ~(1 << bit);
-			shader->dirty_vector_mask[index >> 5] &= ~(1 << (index & 31));
+			shader->dirty_vector_mask[index >> k_bit_vector_dword_shift] &= ~(1 << (index & k_bit_vector_dword_mask));
 		}
 	}
-	// Light and material switches select parts of the pixel program.
+	// Light and material switches select blocks of stages within parts of the pixel program.
 	dword remaining = switches_pending;
 	while (remaining)
 	{
@@ -1717,7 +1810,7 @@ void shader_inputs_refresh(s_render_reset_state *shader)
 		__asm { mov bit, ecx }
 		shader->switches[bit] = shader_external_index_get(bit, shader->stage_group->stage_mask);
 		remaining &= ~(1 << bit);
-		(&shader->dirty_switch_mask)[bit >> 5] &= ~(1 << (bit & 31));
-		(&shader->changed_switches)[bit >> 5] |= 1 << (bit & 31);
+		(&shader->dirty_switch_mask)[bit >> k_bit_vector_dword_shift] &= ~(1 << (bit & k_bit_vector_dword_mask));
+		(&shader->changed_switches)[bit >> k_bit_vector_dword_shift] |= 1 << (bit & k_bit_vector_dword_mask);
 	}
 }

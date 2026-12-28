@@ -10,12 +10,14 @@ from winplay.player.common import LEVEL_GO_ON, LEVEL_SLEEP_UNTIL, LEVEL_VOLUME_T
 # to be true, and NOT negates its argument.
 LEVEL_BLOCK, LEVEL_ALL, LEVEL_NOT = 0, 5, 25
 LEVEL_BOOLEAN = 5               # the script type of a boolean constant
+GLOBAL_VALUE_OFFSET = 0x20ec    # first value in the script globals' data
+GLOBAL_SLOT_SIZE = 8            # bytes between values
 SCRIPT_GLOBAL = "g_hs_global_values->0x44->0x%x:i32"
 
 
 def script_global_spec(index):
     """The watch of a script global's value."""
-    return SCRIPT_GLOBAL % (0x20ec + 8 * index)
+    return SCRIPT_GLOBAL % (GLOBAL_VALUE_OFFSET + GLOBAL_SLOT_SIZE * index)
 
 
 def parts(expr):
@@ -35,8 +37,14 @@ def constant(expr):
 def expr_calls(expr):
     """Collect function numbers from nested "call" nodes. Stop at a "script" node."""
     kind, function, args = parts(expr)
-    got = {function} if kind == "call" else set()
-    return got.union(*(expr_calls(a) for a in args)) if kind == "call" else got
+    if kind != "call":
+        return set()
+    return {function}.union(*(expr_calls(a) for a in args))
+
+
+def is_structure_wait(chain, expr):
+    """Return True for a sleep-until thread whose expression reads the current structure index."""
+    return LEVEL_SLEEP_UNTIL in chain and not expr_calls(expr).isdisjoint(LEVEL_GO_ON)
 
 
 def structure_wanted(expr):
@@ -75,7 +83,7 @@ def tested_volumes(expr, tests, turned=False):
 
 
 def volume_tests(expr, tests=LEVEL_VOLUME_TESTS):
-    """Those volumes, each once."""
+    """Return the volumes tested by the expression in order of first appearance."""
     return list(dict.fromkeys(v for v, _ in tested_volumes(expr, tests)))
 
 

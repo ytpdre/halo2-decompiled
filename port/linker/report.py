@@ -66,9 +66,19 @@ def end_status(link, left_out_fails):
     missing_fails covers missing names and cases where the program keeps the wrong definition of a name."""
     missing_fails = link.lack_refused or bool(link.doubled_wrong) or not link.args.allow_missing and (
         bool(link.windows_missing) or bool(link.windows_lacking) and link.must_be_whole)
-    return missing_fails, LEFT_OUT_STATUS if left_out_fails else MISSING_STATUS if missing_fails else \
-        APART_STATUS if join_refused(link) else WINDOWS_STATUS if link.windows_not_made else \
-        DIFFER_STATUS if link.differ else 0
+    if left_out_fails:
+        status = LEFT_OUT_STATUS
+    elif missing_fails:
+        status = MISSING_STATUS
+    elif join_refused(link):
+        status = APART_STATUS
+    elif link.windows_not_made:
+        status = WINDOWS_STATUS
+    elif link.differ:
+        status = DIFFER_STATUS
+    else:
+        status = 0
+    return missing_fails, status
 
 
 def say_ending(link, status):
@@ -86,7 +96,8 @@ def say_ending(link, status):
 
 def finish(link):
     """Write summary.txt and results.json and return link.py's exit status.
-    With --short, a started run and a zero link status, print only the path to the summary and its line count."""
+    With --short and a zero link status, print only the summary path and line count
+    if the linker tried to start the Linux program."""
     left_out_fails = say_left_out(link)
     missing_fails, status = end_status(link, left_out_fails)
     say_ending(link, status)
@@ -95,7 +106,8 @@ def finish(link):
     lines = ["port link (%s), tag %s: %s" % (" ".join(word for word in (link.args.compiler, link.record["target"]) if word),
                                              link.args.tag, link.flags)]
     lines += [line for subject in ORDER for line in link.lines[subject]]
-    (link.out / "summary.txt").write_text("\n".join(lines) + "\n")
+    summary = "\n".join(lines) + "\n"
+    (link.out / "summary.txt").write_text(summary)
     link.record.update(
         flags=link.flags, command=link.syntax_cmd, files=link.results, port_sources=link.port_results, interrupted=link.interrupted,
         left_out=[dict(zip(LEFT_OUT_COLUMNS, row)) for row in link.left_out], left_out_fails=left_out_fails,
@@ -106,5 +118,5 @@ def finish(link):
         say("port link: the program has ended; the link's whole report (%d lines) is in %s" % (
             len(lines), from_root(link.out / "summary.txt")))
     else:
-        sys.stdout.write("\n".join(lines) + "\n")
+        sys.stdout.write(summary)
     return INTERRUPT_STATUS if link.interrupted else status

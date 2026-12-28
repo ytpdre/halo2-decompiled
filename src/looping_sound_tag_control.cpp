@@ -1,5 +1,8 @@
 // @flags /O2 /Ob1 /arch:SSE /Gr
-/* Scripts control one active instance of a looping sound by tag. */
+/* Scripts select and stop one active instance of a looping sound by tag.
+   Starting a loop can also request fades for other tags found on ambient or detached
+   loops with music tracks. The sound mix sets the duration of a timed fade.
+   Without a sound mix the fade lasts four seconds. */
 
 #include "base_definitions.h"
 #include "globals.h"
@@ -41,8 +44,9 @@ void looping_sound_set_active_instance(long tag_index, long looping_sound_index)
 	}
 }
 
-// Request the ending given by e_looping_sound_ending. If both fade bits are set,
-// object_looping_sound_update uses the configured duration and ignores the 0.01-second fade.
+// Request a stop for the first active instance of this tag. The mode selects an ending
+// from e_looping_sound_ending. If both fade bits are set, object_looping_sound_update
+// uses the configured duration and ignores the 0.01-second fade.
 // A second search by tag clears one more active mark without stopping that loop.
 // @retail 0x18d2e0
 void looping_sound_stop_with_mode(long tag_index, long mode)
@@ -80,8 +84,9 @@ void looping_sound_stop_with_mode(long tag_index, long mode)
 	}
 }
 
-// Request a timed fade for the active instance of each tag found on an ambient or detached
-// loop with a music or cinematic music track. The active instance can differ from the loop visited.
+// Requests a timed fade for the active instance of each tag found on an ambient or detached
+// loop with a music or cinematic music track. An ambient loop follows the listener's surroundings.
+// A detached loop follows no source. The active instance can differ from the loop visited.
 // @retail 0x18d3d0
 void looping_sound_fade_detached_sources(void)
 {

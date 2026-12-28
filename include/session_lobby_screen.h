@@ -9,7 +9,8 @@
 #include "screen_widgets.h"
 #include "lobby_text_buffer.h"
 
-/* c_session_lobby_screen::mode, the pane that the lobby shows. */
+/* c_session_lobby_screen::current_pane selects the layout on screen. The seven session modes
+   in e_lobby_mode share these three layouts. */
 enum e_lobby_pane
 {
 	_lobby_pane_custom_game = 0,
@@ -61,15 +62,17 @@ public:
 };
 CHECK_SIZE(c_session_lobby_local_team, 4);
 
-typedef void (c_ui_screen::*session_choice_method)(s_controller_reference **controller, long *item);
+typedef void (c_ui_screen::*session_choice_method)(s_controller_reference **controller, long *button_index);
 
-/* Both lobby buttons send the controller and the chosen item to the same screen method. */
+/* Both lobby buttons send the controller and the button index to the same screen method.
+   The button passes the address of its short index through a long pointer.
+   The method reads the low 16 bits to distinguish Start from Settings. */
 class c_session_choice_handler : public c_list_item_delegate
 {
 public:
 	c_session_choice_handler(c_ui_screen *owner, session_choice_method method) :
 		owner(owner), method(method) {}
-	virtual void invoke(s_controller_reference **controller, long *item);
+	virtual void invoke(s_controller_reference **controller, long *button_index);
 
 	c_ui_screen *owner;
 	session_choice_method method;
@@ -109,7 +112,8 @@ public:
 	   the party tries to stop the countdown through its first controller in the session. */
 	void update_countdown(bool leads_party);
 
-	/* Close the selectors and fit saved teams to the variant's team limit when team play turns on or off.
+	/* Close the selectors and fit saved teams to the new team count when local team selection becomes
+	   available or unavailable. Only custom games with teams allow local team selection.
 	   A change of limit alone leaves the selectors alone. */
 	void reset_teams_on_game_change(byte *variant);
 
@@ -117,15 +121,17 @@ public:
 	void update_alone_hint_text();
 
 	/* Start the countdown or open Settings for the leader. Opening Settings requests a stop to the countdown. */
-	void handle_lobby_choice(s_controller_reference **controller, long *item);
+	void handle_lobby_choice(s_controller_reference **controller, long *button_index);
 
 	/* Handle lobby input and return true if the lobby or its base screen consumes the event.
 	   The lobby consumes events while a dialog is open or the party is absent.
 	   X confirms an open team choice. Otherwise it tries to stop or delay a running countdown before
-	   opening the selector. A press that makes the request ends there. Left and Right change an open choice.
+	   opening the selector. If the request succeeds, the press ends there. Left and Right change an open choice.
 	   B or Back cancels a team choice first. Otherwise it lets the leader stop the countdown or handles leaving.
 	   A or Start confirms a choice or asks to shorten a running countdown. White shows the last results.
-	   Before the countdown, A or Start on a free controller opens sign-in if the lobby has a free slot. */
+	   The base screen still gets the event after a request to shorten the countdown or show results.
+	   A or Start on a free controller opens sign-in if the session is in the lobby, the party has a free
+	   slot and the game is neither counting down, starting nor in progress. */
 	virtual bool handle_event(s_widget_event *event);
 
 	c_menu_push_button start_button;
@@ -138,7 +144,7 @@ public:
 	s_lobby_text_buffer text[k_lobby_text_buffer_count]; /* The lobby uses the first five for variant settings. */
 	long countdown_stage;	/* Seconds left, or NONE when idle. */
 	dword countdown_time;	/* The lobby records the time in milliseconds when three seconds remain. */
-	short mode;		/* an e_lobby_pane */
+	short current_pane;		/* an e_lobby_pane */
 	bool settings_invalid;	/* The selected game failed validation on entry. */
 	c_session_choice_handler start_handler;
 	c_session_choice_handler settings_handler;
@@ -151,9 +157,9 @@ public:
 CHECK_SIZE(c_session_lobby_screen, 0x1474);
 CHECK_OFFSET(c_session_lobby_screen, teams, 0x814);
 
-inline void c_session_choice_handler::invoke(s_controller_reference **controller, long *item)
+inline void c_session_choice_handler::invoke(s_controller_reference **controller, long *button_index)
 {
-	(owner->*method)(controller, item);
+	(owner->*method)(controller, button_index);
 }
 
 /* Returns 1 if any controller has a team selector open, which prevents the buttons from taking focus. */

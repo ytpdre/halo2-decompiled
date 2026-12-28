@@ -34,7 +34,8 @@ void unit_set_motion_stopped(long unit_index, bool stopped);
 /* Allows the object function "living" to report one while the unit lives, or keeps it at zero. */
 void unit_set_alive_value_exported(long unit_index, bool exported);
 
-/* Fades the unit's active camouflage in or out over the given seconds, or over one game tick if that is longer. */
+/* Fades the unit's active camouflage in or out. The given seconds set the time for a full
+   change in strength, or one game tick if that is longer. A partial change takes less time. */
 void unit_set_camouflage_over_time(long unit_index, bool enabled, real seconds);
 
 /* Request the opening or closing animation at normal speed. */
@@ -45,9 +46,9 @@ void unit_close(long unit_index);
    A missing or dead unit returns false. */
 bool unit_is_spawning_squad(long unit_index);
 
-/* Blend the unit's aim toward the raised or the lowered weapon pose. An actor can fire with its weapon
-   raised and holds fire with it lowered. Each of the given ticks is 1/30 second. The blend lasts at
-   most 127 game ticks. */
+/* Blend the unit's aim toward the raised or lowered weapon pose. An actor can fire with its weapon
+   raised and holds fire with it lowered. Each input tick is 1/30 second. The blend lasts at most
+   127 game ticks. A lowering time that rounds to one game tick or less leaves the weapon raised. */
 void unit_aim_raise_weapon(long unit_index, short ticks);
 void unit_aim_lower_weapon(long unit_index, short ticks);
 
@@ -57,6 +58,8 @@ bool unit_is_in_vehicle_seat(long vehicle_index, long label, long unit_index);
 bool vehicle_seat_has_unit_from_list(long vehicle_index, long label, long list_index);
 
 /* Requests entry into the first free, compatible seat with this nonzero label on the vehicle itself.
+   A vehicle can ride in any seat. Other riders need an animation mode named by the seat label.
+   The same compatibility test applies to vehicle_load_units_from_list.
    A living rider first requests immediate exit from its present seat, and only a unit without a parent
    then tries a seat. A refused request ends the search. */
 void unit_enter_seat_with_label(long unit_index, long vehicle_index, long label);
@@ -72,7 +75,8 @@ void unit_leave_seat_by_mode(long unit_index, short mode);
 
 /* Loads the units of the list into free, compatible seats on the vehicle and its variant children and
    returns the number of accepted entries. A rider with a parent requests immediate exit before each attempt.
-   Both load and unload use the scenario filter range from unit_seat_is_allowed, or NONE for all seats. */
+   Both load and unload take a range of scenario seat filters. The low 16 bits give the first filter
+   index and the high 16 bits give the count. NONE allows all seats. See unit_seat_is_allowed. */
 short vehicle_load_units_from_list(long vehicle_index, long filter_range, long list_index);
 
 /* Request normal exits and return the number accepted. */
@@ -91,13 +95,17 @@ void vehicle_set_player_entry_allowed(long unit_index, bool allowed);
    attacking vehicle's team for this test. Damage without a unit owner still gets through. */
 void unit_set_only_hurt_by_player_team(long unit_index, bool only_player_team);
 
-/* Starts a scripted animation from the graph and returns true if it plays. The unit stays active and can
-   blend from its old pose. With an attached object other than NONE, the unit leaves its parent and plays
-   in that object's frame. */
+/* Start a scripted animation from the graph and return true if playback starts.
+   The graph lists the clips the unit can play. The base channel plays the whole-body pose.
+   Its set names the action, such as idle or scripted playback. An overlay plays on top of that pose.
+   The unit stays active and can blend from its old pose. With an attached object other than NONE,
+   the unit leaves its parent and moves and turns relative to that object.
+   A failed start can still end the previous scripted animation. */
 bool unit_start_scripted_animation(long unit_index, long animation_graph_index, long animation_name, bool interpolate,
 	long attached_object_index, bool loop);
 
-/* Restore the model graph and idle pose if a script controls the unit. The current mode name
+/* End scripted control of the unit, restore its model graph and request the idle pose.
+   Do nothing if no script controls the animation. The current mode name
    (_string_id_current) selects the default mode after scripted playback. */
 void unit_end_scripted_animation(long unit_index, long mode_name);
 

@@ -1,12 +1,17 @@
-"""The planner: ways over a level's floors, by its own process on a made-up map file, and by hand on made-up floors."""
+"""Check how the planner builds floor grids and finds routes over them.
+Start with answers_of_the_process for the planner process on a made-up map.
+Start with grid_of for routes on hand-built floors and region_of_a_structure for the bounds of a grid."""
 import argparse
 import fcntl
+import io
 import math
 import os
+import struct
 import subprocess
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 import planner
 import menu_fight
@@ -15,8 +20,9 @@ from planner import client
 from planner.floors import DROP, JUMP, MARGIN, OVER, UNDER, Floors, Frame, Region, movement
 from planner.map_file import MapFile
 from planner.search import Grid, Search, off_box, off_point, within
-from tests.common import check, load_drive, scratch
-from tests.worlds import MadeUpMap, made_up_level
+from tests.common import a_driver, check
+from tests.maps import write_made_up_map
+from tests.worlds import made_up_level
 
 AXES = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
 WORLD = Frame((10.0, 20.0, 5.0), math.radians(90.0)).world          # the made-up map's start
@@ -25,18 +31,32 @@ START = WORLD((0.5, -1.5, 0.0))
 
 def made_up_map(name):
     """A folder with the made-up map file in it, and the path for its floors."""
-    folder = os.path.join(scratch(), name)
-    os.makedirs(os.path.join(folder, "maps"))
-    with open(os.path.join(folder, "maps", "made-up"), "wb") as f:
-        f.write(MadeUpMap().data)
+    folder, _, _ = write_made_up_map(name)
     return folder, os.path.join(folder, "grids")
+
+
+def check_tag_references():
+    """Skip a reference with the wrong group in the table and use only the low half of the next index."""
+    group = int.from_bytes(b"hlmt", "big")
+    references = struct.pack("<4I", group, 0, group, 0x80000001)
+    entries = struct.pack("<8I", 0, 0, 123, 0, group, 1, 456, 0)
+    memory = MapFile.__new__(MapFile)
+    memory.instances = len(references)
+    data = references + entries
+    memory.file = io.BytesIO(data)
+    memory.parts = [(0, len(data), 0)]
+    assert memory.tag_of(0, b"hlmt", 8) == 0
+    assert memory.tag_of(0, b"hlmt", len(references)) == 456
 
 
 @check
 def answers_of_the_process():
-    """By the planner's own process: a way to a volume and to a place, round a place that held the unit, "near" where
-    the floors end, "no floor" in the air, what fails told and the next question answered, the floors kept and used
-    again. Then in this process, a machine's arm laid in where a level names it."""
+    """Check how the planner process answers route requests and reuses saved floor grids.
+    Ask for routes to a volume and a point, including a route around a place where the unit got stuck.
+    Expect "near" where the floors end and "no floor" when the unit starts in the air.
+    The process reports a failed request and answers the next one.
+    In this process, check that the grid includes the machine's arm only when the level names it."""
+    check_tag_references()
     folder, kept = made_up_map("planner-asked")
 
     def answers(*questions):
@@ -61,22 +81,23 @@ def answers_of_the_process():
     assert [m[1:3] for m in got[5]["machines"]] == [[0, 7]], got[5]
     # (between two structures the game has none loaded)
     assert got[6]["end"] == "failed" and got[7]["end"] == "there", got[6:]
-    mid = [q for q in got[1]["way"]]
+    mid = got[1]["way"]
     assert max(math.dist(q[:2], WORLD((2.0, -0.5, 0.0))[:2]) for q in mid) > 1.5, mid         # (round the wall's end)
     path = os.path.join(kept, "3.0.pickle")
     before = os.stat(path).st_mtime_ns
     held = WORLD((1.5, 1.5, 0.0))
     one, = answers({"at": START, "point": WORLD((3.5, -1.5, 0.0)), "held": [held]})
     assert one["end"] == "there" and os.stat(path).st_mtime_ns == before, one
-    with made_up_level(dict(machines={0: (7,)}), 3):
-        assert Floors(folder, 3).answer({"at": START, "point": WORLD((11.5, 0.0, 1.0)),
-                                         "structure": 0})["end"] == "there"
+    for number, end in ((7, "there"), (8, "near")):
+        with made_up_level(dict(machines={0: (number,)}), 3):
+            assert Floors(folder, 3).answer({"at": START, "point": WORLD((11.5, 0.0, 1.0)),
+                                             "structure": 0})["end"] == end
 
 
 @check
 def floors_laid_out_ahead():
-    """Structures laid out ahead by a process of its own, once each, and only with memory free; and a planner that wants
-    floors while another process is at them waits for that one's file."""
+    """Check that a background process builds each structure's floor grid at most once and only with enough free memory.
+    If another process is already building the grid, the planner waits for its file and reuses it."""
     folder, early = made_up_map("planner-ahead")
     asked, free = None, client.memory_free
     try:
@@ -84,7 +105,7 @@ def floors_laid_out_ahead():
         assert client.memory_free() > 0.0
         client.memory_free = lambda: client.AHEAD_FREE - 1.0
         asked.ahead([0])
-        assert asked.laying is None and not asked.before, "laid out ahead with little memory free"
+        assert asked.laying is None and not asked.requested_ahead, "laid out ahead with little memory free"
         client.memory_free = lambda: client.AHEAD_FREE + 1.0
         asked.ahead([0])
         first = asked.laying
@@ -96,28 +117,34 @@ def floors_laid_out_ahead():
             assert a.read() == b.read()
         asked.ahead([1])          # (a structure the level does not have: its process fails)
         assert asked.laying is not first and asked.laying.wait(60) != 0
+        assert asked.requested_ahead == {0, 1}
         nowhere = client.Planner.__new__(client.Planner)
-        nowhere.kept, nowhere.before, nowhere.laying = None, set(), None
+        nowhere.kept, nowhere.requested_ahead, nowhere.laying = None, set(), None
         nowhere.ahead([0])
         assert nowhere.laying is None, "with no folder to keep them in there is nothing to lay out ahead"
+        nowhere.kept, nowhere.laying = early, SimpleNamespace(poll=lambda: None)
+        nowhere.ahead([0])
+        assert not nowhere.requested_ahead, "a busy planner must leave the new request for later"
     finally:
         client.memory_free = free
         if asked:
             asked.close()
             asked.process.wait(20)
-    plans, laid, went = Floors(folder, 3, early), [], []
-    plans.lay = lambda st: laid.append(st) or {"floors": {}, "solid": {}, "low": 0.0}
+    plans = Floors(folder, 3, early)
+    structures_built = []
+    keep_finished = threading.Event()
+    plans.lay = lambda st: structures_built.append(st) or {"floors": {}, "solid": {}, "low": 0.0}
     other = os.path.join(early, "3.7.pickle")
     with open(other + ".lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        waits = threading.Thread(target=lambda: (plans.keep(7), went.append(1)))
+        waits = threading.Thread(target=lambda: (plans.keep(7), keep_finished.set()))
         waits.start()
         time.sleep(0.3)
-        assert not went and not laid
+        assert not keep_finished.is_set() and not structures_built
         with open(other, "wb") as f:
             f.write(b"the other one's")
     waits.join(20)
-    assert went and not laid, "laid out again beside the process that had just done it"
+    assert keep_finished.is_set() and not structures_built, "laid out again beside the process that had just done it"
 
 
 @check
@@ -166,7 +193,8 @@ def by_hand(grid, boxes=None, doors=()):
 
 
 def found_way(grid, start, goal, doors=()):
-    """(the columns of the way from one column to within 0.5 of another, its places once it is smoothed)."""
+    """Return the route's grid positions and the world positions of the smoothed route.
+    The route must reach a position within 0.5 horizontally and 1.0 vertically of the goal."""
     search = Search(grid, doors)
     found, whole, _ = search.way(start, off_point(grid.point(goal), 0.5))
     assert whole, found
@@ -204,6 +232,14 @@ def ways_round_shut_doors():
     far = [max(p[1] for p in level.answer({"at": grid.point(a), "point": grid.point(b), "structure": st})["way"])
            for st in (0, 1, 2)]
     assert far[0] < 6 * 0.2 and far[2] < 6 * 0.2 and far[1] > 13 * 0.2, far
+    # as the planner finds one among a level's machines
+    ends = [tuple(low + size * up for low, size, up in zip(door.corner, door.extent, corner))
+            for corner in ((0, 0, 0), (1, 1, 1))]
+    level.memory = argparse.Namespace(
+        machines=lambda: [(0, -1, ends[0], 0.0, 1)], looks_shut=lambda i: True, shape=lambda i: [(ends, None)],
+        machine_at=lambda i: 0x1000, stands_in=lambda at: 0b10)
+    (own, where), = level.shut_doors()
+    assert where == 0b10 and found_way(grid, a, b, [own])[0] == found, own
     # by its mask where its policy is 2, else in the one it was made for, or in all
     for mask, origin, policy, where in ((2, 0, 2, 2), (1, 1, 2, 1), (2, 3, 0, 8), (0, -1, 0, 0xffff), (0, 0, 1, 1)):
         memory = argparse.Namespace(get=lambda at, form: ({0x26: mask, 0x2c: origin, 0x30: policy}[at - 0x1000],))
@@ -212,8 +248,9 @@ def ways_round_shut_doors():
 
 @check
 def ways_that_drop():
-    """Down over an edge where that is the shorter way; by a stair for one who asks to drop no deeper than 1.5, and only
-    near where there is none."""
+    """Check how a limit on drop height changes the route.
+    Without a limit the planner takes the shorter route over the edge.
+    With a maximum drop of 1.5 it takes the stairs. If there are no stairs, it reports "near"."""
     def deepest(got):
         return max([a[2] - b[2] for a, b in zip(got["way"], got["way"][1:]) if b[3] == "drop"], default=0.0)
     floors = dict(((x, y), (3.0,)) for x in range(20) for y in range(12))
@@ -257,6 +294,11 @@ def columns_and_switches():
     floors.update(((x, y), (3.0,)) for x in range(22, 40) for y in range(12))
     grid = grid_of(floors)
     level, at, to, low, high = by_hand(grid), *(grid.point(p) for p in ((2, 2, 0), (36, 9, 0), (17, 6, 0), (24, 6, 0)))
+    lift = Search(grid)
+    lift.add_column(low, high)
+    # Seven columns from the lift costs extra. One more step sideways is outside the radius.
+    assert lift.worse[10, 6, 0] == 2.0 and (10, 7, 0) not in lift.worse and (17, 6, 0) not in lift.worse
+    assert lift.carried == {(17, 6, 0): [((24, 6, 0), 3.0, "carried")]}
     q = {"at": at, "point": to, "structure": 0}
     with made_up_level({}, 5):
         assert level.answer(q)["end"] == "near", level.answer(q)
@@ -295,8 +337,12 @@ def footing_by_the_ground():
     floors = dict(((x, y), (0.0,)) for x in range(20) for y in range(12) if x != 5)
     floors.update(((x, y), (3.0,)) for x in range(22, 40) for y in range(12))
     grid = grid_of(floors)
+    assert grid.deep((9, 6, 0)) > 0
+    grid.falls.clear()
     grid.mesh.solid = dict(((5, y), grid.mesh.layers(0.0, 2.0)) for y in range(12))
-    level, d = by_hand(grid), load_drive().Driver(lambda *a: None, lambda: "", lambda *a: None)
+    assert grid.deep((9, 6, 0)) == 0
+    level = by_hand(grid)
+    d, _, _ = a_driver()
     here, wall = grid.point((16, 6, 0)), grid.point((9, 6, 0))
 
     def ground(at):
@@ -324,9 +370,10 @@ def footing_by_the_ground():
 
 @check
 def region_of_a_structure():
-    """Round the volumes inside the structure, not round those of another one far off; never larger than
-    round all of them, nor where fewer than three are inside; and the volumes that a level names for a
-    structure count before that."""
+    """Check how the planner chooses the bounds of a structure's floor grid.
+    It uses the volumes the level names for the structure if it supplies a list. Otherwise it starts with
+    all volumes unattached to objects. It narrows the grid only if at least three of their centers lie
+    inside the structure and their bounds give a smaller grid."""
     at = [(10.0 * i, 0.0, 0.0) for i in range(6)] + [(900.0 + 10.0 * i, 40.0, 700.0)
                                                      for i in range(6)] + [(20.0, 0.0, 400.0)]
     level = by_hand(None, dict((i, level_box(p, (2.0, 2.0, 2.0))) for i, p in enumerate(at)))
@@ -345,8 +392,8 @@ def region_of_a_structure():
 
 @check
 def surfaces_in_a_region():
-    """A region that asks for it is given what the structure's own surfaces take up, each where its matrix puts it; and
-    a surface far wider than the region is cut to it."""
+    """Check that the planner finds the bounds of the structure's surfaces after applying their transformations.
+    It passes those bounds to the region function and clips an oversized surface to the region."""
     square = ([[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [4.0, 4.0, 1.0], [0.0, 4.0, 1.0]], [0.0, 0.0, 1.0])
     seen = []
 

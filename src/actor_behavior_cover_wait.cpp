@@ -1,6 +1,8 @@
 // @flags /O2 /arch:SSE /Gr
 /* An actor can withdraw to a perch when its target gets too close or support an ally
-   fighting the same target. Start at actor_behavior_cover_wait_evaluate for the wait
+   fighting the same target. Each behavior keeps its state in a slot.
+   The evaluators ignore the low byte of the proposed slot address.
+   Start at actor_behavior_cover_wait_evaluate for the wait
    and actor_behavior_support_ally_priority for the decision to help. */
 
 #include "unit_request_dispatch.h"
@@ -48,7 +50,7 @@ struct s_perch_wait_state
 	s_reference reference;
 	short hold_ticks;
 	short initial_delay_ticks;
-	byte unknown08[0x34 - 0x08];
+	byte unknown08[k_slot_local_bytes - 0x08];
 };
 
 struct s_perch_wait_slot
@@ -66,21 +68,23 @@ struct s_support_ally_slot
 	word ally_behavior_type;
 	byte unknown0e[2];
 	long ally_index;
-	byte unknown14[0x40 - 0x14];
+	byte unknown14[sizeof(s_slot) - 0x14];
 };
 
 CHECK_SIZE(s_support_ally_slot, sizeof(s_slot));
 CHECK_OFFSET(s_support_ally_slot, ally_index, 0x10);
 
-// Decides whether to keep waiting, change perches or end the wait. Arriving outside the perch
+// Returns continue while waiting or changing perches and NONE to stop. Arriving outside the perch
 // pose ends the wait. In that pose the actor waits up to half a second before checking for threats.
-// Aimed fire or worse makes it give up the perch and draw both timers again. Otherwise the hold counts
-// down for three to five seconds. Expiry bars take_cover and cover_wait for the rest of this decision.
+// At aimed fire or worse, the actor records the perch in its history, clears its movement goal
+// and forgets which perch to use. It draws both timers again. The firing position claim stays in place.
+// Otherwise the hold counts down for three to five seconds. Expiry bars take_cover and cover_wait
+// for the rest of this decision.
 // @retail 0x1bf0f0
-short __stdcall actor_behavior_cover_wait_evaluate(long actor_index, s_slot *slot, bool candidate_slot)
+short __stdcall actor_behavior_cover_wait_evaluate(long actor_index, s_slot *slot, bool candidate_slot_byte)
 {
 	// This callback reads the state after the header. The others keep the slot base.
-	s_perch_wait_state *state = (s_perch_wait_state *)slot->local_variables;
+	s_perch_wait_state *state = &((s_perch_wait_slot *)slot)->wait;
 	s_actor_view *actor = actor_get(actor_index);
 	short result = g_actor_behavior_result_continue;
 	if (REFERENCE_EQUAL(state->reference, g_firing_position_none))
@@ -164,7 +168,8 @@ bool __stdcall actor_behavior_cover_wait_start(long actor_index, s_slot *slot)
 	return true;
 }
 
-// Choose a perch if needed and return true if movement succeeds or the path update must wait.
+// Choose a perch if needed and return true if the actor keeps its claim
+// after setting the movement goal or if the path update must wait.
 // Stop any teammate displaced from the perch.
 // Travel and target distance earn no bonus below 5 units.
 // The travel bonus peaks at 10 units. The target distance bonus stays at its maximum from 10 units on.
@@ -211,7 +216,8 @@ done:
 	return result;
 }
 
-// Requests aim and fire while the target is seen or still in the grace period after loss of sight.
+// Request aim and fire while the actor perceives the target or has just lost it.
+// The test uses the target's perception state, which can also come from shared awareness.
 // @retail 0x1bf360
 void __stdcall actor_behavior_cover_wait_control(long actor_index, s_slot *slot)
 {
@@ -241,7 +247,7 @@ void __stdcall actor_behavior_cover_wait_forget(long actor_index, s_slot *slot, 
 }
 
 // Tells whether the ally still runs the given behavior against the same target.
-// Compares the underlying prop because each actor has its own prop reference.
+// Each actor has its own prop reference, so the test compares the shared record for the object or swarm.
 // @retail 0x1bf3f0
 bool actor_ally_shares_target_behavior(long actor_index, long other_index, short type)
 {
@@ -263,7 +269,9 @@ bool actor_ally_shares_target_behavior(long actor_index, long other_index, short
 }
 
 // Gives support high priority if the ally still runs the requested behavior against the same target
-// and the target qualifies for suppression. Support can continue after the target comes back into view.
+// and the target passes the priority test for suppressive fire.
+// The line of sight must be blocked near the target. The target's recorded position must be less
+// than 3 units from where the actor last saw it. Support can continue after the target comes back into view.
 // @retail 0x1bf480
 short __stdcall actor_behavior_support_ally_priority(long actor_index)
 {
@@ -302,9 +310,9 @@ bool __stdcall actor_behavior_support_ally_start(long actor_index, s_slot *slot)
 	return result;
 }
 
-// Goes on for as long as the ally keeps up its behavior against the same target.
+// Returns continue while the ally keeps up its behavior against the same target, or NONE when it stops.
 // @retail 0x1bf590
-short __stdcall actor_behavior_support_ally_evaluate(long actor_index, s_slot *slot, bool candidate_slot)
+short __stdcall actor_behavior_support_ally_evaluate(long actor_index, s_slot *slot, bool candidate_slot_byte)
 {
 	s_support_ally_slot *state = (s_support_ally_slot *)slot;
 	short result = g_actor_behavior_result_none;
@@ -315,7 +323,8 @@ short __stdcall actor_behavior_support_ally_evaluate(long actor_index, s_slot *s
 }
 
 // Fire directly while the target is perceived or just lost. After that,
-// fire at sight height over its last seen position even without a clear view.
+// if the actor still has a tracking record for the target, fire at sight
+// height over its last seen position even without a clear view.
 // @retail 0x1bf5c0
 void __stdcall actor_behavior_support_ally_control(long actor_index, s_slot *slot)
 {

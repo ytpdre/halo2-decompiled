@@ -1,12 +1,15 @@
-/* port/graphics/vulkan/card_words.h: compute shaders and a shared buffer for the Vulkan
-   backend's pixel conversions on the card.
-   Part of graphics_vulkan.c.
+/* port/graphics/vulkan/card_words.h prepares the shared buffer and compute pipelines
+   for pixel conversions on the card. It is part of graphics_vulkan.c.
 
-   One shader packs depth and stencil into the game's words or extracts depth as floats.
-   The other converts between rows and swizzled order (pixel_order.h).
+   Start at port_vk_depth_words_ready to see what a depth conversion needs.
+   port_vk_depth_words records the commands that pack depth and stencil into the
+   game's words or extract depth as floats. pixel_order.h uses the same buffer
+   to convert between rows and swizzled order.
+
    Copy the input from an image or the carry buffer to the start of the shared buffer.
    The shader writes its result after the input for a copy to an image or the carry buffer.
-   If the drawing queue cannot run compute shaders, the conversion goes through host memory. */
+   If the drawing queue cannot run compute shaders, the conversion goes through host memory.
+   stencil_bytes.h can still use the buffer to copy stencil bytes between images. */
 
 /* the groups of the shader that a number of pixels takes */
 #define PORT_VK_WORDS_GROUPS(pixels) (((pixels) + PORT_SHADER_WORDS_GROUP - 1) / PORT_SHADER_WORDS_GROUP)
@@ -30,6 +33,17 @@ static VkBuffer port_vk_words_buffer;
 static VkDeviceMemory port_vk_words_memory;
 static VkDeviceSize port_vk_words_size;
 
+/* Returns 1 if the driver built the conversion pipeline with the shared buffer layout. */
+static int port_vk_make_words_pipeline(VkShaderModule module, VkPipeline *pipeline)
+{
+	VkComputePipelineCreateInfo const info = {
+		.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+		.stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+			.stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = module, .pName = "main" },
+		.layout = port_vk_words_layout, .basePipelineIndex = -1 };
+	return vkCreateComputePipelines(port_vk_device, port_vk_code, 1, &info, NULL, pipeline) == VK_SUCCESS;
+}
+
 /* Create the depth pipeline and shared descriptor set on first use. Return 1 on success.
    Cache failures too. port_vk_release_buffers frees any objects created before a failure. */
 static int port_vk_words_ready(void)
@@ -38,7 +52,6 @@ static int port_vk_words_ready(void)
 	VkDescriptorSetLayoutCreateInfo set_info;
 	VkPushConstantRange range;
 	VkPipelineLayoutCreateInfo layout_info;
-	VkComputePipelineCreateInfo pipeline_info;
 	VkDescriptorPoolSize pool_size;
 	VkDescriptorPoolCreateInfo pool_info;
 	VkDescriptorSetAllocateInfo allocate_info;
@@ -75,17 +88,7 @@ static int port_vk_words_ready(void)
 	layout_info.pPushConstantRanges = &range;
 	if (vkCreatePipelineLayout(port_vk_device, &layout_info, NULL, &port_vk_words_layout) != VK_SUCCESS)
 		return 0;
-	/* the pipeline */
-	memset(&pipeline_info, 0, sizeof(pipeline_info));
-	pipeline_info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-	pipeline_info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-	pipeline_info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-	pipeline_info.stage.module = port_vk_words_module;
-	pipeline_info.stage.pName = "main";
-	pipeline_info.layout = port_vk_words_layout;
-	pipeline_info.basePipelineIndex = -1;
-	if (vkCreateComputePipelines(port_vk_device, port_vk_code, 1, &pipeline_info, NULL, &port_vk_words_pipeline) !=
-		VK_SUCCESS)
+	if (!port_vk_make_words_pipeline(port_vk_words_module, &port_vk_words_pipeline))
 		return 0;
 	/* the set, and a pool for it alone */
 	memset(&pool_size, 0, sizeof(pool_size));
@@ -109,50 +112,58 @@ static int port_vk_words_ready(void)
 	return 1;
 }
 
-/* the buffer, at least bytes long (made again, after a wait for the host
-   device, when it is smaller), and the set naming it */
+/* a buffer of this size in the card's own memory; 0 where there is none to be had */
+static int port_vk_words_make(VkDeviceSize bytes, VkBuffer *buffer, VkDeviceMemory *memory)
+{
+	VkFlags const usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+		VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	VkMemoryRequirements requirements;
+	*buffer = VK_NULL_HANDLE;
+	*memory = VK_NULL_HANDLE;
+	if (!port_vk_create_buffer(bytes, usage, buffer, &requirements))
+	{
+		*buffer = VK_NULL_HANDLE;
+		return 0;
+	}
+	if (port_vk_allocate(&requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, memory) &&
+		vkBindBufferMemory(port_vk_device, *buffer, *memory, 0) == VK_SUCCESS)
+		return 1;
+	PORT_VK_DESTROY_AND_CLEAR(vkDestroyBuffer, *buffer);
+	PORT_VK_DESTROY_AND_CLEAR(vkFreeMemory, *memory);
+	return 0;
+}
+
+/* Return 1 if the shared buffer has room for BYTES. Call port_vk_words_ready first
+   so it can create the descriptor set. If compute setup succeeds, the set names
+   the buffer. Stencil copies can use the buffer even if setup fails.
+   Return 0 if creating a larger buffer or waiting for earlier commands fails.
+   The old buffer stays in place on failure. The buffer never shrinks, so stencil
+   bytes copied to a separate image can always come back through it (stencil_bytes.h). */
 static int port_vk_words_room(VkDeviceSize bytes)
 {
-	VkBufferCreateInfo buffer_info;
-	VkMemoryRequirements requirements;
 	VkDescriptorBufferInfo described;
 	VkWriteDescriptorSet write;
+	VkBuffer buffer;
+	VkDeviceMemory memory;
 	if (port_vk_words_buffer && port_vk_words_size >= bytes)
 		return 1;
-	if (port_vk_words_buffer)
+	if (!port_vk_words_make(bytes, &buffer, &memory))
+		return 0;
+	/* (commands that are still out may use the smaller one, and the set) */
+	if (port_vk_words_buffer && !port_vk_flush(PORT_DRAIN_BUFFER))
 	{
-		if (!port_vk_flush(PORT_DRAIN_BUFFER))
-			return 0;
-		vkDestroyBuffer(port_vk_device, port_vk_words_buffer, NULL);
-		vkFreeMemory(port_vk_device, port_vk_words_memory, NULL);
-		port_vk_words_buffer = VK_NULL_HANDLE;
-		port_vk_words_memory = VK_NULL_HANDLE;
-		port_vk_words_size = 0;
-	}
-	memset(&buffer_info, 0, sizeof(buffer_info));
-	buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-	buffer_info.size = bytes;
-	buffer_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-		VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-	buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-	if (vkCreateBuffer(port_vk_device, &buffer_info, NULL, &port_vk_words_buffer) != VK_SUCCESS)
-	{
-		port_vk_words_buffer = VK_NULL_HANDLE;
+		PORT_VK_DESTROY_AND_CLEAR(vkDestroyBuffer, buffer);
+		PORT_VK_DESTROY_AND_CLEAR(vkFreeMemory, memory);
 		return 0;
 	}
-	vkGetBufferMemoryRequirements(port_vk_device, port_vk_words_buffer, &requirements);
-	if (!port_vk_allocate(&requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &port_vk_words_memory) ||
-		vkBindBufferMemory(port_vk_device, port_vk_words_buffer, port_vk_words_memory, 0) != VK_SUCCESS)
-	{
-		vkDestroyBuffer(port_vk_device, port_vk_words_buffer, NULL);
-		if (port_vk_words_memory)
-			vkFreeMemory(port_vk_device, port_vk_words_memory, NULL);
-		port_vk_words_buffer = VK_NULL_HANDLE;
-		port_vk_words_memory = VK_NULL_HANDLE;
-		return 0;
-	}
+	PORT_VK_DESTROY_AND_CLEAR(vkDestroyBuffer, port_vk_words_buffer);
+	PORT_VK_DESTROY_AND_CLEAR(vkFreeMemory, port_vk_words_memory);
+	port_vk_words_buffer = buffer;
+	port_vk_words_memory = memory;
 	port_vk_words_size = bytes;
-	/* no command that is still out uses the set: a buffer it named before was waited for above */
+	/* (on a card without compute shaders the buffer only takes bytes from one image to another: stencil_bytes.h) */
+	if (port_vk_words_state <= 0)
+		return 1;
 	memset(&described, 0, sizeof(described));
 	described.buffer = port_vk_words_buffer;
 	described.range = bytes;
@@ -167,16 +178,19 @@ static int port_vk_words_room(VkDeviceSize bytes)
 }
 
 /* Prepares the shared compute buffer for reuse. The next transfer waits for
-   earlier transfers and compute shaders to finish accessing it. */
+   earlier transfers and compute shaders to finish accessing it. Vulkan does not
+   allow a wait for compute shaders on a queue that runs none. */
 static void port_vk_words_begin(void)
 {
+	int const computes = port_vk_words_state > 0;
 	port_vk_close_pass();
-	port_vk_memory_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-		VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+	port_vk_memory_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT | (computes ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : 0u),
+		VK_ACCESS_TRANSFER_WRITE_BIT | (computes ? VK_ACCESS_SHADER_WRITE_BIT : 0u), VK_PIPELINE_STAGE_TRANSFER_BIT,
 		VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
 }
 
-/* an image's pixels to the buffer's start */
+/* Record a copy of the image's pixels into the shared buffer.
+   Each region gives the byte offset where its pixels go. */
 static void port_vk_words_of_image(struct port_vulkan_image *image, VkBufferImageCopy const *regions, uint32_t count)
 {
 	port_time_count(PORT_COUNT_COPIES);
@@ -222,6 +236,16 @@ static void port_vk_words_carry(struct port_vulkan_image const *image, VkDeviceS
 	port_vk_carry_busy_add(image->physical, image->physical + image->pitch * image->height);
 }
 
+/* the stencils of a depth image that has them in an image of their own, to where the shader looks for them */
+static void port_vk_words_of_stencils(struct port_vulkan_image *stencils, VkDeviceSize at)
+{
+	VkBufferImageCopy region;
+	port_vk_layout(stencils, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+	port_vk_copy_region(stencils, &region);
+	region.bufferOffset = at;
+	port_vk_words_of_image(stencils, &region, 1);
+}
+
 /* Records the conversion of a depth image to packed depth and stencil words,
    or to depths alone as floats when raw is set. Returns the output offset in
    bytes for the next copy, though the shader takes the offset in words. */
@@ -234,7 +258,9 @@ static VkDeviceSize port_vk_depth_words(struct port_vulkan_image *held, int raw)
 	port_vk_words_begin();
 	port_vk_layout(held, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 	port_vk_copy_regions(held, regions);
-	port_vk_words_of_image(held, regions, 2);
+	port_vk_words_of_image(held, regions, held->stencils_apart ? 1 : 2);
+	if (held->stencils_apart)
+		port_vk_words_of_stencils(held->stencils, regions[1].bufferOffset);
 	port_vk_words_run(port_vk_words_pipeline, numbers, groups);
 	return (VkDeviceSize)numbers[0] * 4;
 }

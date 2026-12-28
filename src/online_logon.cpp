@@ -1,6 +1,7 @@
 // @flags /O2 /arch:SSE /Gr
-/* Signs players in to Xbox Live and out again. Handles the services the logon asks for, mute lists,
-   passcodes and the presence that friends see. Also reports completed online file transfers.
+/* Signs players in to Xbox Live and out again. Lists stored accounts and the services the logon asks for,
+   and handles mute lists, passcodes and the presence that friends see. Also looks up game titles, reads
+   accepted game invitations and reports completed online file transfers.
    Start at online_logon_add_user for sign-in and online_logon_remove_user for sign-out. */
 
 #include "transport_and_bandwidth.h"
@@ -260,31 +261,32 @@ void online_presence_build(s_online_presence *presence, const s_online_presence_
 	presence->lobby_privacy = source->lobby_privacy;
 }
 
-// Gets the last accepted game invite or returns false. The start screen checks its age before offering
-// to join.
+// Gets the last game invitation that a user accepted in another game and returns true if the service reports success.
+// Without an invitation the console's service gives a record of zeros and a code that also counts as success. Only the
+// start screen's test of the invitation's age turns such a record away. The port's offline service fails instead.
 // @retail 0x6d210
 bool online_get_accepted_game_invite(XONLINE_ACCEPTED_GAMEINVITE *invite)
 {
 	return SUCCEEDED(XOnlineFriendsGetAcceptedGameInvite(invite));
 }
 
-// Connects to k_online_service_20 if the logon found it. The game does so each time before it asks to add a user
-// to the logon or to remove one.
+// Closes the connection to k_online_service_20 if the logon found it. The game does so each time before it asks to
+// add a user to the logon or to remove one.
 // @retail 0x6d220
-void online_connect_to_service_20(void)
+void online_disconnect_from_service_20(void)
 {
-	bool connect = false;
+	bool found = false;
 
 	for (long i = 0; i < k_online_service_count; i++)
 	{
 		if (g_online_logon_service_table[i].service_id == k_online_service_20)
-			connect = g_online_logon_service_table[i].connect;
+			found = g_online_logon_service_table[i].connect;
 	}
-	if (connect)
+	if (found)
 	{
 		XONLINE_SERVICE_INFO info;
 		if (SUCCEEDED(XOnlineGetServiceInfo(k_online_service_20, &info)))
-			XNetConnect(info.serviceIP);
+			XNetUnregisterInAddr(info.serviceIP);
 	}
 }
 
@@ -341,7 +343,7 @@ long online_logon_add_user(long controller, XONLINE_USER *user)
 			if (task)
 			{
 				g_online_logon_message_waiting = false;
-				online_connect_to_service_20();
+				online_disconnect_from_service_20();
 				if (SUCCEEDED(XOnlineChangeLogonUsers(users, 0, (XONLINETASK_HANDLE *)&task->handle)))
 				{
 					task->flags = _online_task_started_flag;
@@ -475,7 +477,7 @@ long __stdcall online_logon_remove_user(long controller)
 			s_online_operation_record *task = online_task_lookup(index);
 			if (task)
 			{
-				online_connect_to_service_20();
+				online_disconnect_from_service_20();
 				if (SUCCEEDED(XOnlineChangeLogonUsers(users, 0, (XONLINETASK_HANDLE *)&task->handle)))
 				{
 					task->flags = _online_task_started_flag;

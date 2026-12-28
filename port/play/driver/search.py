@@ -6,7 +6,8 @@ In s["search"], "anchor" is the grid origin. "visited" and "fails" record visits
 import heapq
 import math
 
-from driver.geometry import SPEED, centre, flat, local
+from driver.geometry import centre, flat, local
+from driver.walk import push_ticks
 
 REACH = 40                  # cells the grid goes each way from its first
 SHUT_AFTER = 3              # penalty at which an unvisited cell counts as solid when planning to a goal
@@ -19,7 +20,7 @@ class Search:
 
     def cell_of(self, search, p):
         a, c = search["anchor"], self.o["cell"]
-        return int(math.floor((p[0] - a[0]) / c + 0.5)), int(math.floor((p[1] - a[1]) / c + 0.5))
+        return math.floor((p[0] - a[0]) / c + 0.5), math.floor((p[1] - a[1]) / c + 0.5)
 
     def cell_mid(self, search, cell):
         a, c = search["anchor"], self.o["cell"]
@@ -28,7 +29,7 @@ class Search:
     @staticmethod
     def floor_of(search, p):
         """Round the height relative to the grid origin to the nearest whole unit."""
-        return int(math.floor(p[2] - search["anchor"][2] + 0.5))
+        return math.floor(p[2] - search["anchor"][2] + 0.5)
 
     def new_search(self, pos):
         """Build a grid centred on pos. Mark the avoid circles and any lethal volumes at the starting
@@ -119,21 +120,22 @@ class Search:
         jump_from, jump_to, jump_floor = search.pop("jump_next", None) or (None, None, None)
         if jump_from == here and jump_floor == floor:
             to = self.cell_mid(search, jump_to)
-            if self.push(pos, fw, to, max(12, min(60, int(flat(pos, to) / SPEED) + 2)), tick, "jump", True):
+            if self.push(pos, fw, to, push_ticks(flat(pos, to), least=12), tick, "jump", True):
                 s["pending"].update({"cell": here, "to": jump_to, "floor": floor, "jump": True})
                 return
         goals = set(g for g in self.goal_cells(search, b, pos[2]) if (g, floor) not in search["notgoal"])
         if here in goals and self.over_goal(search, goal, b, goals, here, floor, pos, fw, tick):
             return
-        step, how = self.plan(search, floor, here, goals) if goals else None, "plan"
+        step = self.plan(search, floor, here, goals) if goals else None
+        why = "plan"
         if step is None:
-            step, how = self.plan(search, floor, here, set(), explore_to=centre(b)), "explore"
+            step = self.plan(search, floor, here, set(), explore_to=centre(b))
+            why = "explore"
         if step is None:
             self.no_way(search, goal, pos, tick, seconds)
             return
         to = self.cell_mid(search, step)
-        if not self.face(to, pos, fw, tick) and self.push(pos, fw, to,
-                                                          max(6, min(60, int(flat(pos, to) / SPEED) + 2)), tick, how):
+        if not self.face(to, pos, fw, tick) and self.push(pos, fw, to, push_ticks(flat(pos, to)), tick, why):
             s["pending"].update({"cell": here, "to": step, "floor": floor})
 
     def begin_search(self, goal, b, pos, tick, seconds):
@@ -151,7 +153,7 @@ class Search:
         """Tries to nudge the unit into the volume from a goal cell. Returns True for the nudge.
         At the wrong height it rules out all goal cells on this floor. Otherwise it tries once toward
         the center before ruling out the current cell."""
-        s, height = self.s, local(pos, b)[2]
+        height = local(pos, b)[2]
         if not 0.0 <= height <= b.extent[2]:
             search["notgoal"].update((g, floor) for g in goals)
             goals.clear()
@@ -160,7 +162,8 @@ class Search:
                 tick, goal, floor, height, b.extent[2]))
         elif search.get("nudged") != (here, floor):
             search["nudged"] = (here, floor)
-            self.push(pos, fw, centre(b), max(6, int(min(flat(pos, centre(b)), 1.5) / SPEED) + 2), tick, "nudge")
+            target = centre(b)
+            self.push(pos, fw, target, push_ticks(min(flat(pos, target), 1.5)), tick, "nudge")
             return True
         else:
             search["notgoal"].add((here, floor))

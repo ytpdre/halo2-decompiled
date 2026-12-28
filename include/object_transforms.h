@@ -41,16 +41,18 @@ void __fastcall object_store_velocities(
 /* True when the object globals exist and objects are connected to the map. */
 long __fastcall objects_are_connected_to_map();
 
-/* Removes the Havok component if present. Always clears the physics flag. */
+/* Takes the Havok component out of the physics world if present. The object keeps the component.
+   Always clears the physics flag. */
 void __fastcall object_physics_remove_from_world(long object_index);
 
-/* Adds the Havok component if present. Always sets the physics flag. */
+/* Puts the Havok component into the physics world if present. Always sets the physics flag. */
 void __stdcall object_physics_add_to_world(long object_index);
 
 /* Returns the marker name for this attachment, or NONE for an index outside the tag array. */
 long __fastcall object_definition_attachment_marker(long object_index, short entry_index);
 
-/* Continues object_cluster_walk_begin over the topmost parent's clusters. Returns NONE at the end. */
+/* Returns the next cluster index for the object's topmost parent, or NONE at the end.
+   Start the walk with object_cluster_walk_begin. */
 short __fastcall object_cluster_walk_advance(s_object_link_iterator *iterator);
 
 /* Fills the type, collision flags and bounding sphere kept for an object in each cluster it is in. */
@@ -86,8 +88,11 @@ short __stdcall objects_search_by_radius(
 	long mask, dword type_mask, void const *location, point3f const *position, real radius, long *objects,
 	short maximum_count);
 
-/* Blends animations into the selected node orientations. A named function either selects a frame
-   (zero for first, one for last) or weights a repeating animation. A zero node_mask selects all nodes. */
+/* Blends animations into the selected node orientations. The orientations array holds one
+   real_quaternion_transform per node, with rotation, position and scale relative to its parent.
+   An object function supplies a named value that selects a frame (zero for first, one for last)
+   or weights a repeating animation.
+   node_mask holds the address of a bit vector that selects the nodes. Zero selects all nodes. */
 void __stdcall object_apply_function_animations(
 	long object_index, s_render_model_default_nodes *render_model, s_animation_state *state, long node_mask,
 	long node_count, byte *orientations);
@@ -97,19 +102,23 @@ void __stdcall object_apply_function_animations(
    to the bits of the nodes to update. Does nothing without stored orientations, a model or a render model. */
 void __fastcall object_orientations_from_matrices(long object_index, long node_mask);
 
-/* Applies a velocity change and a spin to the physics bodies of the object's root, the outermost object it is
-   attached to. Both objects need physics components. Either vector may be NULL. The velocity change times the
-   body's mass is the impulse, which acts at the world point, or through the center if point is NULL or rotation
-   is locked. Spin times mass adds torque. A rotation lock also skips spin. A node on the root can select one
-   body. Otherwise all movable root bodies are tried. Only a main body hit wakes the owner here and stores both
-   velocities. */
+/* Applies a velocity change and a spin to the physics bodies of the object's root. The root is the outermost
+   object it is attached to, or the object itself if unattached. Both the object and its root need physics
+   components. Either vector may be NULL.
+   For an attached object whose acceleration scale exceeds 0.001, both vectors are multiplied by the root's
+   acceleration scale divided by the object's acceleration scale.
+   The resulting velocity change times the body's mass is the impulse. It acts at the world point, or through
+   the center if point is NULL or rotation is locked. The resulting spin times mass adds torque.
+   A rotation lock also skips spin. A node on the root can select one body. Otherwise all movable root bodies
+   are tried. Only a main body hit wakes the owner here and stores both velocities. */
 void __stdcall object_apply_impulse(
 	long object_index, long node_index, point3f const *point, vector3f const *velocity_change,
 	vector3f const *spin);
 
 /* Moves and turns an object. A null point keeps the position. A null forward keeps both axes, otherwise supply
    up too. A rejected move requests deletion except for replicated objects on a distributed client.
-   Wakes the object and its parents even on failure. */
+   Even on failure, if the object is asleep, it wakes the object and its parents.
+   If the object is already awake, it leaves the parents alone. */
 void __fastcall object_set_position_and_axes(
 	long object_index, point3f const *point, vector3f const *forward, vector3f const *up,
 	s_location const *location, bool forces_physics_update);
@@ -117,8 +126,9 @@ void __fastcall object_set_position_and_axes(
 /* Returns the node matrices for drawing an object. Each byte of region_sections selects the section (the mesh
    for one look and detail level) that a model region draws, or 0xff for none. Deferred nodes are those the
    last pose left out. When sampling is enabled and a section needs one, the object samples the whole deferred
-   set into its stored orientations. Matrix updates can change input_matrices in place. With unit overlays
-   they go into a shared copy, which the next unit with overlays overwrites. */
+   set into its stored orientations. Matrix updates can change input_matrices in place. A unit can add
+   movement such as lip motion during speech to its pose for drawing. These overlays put the updates
+   in a shared copy, which the next unit with overlays overwrites. */
 transform4x3f const *__stdcall object_nodes_complete_for_rendering(
 	long object_index, byte const *region_sections, transform4x3f const *input_matrices);
 

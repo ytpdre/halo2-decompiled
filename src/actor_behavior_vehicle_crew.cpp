@@ -68,6 +68,7 @@ short __stdcall actor_behavior_vehicle_exit_trigger(long actor_index, s_slot *sl
 // Requests that the crew member escape a threatened vehicle unless scripted or in a boarding seat.
 // Low body vitality or a passing hazard prompts escape only if the vehicle has neither a driver nor an actor
 // of its own. A projectile attached to the crew member or vehicle prompts escape even with a driver.
+// The trigger always returns NONE. The exit request goes straight to the unit.
 // @retail 0x1bc2a0
 short __stdcall actor_behavior_vehicle_escape_trigger(long actor_index, s_slot *slot)
 {
@@ -80,8 +81,9 @@ short __stdcall actor_behavior_vehicle_escape_trigger(long actor_index, s_slot *
 		if (vehicle_index == NONE || actor->is_in_boarding_seat)
 			goto done;
 
-		s_slot_object_view *vehicle = object_get(vehicle_index);
-		if (((s_unit_record *)vehicle)->driver_index == NONE && vehicle->actor_index == NONE)
+		// The unit record identifies the driver separately from the vehicle's own actor.
+		s_unit_record *vehicle = (s_unit_record *)object_get(vehicle_index);
+		if (vehicle->driver_index == NONE && vehicle->actor_index == NONE)
 		{
 			if ((actor->hazard_type == _hazard_projectile || actor->hazard_type == _hazard_damaged_vehicle) &&
 				prop_node_get(actor->hazard_prop_ref_index)->state >= _prop_perceived)
@@ -141,7 +143,8 @@ short __stdcall actor_behavior_vehicle_halt_priority(long actor_index)
 	return result;
 }
 
-// Clears the driver's movement goal and path. Fails if the driver's team is hostile to the player team.
+// Clears the driver's movement goal and path and returns true if the driver's team is friendly
+// or neutral to the player team. A hostile driver keeps the goal and path and returns false.
 // @retail 0x1bc4f0
 bool __stdcall actor_behavior_vehicle_halt_start(long actor_index, s_slot *slot)
 {
@@ -156,9 +159,10 @@ bool __stdcall actor_behavior_vehicle_halt_start(long actor_index, s_slot *slot)
 	return result;
 }
 
-// Ends the halt when no player holds the actor's attention any more or the state has no prop.
+// Ends the halt when no player holds the driver's attention or the halt slot's reference
+// to an observed object (prop_ref_index) is NONE.
 // @retail 0x1bc580
-short __stdcall actor_behavior_vehicle_halt_evaluate(long actor_index, s_slot *slot, bool candidate_slot)
+short __stdcall actor_behavior_vehicle_halt_evaluate(long actor_index, s_slot *slot, bool candidate_slot_byte)
 {
 	s_vehicle_halt_slot *state = (s_vehicle_halt_slot *)slot;
 	short result = g_actor_behavior_result_continue;
@@ -309,7 +313,7 @@ bool __stdcall actor_behavior_vehicle_collect_move(long actor_index, s_slot *slo
 	return result;
 }
 
-// Makes the actor look along its path while it moves.
+// Makes the driver look along its path while it has a valid path.
 // @retail 0x1bca20
 void __stdcall actor_behavior_vehicle_collect_control(long actor_index, s_slot *slot)
 {
@@ -346,7 +350,8 @@ void __stdcall actor_behavior_vehicle_combat_tick(long actor_index, s_slot *slot
 		actor_remember_firing_position(actor_index, actor->claimed_firing_position, false);
 }
 
-// Chooses a firing position for the driver in combat. An empty search stops further path updates this tick.
+// Chooses a firing position for the driver in combat and returns true unless the search finds no position.
+// An empty search stops further path updates this tick. Skipping the search counts as success.
 // A position the driver cannot adopt goes into the history, but the move still succeeds.
 // @retail 0x1bcab0
 bool __stdcall actor_behavior_vehicle_combat_move(long actor_index, s_slot *slot)
@@ -399,7 +404,7 @@ bool __stdcall actor_behavior_vehicle_combat_move(long actor_index, s_slot *slot
 	return result;
 }
 
-// Aims at the target, allows fire and lets the vehicle pass through its goal without stopping.
+// Aims at the target, requests fire and lets the vehicle pass through its goal without stopping.
 // @retail 0x1bcc50
 void __stdcall actor_behavior_vehicle_combat_control(long actor_index, s_slot *slot)
 {
@@ -442,8 +447,9 @@ s_slot_action_handler g_actor_behavior_vehicle_halt =
 	slot_start_true, 0, slot_proc_nothing
 };
 
-// The chooser calls the pickup evaluator through evaluate_argument. It passes the address
-// of the next slot in place of the usual bool so the evaluator can write the vehicle index there.
+// The chooser passes the next slot's address through evaluate_argument.
+// The usual bool parameter exposes only the low byte of that address.
+// The pickup evaluator uses the full address to write the vehicle index into the next slot.
 s_slot_action_handler g_actor_behavior_vehicle_collect =
 {
 	{
@@ -512,7 +518,7 @@ short __stdcall actor_behavior_vehicle_exit_trigger(long actor_index, s_slot *sl
 					if (player)
 					{
 						// As in the original, driver_seat can differ from the reserved seat number on an attached unit.
-						if (player->unit_index == seat_object_index && player->reserved_seat_index == driver_seat &&
+						if (player->reserved_vehicle_index == seat_object_index && player->reserved_seat_index == driver_seat &&
 							player->seat_reservation_ticks > 0)
 							goto done;
 						if (actor->attention_player_index == player_index)

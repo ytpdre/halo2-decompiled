@@ -1,5 +1,6 @@
 /* The window manager checks which screens are open before handling Start and Y.
-   It also resets windows, tracks main menu focus and handles clan lookups and pending joins. */
+   It also resets windows, tracks main menu focus and checks how long the menu music has been silent.
+   Its online functions report logon failures, look up clans and resume pending joins. */
 
 #ifndef WINDOW_MANAGER_EVENTS_H
 #define WINDOW_MANAGER_EVENTS_H
@@ -63,7 +64,8 @@ bool __fastcall window_manager_main_menu_music_silence_done(void);
 /* Reports logon failures. While connecting or connected, advances the selected player's clan lookups. */
 void __fastcall window_manager_update_online(void);
 
-/* Routes unhandled button presses by map type. Start can pause a game and Y can open the online menu. */
+/* Routes input by map type. It receives unhandled events and all events during movie playback.
+   Start can pause a game and Y can open the online menu. */
 void __fastcall window_manager_handle_event(s_widget_event const *event);
 
 #endif

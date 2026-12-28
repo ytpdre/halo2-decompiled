@@ -26,9 +26,10 @@ static void ask(void)
    Returns 1 on success or 0 when the wait runs out. */
 static int comes_back(void)
 {
-	const struct timespec pause = {0, 20000000};
+	enum { retry_ns = 20000000, timeout_us = 8000000 };
+	const struct timespec pause = {0, retry_ns};
 	const uint64_t lost = port_monotonic_us();
-	while (port_monotonic_us() < lost + 8000000)
+	while (port_monotonic_us() < lost + timeout_us)
 	{
 		nanosleep(&pause, NULL);
 		if (sound_pulse_open() > 0)
@@ -42,12 +43,13 @@ static int comes_back(void)
 
 int main(int count, char **words)
 {
+	enum { max_blocks_before_loss = 800 };
 	static const int16_t block[2 * sound_host_period];
 	int i;
 	(void)words;
 	if (sound_pulse_open() <= 0)
 		return 2;
-	for (i = 0; i < 800; i++)
+	for (i = 0; i < max_blocks_before_loss; i++)
 	{
 		if (i == 1 && count > 1)
 		{

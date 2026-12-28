@@ -4,7 +4,9 @@
    the request flags before each update. Some requests also notify players or reset the network session
    immediately. Start at main_has_pending_request to see which requests end a frame's game ticks early.
    Campaign players are told when a save or a switch starts and finishes.
-   The file also plays the opening movie and ends background work before another program is launched. */
+   The file also checks for a launch from the demo menu and plays the opening movie.
+   Before another program starts, it marks any active map copy for cleanup and waits for saved game
+   storage to go idle. */
 
 #include "base_definitions.h"
 #include "main_globals.h"
@@ -28,6 +30,7 @@
 #include "user_interface_attract_mode.h"
 #include "movie_player.h"
 #include "game_loop.h"
+#include "gamepad_change_grace.h"
 
 extern long g_geometry_cache_wait_frame_count;
 
@@ -76,9 +79,13 @@ void main_perform_level_restart(void)
 }
 
 /* Checks the player's request and returns true if it queues a revert.
-   The cutscene must allow the revert and any required check of the next map must pass.
-   The original player request is always cleared. An accepted request keeps revert sounds
-   but clears the request to keep cinematic music.
+   The cutscene must allow the revert. If it requires a check of the next campaign map,
+   the check rejects the request while the map is pending. The map stops being pending
+   when it is cached or three copy attempts fail.
+   A missing map counts as pending even before its copy enters the queue.
+   The original player request is always cleared. An accepted request keeps ordinary music
+   and looping sounds whose class uses separate front and rear effect levels.
+   It clears the request to keep cinematic music.
    main_loop_run_frame acts on revert_pending and ignores the return value. */
 // @retail 0x12bad0
 bool main_start_player_revert(void)
@@ -198,7 +205,7 @@ void main_ask_to_change_bsp(short bsp_index)
 	}
 }
 
-// Requests a profile save and tells the first local campaign player that saving has started.
+// Requests a profile save. In a running campaign, the first local player gets a notice that saving has started.
 // Repeated requests share the pending save and its notice.
 // @retail 0x12b980
 void main_request_profile_save(void)
@@ -234,7 +241,7 @@ void main_perform_checkpoint_save(void)
 }
 
 // Saves changed profiles and clears the pending request.
-// The first local campaign player gets the completion message.
+// In a running campaign, the first local player gets the completion message.
 // @retail 0x12bdf0
 void main_perform_profile_save(void)
 {
@@ -246,10 +253,6 @@ void main_perform_profile_save(void)
 		main_print_message(local_player_first_index(), _hud_string_profile_saved);
 	}
 }
-
-#if !GAME_BUILD // The PC version keeps the grace period start time with the gamepad state.
-extern dword g_input_gamepad_change_grace_start_time;
-#endif
 
 /* launch_data_check_demo appends "xdemo " with a trailing space for a demo disc launch. */
 char g_launch_argument_string[k_launch_argument_capacity];

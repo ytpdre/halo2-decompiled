@@ -1,7 +1,8 @@
 // @flags /O2 /Ob1 /arch:SSE /Gr
 /* Machine callbacks turn device power and position into motion for doors and gears.
-   They bind pathfinding sectors, move rigid bodies and update portals (the openings between parts
-   of the map) for visibility and sound.
+   They bind pathfinding sectors, move rigid bodies and update portals for visibility and sound.
+   They also report the activity of phantom shapes, volumes that can push overlapping bodies.
+   A portal connects two clusters, the regions the game tests for visibility.
    Start at machine_tick. object_play_animation_event handles animation events for objects. */
 
 #include "object_kinds.h"
@@ -10,6 +11,7 @@
 #include "unit_record.h"
 #include "globals.h"
 #include "data_array.h"
+#include "bit_vector.h"
 #include "layout_checks.h"
 #include "object_dispatch.h"
 #include "real_math_types.h"
@@ -52,8 +54,6 @@ enum
 	_tag_code_machine = 'mach',
 	k_machine_scenario_placements_offset = 0xa8,
 	k_machine_scenario_palette_offset = 0xb0,
-	k_dword_index_shift = 5,
-	k_dword_bit_mask = 0x1f,
 	_marker_machine_one_sided = 0x7000686,
 };
 
@@ -179,7 +179,7 @@ struct s_machine_definition
 
 CHECK_OFFSET(s_machine_definition, door_open_seconds, 0x120);
 
-/* A scenario placement can name a separate pathfinding object for each structure BSP. */
+/* A scenario placement can name a separate pathfinding object for each section of the map (BSP). */
 struct s_scenario_machine_placement
 {
 	byte unknown00[0x3c];
@@ -193,7 +193,7 @@ struct s_scenario_machine_placement
 };
 CHECK_SIZE(s_scenario_machine_placement, 0x48);
 
-// path_bind_object_nodes reads this same table as s_pair_table. Placement tests only the low byte.
+// path_bind_object_nodes reads this same table as s_path_object_sector_table. Placement tests only the low byte.
 struct s_machine_path_object
 {
 	byte flags;
@@ -213,7 +213,8 @@ CHECK_OFFSET(s_machine_path_table, objects, 0x34);
 #define OBJECT_HEADER_GET(index) (&((s_object_header_datum *)g_object_headers->data)[(index) & k_record_pool_index_mask])
 #define MACHINE_DEFINITION_GET(index) ((s_machine_definition *)g_tag_instances[(index) & k_tag_index_mask].bytes)
 #define MACHINE_PORTAL_SCALES (g_object_looping_sound_globals->scales)
-#define MACHINE_PORTAL_BITS ((dword *)g_machine_portal_open_bits)
+// The mask stores bytes, but the door updates a full word of 32 portal bits at a time.
+#define MACHINE_PORTAL_BITS ((dword *)g_machine_portal_open_bits->open_bits)
 
 enum
 {
@@ -227,7 +228,8 @@ enum
 
 #define MACHINE_DEVICE_GROUP_GET(index) (&((s_device_group *)g_device_groups.groups->data)[(index) & k_record_pool_index_mask])
 
-/* The floating-point instruction rounds before the low 16 bits become the portal scale. */
+/* Returns the low 16 bits of the rounded sound obstruction. The floating-point instruction
+   rounds before the conversion to a short. */
 __forceinline short machine_round(real value)
 {
 	long result;
@@ -248,9 +250,10 @@ static inline void flags_set_bit(dword *flags, long bit, bool enabled)
 		*flags &= ~(1 << bit);
 }
 
-PRIVATE void machine_release_rigid_bodies(long machine_index);
+PRIVATE void machine_clear_keyframed_velocities(long machine_index);
 
 // Apply the scenario settings and bind moving pathfinding sectors to the machine.
+// A sector is a patch of navigable surface. The binding lets it follow a moving part of the machine.
 // @retail 0x115020
 void __stdcall machine_place(long machine_index, s_scenario_machine_placement *scenario_machine)
 {
@@ -319,7 +322,7 @@ void __stdcall machine_place(long machine_index, s_scenario_machine_placement *s
 					if (pathfinding_index >= 0 && pathfinding_index < table->object_count &&
 						(table->objects[pathfinding_index].flags & k_path_object_has_node_bindings_flag))
 					{
-						path_bind_object_nodes((s_pair_table *)table, machine_index);
+						path_bind_object_nodes((s_path_object_sector_table *)table, machine_index);
 					}
 				}
 			}
@@ -340,16 +343,16 @@ PRIVATE inline void machine_set_dynamic_lighting(dword *object_flags)
 	*object_flags |= k_object_dynamic_lighting_flag;
 }
 
-// Sets up a new machine's lighting flags and gives it an empty range of portals. Always succeeds.
+// Sets up a new machine's lighting flags, gives it an empty range of portals and always returns true.
 // Every machine uses dynamic lighting. One tag bit enables both static lighting flags.
 // The repeated test matches the original's code.
 // @retail 0x115190
-bool __stdcall machine_new(long machine_index, void const *placement, long failure_address)
+bool __stdcall machine_new(long machine_index, void const *placement, long out_of_memory_address)
 {
 	s_machine *machine = MACHINE_GET(machine_index);
 	s_machine_definition *definition = MACHINE_DEFINITION_GET(machine->definition_index);
 
-	machine_set_dynamic_lighting((dword *)&machine->object_flags);
+	machine_set_dynamic_lighting(&machine->object_flags.value);
 	if (TEST_FIELD_BIT(definition->uses_static_lighting))
 		machine->object_flags.static_lighting = true;
 	else
@@ -382,7 +385,7 @@ void __stdcall machine_open_portals(long machine_index)
 			{
 				short portal_index = g_loaded_level_section->portal_references->portal_indices[(word)i];
 
-				MACHINE_PORTAL_BITS[portal_index >> k_dword_index_shift] |= 1 << (portal_index & k_dword_bit_mask);
+				MACHINE_PORTAL_BITS[portal_index >> k_bit_vector_dword_shift] |= 1 << (portal_index & k_bit_vector_dword_mask);
 				MACHINE_PORTAL_SCALES[i] = machine_round(scale);
 			} while (++i < machine->first_portal_reference + machine->portal_reference_count);
 		}
@@ -557,9 +560,9 @@ bool __stdcall machine_tick(long machine_index)
 			real obstruction = (definition->obstruction_upper_bound - lower_bound) * machine->position + lower_bound;
 
 			if (portal_open)
-				MACHINE_PORTAL_BITS[portal_index >> k_dword_index_shift] |= 1 << (portal_index & k_dword_bit_mask);
+				MACHINE_PORTAL_BITS[portal_index >> k_bit_vector_dword_shift] |= 1 << (portal_index & k_bit_vector_dword_mask);
 			else
-				MACHINE_PORTAL_BITS[portal_index >> k_dword_index_shift] &= ~(1 << (portal_index & k_dword_bit_mask));
+				MACHINE_PORTAL_BITS[portal_index >> k_bit_vector_dword_shift] &= ~(1 << (portal_index & k_bit_vector_dword_mask));
 			MACHINE_PORTAL_SCALES[i] = machine_round(PIN(obstruction, 0.0f, 1.0f) * k_machine_portal_scale_maximum);
 		}
 
@@ -609,7 +612,7 @@ bool __stdcall machine_tick(long machine_index)
 	else
 	{
 		// Clear the velocities left by the last moving tick.
-		machine_release_rigid_bodies(machine_index);
+		machine_clear_keyframed_velocities(machine_index);
 	}
 	return keep_awake;
 }
@@ -632,10 +635,10 @@ bool __stdcall machine_test_cluster_visibility(long machine_index, dword const *
 		{
 			s_structure_portal *portal = &bsp->portals[bsp->portal_references->portal_indices[(word)i]];
 
-			if (cluster_bits[portal->back_cluster_index >> k_dword_index_shift] &
-					(1 << (portal->back_cluster_index & k_dword_bit_mask)) ||
-				cluster_bits[portal->front_cluster_index >> k_dword_index_shift] &
-					(1 << (portal->front_cluster_index & k_dword_bit_mask)))
+			if (cluster_bits[portal->back_cluster_index >> k_bit_vector_dword_shift] &
+					(1 << (portal->back_cluster_index & k_bit_vector_dword_mask)) ||
+				cluster_bits[portal->front_cluster_index >> k_bit_vector_dword_shift] &
+					(1 << (portal->front_cluster_index & k_bit_vector_dword_mask)))
 			{
 				*found = true;
 				break;
@@ -667,7 +670,8 @@ PRIVATE void machine_keyframe_rigid_bodies(long machine_index, bool snap_immedia
 		{
 			byte *physics = matrices.physics_model_data;
 			// The component can combine several model bodies. The first supplies the driving node.
-			// Byte offsets preserve the load order to match the original's code.
+			// This reads rigid_bodies[model_body_indices[0]].node_index from the physics model's
+			// s_shape_block_table. Byte offsets preserve the load order to match the original's code.
 			short const *node_index_address = (short const *)(*(byte **)(physics +
 				(long)offsetof(s_shape_block_table, rigid_bodies)) +
 				component->rigid_bodies[i].model_body_indices[0] * (long)sizeof(s_physics_rigid_body) +
@@ -697,7 +701,7 @@ PRIVATE void machine_keyframe_rigid_bodies(long machine_index, bool snap_immedia
 
 /* Clear velocities set by the last keyframed update once the machine stops. */
 // @retail 0x115c70
-PRIVATE void machine_release_rigid_bodies(long machine_index)
+PRIVATE void machine_clear_keyframed_velocities(long machine_index)
 {
 	s_machine *machine = MACHINE_GET(machine_index);
 
@@ -727,6 +731,7 @@ bool __stdcall machine_query_function_value(long object_index, long key, long va
 	bool result = false;
 	if (machine->havok_component_index != NONE)
 	{
+		// The pool strides over whole components. The property view covers only the first fields.
 		s_component_property_view *component = (s_component_property_view *)
 			((byte *)g_havok_components->data + (machine->havok_component_index & k_record_pool_index_mask) *
 				(long)sizeof(s_havok_component));
@@ -746,17 +751,17 @@ struct s_machine_type_definition
 	short scenario_datums_offset;
 	short scenario_palette_offset;
 	short scenario_datum_size;
-	void *unknown10[7];
+	void *callbacks_before_create[7];
 	bool (__stdcall *initialize_machine)(long, void const *, long);
 	void (__stdcall *place)(long, s_scenario_machine_placement *);
-	void *unknown34;
+	void *release_groups;
 	void *finish_creation;
 	void (__stdcall *remove_object)(long);
 	bool (__stdcall *update)(long);
 	void *late_update;
 	bool (__stdcall *test_cluster_visibility)(long, dword const *, bool *);
 	bool (__stdcall *query_function_value)(long, long, long, long);
-	void *unknown50[12];
+	void *callbacks_after_query_function_value[12];
 	void (__stdcall *ignore_argument)(dword);
 	void *type_hierarchy[k_object_type_hierarchy_size];
 	void *next;
@@ -790,7 +795,8 @@ s_machine_type_definition g_object_type_machine =
 };
 
 // Plays a sound, starts an effect or forwards a footstep event for an animated object.
-// Sound events skip player-controlled units unless allowed by their flags.
+// A sound plays on a player-controlled unit only if the sound event permits it.
+// A biped also gets the footstep callback for a sound or effect event with no tag.
 // @retail 0xbf600
 void __stdcall object_play_animation_event(long object_index, real frame, s_animation_frame_event const *event)
 {

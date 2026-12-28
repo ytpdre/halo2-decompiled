@@ -3,7 +3,7 @@
    and s_decal_globals for the lists and recent placement attempts.
    A cluster is a region of the level that the renderer can test for visibility. Copies in
    neighboring clusters share the original's vertices and follow its fade one update behind.
-   Each view draws the group once, in the layer chosen by the decal tag. */
+   Each view draws the group at most once, in the layer chosen by the decal tag. */
 
 #ifndef DECAL_RECORDS_H
 #define DECAL_RECORDS_H
@@ -32,7 +32,8 @@ enum e_decal_layer
 	k_decal_layer_count = 7,
 };
 
-/* The flags of a decal's tag */
+/* The flags of a decal's tag. A chain of tags places several decals on the same hit.
+   Each decal forms its own group with its copies in other clusters. */
 enum
 {
 	k_decal_chain_shares_choices_flag = 1,  /* the next decal of the chain takes the same random choices */
@@ -62,9 +63,11 @@ struct s_decal_tag_settings
 		word flags;
 		byte low_flags;
 	};
-	short wrap_mode;  /* g_decal_wrap_settings_table */
+	short wrap_mode;  /* selects distance and angle limits for extending the decal onto neighboring faces
+	                     in g_decal_wrap_settings_table */
 	short layer;  /* e_decal_layer */
-	word nearby_limit;  /* how many alike may be close together, or 0 for any number */
+	word nearby_limit;  /* reject placement at this many recent nearby attempts with the same tag.
+	                       Zero skips both the test and the recording of attempts. */
 	byte unknown08[4];
 	long next_tag_index;  /* the next decal of the chain, placed together with this one, or NONE */
 	real minimum_radius;  /* radii in world units */
@@ -119,8 +122,11 @@ struct s_decal_quad_vertex
 };
 CHECK_SIZE(s_decal_quad_vertex, 0x10);
 
-/* One entry in g_decals. Both permanent and protected entries keep their vertices in the cache.
-   A protected temporary group can lose that protection to make room and still expires on time. */
+/* One entry in g_decals. The salt distinguishes successive uses of the same record slot.
+   It forms the high 16 bits of the decal index. A copy keeps its own slot's salt.
+   The vertex cache keeps the group's shared block if the group head is permanent or
+   protected. A protected temporary group can lose that protection to make room and
+   still expires on time. */
 struct s_decal_datum
 {
 	short salt;
@@ -159,7 +165,7 @@ struct s_decal_datum
 	};
 	short quad_count;
 	long tag_index;
-	long previous_index;  /* previous and next in the layer and cluster list, or NONE at either end */
+	long previous_index;  /* previous and next in the layer and cluster list or the unassigned list, or NONE at either end */
 	long next_index;
 	long first_index;  /* group head, its own index for the original */
 	long next_in_group_index;  /* NONE after the last copy */
@@ -180,8 +186,11 @@ CHECK_OFFSET(s_decal_datum, tag_index, 0x2c);
 CHECK_OFFSET(s_decal_datum, next_index, 0x34);
 CHECK_OFFSET(s_decal_datum, first_index, 0x38);
 
-/* An attempt to place a decal. The latest count toward the limit on similar decals nearby, even those that fail later.
-   expires is in game seconds, with 0 for never. */
+/* Records a placement attempt for the limit on similar decals nearby. Even attempts
+   that fail later can count. expires is in game seconds, with 0 for never.
+   When all slots are in use, the search favors the lowest frame number and takes
+   the last entry in a tie. If the current choice has frame zero, the next entry
+   replaces it regardless of age. */
 struct s_decal_recent_placement
 {
 	long tag_index;  /* or 0 for an empty entry */
@@ -190,7 +199,7 @@ struct s_decal_recent_placement
 	point3f requested_position;  /* original hit point, also kept for attempts on neighboring surfaces */
 	long placement_pass_kind;  /* e_decal_placement_pass */
 	real expires;
-	dword frame;  /* render frame used to replace the oldest entry */
+	dword frame;  /* render frame used to choose a slot for reuse */
 };
 CHECK_SIZE(s_decal_recent_placement, 0x2c);
 
@@ -230,8 +239,8 @@ long __stdcall decal_copy_to_cluster(long cluster_index, long source_index);
    the level has been loaded. One that lies in no cluster stays in the list. */
 void decals_update_locations(void);
 
-/* Deletes the decals placed by the level and moves all others from the cluster lists to the unassigned
-   list. */
+/* Deletes permanent groups whose first decal is in a cluster with level decal placements.
+   Moves all remaining decals from the cluster lists to the unassigned list. */
 void decals_leave_structure_bsp(void);
 
 /* Places level decals in newly visible clusters and removes permanent groups headed in clusters
@@ -239,10 +248,11 @@ void decals_leave_structure_bsp(void);
    The two addresses point to masks with one bit per cluster. */
 void __stdcall decals_update_clusters(long previous_mask_address, long current_mask_address, long cluster_count);
 
-/* Creates a decal in its layer and cluster and records its vertex cache block.
+/* Allocates a decal record, links it into its layer and cluster and records its vertex cache block.
+   The caller fills in the position, creation time, lifetime, fade time and drawing data.
    NONE for first_index starts a group. Otherwise first_index names the group head
-   and the caller must link the new member into the chain.
-   Returns its index, or NONE if allocation fails or too many decals remain protected. */
+   and the caller must set the previous member's next_in_group_index to the new index.
+   Returns the decal index, or NONE if allocation fails or too many decals remain protected. */
 long __fastcall decal_create(
 	long vertex_block_index, long first_index, short cluster_index, short layer, bool permanent);
 

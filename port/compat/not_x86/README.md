@@ -21,6 +21,7 @@ says why each part is as it is.
 | `x86_names.h` | clang's names of single x86 instructions that the port's C files use, put in front of each of them |
 | `link_arm.py` | the whole game for either kind of ARM, out of a PC link's folder: the folder `build/port/TAG` that `port/link.py --tag TAG` leaves, which has the order and the names of the objects |
 | `same_answers.py`, `same_answers.c` | thousands of the game's own functions called with the same made-up values on a PC and on each kind of ARM, and the answers compared bit for bit |
+| `same_levels.py` | the levels of the campaign, or a game of each type for four on one screen, played on a PC and on ARM by the same made-up presses, and the game's state compared after every tick |
 | `console_floats.py` | rounds the game's floats [where the console does](../docs/float_rounding.md), between the steps that make an ARM object |
 | `arm64.py` | the step that makes 64-bit objects with 4-byte addresses of clang's intermediate form |
 | `arm64_test.py`, `arm64_test.c`, `arm64_test.h`, `arm64_test_game.cpp` | a small program of both kinds of 64-bit code, and what they hand each other |
@@ -51,13 +52,14 @@ game data.
 | | Step | What it shows | First look when it fails |
 | --- | --- | --- | --- |
 | 1 | `python3 port/compat/x86_in_c_test.py --arm` | that every number is the PC's: the 19 groups of C bodies that stand for the game's blocks, and 125 comparisons of vector calls, a million inputs each at two optimisation levels, by a sum of all answers | the sums' names: each is one body or one call. A difference in "not a number" alone is ARM's other sign for a result there is none of |
-| 2 | `python3 port/compat/float_unit_test.py --arm` | that a float is rounded where the console rounds it: 162 patterns on both kinds of ARM, held against checksums of what the console's compiler makes of them | the pattern's name, then what `console_floats.py` makes of its text |
-| 3 | `python3 port/probe.py --compiler clang --target arm --objects` | that all 1,872 game files compile and keep Microsoft's sizes | the first error of the file, by kind |
+| 2 | `python3 port/compat/float_unit_test.py --arm` | that a float is rounded where the console rounds it: small functions on both kinds of ARM, held against checksums of what the console's code makes of them | the pattern's name, then what `console_floats.py` makes of its text |
+| 3 | `python3 port/probe.py --compiler clang --target arm --objects` | that every file of the game compiles and keeps Microsoft's sizes | the first error of the file, by kind |
 | 4 | `python3 port/compat/not_x86/same_answers.py --kinds arm` | that the game's own functions answer as on a PC, each by itself ([more](docs/same_answers.md)) | `--show NAME TRIAL` for a function in the list `differ-arm.tsv` |
 | 5 | `python3 port/runtime/arm_test.py` | that a game object and the port's C code agree on how to call each other: numbers, 64-bit numbers, structures, text, threads, files | a family at a time, beginning with `clock_threads` and `files` |
 | 6 | `python3 port/link.py --compiler clang --game-opt 2 --port-opt 3 --tag TAG`, then `python3 port/compat/not_x86/link_arm.py --pc TAG` | that nothing is missing | `build/port/arm/link.log`: a name with an x86 convention's letters or `@N` belongs to a port file that does not take its names from `symbol_names.h` |
 | 7 | the program with the settings of a PC run (`HALO2_PORT_DRIVE_D`, `HALO2_PORT_XBE`, `HALO2_PORT_ROOT`, a gamepad script) | the start: the fixed memory, the static constructors, the first files | [the crash report](docs/finding_faults.md) (`runtime/arm_faults.c`) |
 | 8 | the same as far as the main menu, then the first level | the threads, the drawing, the sound | the picture files (`HALO2_PORT_FRAME_FILE`) beside a PC run's |
+| 9 | `python3 port/compat/not_x86/same_levels.py --data DIR --xbe FILE`, with `DIR` and `FILE` as in [port/play](../../play/README.md#running-it). `--split-screen` for the other games | that a level goes as on a PC, tick by tick | the table that parts first, in the summary; [Two builds compared](../../checks/docs/two_builds.md) says how to go on from there |
 
 ## How far it comes
 
@@ -70,11 +72,29 @@ The emulator is slow: the first level begins some minutes after the start. Draw 
 (`HALO2_PORT_DRAW_FRAMES=20s`) and leave 35 seconds between two presses in the menus. With every frame drawn no press
 meets its screen.
 
-The level's state is the PC's. When a run on a PC and one on 64-bit ARM, with one script, are compared tick by tick ([Two
-builds compared](../../checks/docs/two_builds.md)), the random seed, the objects and their places are equal in every one.
-Lights, effects, particles, trails and sounds differ, as they do between two runs of one PC program. The actors' records
-part early in the level, as they do between two PC programs optimized at different levels; which field it is has not been
-looked for.
+The state of a level is the PC's. `same_levels.py` compares a run on a PC and one on 64-bit ARM tick by tick. The random
+seed, the objects and their places are equal in every one:
+
+- through the first 400 ticks of all 15 levels of the campaign, with a player who walks, turns and shoots;
+- in a game of each of the seven types for four players on one screen, each on another map, 7,560 ticks in all;
+- in the campaign's second level from its start to its end, and on into the fights of the third. Here the presses were
+  kept from a play that won these levels on a PC, and given to the ARM program again. That took a changed copy of the
+  recorder (`port/checks/host/states.cpp`), which the repository does not have.
+
+These differ:
+
+- lights, effects, particles, trails and sounds, as they do between two runs of one PC program;
+- a few bytes in the records of actors and of the places they fire from, for the same reason: a place on a path has two
+  bytes behind its first number that the game never sets or reads. A vehicle has such a word too (`ground_bsp_key`): the
+  game sets and reads it only where the vehicle stands on an object. It shows in the sum of the objects;
+- antennas and the surfaces of liquids. Only a drawn picture moves them, and the emulator draws fewer.
+
+**On a busy PC an ARM run can go another way.** When other programs have the processors, the emulator falls behind the
+clock. Of four runs into the second level on such a PC two parted, at ticks 548 and 610, and two did not. The scripts'
+threads (`hs_thread` in the summary) part first and the objects some ticks later. The likely cause is a script that waits
+for a line of speech: it goes on at once when the sound device had no room to play the line
+(`sound_impulse_get_remaining_ticks` in the game's source). Run it again on a quiet PC before looking for a fault: what
+ARM's arithmetic does wrong comes at the same tick each time.
 
 ## What is surprising here
 
@@ -87,8 +107,10 @@ looked for.
 
 ## Not done
 
-- A network game between an ARM build and a PC. Their sums now agree to the last digit, but nobody
-  has tried it.
+- A network game between an ARM device and a PC. In the emulator the 64-bit program has played whole games with a PC's on one
+  computer, as host and as guest, and both ended with the same scores. [The test](../../online/docs/tests.md#the-full-house-test)
+  has no setting for an ARM copy; its program was linked by hand.
+- A level won on ARM by somebody who plays it there.
 - A real 32-bit ARM processor. On 32-bit ARM the vertex programs run as plain loops, and the software path draws four
   pixels at once, not eight.
 - The second view of the graphics memory lies at 0xf3145000. A 32-bit kernel gives a program nothing above about

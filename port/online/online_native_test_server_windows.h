@@ -1,14 +1,16 @@
-/* port: the stand-in for the wave devices of Windows's multimedia library: the 13
-   calls that voice_sound_windows.c makes, and the pause and restart that port/sound's
-   output makes besides. So one copy of it can serve the headset and the sound
-   output of a program at once. A thread of each device's own marks a block as done when its time
-   has come, as the system does.
-   online_native_test_server.c includes this file and nothing else does, and says
-   what the settings do. */
+/* port: This file stands in for the wave devices in the Windows multimedia
+   library. It provides the 13 calls that voice_sound_windows.c makes and
+   the pause and restart calls that port/sound also uses. One copy can serve
+   the headset and the game's sound output at the same time.
+   Start with wave_open. wave_hand_over queues a block. Each device runs
+   wave_thread to mark blocks done when their time comes, as Windows does.
+   See wave_gone for tests of devices that disappear or hang.
+   Only online_native_test_server.c includes this file. It explains the settings. */
 #ifndef PORT_ONLINE_ONLINE_NATIVE_TEST_SERVER_WINDOWS_H
 #define PORT_ONLINE_ONLINE_NATIVE_TEST_SERVER_WINDOWS_H
 
-/* the library's own layouts and flags (port/runtime/host_wave.h has the same) */
+/* Keep the stand-in's Windows layouts and values independent so it can
+   catch a mismatch in the caller's declarations in port/runtime/host_wave.h. */
 struct wave_format
 {
 	unsigned short kind, channels;
@@ -26,9 +28,11 @@ struct wave_block
 	uintptr_t unused;
 };
 
+#define WAVE_DEFAULT_DEVICE 0xffffffffu
+#define WAVE_PLAIN 1                   /* uncompressed integer samples */
 #define WAVE_DONE 0x1
 #define WAVE_PREPARED 0x2
-#define WAVE_OUT 0x10
+#define WAVE_IN_QUEUE 0x10
 #define WAVE_ROOM 16                   /* the blocks a device holds at most */
 /* the blocks that the headset keeps out (voice_sound_windows.c): all of them, or 60 ms to play */
 #define WAVE_HEADSET_RECORDS 4
@@ -57,13 +61,14 @@ struct wave_device
 /* the library's own reasons for a failure */
 enum { WAVE_NO_DEVICE = 2, WAVE_NO_DRIVER = 6, WAVE_STILL_PLAYING = 33 };
 
-/* What the test makes of the devices (PORT_TEST_WAVE_GONE). With either word no
-   device opens.
-   - refuse: a device that is open refuses the next block.
-   - stuck: a device that is open gives no block back, and the reset, the unprepare
-     and the close fail. The blocks it kept are written to and marked as done once
-     the setting is cleared, long after its user let it go. A user that had freed
-     them shows it so. */
+/* PORT_TEST_WAVE_GONE simulates two device failures. Either setting prevents
+   new devices from opening.
+   - "refuse" makes an open device reject the next block.
+   - "stuck" makes an open device keep its blocks and fail to reset.
+     The caller cannot unprepare a block the device holds or close the device
+     while it holds blocks. Once the caller tries to close it and the setting
+     clears, the device writes to those blocks and marks them done. This late
+     write exposes a caller that frees the blocks too soon. */
 enum { wave_there, wave_refuses, wave_stuck };
 
 static int wave_gone(void)
@@ -93,7 +98,8 @@ static unsigned long wave_due(const struct wave_device *device)
 		(long long)device->rate / 1000000000);
 }
 
-/* called with the lock held */
+/* Returns true when the device is running and its clock has reached the
+   end of the oldest queued block. The caller must hold the device lock. */
 static int wave_next_is_due(const struct wave_device *device)
 {
 	return device->count && !device->paused &&
@@ -111,6 +117,12 @@ static int wave_waits(void *stream)
 	return waits;
 }
 
+/* Mark a returned block done without losing its prepared flag. */
+static void wave_mark_done(struct wave_block *block)
+{
+	block->flags = (block->flags & ~(unsigned long)WAVE_IN_QUEUE) | WAVE_DONE;
+}
+
 /* gives the oldest block back, as done; called with the lock held */
 static void wave_give_back(struct wave_device *device)
 {
@@ -126,7 +138,7 @@ static void wave_give_back(struct wave_device *device)
 	for (i = 1; i < device->count; i++)
 		device->waiting[i - 1] = device->waiting[i];
 	device->count--;
-	block->flags = (block->flags & ~(unsigned long)WAVE_OUT) | WAVE_DONE;
+	wave_mark_done(block);
 }
 
 /* the device's own thread: a block is done when the clock has passed its end */
@@ -144,7 +156,7 @@ static void *wave_thread(void *argument)
 			{
 				struct wave_block *block = device->waiting[--device->count];
 				memset(block->data, 0x5a, block->length);
-				block->flags = (block->flags & ~(unsigned long)WAVE_OUT) | WAVE_DONE;
+				wave_mark_done(block);
 			}
 		}
 		while (!device->stuck && wave_next_is_due(device))
@@ -162,7 +174,7 @@ static unsigned int wave_open(void **out, unsigned int which, const struct wave_
 {
 	const char *name;
 	struct wave_device *device;
-	if (!out || which != 0xffffffffu || !format || format->kind != 1 || format->bits != 16 ||
+	if (!out || which != WAVE_DEFAULT_DEVICE || !format || format->kind != WAVE_PLAIN || format->bits != 16 ||
 		format->step != 2 * format->channels || format->bytes_a_second != format->rate * format->step)
 		return 1;
 	if (wave_gone())
@@ -202,7 +214,7 @@ static unsigned int wave_open(void **out, unsigned int which, const struct wave_
 /* a block made ready to be handed over, or let go again; not while it is out */
 static unsigned int wave_prepare(struct wave_block *block, unsigned int size, int on)
 {
-	if (!block || size != sizeof(*block) || (block->flags & WAVE_OUT))
+	if (!block || size != sizeof(*block) || (block->flags & WAVE_IN_QUEUE))
 		return 1;
 	block->flags = on ? WAVE_PREPARED : 0;
 	return 0;
@@ -214,7 +226,7 @@ static unsigned int wave_hand_over(struct wave_device *device, struct wave_block
 {
 	unsigned int result = 1;
 	if (!device || device->recording != recording || !block || size != sizeof(*block) ||
-		!(block->flags & WAVE_PREPARED) || (block->flags & WAVE_OUT))
+		!(block->flags & WAVE_PREPARED) || (block->flags & WAVE_IN_QUEUE))
 		return 1;
 	if (wave_gone() == wave_refuses)
 		return WAVE_NO_DRIVER;
@@ -224,7 +236,7 @@ static unsigned int wave_hand_over(struct wave_device *device, struct wave_block
 		if (!recording)
 			fflush(device->file);
 		device->taken += block->length;
-		block->flags = (block->flags & ~(unsigned long)WAVE_DONE) | WAVE_OUT;
+		block->flags = (block->flags & ~(unsigned long)WAVE_DONE) | WAVE_IN_QUEUE;
 		device->waiting[device->count++] = block;
 		result = 0;
 	}
@@ -241,10 +253,7 @@ static unsigned int wave_reset(struct wave_device *device)
 		return WAVE_NO_DRIVER;
 	pthread_mutex_lock(&device->lock);
 	while (device->count)
-	{
-		device->waiting[--device->count]->flags &= ~(unsigned long)WAVE_OUT;
-		device->waiting[device->count]->flags |= WAVE_DONE;
-	}
+		wave_mark_done(device->waiting[--device->count]);
 	pthread_mutex_unlock(&device->lock);
 	return 0;
 }

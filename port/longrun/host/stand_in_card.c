@@ -1,7 +1,8 @@
-/* port/longrun/host/stand_in_card.c: the sound test's stand-in for the
-   host's sound library (port/sound/outputs_test_host.h) with a card that goes
-   when it is asked to. starts/stand_ins.py builds it as the Linux sound server's
-   library and, with STAND_IN_WAVE, as the wave library of the Windows program.
+/* This test library makes a sound card disappear on request or ends the
+   game during a save. It uses the sound test's stand-in for the host's
+   sound library (port/sound/outputs_test_host.h). starts/stand_ins.py builds
+   it as the Linux sound server's library and, with STAND_IN_WAVE, as the
+   wave library of the Windows program.
 
    The asking is done by a file, whose name is in STAND_IN_CARD_ASK. It is
    looked for at each write of sound and removed once it is read. It says
@@ -47,14 +48,15 @@ CALL(int) TerminateProcess(void *process, unsigned status);
 static unsigned long end_after_ms;
 static char end_folder[600];
 
-/* What lies there from before (a program that ended in a save leaves its
-   file) does not count for up to LEFT_MOST names kept when the watch is asked for. */
-#define LEFT_MOST 16
-static char left_there[LEFT_MOST][300];
+/* Ignore up to MAX_LEFTOVER_NAMES unfinished saves already in the folder
+   when the watch starts. A program that ends during a save leaves its file behind. */
+#define MAX_LEFTOVER_NAMES 16
+static char left_there[MAX_LEFTOVER_NAMES][300];
 static int left_count;
 
-/* whether a name is a file being written that was not left there; keep: from
-   now on it counts as left */
+/* Return 1 if the name marks a save in progress and is absent from the list
+   of files left behind. With keep set, add the name if the list has room.
+   A full list leaves the return value unchanged. */
 static int is_new(const char *name, int keep)
 {
 	int i;
@@ -63,13 +65,14 @@ static int is_new(const char *name, int keep)
 	for (i = 0; i < left_count; i++)
 		if (strcmp(left_there[i], name) == 0)
 			return 0;
-	if (keep && left_count < LEFT_MOST)
+	if (keep && left_count < MAX_LEFTOVER_NAMES)
 		snprintf(left_there[left_count++], sizeof(left_there[0]), "%s", name);
 	return 1;
 }
 
-/* whether a file being written lies in the folder; keep: from now on the
-   ones there now do not count */
+/* Return 1 if the folder contains a save in progress whose name is not
+   already on the list of files left behind. With keep set, record such
+   names up to MAX_LEFTOVER_NAMES so later checks ignore them. */
 static int being_written(int keep)
 {
 	int found = 0;
@@ -99,7 +102,8 @@ static int being_written(int keep)
 
 static void *end_in_a_save(void *unused)
 {
-	struct timespec pause = { 0, 200000 };
+	enum { save_poll_ns = 200000 };
+	struct timespec pause = { 0, save_poll_ns };
 	(void)unused;
 	while (!being_written(0))
 		nanosleep(&pause, NULL);
@@ -107,16 +111,16 @@ static void *end_in_a_save(void *unused)
 	pause.tv_nsec = (long)(end_after_ms % 1000) * 1000000;
 	nanosleep(&pause, NULL);
 #ifdef STAND_IN_WAVE
-	TerminateProcess(GetCurrentProcess(), 137);
+	enum { simulated_kill_status = 137 };  /* UnderWine.killed_end in starts/wine.py */
+	TerminateProcess(GetCurrentProcess(), simulated_kill_status);
 #else
 	kill(getpid(), SIGKILL);
 #endif
 	return NULL;
 }
 
-/* ---- the file that asks ---- */
-
-static void look_for_the_ask(void)
+/* Consume one request and start the save watcher or schedule a sound card outage. */
+static void process_card_or_save_request(void)
 {
 	const char *ask = getenv("STAND_IN_CARD_ASK");
 	FILE *file = ask ? fopen(ask, "r") : NULL;
@@ -170,13 +174,13 @@ static void look_for_the_ask(void)
 #ifdef STAND_IN_WAVE
 unsigned __stdcall stand_in_write(void *device, struct stand_in_block *block, unsigned size)
 {
-	look_for_the_ask();
+	process_card_or_save_request();
 	return card_write(device, block, size);
 }
 #else
 int pa_stream_write(void *stream, const void *data, size_t bytes, void (*release)(void *), int64_t offset, int seek)
 {
-	look_for_the_ask();
+	process_card_or_save_request();
 	return card_write(stream, data, bytes, release, offset, seek);
 }
 #endif

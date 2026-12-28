@@ -6,6 +6,7 @@ from driver.levels import level3, level4, level5, level6, level7
 
 # seconds without a scene after the button that skips the third level's opening one: the play is on
 SCENE_OVER = 4.0
+MIN_PREVIOUS_TICK, MAX_TICK_GAP = 200, 300  # exclusive bounds after a load
 FIRST_SCENE, OPENING, CLOSING = "first level's scene", "third level's opening scene", "closing scene"
 # what is kept as a new level begins: the run's own state, not the last level's
 KEPT = ("difficulty", "last_log", "newest_tick", "least_interval", "level_seen_at", "level_seen_tick", "no_level_looks",
@@ -13,19 +14,32 @@ KEPT = ("difficulty", "last_log", "newest_tick", "least_interval", "level_seen_a
 WALK = ("pending", "search", "inside_since", "straight_fail", "no_way_said", "trail", "trail_healed")
 
 
+def ready_after_load(pos, prev_tick, tick):
+    """Return True when the unit has a position and two tick readings show play advancing after a load.
+    The earlier tick must exceed 200. The later tick must advance by fewer than 300 ticks."""
+    return (pos is not None and prev_tick is not None and tick is not None
+            and MIN_PREVIOUS_TICK < prev_tick < tick < prev_tick + MAX_TICK_GAP)
+
+
 class LevelChanges:
     """The driver between levels."""
+
+    def start_at_goal(self, seconds, tick, goals, index, frame):
+        """Start play in the given coordinate frame and mark the goals before index as passed."""
+        self.s.update(play=seconds, max_tick=tick, goal=index, passed=[(g, 0) for g in goals[:index]], fixed=None,
+                      start_facing_settled=True, moved_once=True)
+        self.s["origin"], self.s["start_facing"] = frame
 
     def begin_level(self, seconds, tick, pos, goal, why):
         """The play of the fourth to the seventh level, from goal on. Of the last level only KEPT is kept."""
         s = self.s
         number = next(n for n, level in levels.BY_NUMBER.items() if goal in level.GOALS)
-        level, i = levels.BY_NUMBER[number], levels.BY_NUMBER[number].GOALS.index(goal)
+        level = levels.BY_NUMBER[number]
+        i = level.GOALS.index(goal)
         for k in [k for k in s if k not in KEPT]:
             del s[k]
-        s.update({"level": number, "play": seconds, "max_tick": tick, "goal": i,
-                  "passed": [(g, 0) for g in level.GOALS[:i]], "fixed": None, "start_facing_settled": True, "moved_once": True,
-                  "origin": level.START, "start_facing": 0.0})
+        s["level"] = number
+        self.start_at_goal(seconds, tick, level.GOALS, i, (level.START, 0.0))
         self.send(["+0 stick left 0 0", "+0 stick right 0 0"])
         self.log("%.1f s: the %s level's play begins (tick %d), %s, at goal %s; the unit at %s" % (
             seconds, level.NAME, tick, why, goal, self.where(pos)))
@@ -76,12 +90,16 @@ class LevelChanges:
         script has its own spare ones."""
         s = self.s
         if not (self.o["skip"] and self.o["menus"]) or pos is None or tick is None or tick < 60 or "play" in s or \
-                self.o["resume"] != -1:
+                not self.through_opening():
             return
         if count == 0 and s.get("menus_done"):
             self.press_through(seconds, tick, FIRST_SCENE)
         elif count == level3.VOLUMES and s.get("level_seen_at") is not None and seconds > s["level_seen_at"] + 2:
             self.press_through(seconds, tick, OPENING)
+
+    def through_opening(self):
+        """Whether play begins behind the third level's opening scene: after the levels before it, or by the level list."""
+        return self.o["resume"] in (-1, level3.GOALS[0])
 
     def begin_after_scene(self, seconds, tick, prev_tick, count, reads):
         """The third level's play, once its opening scene is over: the tick goes back then. Skipped in its first ticks,
@@ -104,20 +122,21 @@ class LevelChanges:
             for k in WALK + ("origin", "moved_once"):
                 s.pop(k, None)
             s.update(play=seconds, max_tick=tick, goal=0, passed=[], fixed=level3.level5_ticks(self.script()))
-            self.log("%.1f s: the play begins (tick %d, was %d); the script's own steps take %s ticks" % (
-                seconds, tick, prev_tick, s["fixed"]))
+            self.log("%.1f s: the play begins (tick %d, was %d)%s" % (
+                seconds, tick, prev_tick,
+                "" if s["fixed"] is None else "; the script's own steps take %d ticks" % s["fixed"]))
 
     def begin_from_save(self, seconds, tick, prev_tick, count, reads, pos):
-        """The play from the goal that the resume option names: in the sixth and seventh level from their start,
-        whose play begins as after the level before; else from a kept save, once the ticks run on from the save's
-        and the unit is there."""
+        """Start play at the goal named by the resume option. For the first goal of level six or seven,
+        use the same opening checks as after the previous level. For other goals, wait for the unit to
+        appear and the ticks to advance from the saved game."""
         s, goal = self.s, self.o["resume"]
         for level, begins in ((level6, self.opening6), (level7, self.opening7)):
             if goal == level.GOALS[0]:
                 if begins(seconds, tick, count, pos, None):
                     self.begin_level(seconds, tick, pos, goal, "from the level's start")
                 return
-        if pos is None or prev_tick is None or not 200 < prev_tick < tick < prev_tick + 300:
+        if not ready_after_load(pos, prev_tick, tick):
             return
         if goal == level5.GOALS[0] and tick <= 2400 and \
                 flat(pos, [a + b for a, b in zip(level4.START, level5.SCENE_PLACE)]) < 1.5:
@@ -131,9 +150,7 @@ class LevelChanges:
         i = level3.GOALS.index(goal)
         for k in WALK:
             s.pop(k, None)
-        s.update(play=seconds, max_tick=tick, goal=i, passed=[(g, 0) for g in level3.GOALS[:i]], fixed=None,
-                 start_facing_settled=True, moved_once=True)
-        s["origin"], s["start_facing"] = frame
+        self.start_at_goal(seconds, tick, level3.GOALS, i, frame)
         self.log("%.1f s: the play begins (tick %d) from a kept save, at goal %s; the start's frame from two boxes; "
                  "the unit at %s" % (
             seconds, tick, goal, self.where(pos)))

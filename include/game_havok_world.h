@@ -22,8 +22,9 @@ extern short g_havok_entity_iteration_depth;
    With force set, sleeping components also take the change and wake if they are in the world. */
 void __fastcall havok_object_set_velocity(long object_index, void *linear, void *angular, bool force);
 
-/* The game reserves the object counter and the storage for components and impacts before the first
-   structure begins simulation. */
+/* Allocates the physics simulation's memory before the first structure begins simulation.
+   Reserves the object counter and storage for components and impacts. Sets up the Havok memory
+   block and scratch pool. */
 void havok_allocate_simulation_resources(void);
 
 /* Releases the physics memory with the components and impacts. The overflow pools give back their borrowed
@@ -40,14 +41,17 @@ bool __fastcall havok_object_type_can_have_component(long definition_index);
    change on an island each tick clears the previous tick's flags. */
 void __fastcall havok_component_mark_islands_cluster_entered(long component_index);
 
-/* Sets bit 1 on the islands of the object's bodies to record that the object left the active clusters.
+/* Records that the object leaves the active clusters. Sets bit 1 on the islands of its bodies.
    An island can record both entry and exit in one tick. */
 void __fastcall havok_component_mark_islands_cluster_exited(long component_index);
 
-/* True in the tick of a full component rebuild and the next three ticks, when collision damage is skipped. */
+/* Returns true during the tick of a full component rebuild and the next three ticks.
+   The game skips collision damage during these ticks. */
 bool __fastcall havok_is_rebuild_recent(void);
 
-/* Returns the child key just below the first level shape or wrapper in the parent chain, or NONE. */
+/* Returns the key of the child shape directly below the nearest ancestor marked as the level's
+   collision shape or its wrapper. Searches upward from the hit body and returns NONE if no ancestor
+   has that marker. */
 long __fastcall havok_cd_body_shape_key_get(s_havok_cd_body const *body);
 
 /* Deletes the object's physics component, if it has one, and takes the object out of the count of objects with
@@ -55,21 +59,23 @@ long __fastcall havok_cd_body_shape_key_get(s_havok_cd_body const *body);
    objects counted while components were disabled, which have no component. */
 void __fastcall havok_object_detach(long object_index);
 
-/* Builds the object's physics component and adds it to the world if the object's physics is active. The caller
-   detaches any old component first, since this function does not release it. The object's root must be in a
-   cluster and the object clear of the deletion flag (0x10). Such objects count toward the limit even while
-   component creation is disabled. */
+/* Builds the object's physics component and adds it to the world if the object's physics is active.
+   Only bipeds, vehicles, machines, crates and creatures qualify. The object's root must be in a cluster
+   and the object must be clear of the deletion flag (0x10). Eligible objects count toward the limit
+   even when component creation is disabled. The caller detaches any old component first because
+   this function does not release it. */
 void __stdcall havok_object_attach(long object_index);
 
-/* The walk attaches missing components to each object and its children. It stops following a child list if
-   the list leads back to the starting parent. */
-void __stdcall havok_object_attach_recursive(long parent_index, long object_index);
+/* Attaches missing physics components to object_index and its descendants.
+   Stops following a child list if it leads back to the starting parent, starting_parent_index. */
+void __stdcall havok_object_attach_recursive(long starting_parent_index, long object_index);
 
 /* Rebuilds the bodies with new flags in the same component slot. Only a component already in the world
    puts its new bodies back into the world. */
 void __stdcall havok_object_rebuild_component(long object_index, dword flags);
 
-/* Activation rebuilds a component that was created while its object was inactive. */
+/* Rebuilds the object's physics component on activation if the object was inactive
+   when the component was last built. */
 void __fastcall havok_object_on_activation(long object_index);
 
 /* Rebuilds the bodies only if a model region switches to a different set of physics shapes.
@@ -77,23 +83,23 @@ void __fastcall havok_object_on_activation(long object_index);
    index of each region, or NONE. */
 void __fastcall havok_object_on_permutation_change(char const *previous, long object_index);
 
-/* Tries to evict one object and returns true if it does. The eligible body with the longest constraint
-   list wins. The first such body wins a tie. Searches the active islands, or the fixed island and then
-   the inactive ones. Attempt 0 takes only objects on the garbage list (debris due for cleanup).
-   Attempt 1 adds crates and attempt 2 adds units without a controlling player. any_object admits inactive
-   objects too. include_client_copies admits client copies of objects that the host controls.
-   excluded_component_index is spared, with NONE sparing none. A client copy is rebuilt fixed in place.
-   Any other object is marked for deletion. */
+/* Returns true if it marks an object for deletion or rebuilds a client copy fixed in place.
+   The eligible body with the longest constraint list wins. The first such body wins a tie.
+   Searches the active islands, or the fixed island and then the inactive ones.
+   Attempt 0 takes only objects on the garbage list (debris due for cleanup).
+   Attempt 1 adds crates. Attempt 2 adds bipeds and vehicles without a controlling player.
+   include_inactive_objects admits inactive objects too. include_client_copies admits client copies
+   of objects that the host controls. excluded_component_index is spared, with NONE sparing none. */
 bool __fastcall havok_evict_object(
-	long attempt, bool search_active_islands, bool any_object, bool include_client_copies,
+	long attempt, bool search_active_islands, bool include_inactive_objects, bool include_client_copies,
 	long excluded_component_index);
 
 /* Tries to remove one object per pass from each active island with more than 24 pairs of dynamic bodies.
    The first eviction attempt with a candidate wins. Client copies are exempt. */
 void __fastcall havok_trim_crowded_islands();
 
-/* Requests a late update of the object that the entity belongs to. The entity must have a component. Only
-   components in the world need the update. */
+/* Requests an update after physics for the entity's object or, if attached, its outermost parent.
+   The entity must have a component. Only components in the world need the update. */
 void __fastcall havok_entity_request_late_update(hkEntity const *entity);
 
 /* Wakes nearby objects by sweeping a box between the two corners given by bounds.
@@ -101,13 +107,14 @@ void __fastcall havok_entity_request_late_update(hkEntity const *entity);
 void __fastcall havok_wake_objects_in_bounds(real const *bounds);
 
 /* Applies a hit to the root object's bodies and returns true if the hit reaches its movable main body.
-   On success, writes the owner and both velocities. The root is the outermost object the hit object
-   is attached to. Both objects need components. The change in linear velocity and the spin are optional.
+   Other bodies can move even on failure. On success, writes the owner and both velocities.
+   The root is the outermost object the hit object is attached to. Both objects need components.
+   The change in linear velocity and the spin are optional.
    If the hit object is itself the root, a matching node selects one body. Otherwise the change reaches
    all movable root bodies. A world point lets the push turn the body. Rotation lock keeps the change
    linear and skips spin. */
 bool __stdcall havok_object_apply_impulse(
-	long object_index, long node_index, point3f const *point, vector3f const *impulse,
+	long object_index, long node_index, point3f const *point, vector3f const *velocity_change,
 	vector3f const *spin, long *result_object, vector3f *linear, vector3f *angular);
 
 /* Releases the physics world and its two listeners. The island listener leaves first. The overlap listener keeps

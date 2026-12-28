@@ -1,10 +1,10 @@
-// The objects of a level that characters can walk on, such as a lift. There is room for the first 2,000 of all those
-// that stand in the level.
+// Tests that the game still binds a path node to a lift among the first 2,000 placed objects when the level reports
+// more. The collection routine returns the full count but has room to store only the first 2,000 object indices.
 
 #include "../../../src/path_node_bindings.cpp"
-#include "../network_limits/limits.h"
+#include "record_pool_test.h"
 
-enum { ROOM = 2000, LIFT = 1, FAR_MORE = 30000 };
+enum { ROOM = k_path_placed_object_limit, LIFT = 1, FAR_MORE = 30000 };
 
 s_record_pool *g_object_headers;
 s_loaded_scenario *g_scenario;
@@ -21,7 +21,8 @@ long __fastcall path_collect_placed_objects(s_path_object_counts *, long *object
 	return placed_count;
 }
 
-/* Tells whether characters find their way over a lift that is this one of so many objects. */
+/* Returns true if the game binds the first path node to the lift and leaves the second slot empty.
+   The lift is at index place among count objects. */
 static bool finds(long place, long count)
 {
 	lift_place = place;
@@ -32,19 +33,17 @@ static bool finds(long place, long count)
 
 static void port_test(void)
 {
-	static s_record_pool objects;
 	static s_object_header_datum headers[2];
 	static s_loaded_scenario scenario;
 	static s_path_object_sectors way;
 	static s_path_object_node node;
-	static s_pair_table table;
+	static s_path_object_sector_table table;
 	static s_structure_bsp_tag level;
 	s_pathfinding_object *lift = (s_pathfinding_object *)memory_before_a_wall(sizeof(s_pathfinding_object));
 
 	lift->type = _object_kind_machine;
 	headers[LIFT].object = (s_object_common_datum *)lift;
-	objects.data = (byte *)headers;
-	g_object_headers = &objects;
+	g_object_headers = pool_of(headers);
 	way.has_node_bindings = true;
 	way.node_count = 1;
 	way.nodes = &node;
@@ -54,7 +53,7 @@ static void port_test(void)
 	level.pathfinding = (s_pathfinding_data *)&table;
 	g_loaded_level_section = &level;
 	g_scenario = &scenario;
-	g_path_node_bindings = (s_output_entry *)memory_before_a_wall(k_path_node_binding_count * sizeof(s_output_entry));
+	g_path_node_bindings = (s_path_node_binding *)memory_before_a_wall(k_path_node_binding_count * sizeof(s_path_node_binding));
 
 	limit_check(finds(0, 1) && finds(ROOM - 1, ROOM), "the way over the first lift and over the 2,000th is found");
 	limit_check(!finds(5, 5), "one that the level does not have is not");

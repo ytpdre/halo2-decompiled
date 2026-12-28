@@ -35,8 +35,8 @@ enum
 	k_session_ten_minute_bias = k_presence_first_session_time + k_presence_ten_minute_bias
 };
 
-// Starts the online task that the friends list needs, or starts it again if it has finished or
-// failed. Returns the task or NONE.
+// Gets the index of the shared friends task or returns NONE on failure. Starts the task if it
+// does not exist and restarts it if it has finished or failed. Leaves a running task alone.
 // @retail 0x8cc40
 long online_friends_startup(void)
 {
@@ -273,20 +273,20 @@ PRIVATE __forceinline s_session_id *friend_invite_get_current_session_id(void)
 	return session_id;
 }
 
-/* Invites a friend to the current game session. When connected, the original dereferences a null pointer
-   if there is no live session with a listing identifier. */
+/* Takes back the game invitation that a friend got to the current party session. When connected, the original
+   dereferences a null pointer if there is no live party session with a listing identifier. */
 // @retail 0x8cfe0
-void online_friends_game_invite(DWORD controller_index, XONLINE_FRIEND *friend_record)
+void online_friends_cancel_game_invite(DWORD controller_index, XONLINE_FRIEND *friend_record)
 {
 	if (online_logon_connected())
 	{
 		XNKID *session_id = (XNKID *)friend_invite_get_current_session_id();
-		XOnlineFriendsGameInvite(controller_index, *session_id, 1, friend_record);
+		XOnlineFriendsRevokeGameInvite(controller_index, *session_id, 1, friend_record);
 	}
 }
 
-// Answers a game invitation from an online friend. Here _game_invite_answer_never asks the service
-// only to remove the invitation.
+// Answers a game invitation from an online friend. Here _game_invite_answer_never also takes
+// the friend off the friends list.
 // @retail 0x8d050
 void online_friends_answer_game_invite(DWORD controller_index, const XONLINE_FRIEND *friend_record, long answer)
 {
@@ -364,17 +364,17 @@ void online_friend_from_user(XONLINE_FRIEND *friend_record, const XONLINE_USER *
 	gamertag[XONLINE_GAMERTAG_SIZE - 1] = 0;
 }
 
-// Reads the friend's activity and the time in that activity or session. Returns true if connected and the
-// friend is online in this title with a record at least as large as s_online_presence and the right signature.
-// Otherwise returns false and leaves status clear. A longer record supplies the time and activity but leaves
-// lobby privacy and multiplayer mode clear.
+// Returns true when it recognizes the friend's record and reads the activity and time in that activity or session.
+// This requires a connection, a friend online in a game of this one's publisher and a record at least as large as
+// s_online_presence with the right signature. Otherwise returns false and leaves status clear. A longer record
+// supplies the time and activity but leaves lobby privacy and multiplayer mode clear.
 // @retail 0x8d230
 bool online_friend_get_presence_status(const XONLINE_FRIEND *friend_record, s_friend_presence_status *status)
 {
 	bool recognized = false;
 	memset(status, 0, sizeof(*status));
 	if ((online_friend_state_get_flags(friend_record->dwFriendState, friend_record->dwTitleID) & k_friend_is_online_flag) &&
-		online_logon_connected() && XOnlineTitleIdIsSameTitle(friend_record->dwTitleID) &&
+		online_logon_connected() && XOnlineTitleIdIsSamePublisher(friend_record->dwTitleID) &&
 		friend_record->StateDataSize >= (long)sizeof(s_online_presence))
 	{
 		const s_online_presence *presence = (const s_online_presence *)friend_record->StateData;

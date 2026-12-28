@@ -1,4 +1,8 @@
-"""Match a way file to the current level and decide which goals the player can pursue.
+"""Match a way file to the current level, decide which goals the player can pursue and answer
+requests for routes from outside the run.
+
+Start with ways_here to see how the player selects a file. goal_waits filters the script waits
+and goal_change chooses a change of structure. service_plan_file handles requests in the run's folder.
 
 The file gives positions relative to the player's starting position and facing. This lets the same ways
 work wherever the level lies in the world. See way_files.py for the file format."""
@@ -6,7 +10,7 @@ work wherever the level lies in the world. See way_files.py for the file format.
 import math
 import os
 
-from winplay.geometry import angles, box_centre, box_parts, flat, frame_to_world, off, world_to_frame
+from winplay.geometry import angles, box_centre, box_parts, flat, frame_to_world, off, volume_centre, world_to_frame
 from winplay.player.common import LEVEL_GO_ON, WAY_HIGH, WAY_JOIN
 from winplay.player.scripts_read import expr_calls, structure_goal
 from winplay.player.way_files import complete, read_ways
@@ -17,6 +21,11 @@ PLAN_ASK, PLAN_TOLD = "plan-now", "plan-now.txt"        # in the run's folder: w
 PLAN_ASKS = 40                  # the lines taken of one such file
 PLAN_OVER_FLOOR = 0.6           # a way asked for from a box begins so far over its floor
 NOTES_KEPT = 40                 # the holds, and the waits that were too early, the report keeps
+
+
+def last_passed_rank(goals, passed):
+    """Return the highest rank containing a passed volume, or -1 if none match."""
+    return max((k for k, group in enumerate(goals) if any(v in group for v in passed)), default=-1)
 
 
 class Goals:
@@ -147,10 +156,10 @@ class Goals:
             return {"to": frame_to_world(self.frame, nums)}
         if len(nums) != 1:
             raise ValueError(text)
-        box = self.read_box(int(nums[0]))
-        if box_parts(box) is None:
+        parts = box_parts(self.read_box(int(nums[0])))
+        if parts is None:
             raise ValueError("volume %s cannot be read" % text)
-        return {"box": dict((k, box["volume " + k]) for k in ("position", "forward", "up", "extents"))}
+        return {"box": parts._asdict()}
 
     def plan_start(self, text):
         """Where a way asked for begins: "here", a place, or the middle of a volume's box, over its floor."""
@@ -159,10 +168,10 @@ class Goals:
         at = self.plan_place(text)
         if "to" in at:
             return at["to"]
-        middle = box_centre(dict(("volume " + k, v) for k, v in at["box"].items()))
+        middle = volume_centre(*box_parts(at["box"], ""))
         return [middle[0], middle[1], at["box"]["position"][2] + PLAN_OVER_FLOOR]
 
-    def answer_plans(self, second):
+    def service_plan_file(self):
         """Submit up to PLAN_ASKS nonblank lines of "FROM TO" requests from PLAN_ASK and collect ready answers.
         Append answers and rejected requests to PLAN_TOLD. Both files are in the run's folder.
         Answer coordinates use the player's start frame so they can go straight into a way file."""
@@ -259,11 +268,11 @@ class Goals:
         if not goals:
             return waits
         passed, once = [v for _, v in self.passed], self.ways["once"]
-        last_passed = max([k for k, group in enumerate(goals) if any(v in group for v in passed)] or [-1])
+        last_passed = last_passed_rank(goals, passed)
         done = [v for k, group in enumerate(goals[:last_passed + 1]) for v in group
                 if v in once and (k < last_passed or v in passed)]
-        done += [v for v, rule in self.ways["overs"].items()
-                 if v in [vol for _, vol in waits] and self.globals_hold(rule["tests"])]
+        waiting = {vol for _, vol in waits}
+        done += [v for v, rule in self.ways["overs"].items() if v in waiting and self.globals_hold(rule["tests"])]
         return [(script, vol) for script, vol in waits if vol not in done and any(vol in group for group in goals)]
 
     def goal_change(self, threads):
@@ -276,7 +285,7 @@ class Goals:
         if now_at is None:
             return None
         goals, passed = self.goals(), [v for _, v in self.passed]
-        done = max([k for k, group in enumerate(goals) if any(v in group for v in passed)] or [-1])
+        done = last_passed_rank(goals, passed)
         for k, group in enumerate(goals):
             to, by = structure_goal(group)
             if to is None or by is None and to <= now_at or by is not None and (
@@ -285,7 +294,7 @@ class Goals:
             for r in self.structure_rows():
                 if r["from"] == now_at and (now_at < r["to"] <= to if by is None else (r["to"], r["volume"]) == (to, by)):
                     asks = [t.script for t in threads or [] if t.expression and expr_calls(t.expression) & set(LEVEL_GO_ON)]
-                    return k, asks[0] if asks else -1, r["volume"], dict(r, wanted=to, away=0)
+                    return k, asks[0] if asks else -1, r["volume"], dict(r, wanted=to, priority_penalty=0)
             if by is None:
                 return None
         return None
@@ -331,9 +340,11 @@ class Goals:
                 "tests": ["global %d %s %d" % t for t in rule["tests"]]}
 
     def too_early(self, script, vol, second):
-        """Whether the way file says ("after") that a wait for volume VOL is not to be gone for yet, whatever others are. Not
-        for a volume the player has passed, for a second script may ask for it with the globals set back by then."""
-        rule = self.ways["afters"].get(vol) if self.ways and not self.ways_off else None
+        """Return True while an "after" rule defers this wait and lets the player pursue other waits.
+        The delay ends when the global tests pass or the time limit expires.
+        Ignore the rule for a volume the player has passed. Another script may ask for it after
+        the globals reset."""
+        rule = self.rules("afters").get(vol)
         if rule is None or vol in self.went or vol in [v for _, v in self.passed] or self.past_by_way(vol):
             return False
         ok, _ = self.globals_read(rule["tests"])
@@ -365,17 +376,19 @@ class Goals:
         """The places of the file's own way to volume VOL, in the world."""
         return [frame_to_world(self.frame, q) for q in self.ways["ways"].get(vol, ())]
 
+    def way_distance(self, vol, u):
+        """Return the horizontal distance to the nearest point on VOL's way within WAY_HIGH, or infinity."""
+        return min((flat(u, w) for w in self.way_places(vol) if abs(u[2] - w[2]) <= WAY_HIGH), default=math.inf)
+
     def past_by_way(self, vol):
         """Whether a run from a kept save that has passed no wait yet stands past volume VOL: nearer to a way that leads on
         from VOL's than to VOL's own."""
         u = self.unit_at
         if not self.resumed or self.passed or not self.ways or self.ways_off or self.frame is None or u is None:
             return False
-
-        def near(v):
-            return min([flat(u, w) for w in self.way_places(v) if abs(u[2] - w[2]) <= WAY_HIGH] or [math.inf])
-        on = min([near(v) for v in self.ways["ways"] if v != vol and vol in self.linked_way(v, self.ways)[1]] or [math.inf])
-        return on <= WAY_JOIN and on < near(vol)
+        on = min((self.way_distance(v, u) for v in self.ways["ways"]
+                  if v != vol and vol in self.linked_way(v, self.ways)[1]), default=math.inf)
+        return on <= WAY_JOIN and on < self.way_distance(vol, u)
 
     @staticmethod
     def linked_way(vol, ways):
@@ -395,7 +408,7 @@ class Goals:
         ways = self.ways_here(count)
         if not ways or not ways["ways"].get(vol) or self.frame is None or u is None:
             return None
-        near = min([flat(u, w) for w in self.way_places(vol) if abs(u[2] - w[2]) <= WAY_HIGH] or [math.inf])
+        near = self.way_distance(vol, u)
         return near if near <= WAY_JOIN else None
 
     def way_through(self, vol, through, u):

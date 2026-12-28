@@ -1,5 +1,7 @@
 /* Actors rate what they see and hear, weigh threats and choose a combat target.
-   The group shares a record called a prop for each known object.
+   The group shares a record called a prop for each known object or swarm.
+   Each actor has its own reference to the prop. prop_ref_index identifies
+   that reference, and prop_index identifies the shared prop.
    Actors also check for friendly fire and react to players staring at them.
    Friendly vehicle occupants watch for players approaching on foot. */
 
@@ -46,7 +48,8 @@ void __fastcall prop_sample_object_motion(long object_index, s_prop_motion_sampl
 real __stdcall actor_score_target(long actor_index, long prop_ref_index);
 
 /* Return 0 for silence, 2 for audible sounds of types 1 and 2, or 3 for higher audible types.
-   Type zero is silent. Both clusters must be known. Restricted perception reduces the hearing range. */
+   Type zero is silent. Both clusters must be known. Perception modes other than 0 and 1
+   reduce hearing range to 70% of what it would otherwise be. */
 short __fastcall actor_rate_audibility(
 	long actor_index, s_actor_perception_origin const *origin, point3f const *point,
 	s_location const *location, short sound_type, short perception_mode);
@@ -75,8 +78,10 @@ void __fastcall actor_clear_recent_attacker_flags(long actor_index);
 real __fastcall unit_get_combat_strength(long object_index);
 
 /* Rate position against a shot from point along direction. Return 2 in the line of fire,
-   1 nearby or 0 outside, including outside the 30 degree horizontal cone. Optional outputs give
-   horizontal distance from point and the offset toward the line inside the cone. */
+   1 nearby or 0 outside. A position 30 degrees or more from the horizontal firing direction scores 0.
+   The optional distance gives the horizontal distance from point even outside the cone.
+   The optional offset_to_line points toward the line inside the cone and stays zero outside it.
+   Both outputs stay zero if the firing direction has no appreciable horizontal component. */
 short __fastcall ai_rate_firing_line_proximity(
 	point3f const *point, vector3f const *direction, point3f const *position, real *distance,
 	vector3f *offset_to_line);
@@ -108,13 +113,17 @@ bool __fastcall actor_has_powerful_weapon(long actor_index);
 /* Advance the event, death, attacker and sight timers. A hit counts as recent for 1.5 seconds. */
 void __fastcall prop_ref_tick_timers(s_prop_datum *node);
 
-/* Check the first pending region response on a destroyed object. If supplied, remaining_ticks_out
-   receives its remaining ticks or NONE when there is no pending response. */
+/* Return true if a destroyed object has a body part waiting to enter its next damage stage.
+   If supplied, remaining_ticks_out receives the ticks remaining for the first such part,
+   or NONE if there is none. */
 bool __fastcall object_has_pending_region_damage(long object_index, short *remaining_ticks_out);
 
-/* Rate how directly the prop faces the actor. The direction points from the actor to the prop.
-   Return 0 for aim within 7 degrees or passing within 0.5 units, 1 within 25 degrees or
-   1.5 units, 2 within 60 degrees, 3 within 90 degrees and 4 facing away. */
+/* Rate how directly the prop faces the actor. Supply two unit vectors. direction points
+   from the actor to the prop and facing points where the prop looks.
+   Measure the angle between facing and the direction back to the actor.
+   Return 4 for an angle of 90 degrees or more. Otherwise return 0 for aim within
+   about 7 degrees or passing within 0.5 units of the actor, 1 within about 25 degrees
+   or 1.5 units, 2 for an angle under 60 degrees and 3 for the remaining angles. */
 long __fastcall prop_classify_facing(vector3f const *direction, vector3f const *facing, real distance);
 
 /* Return the increase in notice per tick for detection levels 0 to 3. The actor notices
@@ -127,7 +136,8 @@ real __fastcall actor_get_prop_notice_increment(long actor_index, long prop_ref_
 void __fastcall actor_assess_combat_situation(long actor_index);
 
 /* Update one prop immediately even without detection. A sleeping actor does nothing.
-   A swarm uses the creature nearest the last known position and skips the update if it has none. */
+   An actor with a swarm observes from the creature nearest the prop's last known position.
+   If the swarm has no creature, the actor skips the update. */
 void __fastcall actor_force_prop_update(long actor_index, long prop_ref_index);
 
 #endif

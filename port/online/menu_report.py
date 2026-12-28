@@ -1,11 +1,15 @@
-"""port/online/menu_report.py: the menu tests' summary of each copy after a run:
-how it ended, what it showed, what its plan did, its games and its online service calls."""
+"""Summarize each copy after a menu test run.
+
+Start at summarise. It puts the sections in report order, covering how
+the copy ended, what it showed, what its plan did, its games and its
+online service calls."""
 import os
 import re
 import signal
 
 from menu_copies import describe_accounts, profile_accounts
-from menu_screens import RESULTS_ROWS, SESSION_IN_GAME, SESSION_MANAGER, SESSION_POST_GAME, SESSION_PRE_GAME, Session
+from menu_screens import (RESULTS_ROWS, SESSION_IN_GAME, SESSION_MANAGER, SESSION_POST_GAME, SESSION_PRE_GAME,
+                          Session, is_cached_profile_index)
 
 TIME_SIGNAL = signal.SIGTERM        # link.py's run: the stand-ins' handler reports where the run was
 TRACE_RE = re.compile(r"port online: call (\w+) from ((?:0x[0-9a-f]{8}(?: <- )?)+|\?), call (\d+), at (\d+) ms")
@@ -24,15 +28,14 @@ WINDOWS_INTERRUPT_RE = re.compile(r"port windows: an interrupt from the program"
 WINDOWS_GRACE_SECONDS = 60
 
 
-def windows_chain(names, text, moved):
-    """Return caller names from a Windows stack report, folding consecutive
-    duplicates. Subtract the image's load offset (moved) and look up the
-    byte before each return address. Some addresses may be stale."""
+def caller_chain(names, addresses, moved):
+    """Return the callers in stack order, folding adjacent duplicates.
+    Subtract the image's load offset and look up the byte before each return address."""
     chain = []
-    for a in re.findall(r"0x([0-9a-f]{8})", text.partition("; stack:")[2]):
-        w = names.where(int(a, 16) - 1 - moved)
-        if not chain or chain[-1] != w:
-            chain.append(w)
+    for address in addresses:
+        caller = names.where(address - 1 - moved)
+        if not chain or chain[-1] != caller:
+            chain.append(caller)
     return chain
 
 
@@ -40,10 +43,10 @@ def summarise_windows(copy, names, seconds):
     """The first lines of a Windows copy's summary: how it ended, from the
     port's Windows start-up's own lines (no signal is ever sent)."""
     out = []
-    crashes = [(t, WINDOWS_CRASH_RE.search(l)) for t, l in copy.lines if WINDOWS_CRASH_RE.search(l)]
+    crashes = [(t, match) for t, line in copy.lines if (match := WINDOWS_CRASH_RE.search(line))]
     limits = [(t, l) for t, l in copy.lines if WINDOWS_LIMIT_RE.search(l)]
     interrupts = [t for t, l in copy.lines if WINDOWS_INTERRUPT_RE.search(l)]
-    places = [(t, WINDOWS_MAIN_RE.search(l)) for t, l in copy.lines if WINDOWS_MAIN_RE.search(l)]
+    places = [(t, match) for t, line in copy.lines if (match := WINDOWS_MAIN_RE.search(line))]
     if copy.status is None:
         ended = "still running %d s past its time limit; left to end itself, not stopped, its drives kept" \
             % WINDOWS_GRACE_SECONDS
@@ -58,20 +61,23 @@ def summarise_windows(copy, names, seconds):
     out.append("copy %s (a Windows program, under Wine): %s; exit %s; %d frames kept" % (
         copy.name, ended, copy.status, copy.frames))
     if crashes:
-        t, m = crashes[0]
-        moved = int(m.group(3), 16) - copy.windows[1]
-        out.append("  exception 0x%s at %s%s" % (m.group(1), names.where(int(m.group(2), 16) - moved),
-                                                 m.group(4).partition("; stack:")[0]))
-        chain = windows_chain(names, m.group(4), moved)
-        if chain:
-            out.append("  callers found on its stack (a stale one may be among them): " + " <- ".join(chain[:16]))
+        exception, address, base, stack = crashes[0][1].groups()
     elif places:
-        t, m = places[0]
-        moved = int(m.group(2), 16) - copy.windows[1]
-        out.append("  the main thread at the time limit: %s" % names.where(int(m.group(1), 16) - moved))
-        chain = windows_chain(names, m.group(3), moved)
-        if chain:
-            out.append("  callers found on its stack (a stale one may be among them): " + " <- ".join(chain[:16]))
+        exception = None
+        address, base, stack = places[0][1].groups()
+    else:
+        return out
+    moved = int(base, 16) - copy.windows[1]
+    where = names.where(int(address, 16) - moved)
+    if exception is not None:
+        out.append("  exception 0x%s at %s%s" % (exception, where, stack.partition("; stack:")[0]))
+    else:
+        out.append("  the main thread at the time limit: %s" % where)
+    # The Windows stack scan can include stale return addresses.
+    addresses = (int(a, 16) for a in re.findall(r"0x([0-9a-f]{8})", stack.partition("; stack:")[2]))
+    chain = caller_chain(names, addresses, moved)
+    if chain:
+        out.append("  callers found on its stack (a stale one may be among them): " + " <- ".join(chain[:16]))
     return out
 
 
@@ -91,13 +97,17 @@ def summarise_fight(copy):
 
 
 def rows(title, seen):
-    """A title and a line for each (time, text) of what was seen; nothing without any."""
-    return [title] + ["    %7.1f s  %s" % one for one in seen] if seen else []
+    """Format the observations with their times. Include a title only if given and there are rows."""
+    if not seen:
+        return []
+    lines = [] if title is None else [title]
+    lines.extend("    %7.1f s  %s" % one for one in seen)
+    return lines
 
 
 def summarise_end(copy, names, seconds):
     """How a Linux copy ended: its fault, or the time limit's signal, with the calls that led there."""
-    faults = [(t, FAULT_RE.search(l)) for t, l in copy.lines if FAULT_RE.search(l)]
+    faults = [(t, match) for t, line in copy.lines if (match := FAULT_RE.search(line))]
     if copy.signalled and faults and int(faults[-1][1].group(1), 16) == TIME_SIGNAL:
         ended = "still going when the run ended (%d s)" % seconds
     elif faults:
@@ -111,11 +121,8 @@ def summarise_end(copy, names, seconds):
     sig, ip, address = (int(g, 16) for g in m.groups())
     out.append("  %s 0x%x at %s, address 0x%08x" % ("the time limit's signal" if sig == TIME_SIGNAL else "signal",
                                                      sig, names.where(ip), address))
-    chain = []
-    for f in (FRAME_RE.search(l) for t, l in copy.lines if t >= began):
-        where = names.where(int(f.group(1), 16) - 1) if f else None
-        if f and (not chain or chain[-1] != where):
-            chain.append(where)
+    addresses = (int(frame.group(1), 16) for t, line in copy.lines if t >= began and (frame := FRAME_RE.search(line)))
+    chain = caller_chain(names, addresses, 0)
     if chain:
         out.append("  frame chain: " + " <- ".join(chain[:16]))
     return out
@@ -163,13 +170,14 @@ def summarise_session(copy):
 
 
 def describe_profile(planner):
-    """Which saved profile a plan took, and how the game took that."""
+    """Describe the profile the plan takes without entering a new name.
+    Include its source when known, any retry and any automatic sign-in attempt."""
     out, item = "a saved profile of the drive, taken from the title's list with no name asked", planner.profile_item
     if item and item["index"] is not None:
         by_name = "" if planner.profile_name is None else ", by its name after %d move%s" % (
             planner.profile_moves, "" if planner.profile_moves == 1 else "s")
-        out += " (%s, %s %d%s)" % (item["name"], "the game's own cached profile" if (item["index"] >> 21) & 1 else "file",
-                                   item["index"], by_name)
+        source = "the game's own cached profile" if is_cached_profile_index(item["index"]) else "file"
+        out += " (%s, %s %d%s)" % (item["name"], source, item["index"], by_name)
     if planner.profile_moved:
         out += " (after B on the name screen and one move down: the focus started on the first item)"
     if planner.profile_sign_in_tried:
@@ -193,7 +201,7 @@ def summarise_plan(copy):
         title = "stopped at step %d of %d (%d done)" % (planner.stopped, steps, planner.stopped - 1)
     else:
         title = "%d of %d steps done" % (min(planner.index, steps), steps)
-    out = ["  plan: %s; presses and waits: %d" % (title, len(plan_notes))] + rows(None, plan_notes)[1:]
+    out = ["  plan: %s; presses and waits: %d" % (title, len(plan_notes))] + rows(None, plan_notes)
     out += rows("  the title's list of profiles, read from the copy's memory each time the step acted:", planner.list_views)
     if planner.guest_outcomes:
         out.append("  the guests: %s" % "; ".join("guest %d %s at %.1f s" % (g, how, t) for t, g, how in planner.guest_outcomes))
@@ -217,8 +225,16 @@ def summarise_profile_files(copy):
     if not copy.profiles_start and not end:
         return []
     before = dict(copy.profiles_start)
-    changes = ["%s %s" % (n, "is new" if n not in before else "now remembers %s" % a if a else "forgot %s" % before[n])
-               for n, a in end if before.get(n) != a]
+    changes = []
+    for name, account in end:
+        if before.get(name) == account:
+            continue
+        if name not in before:
+            changes.append("%s is new" % name)
+        elif account:
+            changes.append("%s now remembers %s" % (name, account))
+        else:
+            changes.append("%s forgot %s" % (name, before[name]))
     return ["  saved profiles (the game's profile files): at the start %s; at the end %s%s" % (
         describe_accounts(copy.profiles_start), describe_accounts(end), " (%s)" % "; ".join(changes) if changes else ", the same")]
 
@@ -253,7 +269,7 @@ def summarise(copy, names, seconds):
     out += rows("  the results the post-game statistics screen shows (the game's own rows, %s, read while the screen is "
                 "shown: each time it came up, and each change): %d" % (RESULTS_ROWS, len(copy.results_log)), copy.results_log)
     out += summarise_plan(copy) + summarise_profile_files(copy)
-    steps = [(t, STEP_RE.search(l).group(1)) for t, l in copy.lines if STEP_RE.search(l)]
+    steps = [(t, match.group(1)) for t, line in copy.lines if (match := STEP_RE.search(line))]
     out += rows("  gamepad script steps: %d" % len(steps), steps)
     out += summarise_calls(copy, names)
     errors = [(t, l.strip()[l.strip().find("port online:"):]) for t, l in copy.lines if ERROR_RE.search(l)]

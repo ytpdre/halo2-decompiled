@@ -21,11 +21,11 @@
 #include "vertex_inputs.h"
 #include "bitmap_sequences.h"
 
-/* Values of device states that only the shadow map needs */
+/* Values of device states that are set only for shadow maps */
 enum
 {
 	k_multisample_mode_off = 0,
-	k_multisample_mode_four_samples = 2,  /* for each pixel of the map */
+	k_multisample_mode_four_samples = 2,  /* for each pixel of the back buffer */
 	k_shadow_compare_off = 0x200,  /* in D3DRS_SHADOWFUNC */
 };
 
@@ -42,8 +42,9 @@ byte g_render_shadow_multisample_enabled = 1;
 long g_4c1a14;
 byte g_509416;
 
-// Selects the main render target and turns stippling on before the depth sorted records are drawn. It also
-// has the processor's cache written back if that was asked for.
+// Selects the main render target and turns on stippling before drawing the records sorted by depth.
+// Stippling represents opacity by drawing a pattern of pixels. The processor also writes back its
+// cache if requested.
 // @retail 0x35aa0
 void sorted_records_draw_begin(void)
 {
@@ -121,8 +122,9 @@ PRIVATE real normalize(real value, real lower, real upper)
 	return (value - lower) / (upper - lower);
 }
 
-// Stretches the part of the light's picture inside window over the full 512 by 512 shadow map. window holds the
-// projected bounds of an object's shadow marker and bounds those of the whole picture, both as x0, x1, y0, y1.
+// Stretches the part of the light's picture inside window over the full 512 by 512 shadow map.
+// bounds covers the whole picture. window covers the projected sphere around an object's shadow
+// marker, clipped to that picture. Both rectangles give x0, x1, y0, y1 in that order.
 // The horizontal coordinate runs in reverse.
 // The fitted map enables filtering and can select _shadow_receiver_marked_object in light_shadow_receiver_pass_variant.
 // @retail 0x494b0
@@ -137,6 +139,7 @@ void shadow_map_fit_window(real const *window, real const *bounds)
 	real scale_x = 1.0f / (right - left);
 	real scale_y = 1.0f / (bottom - top);
 
+	// The shader takes k_shadow_map_size as a real on each axis.
 	g_shadow_map_vertex_constants[k_shadow_row_map_size] = 512.0f;
 	g_shadow_map_vertex_constants[k_shadow_row_map_size + 1] = 512.0f;
 	g_shadow_map_vertex_constants[k_shadow_row_window] = scale_x;
@@ -154,8 +157,10 @@ void shadow_map_fit_window(real const *window, real const *bounds)
 	D3DDevice_SetVertexShaderConstantFast(_vertex_constant_shadow_map, g_shadow_map_vertex_constants, k_shadow_row_count);
 }
 
-// Sets the states for drawing into the shadow map: multisampling, polygon offset and what happens to depths
-// outside the range. Object shadows clamp them to its ends and other shadows discard them.
+// Sets the states for drawing into the shadow map: polygon offset and what happens to depths outside the range.
+// Object shadows clamp them to its ends and other shadows discard them.
+// Also asks for four samples a pixel, which has no effect: the state counts for the back buffer only, and the shadow
+// map is the target already. Other targets have a state of their own, which the game never sets.
 // @retail 0x495e0
 void shadow_map_states_begin(void)
 {
@@ -169,6 +174,7 @@ void shadow_map_states_begin(void)
 	g_render_state_cache[_render_state_solid_offset_enabled] = 1;
 	D3DDevice_SetRenderState(D3DRS_SOLIDOFFSETENABLE, 1);
 	// Pushes the depths back a little so that a lit surface does not shadow itself.
+	// The device takes the bits of each floating-point offset as a dword.
 	real z_offset = 550.0f;
 	g_render_state_cache[_render_state_polygon_offset] = *(dword *)&z_offset;
 	D3DDevice_SetRenderState(D3DRS_POLYGONOFFSETZOFFSET, *(dword *)&z_offset);
@@ -236,8 +242,12 @@ void material_detail_update_scales(void)
 		g_material_detail_scales[_material_detail_cutscene] *= 2.0f;
 }
 
-// Sets how a texture stage samples its bitmap. The flags select a border instead of repeating the bitmap and
-// its nearest pixel instead of a blend. Also resets anisotropy, mipmap settings, color sign and alpha kill.
+// Sets how a texture stage samples its bitmap. The flags select a border instead of repeating the bitmap
+// and the nearest pixel instead of a blend. The same filter choice applies between mipmaps, the smaller
+// copies of the bitmap. Sets four sampling controls to zero. Maximum anisotropy limits how much
+// filtering can differ between directions. Mipmap bias shifts the choice of mipmap, and the
+// maximum level limits that choice. Color sign controls which color channels use signed values.
+// Turns off alpha kill, which discards pixels whose texture has zero alpha.
 // The flags are read through a pointer to match the original's code.
 // @retail 0x47ea0
 void texture_stage_set_sampler_flags(short stage, byte flags)
@@ -274,12 +284,14 @@ void texture_stage_set_sampler_flags(short stage, byte flags)
 
 /* Requests a flat (two-dimensional) bitmap for a texture stage and returns true if the request yields no
    texture yet. In that case the sampler settings stay unchanged. Otherwise it sets them and returns false.
-   The index wraps at the bitmap count. A tag of NONE selects round_spot. For an explicit tag, an empty
-   group or a ready bitmap of a different type selects bitmap 1 of the default flat bitmap tag. */
+   A nonnegative index wraps at the bitmap count. A tag of NONE selects round_spot.
+   For an explicit tag, use a nonnegative index. An empty group or a ready bitmap of a different
+   type selects bitmap 1 of the default flat bitmap tag.
+   The round spot has no such fallback. Even a missing round spot sets the sampler and returns false. */
 // @retail 0x47fd0
 bool texture_stage_set_bitmap(long tag, short stage, short index, byte flags)
 {
-	bool result = tag != NONE ? texture_stage_try_typed_bitmap(stage, tag, _bitmap_type_flat, 1, index) :
+	bool result = tag != NONE ? texture_stage_try_typed_bitmap(stage, tag, _bitmap_type_flat, k_default_flat_bitmap_index, index) :
 		texture_stage_try_tag_bitmap(render_globals_get()->round_spot.tag_index, stage, index);
 	if (!result)
 		texture_stage_set_sampler_flags(stage, flags);

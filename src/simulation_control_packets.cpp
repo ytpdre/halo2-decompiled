@@ -32,9 +32,14 @@
 #include "simulation_object_correction_choice.h"
 #include "simulation_object_motion.h"
 #include "value_limits.h"
+#include "port_differences.h"
+#include "float_rounding.h"
 
 enum
 {
+	_control_primary_trigger = 0,
+	_control_secondary_trigger = 1,
+
 	/* what a trigger reports (s_weapon_trigger_definition::replication_mode) */
 	_replicate_fire_request = 1,
 	_replicate_charge = 2,
@@ -45,7 +50,7 @@ enum
 };
 
 // Returns the record of any object. The fields that all objects share come first in a unit's record.
-static inline s_unit_record *control_unit_get(long object_index)
+static inline s_unit_record *control_object_as_unit(long object_index)
 {
 	return (s_unit_record *)OBJECT_DATUM_AT(object_index);
 }
@@ -62,16 +67,16 @@ void gunner_get_vehicle_weapons(long object_index, long *weapons)
 		do
 		{
 			root = index;
-			index = control_unit_get(root)->parent_index;
+			index = control_object_as_unit(root)->parent_index;
 		} while (index != NONE);
 		if (root != NONE)
 		{
-			s_unit_record *unit = control_unit_get(root);
+			s_unit_record *unit = control_object_as_unit(root);
 			if (((1 << unit->signed_object_type) & k_object_unit_mask) && unit->gunner_index == object_index)
 			{
 				weapons[_control_main_hand] = unit_inventory_weapon_index(root, unit->current_weapon_indices[_control_main_hand]);
 				weapons[_control_offhand] = unit_inventory_weapon_index(root,
-					control_unit_get(root)->current_weapon_indices[_control_offhand]);
+					control_object_as_unit(root)->current_weapon_indices[_control_offhand]);
 			}
 		}
 	}
@@ -98,22 +103,22 @@ void __stdcall gunner_get_mounted_turret_weapons(long object_index, long *weapon
 		do
 		{
 			root = index;
-			index = control_unit_get(root)->parent_index;
+			index = control_object_as_unit(root)->parent_index;
 		} while (index != NONE);
 		if (root != NONE)
 		{
-			for (long child = control_unit_get(root)->first_child_index; child != NONE; )
+			for (long child = control_object_as_unit(root)->first_child_index; child != NONE; )
 			{
-				s_unit_record *unit = control_unit_get(child);
+				s_unit_record *unit = control_object_as_unit(child);
 				if (((1 << unit->signed_object_type) & k_object_unit_mask) && unit->gunner_index != NONE &&
 					unit_get_last_gunner(child) == object_index)
 				{
 					if (weapons[_control_main_hand] == NONE)
-						weapons[_control_main_hand] = object_query_weapon(control_unit_get(child),
-							control_unit_get(child)->current_weapon_indices[_control_main_hand]);
+						weapons[_control_main_hand] = object_query_weapon(control_object_as_unit(child),
+							control_object_as_unit(child)->current_weapon_indices[_control_main_hand]);
 					if (weapons[_control_offhand] == NONE)
-						weapons[_control_offhand] = object_query_weapon(control_unit_get(child),
-							control_unit_get(child)->current_weapon_indices[_control_offhand]);
+						weapons[_control_offhand] = object_query_weapon(control_object_as_unit(child),
+							control_object_as_unit(child)->current_weapon_indices[_control_offhand]);
 				}
 				child = unit->next_sibling_index;
 			}
@@ -121,9 +126,9 @@ void __stdcall gunner_get_mounted_turret_weapons(long object_index, long *weapon
 	}
 }
 
-// Returns true if it fills result with the motion and received entity of the player's unit or the vehicle it drives.
-// Other riders send no motion. Returns false and leaves result untouched if there is no eligible unit or received
-// entity.
+// Returns true if it writes the motion and entity identifier of the player's unit or the vehicle it drives.
+// Another machine must own the entity. Other riders send no motion.
+// Returns false and leaves result untouched if there is no eligible unit or no such entity.
 // @retail 0x828b0
 bool simulation_player_get_motion(long player_index, s_player_object_motion *result)
 {
@@ -132,10 +137,10 @@ bool simulation_player_get_motion(long player_index, s_player_object_motion *res
 	if (player->unit_index != NONE)
 	{
 		long unit_index = player->unit_index;
-		s_unit_record *unit = control_unit_get(unit_index);
+		s_unit_record *unit = control_object_as_unit(unit_index);
 		if (unit->parent_index != NONE)
 		{
-			s_unit_record *parent = control_unit_get(unit->parent_index);
+			s_unit_record *parent = control_object_as_unit(unit->parent_index);
 			if (!((1 << parent->signed_object_type) & k_object_unit_mask) || unit_index != parent->driver_index)
 				goto return_validity;
 			unit_index = unit->parent_index;
@@ -160,10 +165,13 @@ return_validity:
 	return valid;
 }
 
-// Fills the packet's trigger, dry fire and aim target fields from the weapons that a unit holds or mans.
+// Fills the packet's trigger, dry fire and aim target fields from the weapons a unit holds or mans.
+// Leaves the other fields alone. Clears these fields even if object_index is NONE.
+// A fire request can also send the shared aim target from source.
 // Each hand has a primary trigger at index 0 and a secondary trigger at index 1.
-// Each trigger can report a fire request or a charge. A dry fire is a pull on an empty weapon. Reading one
-// clears the barrel's flag, and all dry fires for one hand share a single bit in the packet.
+// Each trigger can report a fire request or a charge. A dry fire is a pull on an empty weapon.
+// Only the first barrel of each trigger is checked for dry fire. Reading a dry fire clears that barrel's
+// flag. All dry fires for one hand share a single bit in the packet.
 // @retail 0x82d20
 void simulation_control_read_weapon_triggers(long object_index, s_object_aim_target *source, s_simulation_control_packet *result)
 {
@@ -171,20 +179,20 @@ void simulation_control_read_weapon_triggers(long object_index, s_object_aim_tar
 	result->aim_target.marker_index = NONE;
 	result->aim_target.primary_strength = 0.0f;
 	result->aim_target.secondary_strength = 0.0f;
-	result->trigger_active[_control_main_hand][0] = false;
-	result->trigger_active[_control_main_hand][1] = false;
-	result->trigger_active[_control_offhand][0] = false;
-	result->trigger_active[_control_offhand][1] = false;
+	result->trigger_active[_control_main_hand][_control_primary_trigger] = false;
+	result->trigger_active[_control_main_hand][_control_secondary_trigger] = false;
+	result->trigger_active[_control_offhand][_control_primary_trigger] = false;
+	result->trigger_active[_control_offhand][_control_secondary_trigger] = false;
 	result->did_dry_fire[_control_main_hand] = false;
 	result->did_dry_fire[_control_offhand] = false;
 	result->send_aim_target = false;
 	if (object_index == NONE)
 		return;
 	long weapons[k_unit_hand_count];
-	s_unit_record *unit = control_unit_get(object_index);
+	s_unit_record *unit = control_object_as_unit(object_index);
 	weapons[_control_main_hand] = object_query_weapon(unit, unit->current_weapon_indices[_control_main_hand]);
-	weapons[_control_offhand] = object_query_weapon(control_unit_get(object_index),
-		control_unit_get(object_index)->current_weapon_indices[_control_offhand]);
+	weapons[_control_offhand] = object_query_weapon(control_object_as_unit(object_index),
+		control_object_as_unit(object_index)->current_weapon_indices[_control_offhand]);
 
 	// A weapon in either hand takes precedence over the vehicle and its mounted turrets.
 	if (weapons[_control_main_hand] == NONE && weapons[_control_offhand] == NONE)
@@ -200,7 +208,7 @@ void simulation_control_read_weapon_triggers(long object_index, s_object_aim_tar
 		long weapon_index = weapons[hand];
 		if (weapon_index != NONE)
 		{
-			s_weapon_firing_view *weapon = (s_weapon_firing_view *)control_unit_get(weapon_index);
+			s_weapon_firing_view *weapon = (s_weapon_firing_view *)control_object_as_unit(weapon_index);
 			s_weapon_definition *definition = (s_weapon_definition *)g_tag_instances[weapon->definition_index_bits & k_tag_index_mask].bytes;
 			if (definition->trigger_count > 0)
 			{
@@ -211,10 +219,11 @@ void simulation_control_read_weapon_triggers(long object_index, s_object_aim_tar
 					s_trigger_state_view *trigger_state = (s_trigger_state_view *)((byte *)weapon
 						+ (long)offsetof(s_weapon_firing_view, triggers) + trigger_index * (long)sizeof(s_trigger_state_view));
 					s_weapon_trigger_definition *trigger = &definition->triggers[trigger_index];
-					long barrel_index = trigger->barrel_index;
+					long barrel_index = trigger->first_barrel_index;
 					if (PIN(barrel_index, 0, definition->barrel_count - 1) == barrel_index)
 					{
-						s_barrel_state_view *barrel_state = (s_barrel_state_view *)((byte *)control_unit_get(weapon_index)
+						// The separate weapon lookup also matches the original's code.
+						s_barrel_state_view *barrel_state = (s_barrel_state_view *)((byte *)control_object_as_unit(weapon_index)
 							+ (long)offsetof(s_weapon_firing_view, barrels) + barrel_index * (long)sizeof(s_barrel_state_view));
 						word flags = barrel_state->flags;
 						if (flags & k_barrel_unreported_dry_fire)
@@ -231,18 +240,14 @@ void simulation_control_read_weapon_triggers(long object_index, s_object_aim_tar
 						break;
 					case _replicate_fire_request:
 						// The receiving machine fires these projectiles locally without a shot event.
-						if ((trigger_state->flags_low & k_trigger_requesting_fire) && trigger->barrel_index != NONE &&
-							definition->barrels[trigger->barrel_index].projectile_mode == _weapon_projectile_local)
+						if ((trigger_state->flags_low & k_trigger_requesting_fire) && trigger->first_barrel_index != NONE &&
+							definition->barrels[trigger->first_barrel_index].projectile_mode == _weapon_projectile_local)
 						{
 							result->trigger_active[hand][trigger_index] = true;
-#if GAME_BUILD
 							// The barrel's address stands in bytes because indexing the array compiles to other code.
-							if (shot_target_is_sent(unit->controlling_player, (byte *)definition->barrels
-								+ trigger->barrel_index * (long)sizeof(s_weapon_barrel_definition), source))
-								result->send_aim_target = true;
-#else
+							PORT_IF(shot_target_is_sent(unit->controlling_player, (byte *)definition->barrels
+								+ trigger->first_barrel_index * (long)sizeof(s_weapon_barrel_definition), source))
 							result->send_aim_target = true;
-#endif
 						}
 						break;
 					}
@@ -253,17 +258,14 @@ void simulation_control_read_weapon_triggers(long object_index, s_object_aim_tar
 
 	// Both hands use the same target. Resolve it once after checking all the triggers.
 	if (result->send_aim_target)
-#if GAME_BUILD
-		send_shot_target(unit->controlling_player, source, &result->aim_target);
-#else
-		simulation_aim_target_to_entity(source, &result->aim_target);
-#endif
+		SEND_SHOT_TARGET(unit->controlling_player, source, &result->aim_target);
 }
 
 // Packs the player's action and the unit's weapon activity into a simulation control packet.
-// The unit supplies the weapon slots and zoom unless the player requests a change. A weapon choice must
-// match the unit's weapon set. If both hands select the same weapon slot, the secondary choice is cleared.
-// Reading the weapons clears their pending dry fire flags.
+// The unit supplies the weapon slots and zoom unless the player requests a change.
+// The requested slots take effect only if the request names the current version of the unit's inventory.
+// If both hands select the same weapon slot, the secondary choice is cleared.
+// Reading the weapons clears pending dry fire flags on the first barrel of each trigger.
 // @retail 0x823d0
 void simulation_control_from_player_action(s_simulation_control_packet *output, const byte *input_data, long object_index)
 {
@@ -295,7 +297,7 @@ void simulation_control_from_player_action(s_simulation_control_packet *output, 
 	// A stale weapon request leaves the current loadout in place.
 	if (object_index != NONE)
 	{
-		s_unit_record *object = control_unit_get(object_index);
+		s_unit_record *object = control_object_as_unit(object_index);
 		output->weapons.bits = object->weapon_set;
 		output->zoom_level = object->current_zoom_level;
 		output->has_reported_motion = motion_sensor_object_moving(object_index);
@@ -324,16 +326,9 @@ void simulation_control_to_actor_state(const s_simulation_control_packet *input,
 {
 	unit_control_state_set_defaults(state);
 	vector3f *direction = &state->target_direction;
-#if GAME_BUILD
-	// The PC version keeps the cosines and sine in double precision through the horizontal products.
-	double pitch_cos = cos(input->facing_pitch);
-	direction->i = (real)(cos(input->facing_yaw) * pitch_cos);
-	direction->j = (real)(sin(input->facing_yaw) * pitch_cos);
-#else
-	real pitch_cos = (real)cos(input->facing_pitch);
-	direction->i = pitch_cos * (real)cos(input->facing_yaw);
-	direction->j = pitch_cos * (real)sin(input->facing_yaw);
-#endif
+	unrounded_real pitch_cos = (unrounded_real)cos(input->facing_pitch);
+	direction->i = pitch_cos * (unrounded_real)cos(input->facing_yaw);
+	direction->j = pitch_cos * (unrounded_real)sin(input->facing_yaw);
 	direction->k = (real)sin(input->facing_pitch);
 	state->desired_heading = state->target_direction;
 	state->head_direction = state->target_direction;
@@ -406,11 +401,11 @@ void simulation_player_apply_motion(long player_index, s_player_object_motion *m
 	long object_index = simulation_entity_get_object(motion->entity_identifier);
 	if (object_index != NONE)
 	{
-		s_unit_record *object = control_unit_get(object_index);
+		s_unit_record *object = control_object_as_unit(object_index);
 		if ((1 << object->signed_object_type) & k_object_unit_mask)
 		{
 			if (((object->controlling_player == player_index && !TEST_FIELD_BIT(object->body_depleted)) ||
-				(object->driver_index != NONE && control_unit_get(object->driver_index)->controlling_player == player_index)) &&
+				(object->driver_index != NONE && control_object_as_unit(object->driver_index)->controlling_player == player_index)) &&
 				object->parent_index == NONE)
 			{
 				// The order of the axes and the volatile reads match the original's code. The correction takes

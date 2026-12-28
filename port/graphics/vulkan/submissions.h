@@ -7,14 +7,8 @@
    bytes) */
 static void port_vk_host_reads(void)
 {
-	VkMemoryBarrier barrier;
-	memset(&barrier, 0, sizeof(barrier));
-	barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-	barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-	barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-	port_time_count(PORT_COUNT_BARRIERS);
-	vkCmdPipelineBarrier(port_vk_commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0,
-		NULL, 0, NULL);
+	port_vk_memory_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+		VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
 }
 
 /* Ends the command buffers for one submission and lists them in submission order.
@@ -41,9 +35,11 @@ static uint32_t port_vk_commands_end(VkCommandBuffer buffers[2])
 	return count;
 }
 
-/* gives the recorded commands to the host device and waits for them, and
-   for any the present or a ring's turn gave without a wait, then every ring is
-   free again */
+/* Submits the recorded commands and waits for all outstanding work, including
+   commands submitted without a wait at present or when a ring filled up.
+   Returns 1 when every ring is free to reuse, even if there was nothing to
+   submit or wait for. Returns 0 on failure. why selects the PORT_DRAIN_
+   counter that records the wait and its duration. */
 static int port_vk_flush(int why)
 {
 	char const *what;
@@ -95,10 +91,11 @@ static int port_vk_flush(int why)
 
 static int port_vk_give(int present);
 
-/* a ring's part is used up (the corners, the uniform slots, the textures' staging): the recorded
-   commands go to the card with their buffer's fence, without a wait, and the other buffer takes the
-   next ones with its own part of every ring. With one part for both the card finishes everything
-   given first (port_vk_flush) */
+/* Makes room when a ring runs out of space for corners, uniform slots or texture uploads.
+   With separate parts and a command buffer being recorded, it submits the commands with their
+   fence without waiting. The next commands use the other buffer and its part of each ring.
+   With a shared part or no recording in progress, port_vk_flush waits for all outstanding work.
+   Returns 1 on success and 0 on failure. */
 static int port_vk_ring_turn(void)
 {
 	if (!port_vk_parts || !port_vk_recording)
@@ -107,9 +104,10 @@ static int port_vk_ring_turn(void)
 	return port_vk_give(0);
 }
 
-/* the recorded commands to the host device with their buffer's fence; the
-   next commands go into the other buffer (present: a present's, counted
-   for the notes) */
+/* Submits the recorded commands with their buffer's fence without waiting.
+   Returns 1 on success, including when there are no commands to submit.
+   After a submission the next commands go into the other buffer.
+   If present is set, the submission counts as a frame presented without a wait. */
 static int port_vk_give(int present)
 {
 	VkCommandBuffer buffers[2];

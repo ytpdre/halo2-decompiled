@@ -65,9 +65,10 @@ enum
 
 struct D3DResource;
 
-/* One image in a bitmap tag or a runtime allocation. The texture cache reads the same record as
+/* Describes one image in a bitmap tag or a runtime allocation. The texture cache reads the same record as
    s_bitmap_data in texture_cache_bitmaps.cpp with a texture pointer and a numeric base address.
-   s_bitmap_predict_view keeps just the fields used for prefetch. Each level can contain several mipmaps.
+   s_bitmap_predict_view keeps just the fields used for prefetch. The three cache levels are separate
+   loads that start at full, half and quarter size. Each load can contain several mipmap levels.
    The movie player uses just the part through base_address for its frame (s_bink_bitmap). */
 struct s_bitmap_element
 {
@@ -90,7 +91,7 @@ struct s_bitmap_element
 	byte level_bias; /* Added to the requested scale in hundredths. */
 	byte cache_format; /* Selects which images may use shared pixels while loading. */
 	byte unknown18[4];
-	long data_offsets[k_bitmap_level_count]; /* Byte offsets in the map files, or NONE. */
+	long data_locations[k_bitmap_level_count]; /* Map in the top two bits and byte offset below, or NONE. */
 	long block_indices[k_bitmap_level_count]; /* Cache entries, or NONE. */
 	long level_sizes[k_bitmap_level_count]; /* Bytes per load. */
 	long level_addresses[k_bitmap_level_count + 1]; /* The last slot has no corresponding load. */
@@ -133,7 +134,7 @@ CHECK_OFFSET(s_bitmap_element, flags, 0xe);
 CHECK_OFFSET(s_bitmap_element, low_flags, 0xe);
 CHECK_OFFSET(s_bitmap_element, registration_point, 0x10);
 CHECK_OFFSET(s_bitmap_element, mipmap_count, 0x14);
-CHECK_OFFSET(s_bitmap_element, data_offsets, 0x1c);
+CHECK_OFFSET(s_bitmap_element, data_locations, 0x1c);
 CHECK_OFFSET(s_bitmap_element, block_indices, 0x28);
 CHECK_OFFSET(s_bitmap_element, level_sizes, 0x34);
 CHECK_OFFSET(s_bitmap_element, level_addresses, 0x40);

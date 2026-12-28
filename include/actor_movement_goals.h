@@ -1,4 +1,5 @@
 /* Actors can hold still, pass through a point or head for cover, a firing position or a perch.
+   A sector is a patch of walkable ground. A prop is an object or swarm the actor knows about.
    Repeating a point or firing position goal keeps its movement options and waits for the next path update.
    actor_estimate_braking_travel gives the distance to stop now or after accelerating to top speed. */
 
@@ -44,9 +45,10 @@ CHECK_SIZE(s_actor_movement_goal, 0x40);
 struct s_firing_position_candidate_view;
 struct s_object_marker;
 
-/* Sets a point goal and returns false if path planning fails.
+/* Return true if the actor accepts the point as its goal. Return false if path planning fails.
    Ground actors without a destination sector drop the goal and return false.
-   A point within 0.1 units of the old goal in the same sector keeps the old movement options. */
+   A point within 0.1 units of the old point goal in the same sector keeps the old movement options.
+   Reusing the goal can return true without a new path search. */
 bool actor_set_point_goal(
 	long actor_index, s_path_node_position const *point, long sector_index, long target_object_index,
 	bool can_pass_through);
@@ -56,11 +58,11 @@ bool actor_set_point_goal(
    from where the animation starts. An actor already in place can keep its current point.
    Dynamic cover requires markers. Initialize available_out to false.
    A usable pose sets it to true before route planning, even if planning then fails.
-   Only success writes the pose point, world facing and type. */
+   Only success writes the pose point, world facing and cover side. */
 bool __fastcall actor_set_cover_pose_goal(
 	s_firing_position_candidate_view const *pose, long actor_index, s_reference reference,
 	s_object_marker const *markers, bool peek, s_path_node_position *pose_point_out,
-	vector3f *direction_out, signed char *type_out, bool *available_out);
+	vector3f *direction_out, signed char *cover_side_out, bool *available_out);
 
 /* Request a stop and return true if the path planner accepts the request.
    A moving vehicle in forward flight gets its present position as a point to pass through instead. */
@@ -77,7 +79,8 @@ bool __fastcall actor_set_direct_point_goal(
    Use _goal_firing_position, _goal_direct_firing_position or _goal_perch from actor_path_movement.h.
    Pass the search that found the position, or NULL for a new route.
    Reusing the goal can return true without a new path search. When updating the same goal,
-   active link exclusions cause the actor to discard the supplied search. */
+   discard the supplied search if path_exclusion_mask is positive. Its bits can exclude
+   saved links or change how the route handles destructible obstacles. */
 bool __stdcall actor_set_firing_position_goal(
 	long actor_index, short goal_type, s_reference reference, byte *search, bool can_pass_through);
 

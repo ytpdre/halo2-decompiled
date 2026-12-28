@@ -81,6 +81,8 @@ s_record_pool *g_geometry_cache_entries;
 // The wait mode selects which required loads become urgent. The last frame waits for them.
 long g_geometry_cache_wait_frame_count;
 long g_geometry_cache_wait_mode;  // e_cache_wait_mode
+// Counts unsuccessful attempts to acquire level geometry or lightmaps in this view.
+// Repeated calls for the same block count separately, even while its read is in progress.
 long g_geometry_cache_missing_structure_count;
 bool g_geometry_cache_load_failed;
 
@@ -89,11 +91,13 @@ bool g_geometry_cache_wait_disabled = true;
 
 void geometry_cache_free_all_blocks(void);
 
+// Returns the allocator that owns the geometry pages.
 static inline s_page_cache_allocator *physical_object_get(void)
 {
 	return g_geometry_cache_physical_memory;
 }
 
+// Returns the allocation in the cache entry's slot, without checking its salt.
 static inline s_physical_block *physical_block_get(long index)
 {
 	return &((s_physical_block *)physical_object_get()->blocks->data)[index & k_record_pool_index_mask];
@@ -141,8 +145,9 @@ bool geometry_cache_block_start_read(bool wait, s_geometry_block_info *block, bo
 	return false;
 }
 
-// Returns true once the block is linked. Bit 0 requests a wait (disabled by default), bit 1 starts a read if needed,
-// bit 2 makes the block optional and bit 3 raises the read priority. Higher priorities run first.
+// Returns true once the block is linked. Bit 0 requests a wait (disabled by default), bit 1 starts a read if needed
+// and bit 2 makes the block optional. Bit 3 raises the requested priority unless the read is urgent or the caller
+// waits for it. Higher priorities run first.
 // If a required load gets no space, g_geometry_cache_load_failed signals the need for recovery.
 // @retail 0x12de70
 bool geometry_cache_block_acquire(s_geometry_block_info *block, dword flags)
@@ -224,7 +229,8 @@ bool geometry_cache_block_acquire(s_geometry_block_info *block, dword flags)
 			{
 				if (priority > cache_block->priority)
 				{
-					/* The job jumps to wait priority (7), but the cache records the requested priority. */
+					/* The cache asks for wait priority (7). It records the caller's requested priority
+					   even if the job has already left the queue. */
 					async_task_set_priority(cache_block->job, _geometry_read_priority_wait);
 					cache_block->priority = (byte)priority;
 				}
@@ -238,6 +244,7 @@ bool geometry_cache_block_acquire(s_geometry_block_info *block, dword flags)
 				result = true;
 				if (!block->runtime_linked)
 				{
+					// block is the fixup group. Using it directly avoids reloading the pointer from the cache entry.
 					fixup_group_apply((s_fixup_group *)block,
 						(byte *)(physical_block_get(block->cache_block_index)->offset << physical_object_get()->page_shift) +
 						g_geometry_cache_memory);
@@ -250,7 +257,7 @@ bool geometry_cache_block_acquire(s_geometry_block_info *block, dword flags)
 			g_geometry_cache_load_failed = true;
 		}
 
-		// Missing structure blocks count even when the caller only checked for availability.
+		// Each unsuccessful call counts, including repeated availability checks for the same block.
 		if (!result && structure)
 		{
 			g_geometry_cache_missing_structure_count++;
@@ -270,11 +277,13 @@ struct s_pending_block
 CHECK_SIZE(s_pending_block, 8);
 
 s_record_pool *g_geometry_cache_requests;
+// Millisecond deadline. A full request list sets it 30 seconds ahead only after the old deadline passes.
 dword g_geometry_cache_requests_full_time;
 
-// Returns true only for a block already linked and still in the cache. Other valid blocks can enter
-// the request list. During wait frames after a campaign loads from a profile, the cache tries to
-// acquire an unlinked block immediately but still returns false.
+// Marks a valid linked block with a cache slot as used and returns true. A linked block
+// without a slot loses its link and returns false without entering the request list.
+// A valid unlinked block can enter the request list. During wait frames after a campaign
+// loads from a profile, the cache tries to acquire it immediately instead. Both paths return false.
 // @retail 0x12dcb0
 bool geometry_block_touch_or_request(s_geometry_block_info *block)
 {
@@ -328,7 +337,8 @@ static byte __stdcall geometry_cache_block_state(long block_index)
 	return 0;
 }
 
-// Set up the tables now. The memory stage determines how many pages they will manage.
+// Creates the cache entry table, the prediction table and the page allocator.
+// geometry_cache_memory_initialize supplies the pages they manage.
 // @retail 0x12d8b0
 void geometry_cache_initialize(void)
 {
@@ -424,9 +434,12 @@ long geometry_cache_count_loading_blocks(void)
 }
 
 /* Takes predicted blocks off the request list and tries to load them as optional reads.
-   Skips predictions when the task counter exceeds 25. The count starts with the number
-   of unfinished reads and stops at 5. Each attempt counts and removes the request even
-   if the block is already loaded or the optional load fails. */
+   Skips predictions when the shared async task counter exceeds 25. The counter
+   includes the tasks pending at the last recount and every task submitted since,
+   even if the task has finished.
+   A separate count starts with the number of unfinished geometry reads. The cache
+   tries requests while this count is below 5. Each attempt adds one and removes
+   the request even if the block is already loaded or the optional load fails. */
 // @retail 0x12dc10
 void geometry_cache_load_predicted_blocks(void)
 {
@@ -458,6 +471,7 @@ void geometry_cache_load_predicted_blocks(void)
 	}
 }
 
+// Allows a new prediction for this block.
 static __forceinline void geometry_block_clear_predicted_flag(byte *block_flags)
 {
 	*block_flags &= ~k_geometry_block_predicted_flag;
@@ -520,7 +534,8 @@ void geometry_cache_free_all_blocks(void)
 	}
 }
 
-// Finish outstanding reads and release cached blocks before the owning tag is unloaded.
+// Releases one tag's cached blocks and removes its pending requests before the tag is unloaded.
+// Releasing a block waits for its read to finish.
 // @retail 0x12e150
 void geometry_cache_unload_tag_blocks(long tag_index)
 {
@@ -557,6 +572,7 @@ void geometry_cache_unload_tag_blocks(long tag_index)
 	}
 }
 
+// Returns the cache entry in the physical block's slot, without checking its salt.
 static inline s_cache_block *geometry_cache_block_get(long index)
 {
 	return &((s_cache_block *)g_geometry_cache_entries->data)[index & k_record_pool_index_mask];
@@ -583,12 +599,13 @@ bool __stdcall geometry_cache_block_busy(long block_index)
 	}
 	if (age < k_geometry_cache_gpu_busy_frame_limit && cache_block->block->runtime_linked)
 	{
-		result = fixup_group_is_busy((s_fixup_group *)geometry_cache_block_get(block_index)->block,
+		result = fixup_group_is_busy(geometry_cache_block_get(block_index)->fixups.group,
 			(byte *)(physical_block->offset << physical_object_get()->page_shift) + g_geometry_cache_memory);
 	}
 	return result;
 }
 
+// Returns the address of the block whose resource pointers the loader fixes up.
 static inline u_fixup_address geometry_cache_fixups(s_cache_block const *entry)
 {
 	return entry->fixups;

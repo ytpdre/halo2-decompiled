@@ -34,23 +34,26 @@ struct point2f;
 /* Write a localized string into a 256-word buffer. NONE or unavailable text gives an empty string. */
 void __fastcall ui_definition_get_string(long string_handle, word *buffer);
 
-/* Request all images in the bitmap tag without waiting. Ignore NONE. */
+/* Request all images in the bitmap tag without asking the cache to wait.
+   The cache can still force a wait. Ignore NONE. */
 void __fastcall ui_preload_bitmap_group(long tag_index);
 
-/* Plays a menu sound, a nonnegative e_ui_sound index. Ignores indices at or above k_ui_sound_count and missing
-   sounds. A sound with language ranges needs a range for the current language. */
+/* Plays the menu sound selected by a nonnegative e_ui_sound index. Ignores indices at or above
+   k_ui_sound_count and missing sounds. Some sounds group their recordings by language into
+   separate pitch ranges. Such a sound plays only if it has a range for the current language. */
 void __fastcall ui_play_sound(long sound);
 
 /* Return the cursor image or NULL if the tag or image is missing. Nonnegative sequence indices wrap.
-   Frame indices wrap for sequences of whole images. For sprites the frame must be in range. */
+   For sequences of whole images, use a nonnegative frame index. It wraps at the end of the sequence.
+   For sprites the frame must be in range. */
 s_bitmap_element *__fastcall ui_get_cursor_bitmap(short frame_index, short sequence_index);
 
 /* Projects centered widget coordinates with y increasing upward into window coordinates measured from the
    top left with y increasing downward. Clamping the distance to the eye can also change z. */
 void __fastcall ui_project_point(point3f *point, short_rectangle2d const *bounds);
 
-/* Starts the campaign map chosen in the menus, but only when its copy on the hard disk is ready. More than one
-   local player makes it a cooperative game. */
+/* Requests a change to the campaign map chosen in the menus once its copy on the hard disk is ready.
+   More than one local player makes it a cooperative game. */
 void __fastcall campaign_start_selected_map(void);
 
 /* Projects the corners of a rectangle at one depth and draws its outline. */

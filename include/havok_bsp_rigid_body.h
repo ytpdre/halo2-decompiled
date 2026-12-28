@@ -33,14 +33,17 @@ struct c_havok_level_surface_collection : referenced_bounds_collection
 	c_havok_level_surface_collection();
 	virtual ~c_havok_level_surface_collection();
 
-	/* Both queries stop at a breakpoint. The search tree supplies the starting keys. */
+	/* Both calls stop at a breakpoint. The collection supplies neither a child count
+	   nor a first key. The search tree supplies the starting keys. */
 	virtual long child_count() { unsupported_query(); }
 	virtual long first_key() const { unsupported_query(); }
 
 	/* Returns the key after an existing structure surface, whole instance or scenery
-	   permutation. NONE ends the walk and cannot start it. The walk visits those groups
-	   in order, skips instances without surfaces and omits the activity test. Only the
-	   last structure surface is checked for exclusion. */
+	   permutation. A permutation selects the geometry for one region of a model.
+	   NONE ends the walk and cannot start it. The walk visits those groups in order
+	   and skips instances without surfaces. Only the last structure surface is checked
+	   for exclusion. The walk does not check whether a key is active, so make_shape
+	   can return an empty shape for a key found here. */
 	virtual dword next_key(dword key) const;
 
 	/* Builds the child in storage. Inactive keys give an empty shape. */

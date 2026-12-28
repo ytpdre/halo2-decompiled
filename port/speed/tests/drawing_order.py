@@ -7,8 +7,9 @@ NO_PIXELS = ["graphics_pixel.c", "graphics_samplers.c"]
 
 
 def named_corners():
-    """A draw made from its different vertices against the device's whole way with the list written out, and three faults
-    put in on purpose."""
+    """Compare draws that refer to vertices by index with draws that list every vertex in full.
+    Check that both produce the same triangles, clipping results, counts and order.
+    Verify that the test detects three deliberate faults."""
     what = "the different vertices"
     runs = host_test(what, "named_corners_test.c", [
         (200000, fault, ("fault %d" % fault if fault else "as set", {})) for fault in range(4)], without=NO_PIXELS)
@@ -21,6 +22,20 @@ def named_corners():
           ok and numbers[1] > 150000 and numbers[2] > 20000 and numbers[4] > 100000, bad or runs[0].line)
     check(what + ": each fault put in on purpose is told",
           all(r.code != 0 and r.numbers[:1] == [200000] and r.numbers[-1] for r in runs[1:]), [r.line for r in runs[1:]])
+
+
+def queued_corners():
+    """A queued draw's triangles, each vertex kept once, against the triangles written out."""
+    what = "a queued draw's corners"
+    runs = host_test(what, "queued_corners_test.c", [(6000, n, "as set") for n in (0, 1)], without=["graphics_queue.c"])
+    if not runs:
+        return
+    # draws, joined, triangles, corners, vertices, counted from the start, given back, refused, wrong
+    ok, bad = right(runs, "6000 draws, ", 9)
+    numbers = [r.numbers for r in runs]
+    check(what + ": the same triangles in the same order, each vertex once, and the memory counted right", ok, bad)
+    check(what + ": thousands of draws joined, the count begun again, the memory given back and missing many times",
+          ok and all(n[1] > 10000 and n[4] * 3 < n[3] * 2 and n[5] > 40 and min(n[6:8]) > 3 for n in numbers), numbers)
 
 
 def hidden_blocks():
@@ -40,8 +55,9 @@ def hidden_blocks():
 
 
 def joined_draws():
-    """Small draws of one state joined in the queue, about half of all draws given by their corners, against the same
-    with every draw apart and written out. Without the queue, and under its check, nothing is joined."""
+    """Compare joined draws with separate draws that list every vertex in full.
+    The queue joins small draws with the same state. About half the draws in the
+    second run use vertex indices. With the queue off or in check mode, no draws join."""
     what = "small draws"
     runs = host_test(what + " joined", "joined_draws_test.c", [(60, form) for form in (
         "as set", "four", "eight by halves", "one", "one thread", "every second row",
@@ -52,6 +68,7 @@ def joined_draws():
     check(what + " joined in the queue, half of them given by their corners: the same colours, depths and copies as apart and "
           "written out, in nine forms",
           *right(runs, "60 scenes, 24000 draws, "))
+    # The first seven forms join over half the draws. Only the first six must agree on the count.
     joined = [r.numbers[2] if len(r.numbers) > 2 else -1 for r in runs]
     check(what + ": over half of them joined, the same ones each time; none without the queue or under its check",
           min(joined[:7]) > 12000 and len(set(joined[:6])) == 1 and joined[7:] == [0, 0], joined)
@@ -63,7 +80,9 @@ def waiting_bands():
     what = "the bands that wait"
 
     def threads(count, **more):
-        return dict({"HALO2_PORT_RASTER_THREADS": str(count)}, **{"HALO2_PORT_RASTER_" + k: v for k, v in more.items()})
+        return {"HALO2_PORT_RASTER_THREADS": str(count),
+                **{"HALO2_PORT_RASTER_" + key: value for key, value in more.items()}}
+
     forms = [(20, form) for form in (
         "one thread", ("what is not copied filled with a pattern", threads(4, KEEP="check")), ("two threads", threads(2)),
         ("three, asleep at once", threads(3, PIPE_SPIN="0")), ("four threads", threads(4)),
@@ -79,6 +98,8 @@ def waiting_bands():
           ok and [r.numbers[0] for r in runs] == [scenes for scenes, _ in forms], bad)
     # scenes, draws, behind an earlier one, behind some rows, opened, sleeps, called, the second thread's waits, wrong
     numbers = [r.numbers for r in runs]
+    # All forms must open bands and record waits by the second thread. The first eleven
+    # wait for individual rows too. The last two must report no row waits.
     check(what + ": draws behind an earlier one and behind some rows in every form, and bands opened after",
           ok and all(n[2] > 10 * n[0] and n[4] > 50 * n[0] and n[7] > n[0] for n in numbers) and
           [n[3] == 0 for n in numbers] == [False] * 11 + [True] * 2, numbers)

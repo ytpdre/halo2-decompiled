@@ -1,4 +1,6 @@
-/* port/graphics/vulkan/state.h: what the whole backend shares: the open device, its command buffers and fences, the rings, the table of target images.
+/* port/graphics/vulkan/state.h: Declares the state shared by the Vulkan backend.
+   Start at PORT_VULKAN_SUBMITS to see when the backend can reuse a command buffer and its part of each ring.
+   The device and visibility queries come before it. Render passes, target images and drawing buffers follow.
    Part of graphics_vulkan.c. */
 
 static pthread_mutex_t port_vulkan_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -7,6 +9,8 @@ static pthread_mutex_t port_vulkan_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t port_vk_window_lock = PTHREAD_MUTEX_INITIALIZER;
 static int port_vulkan_state;            /* 0 not tried yet, 1 on, -1 off */
 static int port_vulkan_check;            /* HALO2_PORT_GRAPHICS_CHECK: the memory kept alongside and compared */
+/* Keep small helpers in the loops that record draws and write corners. */
+#define PORT_VK_INLINE static inline __attribute__((always_inline))
 /* a copy of a size fixed when compiled, made in line where the compiler can
    promise it (the triangle loop copies the planes of each stage that
    needs them), the same bytes as memcpy's */
@@ -25,8 +29,8 @@ typedef float port_vk_four __attribute__((vector_size(16)));
 static void *port_vulkan_library;
 static char port_vulkan_name[256];
 
-/* one thing destroyed, where it was made */
-#define PORT_VK_GO(destroy, handle) \
+/* Pass a handle that can be read again and set to VK_NULL_HANDLE. */
+#define PORT_VK_DESTROY_AND_CLEAR(destroy, handle) \
 	do \
 	{ \
 		if (handle) \
@@ -73,12 +77,13 @@ static unsigned long port_vk_query_serial[PORT_VULKAN_QUERIES];
    (port_vulkan_queries_look reads them as their commands finish) */
 static uint64_t port_vk_query_number[PORT_VULKAN_QUERIES];
 static uint64_t port_vk_query_done;
-/* the counts themselves, copied by the host device into memory
-   the processor reads, at the end of the commands that hold the queries
-   (port_vk_queries_copy); the queries whose copy is recorded. Asking the
-   host's driver for a finished query's result can wait all the same:
-   llvmpipe's call returns only once everything it was given is drawn.
-   NULL: no such buffer, the driver is asked */
+/* The device copies query counts into memory the processor can read at the
+   end of the commands that contain the queries (port_vk_queries_copy).
+   If port_vk_query_bytes is NULL, the processor asks the driver instead.
+   Even a finished query can make that call wait. llvmpipe returns only
+   after it draws everything it has received.
+   port_vk_query_copied is the next query number to consider for copying.
+   It advances even when there is no buffer. */
 static VkBuffer port_vk_query_buffer;
 static VkDeviceMemory port_vk_query_memory;
 static unsigned char *port_vk_query_bytes;
@@ -111,7 +116,7 @@ static VkCommandBuffer port_vk_ahead_buffers[PORT_VULKAN_SUBMITS];
 static int port_vk_ahead_recording;
 static VkFence port_vk_fences[PORT_VULKAN_SUBMITS];
 static VkFence port_vk_idle_fence;       /* of the submission that is waited for at once (port_vk_wait_idle) */
-static int port_vk_pending[PORT_VULKAN_SUBMITS];  /* given with its fence and not waited for */
+static int port_vk_pending[PORT_VULKAN_SUBMITS];  /* submitted with its own fence and not yet known to be finished */
 static int port_vk_idle_out;             /* the same of port_vk_idle_fence (port_vk_wait_idle) */
 static uint64_t port_vk_numbers[PORT_VULKAN_SUBMITS];      /* the number of each buffer's last submission with its own fence */
 /* the pixel stage's draws counted as they begin, the count when
@@ -123,10 +128,10 @@ static uint64_t port_vk_numbers[PORT_VULKAN_SUBMITS];      /* the number of each
 static uint64_t port_vk_draw_now;
 static uint64_t port_vk_draws_given[PORT_VULKAN_SUBMITS];
 static uint64_t port_vk_draws_given_last;
-/* in 64 bits too, with the queries' numbers above: 32 bits of
-   submissions come round after some 550 days, and a test was then read
-   before its commands were done. The tests start the count just below 2^32
-   (PORT_VK_GIVEN_FROM) */
+/* Submission numbers and the numbers stored with queries both use 64 bits.
+   A 32-bit count wraps after about 550 days. A new query can then look
+   finished before its commands run. The tests start the count just below
+   2^32 with PORT_VK_GIVEN_FROM. */
 #ifndef PORT_VK_GIVEN_FROM
 #define PORT_VK_GIVEN_FROM 0
 #endif
@@ -183,6 +188,9 @@ static struct port_vulkan_image *port_vk_open_colour, *port_vk_open_depth;
    images hold */
 enum { PORT_VK_ABSENT, PORT_VK_KEPT, PORT_VK_CLEARED, PORT_VK_STARTS };
 static VkRenderPass port_vk_passes[PORT_VK_STARTS][PORT_VK_STARTS];
+/* the pass on a depth buffer's stencil bytes as the color image, with that depth buffer (stencil_bytes.h). It keeps
+   what both hold */
+static VkRenderPass port_vk_stencil_pass;
 /* the depth and stencil buffer: the host format that holds it (0 when the
    host device has none: the depth stays in the device's memory), and
    whether its depth is a float */
@@ -238,6 +246,11 @@ struct port_vulkan_image
 	   host device (a shadow map's raw depths, port_vk_depth_colour) holds while
 	   the stamp it was made at is the image's */
 	unsigned long changes;
+	/* a depth buffer's: the image of its stencil bytes (NULL: none made yet), and whether the stencils are there and
+	   not in this one (stencil_bytes.h) */
+	struct port_vulkan_image *stencils;
+	int stencils_apart;
+	int stencil_bytes;                   /* it is such an image: a byte a pixel, in no table */
 };
 static unsigned long port_vk_change_clock;
 /* the images of targets: a level has some 8 at a time, and those of targets that

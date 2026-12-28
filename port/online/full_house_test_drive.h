@@ -1,6 +1,10 @@
 /* port: players who drive about, in the full house (PORT_TEST_DRIVE 1).
    full_house_test.cpp and full_house_plans_test.cpp include this file.
 
+   Start at drive_frame for the host's choice of players and vehicles.
+   drive_pad controls each local player. drive_ends reports the results
+   and checks that this copy saw a vehicle move.
+
    The host puts players on foot beside vehicles that nobody drives, one after
    another, and they get in with X as in full_house_test_board.h. Who drives
    heads for some other player at full speed, picks a target every few
@@ -21,6 +25,10 @@
 
 enum
 {
+	DRIVE_START_TICK = 5 * 30,	/* wait five seconds of game time before placing drivers */
+	/* milliseconds */
+	DRIVE_FIRE_CYCLE_MS = 3000,
+	DRIVE_FIRING_MS = 2200,
 	DRIVE_TRICKS = 4000,	/* one that flies does a trick so often, */
 	DRIVE_TRICK = 500,	/* and A is held for so long */
 	DRIVE_PUTS = 700,	/* the host puts somebody beside a vehicle so often, */
@@ -32,6 +40,9 @@ enum
 	DRIVE_BACKS = 1200,	/* for so long */
 	DRIVE_OUT = 1500	/* on its roof for so long: its driver gets out */
 };
+static const real DRIVE_EYE_HEIGHT = 0.6f;
+static const real DRIVE_MOVING_SPEED = 0.6f;	/* above this the driver is making progress */
+static const real DRIVE_MAX_ENTRY_SPEED = 0.5f;
 static const real DRIVE_FAR = 6.0f;	/* a driver heads for somebody farther away than this */
 
 static struct
@@ -50,7 +61,8 @@ static long drive_fires;		/* frames of these in which the vehicle's gun fired */
 static long drive_flights;		/* and in which it was one that does tricks */
 static long drive_puts;			/* how often the host put somebody beside a vehicle */
 
-/* whether a vehicle flies, and so can do tricks */
+/* Returns true if the vehicle's control hint calls for tricks. The test
+   uses this hint to decide which vehicles get roll and loop commands. */
 static bool drive_flies(long vehicle)
 {
 	const s_unit_record *object = unit_data(vehicle);
@@ -58,20 +70,10 @@ static bool drive_flies(long vehicle)
 	return definition && static_cast<const s_vehicle_tag_definition *>(definition)->hint_type == _vehicle_hint_tricks;
 }
 
-/* whether a player on foot may drive a vehicle: it stands on its wheels, has a
-   seat for a driver, and nobody sits in it */
-static bool drive_is_free(long vehicle)
-{
-	const byte *object = object_data(vehicle);
-	bool free = object && !vehicle_is_overturned(vehicle) && board_seat_of(object, true) != NONE;
-	for (long seat = 0; free && seat < vehicle_seats(object); seat++)
-		free = board_rider(vehicle, seat) == NONE;
-	return free;
-}
-
-/* whom a driver at a place heads for: the nearest opponent farther away than
-   so much and outside the vehicle, skipping up to so many but keeping the last;
-   or NONE */
+/* Returns a living opponent outside the driver's vehicle, or NONE if
+   none is more than farther units away. Start with the nearest such
+   opponent. Up to skip times, pick the next strictly greater distance.
+   Keep the last choice if nobody is farther away. */
 static long drive_target(long player, const real *at, real farther, long skip)
 {
 	long mine = NONE, best = NONE;
@@ -103,22 +105,17 @@ static long drive_target(long player, const real *at, real farther, long skip)
 	return best;
 }
 
-/* the driver looks at its target, where the vehicle then goes; false without one */
+/* Aim the driver's view toward the target to steer the vehicle.
+   Return true when the view is set. Return false if there is no target,
+   its position is unavailable or the aim vector is shorter than 0.05. */
 static bool drive_looks_at(long local, const real *at, long target)
 {
 	real there[3];
 	if (target == NONE || !player_unit_position(target, there))
 		return false;
-	vector3f along;
-	along.i = there[0] - at[0];
-	along.j = there[1] - at[1];
-	along.k = there[2] + FIRE_AIM - at[2] - 0.6f;
-	real length = sqrtf(along.i * along.i + along.j * along.j + along.k * along.k);
-	if (length < 0.05f)
+	vector3f along = aim_at_chest(at, there, DRIVE_EYE_HEIGHT);
+	if (!normalize_aim(along))
 		return false;
-	along.i /= length;
-	along.j /= length;
-	along.k /= length;
 	player_control_point_view(local, &along);
 	return true;
 }
@@ -129,10 +126,10 @@ static void drive_steers(long local, long vehicle, const real *at, unsigned int 
 	bool aims = drive_looks_at(local, at, drive_local[local].target);
 	if (!aims)
 		drive_local[local].heads = 0;
-	pad->analog[PAD_FIRE] = aims && now % 3000 < 2200 ? 255 : 0;
+	pad->analog[PAD_FIRE] = aims && now % DRIVE_FIRE_CYCLE_MS < DRIVE_FIRING_MS ? 255 : 0;
 	/* it backs off for a while when it stands against something */
 	real along[2];
-	if (board_speed(vehicle, along) > 0.6f)
+	if (board_speed(vehicle, along) > DRIVE_MOVING_SPEED)
 		drive_local[local].moved = now;
 	if (now - drive_local[local].moved >= DRIVE_STUCK && !drive_local[local].backs)
 		drive_local[local].backs = marked(now);
@@ -157,8 +154,7 @@ static void drive_steers(long local, long vehicle, const real *at, unsigned int 
 static void drive_rides(long local, long player, long vehicle, const real *at, unsigned int now, s_pad_state *pad)
 {
 	bool wheel = driven_by(player) == vehicle;
-	pad->left_x = pad->left_y = pad->right_x = pad->right_y = 0;
-	memset(pad->analog, 0, sizeof(pad->analog));
+	reset_analog_controls(pad);
 	if (drive_local[local].known)
 		drive_local[local].moved = now;		/* it has just got in */
 	drive_local[local].known = false;
@@ -189,17 +185,17 @@ static void drive_pad(long local, s_pad_state *pad)
 	if (!drive_asked)
 		return;
 	unsigned int now = port_link_test_milliseconds();
-	long player = g_local_player_assignments ? g_local_player_assignments->entries[local] : NONE, parent = NONE;
+	long player, parent = NONE;
 	real at[3];
-	long unit = player == NONE ? NONE : player_unit(player & 15, &parent);
-	if (unit == NONE || !player_unit_position(player & 15, at) || !voice_player_is_alive(player & 15))
+	long unit = board_local_unit(local, &player, &parent, at);
+	if (unit == NONE)
 	{
 		memset(&drive_local[local], 0, sizeof(drive_local[local]));
 		return;
 	}
 	if (parent != NONE)
 	{
-		drive_rides(local, player & 15, parent, at, now, pad);
+		drive_rides(local, player & (PLAYERS - 1), parent, at, now, pad);
 		return;
 	}
 	drive_local[local].heads = drive_local[local].backs = drive_local[local].out = 0;
@@ -215,28 +211,42 @@ static void drive_pad(long local, s_pad_state *pad)
 		drive_local[local].asked = 0;
 		return;
 	}
-	pad->left_x = pad->left_y = pad->right_x = pad->right_y = 0;
-	memset(pad->analog, 0, sizeof(pad->analog));
+	reset_analog_controls(pad);
 	unsigned int asks = now - drive_local[local].asked;
 	const byte *object = object_data(best);
 	real marker;
 	if (vehicle_is_overturned(best))
 		board_turns_over(player, asks, pad);
-	else if (drive_is_free(best))
+	else if (board_vehicle_is_free(best, object))
 		board_takes_seat(local, player, unit, best, seat_definition(object, board_seat_of(object, true)), asks, pad, &marker);
 	else
 		drive_local[local].asked = 0;
 }
 
-/* the host: the next player on foot, beside the next vehicle that nobody drives,
-   and before the others one that flies: there are few, and not every one stands
-   where somebody can be put beside it */
+/* Reuse the vehicle's slot if present, otherwise take the first of the oldest slots. */
+static long drive_vehicle_slot(long vehicle, const long *filled, const unsigned int *filled_at)
+{
+	long oldest = 0;
+	for (long i = 0; i < MAXIMUM_VEHICLES; i++)
+	{
+		if (filled[i] == vehicle)
+			return i;
+		if (filled_at[i] < filled_at[oldest])
+			oldest = i;
+	}
+	return oldest;
+}
+
+/* The host tries to put the next player on foot beside an empty, upright
+   vehicle that moves slowly enough to enter. It tries flying vehicles
+   first because there are few of them and some have no suitable place
+   for a player to stand beside them. */
 static void drive_host_frame(void)
 {
 	static unsigned int last, put_at[PLAYERS], filled_at[MAXIMUM_VEHICLES];
 	static long turn, filled[MAXIMUM_VEHICLES];
 	unsigned int now = port_link_test_milliseconds();
-	if (now - last < DRIVE_PUTS || !g_game_time_globals || g_game_time_globals->game_time < 150)
+	if (now - last < DRIVE_PUTS || !g_game_time_globals || g_game_time_globals->game_time < DRIVE_START_TICK)
 		return;
 	last = now;
 	long vehicles[MAXIMUM_VEHICLES], count = find_vehicles(vehicles);
@@ -248,15 +258,14 @@ static void drive_host_frame(void)
 			continue;
 		for (long k = 0; k < 2 * count; k++)
 		{
-			long vehicle = vehicles[(turn + k) % count], slot = 0;
+			long vehicle = vehicles[(turn + k) % count];
 			if (drive_flies(vehicle) != (k < count))
 				continue;
-			real place[3], along[2];
-			/* its place in the list of those somebody was put at, or the oldest one's */
-			for (long m = 0; m < MAXIMUM_VEHICLES; m++)
-				slot = filled[m] == vehicle ? m : filled_at[m] < filled_at[slot] && filled[slot] != vehicle ? m : slot;
-			if (!drive_is_free(vehicle) || (filled[slot] == vehicle && now - filled_at[slot] < DRIVE_SAME) || board_speed(vehicle, along) > 0.5f ||
-				!board_place(vehicle, board_seat_of(object_data(vehicle), true), place) || !objective_put(player, place))
+			real along[2];
+			long slot = drive_vehicle_slot(vehicle, filled, filled_at);
+			const byte *object = object_data(vehicle);
+			if (!board_vehicle_is_free(vehicle, object) || (filled[slot] == vehicle && now - filled_at[slot] < DRIVE_SAME) ||
+				board_speed(vehicle, along) > DRIVE_MAX_ENTRY_SPEED || !board_puts(player, vehicle, board_seat_of(object, true)))
 				continue;
 			filled[slot] = vehicle;
 			filled_at[slot] = now;

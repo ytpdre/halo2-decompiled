@@ -5,6 +5,22 @@
 #ifndef PORT_ONLINE_SYSTEM_LINK_GAME_TEST_FIRE_PAD_H
 #define PORT_ONLINE_SYSTEM_LINK_GAME_TEST_FIRE_PAD_H
 
+/* Returns true and updates best and forward if the aim point is more
+   than 0.01 away and closer than the previous best. A negative best
+   means there is no previous aim point. On false both outputs stay put. */
+static bool nearer_aim(const real *from, const real *to, real &best, vector3f &forward)
+{
+	real dx = to[0] - from[0], dy = to[1] - from[1], dz = to[2] + FIRE_AIM - from[2];
+	real distance = (real)sqrt((double)(dx * dx + dy * dy + dz * dz));
+	if (!(distance > 0.01f && (best < 0.0f || distance < best)))
+		return false;
+	best = distance;
+	forward.i = dx / distance;
+	forward.j = dy / distance;
+	forward.k = dz / distance;
+	return true;
+}
+
 /* the shooter's copy: turns its player to its target, FIRE_AIM above that
    unit's origin. The target is the nearest other player at the fire's first
    frame, and stays so while it lives: the others stand at about the same
@@ -16,29 +32,21 @@ static void aim_at_target(long own, long local_index, long *target)
 	vector3f forward;
 	if (!player_unit_position(own, from))
 		return;
-	long held = *target;
-	if (held != NONE && !player_unit_position(held, to))
-		held = NONE;
-	for (long i = 0; i < SAMPLED_PLAYERS; i++)
+	if (*target != NONE && player_unit_position(*target, to))
 	{
-		if (i == own || (held != NONE && i != held) || !player_unit_position(i, to))
-			continue;
-		real dx = to[0] - from[0], dy = to[1] - from[1], dz = to[2] + FIRE_AIM - from[2];
-		real d = (real)sqrt((double)(dx * dx + dy * dy + dz * dz));
-		if (d > 0.01f && (best < 0.0f || d < best))
-		{
-			best = d;
-			*target = i;
-			forward.i = dx / d;
-			forward.j = dy / d;
-			forward.k = dz / d;
-		}
+		if (*target != own && *target < SAMPLED_PLAYERS && nearer_aim(from, to, best, forward))
+			player_control_point_view(local_index, &forward);
+		return;
 	}
+	for (long i = 0; i < SAMPLED_PLAYERS; i++)
+		if (i != own && player_unit_position(i, to) && nearer_aim(from, to, best, forward))
+			*target = i;
 	if (best > 0.0f)
 		player_control_point_view(local_index, &forward);
 }
 
-/* says which vehicles the map has, and which of them the shooters use */
+/* Lists the vehicles found on this copy and marks the ones the shooter
+   can choose from at the start of the first cycle. */
 static void list_the_vehicles(void)
 {
 	long all[MAXIMUM_VEHICLES], armed[MAXIMUM_VEHICLES];
@@ -77,10 +85,12 @@ static void fire_cycle_begins(long k, long shooter)
    On foot it also turns the shooter towards the nearest armed vehicle */
 static bool shooter_presses_x(long own, long local_index, bool seated, unsigned int t, bool another_try)
 {
-	bool pressed = t >= VARIED_TRY_PRESS && t < VARIED_TRY_LET_GO;
+	bool pressed = seat_try_presses_x(t);
 	if (!seated)
 	{
-		face_nearest_vehicle(own, local_index, true);
+		long vehicles[MAXIMUM_VEHICLES];
+		long count = armed_vehicles_for_fire(vehicles);
+		face_nearest_vehicle(own, local_index, vehicles, count);
 		return pressed;
 	}
 	return pressed && another_try && !in_gunner_seat(player_unit(own, NULL));
@@ -145,9 +155,11 @@ static void note_the_fire(s_fire_cycle *cycle, bool firing, bool sits)
 		cycle->hurt = port_link_test_shared_milliseconds();
 }
 
-/* half a second after the fire: a vehicle whose gunner held the trigger for the
-   whole fire and hurt nobody is left out from now on, unless it is the last one
-   the shooters can choose. Each copy judges by its own record */
+/* Decides whether to leave a vehicle out of later cycles. Each copy uses
+   its own record half a second after firing ends. The shooter must be the
+   vehicle's gunner at the start and occupy a seat in every firing frame.
+   If nobody takes damage, the copy leaves the vehicle out provided the
+   shooters have another choice and the exclusion list has room. */
 static void judge_the_fire(s_fire_cycle *cycle)
 {
 	cycle->judged = 1;
@@ -176,9 +188,9 @@ static void pad_fire(bool hosting, s_pad_state *pad)
 		kill_edge_move();
 	if (ticks < FIRST_CYCLE_TICK || players < 2 || players > SAMPLED_PLAYERS)
 		return;
-	long cycle_ticks = FIRE_CYCLE * 30 / 1000;
+	long cycle_ticks = FIRE_CYCLE * TICKS_A_SECOND / 1000;
 	long k = (ticks - FIRST_CYCLE_TICK) / cycle_ticks;
-	unsigned int c = (unsigned int)((ticks - FIRST_CYCLE_TICK) % cycle_ticks) * 1000 / 30;
+	unsigned int c = (unsigned int)((ticks - FIRST_CYCLE_TICK) % cycle_ticks) * 1000 / TICKS_A_SECOND;
 	long shooter = k % players;
 	long local_index = NONE, parent = NONE;
 	long own = own_player(&local_index);
@@ -201,7 +213,7 @@ static void pad_fire(bool hosting, s_pad_state *pad)
 		if (hosting && !places_surveyed)
 			survey_places(true, players - 1);
 		if (hosting)
-			place_by_vehicles(1000 + k * 16 + (long)(c / VARIED_TRY), shooter, true);
+			place_by_vehicles(FIRST_FIRE_TRY + k * TRY_NUMBERS_PER_WINDOW + (long)(c / VARIED_TRY), shooter);
 		if (own == shooter && shooter_presses_x(own, local_index, seated, c % VARIED_TRY, c + VARIED_TRY < FIRE_SEAT_TO))
 			pad->analog[_gamepad_button_x] = 255;
 		return;

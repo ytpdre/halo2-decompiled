@@ -1,15 +1,19 @@
 """Choose where the unit waits and where it looks while a level script continues.
 
-The way file can specify a place to stand or a point to watch. Some scripts need the unit outside
-a trigger volume. Others wait for a squad to die even when no enemy is visible."""
+Start with stand_for_living() for a script that waits for a squad to die, even when no enemy is visible.
+stand_walk() takes the unit to a place named in the way file. look_there() faces a point named there.
+act_out() handles scripts that require the unit to stay outside a trigger volume."""
 
 import math
 
 from winplay.geometry import angles, bearing, flat, frame_to_world, off
+from winplay.player.aim import AIM_MIN_DISTANCE
 from winplay.player.common import (
     LEVEL_FIGHT_AIM, LEVEL_FIGHT_RANGE, LEVEL_LIVING, LEVEL_SLEEP_UNTIL, WAY_AT, WAY_HIGH, WAY_JOIN)
+from winplay.player.look_tests import PUSH_RATE_MIN
 from winplay.player.pushes import held, reads_for
 from winplay.player.scripts_read import expr_calls
+from winplay.player.volume import horizontal_box_distance
 
 # Look around during a long stand to bring more of the level into view.
 # Initial delay in seconds, interval in seconds and angle per turn in degrees.
@@ -19,6 +23,7 @@ STAND_PUSHES = 6                # pushes at most toward a stand place
 STOOD_KEPT = 40                 # the stand places the report keeps
 EDGE_STAND_FAR, EDGE_STAND_READS = 9.0, 8   # maximum return distance and reads per push near an edge
 OUT_NEAR = 2.0                  # maximum distance from the box to start waiting unless the way out is complete
+OUT_CLEARANCE = 0.6             # walk this far past the nearest side when leaving the box
 OUT_MOST = 900.0                # maximum seconds to wait outside
 # Let a nearby hidden enemy come into view before rounding a corner.
 # Maximum distance, height difference, seconds per attempt and attempts per enemy.
@@ -50,8 +55,9 @@ class Stands:
                    for _, number, _, expr, _, chain in threads or [] if script is None or number == script)
 
     def stand_for_living(self, threads, second, r):
-        """With no wait near to go for, a stand for a script that waits for a squad's end, first for one seen at a volume
-        the player has passed."""
+        """Choose a script to stand for when no nearby wait gives the unit a destination.
+        Consider scripts waiting for a squad to die. Prefer one seen waiting at a volume the player has passed.
+        Leave the stand unchanged if no script qualifies."""
         went, found = [v for _, v in self.passed], []
         for script in [t.script for t in threads if self.for_the_living([t])]:
             seen = [v for w in self.waits if w["script"] == script for v in w["volumes"] if v in went]
@@ -99,7 +105,8 @@ class Stands:
             self.nobody_from, self.nobody_for = second, script
 
     def nobody(self, second):
-        """The seconds such a stand has found nobody; 0 in none."""
+        """Return the seconds spent waiting for a squad without contact or other activity.
+        Return zero when the timer is off."""
         return 0.0 if self.nobody_from is None else second - self.nobody_from
 
     # ---- the way file's places to stand at
@@ -129,7 +136,8 @@ class Stands:
             s["volume"], why, "" if note["left"] is None else " (%.2f from it)" % note["left"]), r)
 
     def stand_walk(self, view, pad, now, second, r):
-        """One push toward the stand place; False when none was made: the unit is there, or cannot get there."""
+        """Return True if the unit starts a push toward the stand place.
+        Return False if the place or the unit's position is unknown, the unit is there, or it cannot get there."""
         s, u = self.stand_place, r.get("unit centre")
         if s is None or u is None:
             return False
@@ -177,13 +185,27 @@ class Stands:
 
     # ---- the view
 
+    def turn_reads(self, degrees):
+        """Return the number of gamepad reads to turn through the given angle in either direction."""
+        return reads_for(abs(degrees), max(self.turn_rate, PUSH_RATE_MIN), STAND_TURN_READS)
+
     def turn_view(self, view, pad, now, second, r, point, doing, words):
         """One turn of a standing unit's view toward POINT, unless it is on it."""
         want = off(angles(r["direction"])[1], bearing(r["unit centre"], point))
         if abs(want) > LEVEL_FIGHT_AIM:
-            reads = reads_for(abs(want), max(self.turn_rate, 0.5), STAND_TURN_READS)
+            reads = self.turn_reads(want)
             self.look_push(view, pad, now, second, r, want, reads, "the level: %s, a turn %s %d reads (%.0f degrees to %s)" % (
                 doing, "left" if want > 0 else "right", reads, abs(want), words))
+
+    def turn_and_pitch(self, push, point, away, doing, words):
+        """Turn toward POINT and return the pitch error in degrees, or None while turning."""
+        before = self.turns
+        self.turn_view(*push, point, doing, words)
+        if self.turns != before:
+            return None
+        reading = push[-1]
+        rise = point[2] - reading["point"][2]
+        return math.degrees(math.atan2(rise, max(away, AIM_MIN_DISTANCE))) - angles(reading["direction"])[0]
 
     def look_push(self, view, pad, now, second, r, want, reads, words):
         self.turns += 1
@@ -191,8 +213,9 @@ class Stands:
         self._push(view, pad, now, second, r, "turn", held("right", ["%.2f" % x, "0"], reads), words, reads=reads, want=want)
 
     def look_there(self, view, pad, now, second, r, vols):
-        """The view kept on the place a "look" line names for one of the volumes VOLS, for some doors open only to a player
-        who looks at them; False with no such line."""
+        """Face the point named by the first matching "look" line in VOLS.
+        Some doors open only when the player looks at them. Return True if a line matches,
+        even if the unit already faces the point. Return False if no line matches."""
         looks = self.rules("looks")
         vol = next((v for v in vols if v in looks), None)
         if vol is None:
@@ -209,7 +232,7 @@ class Stands:
         self.looked_at = second
         if self.stands and self.stands[-1]["to"] is None:
             self.stands[-1]["looks"] = self.stands[-1].get("looks", 0) + 1
-        reads = reads_for(STAND_TURN, max(self.turn_rate, 0.5), STAND_TURN_READS)
+        reads = self.turn_reads(STAND_TURN)
         self.look_push(view, pad, now, second, r, -STAND_TURN, reads,
                        "the level: standing, a look round (a turn right %d reads)" % reads)
 
@@ -260,8 +283,7 @@ class Stands:
             self.walk_to(view, pad, now, second, r, self.out_by_side(r["unit centre"], local),
                          "the level: out of volume %d ({reads}, {left} to its side)" % self.index, least=2)
             return
-        extents = self.extents
-        away = math.hypot(max(0.0, -local[0], local[0] - extents[0]), max(0.0, -local[1], local[1] - extents[1]))
+        away = horizontal_box_distance(local, self.extents)
         if not self.out_there and away > OUT_NEAR:
             self.state = "walk"
             self.act(view, pad, now, second, r)
@@ -281,7 +303,7 @@ class Stands:
     def out_by_side(self, u, local):
         """A step past the nearest of the box's four sides."""
         x, y = (-at if at < size - at else size - at for at, size in zip(local[:2], self.extents))
-        x, y = (x + math.copysign(0.6, x), 0.0) if abs(x) < abs(y) else (0.0, y + math.copysign(0.6, y))
+        x, y = (x + math.copysign(OUT_CLEARANCE, x), 0.0) if abs(x) < abs(y) else (0.0, y + math.copysign(OUT_CLEARANCE, y))
         forward = self.box["volume forward"]
         n = math.hypot(forward[0], forward[1]) or 1.0
         return [u[0] + (x * forward[0] - y * forward[1]) / n, u[1] + (x * forward[1] + y * forward[0]) / n]

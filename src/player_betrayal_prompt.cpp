@@ -1,6 +1,8 @@
 // @flags /O2 /arch:SSE /Gr
-/* A player who was killed by a teammate can remove the betrayer from the game: who it was, the prompt that asks, and
-   the removal. player_betrayal_limits.cpp keeps the scores behind it. */
+/* Records the first betrayer, checks whether the victim's prompt is active and handles
+   removal on the host. A teammate who assists in the kill can be recorded before the killer.
+   player_lifecycle.cpp sends a client's request to the host. A successful boot removes
+   the whole machine. player_betrayal_limits.cpp keeps the scores behind the prompt. */
 
 #include "base_definitions.h"
 #include "player_update_fields.h"
@@ -23,13 +25,15 @@ enum
 	k_boot_player_event = 0x26
 };
 
+// Looks up the player by slot without checking whether the slot has been reused.
 static inline s_player_datum *game_engine_player_get(long player_index)
 {
-	return (s_player_datum *)(g_player_records->data + (player_index & 0xffff) * sizeof(s_player_datum));
+	return (s_player_datum *)(g_player_records->data + (player_index & k_player_slot_mask) * sizeof(s_player_datum));
 }
 
-// Keeps the teammate who betrayed a player, for the prompt, and tells the clients. Only the first one counts
-// until the player lives again.
+// Records the first teammate who betrayed the victim for the prompt. Later calls leave that choice
+// in place until the victim respawns. The distributed host marks the change for the next update
+// to clients if it owns the victim's simulation entity.
 // @retail 0x162bf0
 void game_engine_record_betrayer(long player_index, long betrayer_player_index)
 {
@@ -50,9 +54,10 @@ void game_engine_record_betrayer(long player_index, long betrayer_player_index)
 	}
 }
 
-// Tells whether a dead player's betrayal prompt is active and returns the betrayer's index if so.
-// The first qualifying check starts the prompt. Its start time stays set even after timeout until
-// the victim respawns or the betrayer no longer qualifies.
+// Returns true while a dead player's betrayal prompt is active and only then writes the
+// betrayer's index to betrayer_player_index. The first qualifying check starts the prompt.
+// Its start time stays set even after timeout until the victim respawns or the betrayer
+// no longer qualifies.
 // @retail 0x162c50
 bool game_engine_has_betrayal_prompt(long player_index, long *betrayer_player_index)
 {
@@ -92,8 +97,9 @@ done:
 	return result;
 }
 
-// Requests that a player be booted from the session. The announcement comes before the lookup of
-// the player's machine. Only the host can carry out the boot, which removes the whole machine.
+// Requests that a player be booted from the session. Only the host can remove the whole machine.
+// The announcement comes before the machine lookup, so it can occur even if the lookup fails.
+// A host handoff, host transition or session disband can also prevent removal.
 // @retail 0x162d00
 void game_engine_boot_player(long player_index)
 {
@@ -109,7 +115,7 @@ void game_engine_boot_player(long player_index)
 		game_engine_event_set_effect_player_inline(&event, player_index);
 		game_engine_event_send_inline(&event);
 		session = g_simulation_session_tracker->session;
-		member_index = network_session_find_member_by_machine(session, (s_machine_address const *)&player->machine_address);
+		member_index = network_session_find_member_by_machine(session, &player->machine_address);
 		if (member_index != NONE)
 		{
 			network_session_host_boot_member(session, member_index);

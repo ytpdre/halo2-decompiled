@@ -38,6 +38,7 @@
 
 #define PORT_CODE_NAME "halo2 port code\n"
 #define PORT_CODE_VERSION 1u
+#define PORT_CODE_DRIVER_VERSION 1u
 #define PORT_CODE_PATH 1024
 
 struct port_code_head
@@ -68,12 +69,16 @@ static void port_code_hash(struct port_code_head const *head, void const *bytes,
    the file limit and extend past the driver's header. */
 int port_code_whole(struct port_code_card const *card, void const *bytes, size_t size)
 {
-	uint32_t head[4];
+	struct
+	{
+		uint32_t bytes, version, vendor, device;
+	} head;
 	if (size <= PORT_CODE_DRIVER_HEAD || size > PORT_CODE_BYTES)
 		return 0;
-	memcpy(head, bytes, sizeof(head));
-	return head[0] >= PORT_CODE_DRIVER_HEAD && head[0] < size && head[1] == 1 && head[2] == card->vendor &&
-		head[3] == card->device && !memcmp((unsigned char const *)bytes + sizeof(head), card->mark, sizeof(card->mark));
+	memcpy(&head, bytes, sizeof(head));
+	return head.bytes >= PORT_CODE_DRIVER_HEAD && head.bytes < size && head.version == PORT_CODE_DRIVER_VERSION &&
+		head.vendor == card->vendor && head.device == card->device &&
+		!memcmp((unsigned char const *)bytes + sizeof(head), card->mark, sizeof(card->mark));
 }
 
 /* Returns the saved cache bytes for this card and driver and sets *SIZE to their length.
@@ -115,7 +120,8 @@ void *port_code_read(struct port_code_card const *card, size_t *size)
 	return NULL;
 }
 
-/* the file goes: the next start begins with none */
+/* Try to delete the saved cache so the next run starts without it.
+   Leave the file alone if caching is disabled or its path is unavailable. */
 void port_code_forget(void)
 {
 	char path[PORT_CODE_PATH];
@@ -123,8 +129,8 @@ void port_code_forget(void)
 		remove(path);
 }
 
-/* the bytes of this card and its driver in place of those kept; 0 when they
-   are not (the old ones stay) */
+/* Saves the pipeline cache for this card and driver. Returns 1 if the new
+   file replaces the old one. Returns 0 on failure and leaves the old file intact. */
 int port_code_write(struct port_code_card const *card, void const *bytes, size_t size)
 {
 	char path[PORT_CODE_PATH], beside[PORT_CODE_PATH];
@@ -152,18 +158,21 @@ int port_code_write(struct port_code_card const *card, void const *bytes, size_t
 
 /* ---- the driver's own folder ----
 
-   Before the loader is opened, as a driver reads its settings when it is
-   loaded. Nothing is touched when the player has any word of their own on
-   that store: a folder, a size, or that there is to be none. (Windows: no
-   such driver is met there, and under Wine the host's driver reads the
-   host's own settings, not the program's.) */
+   Set Mesa's cache folder and size limit for this process.
+   Do this before opening the loader because the driver reads its
+   settings when it loads. Leave the settings alone if the player
+   sets a cache folder, a size limit or an option to disable the cache.
+
+   The Windows build skips this step. It encounters no such driver
+   on Windows. Under Wine the host's driver reads the host's settings
+   instead of the program's. */
 #ifndef _WIN32
 extern char **environ;
 
 /* Adds both cache settings to a copy of the environment and publishes it in one step.
    Other threads may still be reading the old list, so it leaves that list allocated
    and keeps the new one for the life of the process. */
-static int port_code_settings(char *first, char *second)
+static void port_code_settings(char *first, char *second)
 {
 	size_t count = 0;
 	char **list;
@@ -171,14 +180,13 @@ static int port_code_settings(char *first, char *second)
 		count++;
 	list = malloc((count + 3) * sizeof(*list));
 	if (!list)
-		return 0;
+		return;
 	if (count)
 		memcpy(list, environ, count * sizeof(*list));
 	list[count] = first;
 	list[count + 1] = second;
 	list[count + 2] = NULL;
 	__atomic_store_n(&environ, list, __ATOMIC_RELEASE);
-	return 1;
 }
 #endif
 

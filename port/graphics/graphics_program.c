@@ -1,10 +1,15 @@
-/* port/graphics/graphics_program.c: the vertex stage, on the host's processor: the graphics
-   unit's vertex programs, which the game loads itself (D3DDevice_LoadVertexShaderProgram:
-   vertex_shader_load loads its built-in program, g_vertex_shader_builtin_code, or a shader tag's),
-   run singly or in blocks with the vertex registers as inputs and the constants the game sets
-   (D3DDevice_SetVertexShaderConstant and its forms). The result of each vertex is its place in the
-   window and its color, which the device's drawing (graphics_draw.c and graphics_streams.c) hands to the rasterizer of
-   the backend that is on: both draw from the vertices worked out here.
+/* port/graphics/graphics_program.c runs the game's vertex programs on
+   the host processor for both drawing paths.
+   Start at port_program_run for one vertex. For a block of vertices,
+   start at port_program_four_ready and follow port_program_block.
+
+   The game loads programs through D3DDevice_LoadVertexShaderProgram.
+   vertex_shader_load selects the built-in program, g_vertex_shader_builtin_code,
+   or a program from a shader tag. Each program reads the vertex registers
+   and the constants the game sets through D3DDevice_SetVertexShaderConstant
+   and its other forms. graphics_draw.c and graphics_streams.c pass the
+   resulting window positions, colors and other vertex outputs to the
+   active rasterizer.
 
    What the game's code shows:
    - A program is a word followed by instructions of four words each:
@@ -44,8 +49,9 @@
    (11), its address (3 to 10), whether it takes the scalar result (2),
    whether the constant is indexed by the address register (1) and the
    last instruction (0). A mask's bits are x (8), y, z and w (1). Temporary
-   12 is the position output itself. When both results go to temporaries
-   the scalar one goes to temporary 1.
+   12 is the position output itself. If an instruction has a vector
+   operation, its scalar result uses temporary 1 for any temporary write.
+   This holds even when the vector operation writes only an output.
 
    An instruction's fields are taken out of its words once,
    the first time its decoded fields are needed after loading (port_program_decode), and
@@ -104,7 +110,7 @@ void port_program_load(DWORD const *program, DWORD address)
 	}
 	for (i = 0; i < count; i++)
 	{
-		memcpy(port_program_memory[address + i], program + 1 + 4 * i, 4 * sizeof(DWORD));
+		memcpy(port_program_memory[address + i], program + 1 + 4 * i, sizeof(port_program_memory[0]));
 		port_program_decoded[address + i] = 0;
 	}
 	port_program_constants.writes = -1;
@@ -172,7 +178,7 @@ static void port_program_decode(DWORD slot)
 	step->last = (unsigned char)(word[3] & 1);
 	step->reads = (unsigned char)(port_vector_reads[step->vector_op] | (step->scalar_op ? 4 : 0));
 	/* the position's temporary mirrors output 0 (the words' interpreter copies the one into the other around each
-	   instruction): needed where an operand read reads it or a result is written into it */
+	   instruction): needed where an operand reads it or a result is written into it */
 	step->position = step->result_temporary == PORT_POSITION_TEMPORARY;
 	for (k = 0; k < 3; k++)
 		if (port_program_step_reads(step, k, PORT_OPERAND_TEMPORARY) &&
@@ -199,8 +205,11 @@ static void port_write(float destination[4], float const value[4], DWORD mask)
 			destination[i] = value[i];
 }
 
-/* the clamped reciprocal: the reciprocal kept within the range the public
-   descriptions give (about 5.42e-20 to 1.88e19 in size, its sign kept) */
+/* Return the reciprocal with its magnitude limited to the range in the
+   public descriptions, about 5.42e-20 to 1.88e19. Negate the magnitude
+   only if the reciprocal compares less than zero. An input of negative
+   zero gives the negative upper limit. If the reciprocal itself is
+   negative zero, the result is the positive lower limit. */
 static float port_rcc(float x)
 {
 	float r = 1.0f / x;
@@ -233,13 +242,12 @@ static inline float port_word_mul(float a, float b)
 #else
 	product = port_mul_ordered(a, b);   /* port/compat/not_x86 */
 #endif
-	/* nothing times anything is nothing in the graphics unit's
-	   multiplies, an infinity and a NaN too, as the public descriptions of
-	   its vertex programs give it; the host's answer to those is a NaN.
-	   The game's programs come to it: a length of 0 whose reciprocal
-	   square root is infinite, times the zeros it was made of (in the
-	   first level's opening 34 vertices had a colour that was NaN,
-	   and black triangles from it, that this makes numbers) */
+	/* The graphics unit multiplies zero by infinity or NaN to give
+	   zero, as the public descriptions of its vertex programs specify.
+	   The host gives NaN instead. The game's programs multiply the
+	   infinite reciprocal square root of a zero squared length by
+	   the zero components that produced it. A NaN in the resulting
+	   vertex color can turn triangles black. */
 	if (product != product && (a == 0.0f || b == 0.0f))
 		return 0.0f;
 	return product;
@@ -312,12 +320,15 @@ void port_program_scalar(DWORD scalar_op, float const c[4], float scalar[4])
 	case PORT_SCALAR_OVER_HELD: s = c[0]; scalar[0] = scalar[1] = scalar[2] = scalar[3] = port_rcc(s); break;
 	case PORT_SCALAR_OVER_ROOT: s = c[0]; scalar[0] = scalar[1] = scalar[2] = scalar[3] = 1.0f / sqrtf(fabsf(s)); break;
 	case PORT_SCALAR_POWER:
+	{
 		s = c[0];
-		scalar[0] = exp2f(port_floorf(s));
-		scalar[1] = s - port_floorf(s);
+		float const whole = port_floorf(s);
+		scalar[0] = exp2f(whole);
+		scalar[1] = s - whole;
 		scalar[2] = exp2f(s);
 		scalar[3] = 1.0f;
 		break;
+	}
 	case PORT_SCALAR_LOGARITHM:
 		s = c[0];
 		if (s == 0.0f)
@@ -327,16 +338,18 @@ void port_program_scalar(DWORD scalar_op, float const c[4], float scalar[4])
 		}
 		else
 		{
-			float e = port_floorf(log2f(fabsf(s)));
+			float const logarithm = log2f(fabsf(s));
+			float const e = port_floorf(logarithm);
 			scalar[0] = e;
 			scalar[1] = fabsf(s) / exp2f(e);
-			scalar[2] = log2f(fabsf(s));
+			scalar[2] = logarithm;
 		}
 		scalar[3] = 1.0f;
 		break;
 	case PORT_SCALAR_LIGHT:
 	{
-		float power = c[3] < -127.9961f ? -127.9961f : c[3] > 127.9961f ? 127.9961f : c[3];
+		float const max_exponent = 127.9961f;
+		float power = c[3] < -max_exponent ? -max_exponent : c[3] > max_exponent ? max_exponent : c[3];
 		scalar[0] = scalar[3] = 1.0f;
 		scalar[1] = c[0] > 0.0f ? c[0] : 0.0f;
 		scalar[2] = c[0] > 0.0f && c[1] > 0.0f ? powf(c[1], power) : 0.0f;
@@ -378,15 +391,21 @@ static void port_registers_output(struct port_program_registers *r, int is_regis
 		port_write(port_graphics.vertex_constants[address], value, mask);
 }
 
-/* a fog output that is no finite number. Weighed across a triangle it is
-   NaN at every pixel, where the software path would draw black and the
-   backend the fog's colour. A corner's factor is
-   within 0 to 1 when it is used (the pixel stage cuts it there), so an
-   infinite one is 1 or 0 at its corner already, and one that is NaN 0.
-   A finite one stays as it is */
+/* Return a finite fog factor unchanged. Map positive infinity to 1
+   and negative infinity or NaN to 0. The pixel stage limits the factor
+   to the range from 0 to 1 when it uses it.
+   Interpolating a nonfinite corner value across a triangle can give
+   NaN at every pixel. The software path would draw black there and
+   the backend would draw the fog color. */
 static float port_fog_end(float fog)
 {
 	return fog - fog == 0.0f ? fog : fog > 0.0f ? 1.0f : 0.0f;
+}
+
+/* Clamp a colour component to [0, 1], preserving NaNs and the sign of zero. */
+static inline __attribute__((always_inline)) float port_vertex_channel(float value)
+{
+	return value < 0.0f ? 0.0f : value > 1.0f ? 1.0f : value;
 }
 
 /* the vertex's result from its outputs */
@@ -399,9 +418,9 @@ static void port_registers_result(struct port_program_registers const *r, struct
 	out->z = outputs[0][2];
 	out->w = outputs[0][3];
 	for (i = 0; i < 4; i++)
-		out->color[i] = outputs[3][i] < 0.0f ? 0.0f : outputs[3][i] > 1.0f ? 1.0f : outputs[3][i];
+		out->color[i] = port_vertex_channel(outputs[3][i]);
 	for (i = 0; i < 4; i++)
-		out->specular[i] = outputs[4][i] < 0.0f ? 0.0f : outputs[4][i] > 1.0f ? 1.0f : outputs[4][i];
+		out->specular[i] = port_vertex_channel(outputs[4][i]);
 	/* the texture coordinates: outputs 9 to 12 for stages 0 to 3 */
 	for (i = 0; i < 16; i++)
 		out->texture[i / 4][i % 4] = outputs[9 + i / 4][i % 4];
@@ -421,10 +440,7 @@ static void port_registers_result(struct port_program_registers const *r, struct
 	out->point_size = r->size_written ? outputs[PORT_OUTPUT_POINT_SIZE][0] : 1.0f;
 	if (port_two_sided())
 		for (i = 0; i < 8; i++)
-		{
-			float const part = outputs[7 + i / 4][i % 4];
-			out->back[i / 4][i % 4] = part < 0.0f ? 0.0f : part > 1.0f ? 1.0f : part;
-		}
+			out->back[i / 4][i % 4] = port_vertex_channel(outputs[7 + i / 4][i % 4]);
 }
 
 /* an operand: its kind's register (a temporary, the instruction's input
@@ -557,9 +573,11 @@ static int port_program_run_steps(float const inputs[PORT_VERTEX_REGISTERS][4], 
 
 /* ---- what the selected program is like ---- */
 
-/* whether it writes a constant (an instruction's output to a constant, where it has the result it outputs), from its
-   start to its last instruction; such a program changes what the next vertex reads, so neither the check nor a draw's
-   reuse of a vertex may run it again */
+/* Return 1 if the selected program sends a result to a constant.
+   Check instructions from the selected start through the last instruction.
+   A constant write can change what the next vertex reads. Running the
+   program again for a check would repeat the write. Reusing an earlier
+   vertex result would skip the write. */
 int port_program_writes_constants(void)
 {
 	DWORD pc;
@@ -669,8 +687,11 @@ int port_program_run(float const inputs[PORT_VERTEX_REGISTERS][4], struct port_v
 	return 1;
 }
 
-/* n vertices (1 to PORT_PROGRAM_BLOCK) at once, in groups of four; the caller supplies inputs and output places
-   through the next multiple of four. With fill, it fills the rows' inputs, and inputs is NULL */
+/* Run n vertices in groups of four, with n from 1 to PORT_PROGRAM_BLOCK.
+   The caller supplies inputs and output places through the next multiple
+   of four. If port_program_rows_ready returns 1, the caller may instead
+   pass NULL for inputs and supply a fill callback. The callback writes
+   the inputs directly into the rows. The output padding still applies. */
 static int port_program_block(float const (*const inputs[])[4], port_program_fill *fill, void const *what,
 	struct port_vertex_out *const outs[], int n)
 {

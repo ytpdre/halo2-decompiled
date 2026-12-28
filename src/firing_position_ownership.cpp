@@ -3,8 +3,8 @@
    finds a position by its reference and tests whether one lies in the areas that a squad may use.
    An actor is the AI's side of one character. A firing position is a place to fight from. The scenario lists such
    places by zone, and dynamic sets hold those that the game makes around an object.
-   Start with actor_adopt_firing_position, which sends an actor to a position that it has chosen.
-   actor_claim_firing_position only changes the owner.
+   Start with actor_adopt_firing_position, which claims the chosen position for an actor and sets it as the
+   movement goal if requested. actor_claim_firing_position only changes the owner.
    An actor claims one position at a time and a position has one owner. g_firing_position_owners finds the owner
    of a position, and claimed_firing_position in the actor is its position. */
 
@@ -43,7 +43,7 @@ s_reference actor_adopt_firing_position(long actor_index, s_reference reference,
 		!REFERENCE_EQUAL(actor->claimed_firing_position, reference))
 		actor_remember_firing_position(actor_index, actor->claimed_firing_position, true);
 
-	// Stop and clear the supplied owner before attempting to start a new route.
+	// Ask the supplied owner to stop and clear its claim before attempting to start a new route.
 	if (other_actor_index != NONE && record_pool_lookup(g_actors, other_actor_index))
 	{
 		actor_hold_position(other_actor_index);
@@ -86,8 +86,10 @@ s_reference actor_adopt_firing_position(long actor_index, s_reference reference,
 }
 
 // Records a firing position in the actor's history of four. A new position replaces the oldest entry.
-// actor_adopt_firing_position marks the old position when the actor changes claims.
-// A repeat keeps its place and can only lose its mark. The history test counts both kinds of entry.
+// When the actor switches to a different position, actor_adopt_firing_position asks to mark the old one.
+// A new entry gets the requested mark. A repeat keeps its place and can only lose its mark.
+// An empty reference passed to actor_adopt_firing_position skips history. A switch records the old
+// position even if the new movement goal fails. The history test counts both kinds of entry.
 // @retail 0x262800
 void actor_remember_firing_position(long actor_index, s_reference reference, bool is_marked)
 {
@@ -128,16 +130,16 @@ s_firing_position_definition_view *firing_position_resolve_reference(s_reference
 
 	if (!REFERENCE_EQUAL(reference, g_firing_position_none))
 	{
-		word zone_index = reference.block_or_type;
+		word zone_or_set = reference.block_or_type;
 
-		if (zone_index & k_dynamic_firing_position_flag)
+		if (zone_or_set & k_dynamic_firing_position_flag)
 		{
 			result = dynamic_firing_points_get_entry(reference);
 		}
 		else
 		{
 			long index = reference.entry_index;
-			s_scenario_firing_zone *zone = &g_scenario->candidate_zones[zone_index];
+			s_scenario_firing_zone *zone = &g_scenario->candidate_zones[zone_or_set];
 			if (index >= 0 && index < zone->count)
 				result = &zone->positions[index];
 		}
@@ -240,15 +242,16 @@ PRIVATE inline void reference_table_replace(hash_table *table, void *key, void c
 		memcpy(node->data, owner_index, table->data_size);
 }
 
-// Keeps the previous owner's claim clear before actor_claim_firing_position looks up the table
-// entry to replace its owner. The barrier preserves the order of a store and a load.
+// Prevents the compiler from moving a memory read or write across the barrier.
+// In actor_claim_firing_position the write that clears the previous owner's claim must
+// precede the table lookup that replaces the owner.
 // Written this way to match the original's code.
 extern "C" void _ReadWriteBarrier(void);
 #pragma intrinsic(_ReadWriteBarrier)
 
 // Releases the actor's old position and records the new claim unless it is g_firing_position_none.
 // Taking another actor's position clears its claim but leaves its goal alone. actor_adopt_firing_position
-// stops that actor first if the caller supplies its index.
+// asks that actor to stop first if the caller supplies its index and the actor still exists.
 // @retail 0x2628f0
 void __stdcall actor_claim_firing_position(long actor_index, s_reference reference)
 {

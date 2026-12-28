@@ -1,5 +1,7 @@
 /* Nearby actors on the same team form a clump and share a list of props, the objects they know about.
-   Each actor tracks what it has noticed through its own prop references, as space permits. */
+   Each actor tracks what it has noticed through its own prop references, as space permits.
+   The clump also keeps a common alert state and decides when members may announce
+   enemy sightings, searches and renewed contact with a target. */
 
 #ifndef AI_CLUMPS_H
 #define AI_CLUMPS_H
@@ -33,13 +35,15 @@ enum e_clump_side_losses
 	_clump_heavy_losses = 2
 };
 
-// An inactive AI has no clumps to visit.
+// A walk over the clumps in g_clumps. An inactive AI has no clumps to visit.
 struct s_clump_datum_walk
 {
 	s_data_datum_iterator iterator;
 	long clump_index;
 };
 
+/* Starts a walk over all clumps. While AI is inactive, it leaves the iterator untouched.
+   Check that AI is active before reading the iterator. */
 static inline void clump_datum_walk_new(s_clump_datum_walk *iterator)
 {
 	if (g_ai_shared_state->active)
@@ -71,12 +75,14 @@ struct s_clump
 	long active_time; /* Game tick used to compare inactive clumps when reclaiming props. */
 	short minimum_prop_priority;
 	short state; /* e_clump_phase */
-	long state_time; /* Game tick when the phase began. */
+	long state_time; /* Game tick when the phase began. Squad orders can reset it to zero for idle. */
 	real prop_priority_range; /* Distance scale for scoring props. At least 50 world units. */
 	bool has_seen_enemy;
 	byte unknown31[3];
 	long last_enemy_sighting_time; /* Game tick, or NONE before the first sighting. */
 	long last_player_contact_time; /* Game tick used to postpone cleanup, or NONE before first contact. */
+	/* Requests a cleanup check. Scripts can withdraw a member's eligibility without
+	   clearing this flag, so clump_cull_marked_actors checks each member again. */
 	bool has_marked_actors;
 	byte unknown3d;
 	union
@@ -111,16 +117,19 @@ struct s_iterator
 	long next; /* NONE at the end. */
 };
 
-/* Return the shared prop index for object_index in this clump, or NONE. */
+/* Return the index of the shared prop whose object index equals object_index, or NONE.
+   A prop for another creature in the same swarm does not match. */
 long clump_find_object_prop(long clump_index, long object_index);
 
 /* Start at the first member. clump_advance_member_walk returns each actor in turn. */
 void clump_actor_iterator_begin(long clump_index, s_iterator *iterator);
 
-/* Tells whether an actor may announce a search. The actor needs a clump and a live target
+/* Returns true if the actor may announce a search. The actor needs a clump and a live target
    whose search outcome has not been announced. For enemies of the players, no other actor
-   on their side may have contact with the target. Other clumps wait for a second without
-   player gunfire and for members to lose contact with their targets. */
+   on their side may have contact with the target. A side can include several teams, as
+   defined by ai_team_get_side. Other clumps wait for a second without player gunfire and
+   for members to lose contact with their targets. An actor that has just lost a target
+   still counts as having contact with it. */
 bool clump_can_announce_search(long prop_index, long actor_index, long clump_index);
 
 /* Update clump membership, shared props and alertness on a schedule.
@@ -167,16 +176,20 @@ void __fastcall clump_record_enemy_sighting(
    Losses below 20 percent are light, below 80 percent moderate and the rest heavy. */
 long __fastcall clump_classify_side_losses(long clump_index);
 
-/* Returns the actor's reference to the object or its swarm, or NONE if no reference is available. If the
-   clump lacks the prop, tries to create and share it, using the supplied priority after allocation. */
+/* Returns the index of the actor's reference to the object or its swarm, or NONE if none is available.
+   The caller must supply a biped, vehicle, projectile or creature. If the clump lacks the prop,
+   this function tries to create and share it. It applies the supplied priority after allocation.
+   If the prop already exists, it only looks for the actor's reference. It does not create a missing one. */
 long __fastcall clump_ensure_actor_prop_reference(long object_index, long actor_index, short priority);
 
-/* Adds the actor to the clump. The actor keeps references to noticed objects if the clump has
-   a prop for the object or its swarm. It drops other references and gets missing ones as space allows. */
+/* Adds the actor to the clump. The caller must first detach the actor from any previous clump.
+   The actor keeps references to noticed objects if the clump has a prop for the object or its swarm.
+   It drops other references and gets missing ones as space allows. */
 void __fastcall clump_enroll_member(long clump_index, long actor_index);
 
-/* Removes props for the deleted object. If another creature in its swarm remains, that creature replaces
-   it in the prop and its references. Props and tracking records forget a deleted vehicle. */
+/* Removes props for an object being deleted. Call while the object record still exists.
+   If another creature in its swarm remains, that creature replaces it in the prop and its references.
+   Props and tracking records forget a deleted vehicle. */
 void __fastcall clump_on_object_deleted(long object_index);
 
 #endif

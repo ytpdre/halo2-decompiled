@@ -26,8 +26,9 @@
 #include "simulation_event_dispatch_and_controls.h"
 
 // Creates an entity and returns its identifier, or NONE on failure.
-// Only the distributed host creates one. object_index is the group number for breakable surfaces
-// and NONE for game engine globals. The two tests of the world's state match the original's code.
+// Only the distributed host creates one. handler_index is the entity type from e_simulation_entity_type.
+// It selects the definition that handles the entity. object_index is the group number for breakable
+// surfaces and NONE for game engine globals. The two tests of the world's state match the original's code.
 // @retail 0xb57d0
 long simulation_entity_new(long handler_index, long object_index)
 {
@@ -48,6 +49,7 @@ long simulation_entity_new(long handler_index, long object_index)
 }
 
 // Returns true if it creates the whole chain of entities and records each object's index in its entry.
+// Each entry in handler_indices gives the entity type for the corresponding object in object_indices.
 // Only the distributed host creates the chain. It holds up to four objects whose entities are created
 // and deleted together. No object gets an entity unless the whole chain succeeds.
 // The caller attaches the returned identifiers to the objects.
@@ -167,7 +169,8 @@ PRIVATE __forceinline point3f *transform_parent_point(transform4x3f const *matri
 	return result;
 }
 
-// Gets the object's position in the world, through its parent's node when it is attached.
+// Writes the object's world position to result and returns it. An attached object takes its position
+// from the frame of its parent's node.
 // @retail 0xb9dd0
 point3f *object_get_world_position(long object_index, point3f *result)
 {
@@ -179,12 +182,14 @@ point3f *object_get_world_position(long object_index, point3f *result)
 		return result;
 	}
 	s_object_common_datum *parent = headers[object->parent_index & k_object_pool_index_mask].object;
+	// The node matrices follow the parent's fixed fields at an offset stored in the parent.
 	transform4x3f *matrix = (transform4x3f *)((byte *)parent + parent->node_matrices_offset) + object->attached_node_index;
 	return transform_parent_point(matrix, &object->position, result);
 }
 
 // Returns the simulation entity type for an object definition or NONE if the object gets no entity.
-// A vehicle attached as a variant child becomes a turret. A weapon attached that way gets no entity.
+// A variant child is an object that its parent's model variant attaches to the parent.
+// For these children is_root is false. A vehicle becomes a turret and a weapon gets no entity.
 // Scenery needs a model with damage regions or joints.
 // @retail 0xb5990
 long simulation_entity_type_from_definition(long tag_index, bool is_root)
@@ -239,8 +244,10 @@ model_kind:
 	return result;
 }
 
-// Queues an event for the other machines except, on the host, the one of the given player. A client has only the
-// host to send to. If player_index is NONE or the player's machine is not found, every established view gets it.
+// Queues an event for the other machines. The host excludes the given player's machine.
+// A client sends only to the host. A view represents one remote machine and can receive events
+// once its connection is established. If player_index is NONE or the player's machine is not found,
+// every established view is eligible.
 // object_indices is the address of an array of up to two objects. The host names them by the entities it owns, a
 // client by those it received. If the first object has no entity, nothing is sent.
 // @retail 0xb5a70

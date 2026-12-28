@@ -25,6 +25,27 @@ The game names files by console paths (`d:\maps\%s.map`, `z:\preferences.dat`, `
   which is the player's own copy of the game, and one that was there while the program ran and has gone (its disk was
   pulled out).
 
+## The disc drive, as a folder or an image
+
+`d:` is a folder with the disc's files, or the image of the disc itself: `HALO2_PORT_DRIVE_D` names one or the other.
+Everything of the port that reads the disc's files goes through `disc_files.c`, which answers for both: the game's own
+file calls, its searches in a folder, the films and the music, the start-up loader, and the looks at the maps.
+
+- **A file on an image** is a place in it: a descriptor of the image, where the file begins and its size. A host path
+  goes on behind the image's name, as `/games/disc.iso/maps/fonts`. The layer knows by the setting that the first part
+  is an image, so nothing else has to.
+- **What is the same as with a folder**: opening, reading at any offset, sizes, searches, names in any case, and the
+  errors for a name that is not there. The image shows what a copy of it would hold: `maps`, `bink` and `default.xbe`.
+  Every file has the date of the image file.
+- **Writing** is refused, as on a disc (`EROFS`), and is no fault of the drive.
+- **Reads are at a place** (`pread`, on Windows a read with an offset), so the threads never share a position.
+- **The image's list** is read once and kept. Each file that is opened gets a descriptor of its own and holds the
+  image to its length and its first sector. So a drive that was pulled out and put back works again, and another image
+  of the same name is not taken for this one.
+- `disc_image.c` is the one reader of the format. It trusts nothing in an image
+  ([The first start](../../link/docs/first_start.md)).
+- **Map packs beside an image** go into the folder `d/content` with the saves, or where `HALO2_PORT_CONTENT` says.
+
 ## The copies of the maps
 
 At startup the game opens six files on `z:` and `n:`. Each is a slot for one map copied from `d:` as needed.
@@ -47,7 +68,7 @@ Slots 0 and 1 hold the two shared maps, 2 the menu, 3 a multiplayer map and 4 an
   (`port_make_writable` in `files.c`), and so is one on the log on Linux and on the lock file on Windows. A drive's own
   folder keeps its mark: the player is told.
 - **How fast a copy goes.** The game normally advances a copy one step per picture. In the menus
-  `map_copy_advance_for_picture` in `src/loading.cpp` asks for the next piece as soon as the last one finishes.
+  `map_copy_advance_for_picture` in `include/map_copy_pace.h` asks for the next piece as soon as the last one finishes.
   The loading screen can copy several pieces between pictures. It sleeps until the file thread finishes a piece
   or the next picture is due. Pieces are up to 1 MB, or 256 KB at the lowest priority
   (`src/cache_copy_state_machine.cpp`). During play and for steps such as retries the pace stays one step per picture.
@@ -76,17 +97,33 @@ in the Windows terminal or a Linux message when nobody reads the log.
 | the drives' folder may not be written to | the same | the folder, and what to do |
 | the profiles' folder may not be written to | too many profiles | the folder, and that the game's reason is not the true one |
 | the profiles' folder may not be listed | no profile and no saved game | that your account has no right to it, or that another program holds it |
-| the folder of the game's files goes away | problems reading the disc; that map is not tried again until the next start | that the folder is no longer there |
+| the folder of the game's files, or the disc image, goes away | problems reading the disc; that map is not tried again until the next start | that the folder or the image is no longer there |
+| the folder of the maps' copies goes away | the last picture, until the folder is back; then the game goes on | that the game waits for it, and that it is there again |
 | too little room for a save, and the player takes the game's offer to make some (its first choice) | nothing more: the program ends | which folder's disk is full, how much the game wants, how much is free and missing, and how many saves lie there and their size |
 | the same page, for as many saves as the game can list (4,096) | the same | their number, and how to get rid of some |
 | another copy of the game has one of the folders | nothing: this copy ends with status 2 | which folder, and which setting gives this copy another one |
 
 Each reason is said once for the game's files (`d:`), once for the copies of the maps and the settings (`z:`, `n:`),
-and once for the rest, with what to do. A missing file is no fault. Reporting a failed file call leaves its result
+and once for the rest, with what to do. The game waits for the disk of the maps' copies: when that one comes back and
+goes away again, it is named again. A missing file is no fault. Reporting a failed file call leaves its result
 unchanged.
 
 **Room for the checkpoints.** The two files for a level's checkpoints have their room (4.2 MB each) from the game's
 start if there is room. A disk that fills up later still has room for those checkpoints.
+
+**A disk that comes back.** The game has its copies of the maps, its settings and its checkpoints open for as long
+as it runs, and does not ask whether a read of them went well: on the console their disk is always there. A file
+that was open when its disk went stays dead when the disk is back. So a call on such a file waits for the disk,
+however long that takes, and opens the file anew (`lost_files.c`). What was written shortly before may be lost:
+
+- The copies of the maps are on the disk before the game reads them, so it reads on. A copy in the making is made again.
+- A checkpoint is read on when the disk that is back has it as it was written (`port_file_is_whole`). Else it is not
+  trusted, and going back to it ends in the main menu.
+- The player's own maps on `d:`, in a folder or in the disc's image, are opened anew too, but not waited for by
+  themselves, since the game reads them only to copy one. When the disk of the copies is away too, as on a stick that
+  holds everything, they wait with it.
+- A read or a write that fails on a disk that is there is not waited for. If the file cannot even be opened again,
+  as on a disk that still fails, the game waits until it can.
 
 **One copy per folder.** To protect maps and saves the game locks `z:`, `n:` and `u:` until exit. Linux locks the
 folder, Windows a hidden `port~saves.lock` file. A second copy waits three seconds for the first to finish, then ends.

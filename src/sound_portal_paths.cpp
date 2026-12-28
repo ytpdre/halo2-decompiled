@@ -33,7 +33,8 @@ enum
 	k_portal_blocks_sound_bit5_flag = 0x20
 };
 
-/* An s_structure_portal whose two clusters are read by an index: the one behind its plane, then the one in front */
+/* The path's side bit selects back_cluster_index (0) or front_cluster_index (1).
+   This view of s_structure_portal lets the search index the pair and read the flags as unsigned. */
 struct s_portal_path_portal
 {
 	short clusters[2];
@@ -80,7 +81,8 @@ __forceinline s_decibels portal_path_decibels_pin(s_decibels decibels)
 	return result;
 }
 
-/* Decibels as a linear gain. */
+/* Converts a level in decibels to linear gain. Limits the level to -64 through 0 dB first,
+   so even the silence level gives a small positive gain. */
 __forceinline real portal_path_linear_gain(s_decibels decibels)
 {
 	s_decibels pinned = portal_path_decibels_pin(decibels);
@@ -89,7 +91,9 @@ __forceinline real portal_path_linear_gain(s_decibels decibels)
 	return (real)exp(scaled * k_natural_log_of_ten);
 }
 
-/* How far position lies from start to end, 0 to 1. increasing decides for an empty range. */
+/* Returns the fraction of the way from start to end, limited to 0 through 1.
+   For a span shorter than 0.0001, increasing gives 1 at or above start and 0 below.
+   A decreasing step reverses those values. */
 __forceinline real portal_path_fraction(real start, real end, real position, bool increasing)
 {
 	real fraction;
@@ -103,62 +107,64 @@ __forceinline real portal_path_fraction(real start, real end, real position, boo
 
 // Interpolates between two levels along an e_sound_gain_curve, in decibels or in linear gain, and returns the
 // resulting decibels as real bits.
-__forceinline long portal_path_curve_gain(long curve, s_decibels lower, s_decibels upper, real progress)
+__forceinline long portal_path_curve_gain(long curve, s_decibels start, s_decibels end, real progress)
 {
-	long result = *(long *)&upper;
+	long result = *(long *)&end;
 
 	switch (curve)
 	{
 	case _sound_gain_curve_decibels:
 	{
-		real decibels = (upper.value - lower.value) * progress + lower.value;
+		real decibels = (end.value - start.value) * progress + start.value;
 
 		result = *(long *)&decibels;
 		break;
 	}
 	case _sound_gain_curve_square_root:
 	{
-		real lower_gain = portal_path_linear_gain(lower);
-		real upper_gain = portal_path_linear_gain(upper);
+		real start_gain = portal_path_linear_gain(start);
+		real end_gain = portal_path_linear_gain(end);
 		real fraction;
 
-		if (upper_gain > lower_gain)
+		if (end_gain > start_gain)
 			fraction = (real)sqrt(progress);
 		else
 			fraction = 1.0f - (real)sqrt(1.0f - progress);
-		result = sound_gain_to_decibels((upper_gain - lower_gain) * fraction + lower_gain);
+		result = sound_gain_to_decibels((end_gain - start_gain) * fraction + start_gain);
 		break;
 	}
 	case _sound_gain_curve_linear:
 	{
-		real lower_gain = portal_path_linear_gain(lower);
-		real upper_gain = portal_path_linear_gain(upper);
+		real start_gain = portal_path_linear_gain(start);
+		real end_gain = portal_path_linear_gain(end);
 
-		result = sound_gain_to_decibels((upper_gain - lower_gain) * progress + lower_gain);
+		result = sound_gain_to_decibels((end_gain - start_gain) * progress + start_gain);
 		break;
 	}
 	case _sound_gain_curve_smooth_step:
 	{
-		real lower_gain = portal_path_linear_gain(lower);
-		real upper_gain = portal_path_linear_gain(upper);
+		real start_gain = portal_path_linear_gain(start);
+		real end_gain = portal_path_linear_gain(end);
 		real fraction = progress * progress * 3.0f - progress * progress * progress * 2.0f;
 
 		fraction = portal_path_pin(fraction);
-		result = sound_gain_to_decibels((upper_gain - lower_gain) * fraction + lower_gain);
+		result = sound_gain_to_decibels((end_gain - start_gain) * fraction + start_gain);
 		break;
 	}
 	}
 	return result;
 }
 
-/* Interpolates from silence to a level, the second at a scale of 1. */
+/* Returns the bits of the interpolated level in decibels. The curve runs from silence at
+   scale 0 to the supplied gain at scale 1. Limits the scale to that range. */
 __forceinline long portal_path_scaled_gain(long curve, s_decibels gain, real scale)
 {
 	scale = portal_path_pin(scale);
 	return portal_path_curve_gain(curve, s_decibels(k_sound_silence_dword), gain, scale);
 }
 
-/* Gain falls smoothly from full at zero distance to silence at the edge of the range. */
+/* Returns the bits of the gain in decibels. Linear gain falls smoothly from full at zero distance
+   to silence at the edge of the range. */
 __forceinline long portal_path_gain(real distance, real range)
 {
 	return portal_path_scaled_gain(_sound_gain_curve_smooth_step, s_decibels(0ul),
@@ -172,7 +178,7 @@ __forceinline long portal_path_gain(real distance, real range)
 // NONE and silence.
 // @retail 0x18d730
 void __stdcall sound_portal_find_ambient_paths(s_structure_bsp_tag *bsp, long cluster_index, point3f const *point,
-	real maximum_range, long *indices, long *gains, long *portals, long *clusters, long *count)
+	real fallback_range, long *indices, long *gains, long *portals, long *clusters, long *count)
 {
 	dword valid[k_background_sound_mask_words];
 	real distances[k_maximum_background_sounds];
@@ -215,7 +221,7 @@ void __stdcall sound_portal_find_ambient_paths(s_structure_bsp_tag *bsp, long cl
 			if (other->sound_index != NONE)
 			{
 				s_loop_path_sound *sound = &bsp->background_sounds[other->sound_index];
-				real limit = sound ? sound->range : maximum_range;
+				real limit = sound ? sound->range : fallback_range;
 				if (limit >= travel)
 				{
 					if (bit_vector_test(valid, other->sound_index))
@@ -291,7 +297,7 @@ void __stdcall sound_portal_find_ambient_paths(s_structure_bsp_tag *bsp, long cl
 // sound_portal_find_ambient_paths lists the ambient loops. Never writes past the level's environment count.
 // @retail 0x18dc90
 void __stdcall sound_portal_find_environment_paths(s_structure_bsp_tag *bsp, long cluster_index, point3f const *point,
-	real maximum_range, long *indices, long *gains, long *portals, long *clusters, long *count)
+	real fallback_range, long *indices, long *gains, long *portals, long *clusters, long *count)
 {
 	dword valid[k_background_sound_mask_words];
 	real distances[k_maximum_background_sounds];
@@ -334,7 +340,7 @@ void __stdcall sound_portal_find_environment_paths(s_structure_bsp_tag *bsp, lon
 			if (other->environment_index != NONE)
 			{
 				s_listener_environment_definition *environment = &bsp->sound_environments[other->environment_index];
-				real limit = environment ? environment->radius : maximum_range;
+				real limit = environment ? environment->radius : fallback_range;
 				if (limit >= travel)
 				{
 					if (bit_vector_test(valid, other->environment_index))

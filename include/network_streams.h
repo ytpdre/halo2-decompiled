@@ -1,5 +1,6 @@
 /* A connection uses the acknowledgement stream to track packet delivery and the message stream
    to carry message fragments. Both keep recent sequence numbers in ring buffers.
+   A window is the range of sequence numbers still tracked, including gaps.
    Start with c_network_stream for the shared packet interface. Its two implementations are
    c_network_message_stream and c_network_acknowledgement_stream. */
 
@@ -65,15 +66,17 @@ enum e_packet_read_result
 {
 	_packet_read_done,
 	_packet_read_discard_rest,      /* the packet counts, but what follows is not read */
-	_packet_read_rejected,          /* outside the window, or no room for it */
+	_packet_read_rejected,          /* outside the window, no room for it, or the stream requests closure */
 	_packet_read_malformed
 };
 
+class c_network_message_type_table;
 struct s_network_stream_header;
 
 /* The head slot holds sequence number last_retired + 1. The window includes newest,
-   so equal bounds mean the window is empty. Link connections read the bounds through
-   s_network_stream_header in link_connection.h. */
+   so equal bounds mean the window is empty. For the outgoing fragment window,
+   link connections read the bounds through s_network_stream_header in link_connection.h.
+   The acknowledgement stream has its own layout for its two windows. */
 struct s_sequence_window
 {
 	bool valid;
@@ -86,7 +89,8 @@ struct s_sequence_window
 	long count;  /* includes gaps between arrivals */
 };
 
-/* The message stream holds each outgoing fragment until delivery. */
+/* The message stream frees outgoing fragments in order. A delivered fragment stays
+   in the window until all earlier fragments have been delivered. */
 struct s_stream_message
 {
 	byte flags;                     /* e_stream_message_flags */
@@ -117,8 +121,12 @@ struct s_sent_packet
 };
 
 /* The connection calls these methods through c_connection_client. It reserves space for
-   every stream before asking any of them to write to the shared packet. The connection uses
-   s_network_stream_header for the fields common to both stream pools. */
+   every stream before asking any of them to write to the shared packet.
+   reserve_bits returns the number of bits this stream requests. The connection passes
+   that number to write_packet as stream_bits. reserved_bits covers the later clients
+   and the padding flag. A true result from write_packet means the client defers data
+   to another packet. The connection uses s_network_stream_header for the fields
+   common to both stream pools. */
 class c_network_stream
 {
 public:
@@ -127,7 +135,9 @@ public:
 	/* Both derived streams return true to request closure when active and in error.
 	   They supply a reason if asked. The base implementation always returns false. */
 	virtual bool should_close(long *reason) { return false; }
-	virtual bool has_data(bool *pending) { return false; }
+	/* A true result asks for a packet. Setting reliable asks for a sequence number
+	   so the sender can track delivery. The base stream requests neither. */
+	virtual bool has_data(bool *reliable) { return false; }
 	virtual long reserve_bits(long capacity, long available) { return 0; }
 	virtual bool write_packet(long identifier, s_bitstream *stream, long stream_bits, long reserved_bits)
 	{
@@ -146,9 +156,9 @@ class c_network_message_stream : public c_network_stream
 public:
 	virtual bool should_close(long *reason);
 
-	/* Return true and set pending only when a fragment waits to be sent.
+	/* Returns true and sets reliable only when a fragment waits to be sent.
 	   Queued fragments need a numbered packet. */
-	virtual bool has_data(bool *pending);
+	virtual bool has_data(bool *reliable);
 
 	/* Reserve the two bits that end the fragment list. */
 	virtual long reserve_bits(long capacity, long available);
@@ -161,14 +171,15 @@ public:
 
 	/* Write queued fragments to a numbered packet and return true if a fragment does not fit.
 	   The writer rolls back a fragment if it would leave too little room for the end marker
-	   and reserved_bits for the other streams. Set has_error if even the first one fails to fit.
+	   and reserved_bits. Those bits cover the later clients and the padding flag.
+	   Set has_error if even the first fragment fails to fit.
 	   An unnumbered packet carries no fragments and returns false. */
 	virtual bool write_packet(long identifier, s_bitstream *stream, long stream_bits, long reserved_bits);
 
 	bool m_active;
 	bool has_error;
 	long m_owner;  /* the connection passes zero at allocation */
-	void *codec_table;  /* the shared network message type table */
+	c_network_message_type_table *codec_table;  /* selects the encoder or decoder by message type */
 	s_sequence_window m_message_window;
 	s_stream_message m_messages[k_stream_window_size];
 	s_sequence_window m_fragment_window;
@@ -181,18 +192,25 @@ public:
 class c_network_acknowledgement_stream : public c_network_stream
 {
 public:
-	/* Write the send window and a receipt report even for an unnumbered packet. Always return false. */
+	/* Write the send window and receipt information and always return false.
+	   Even an unnumbered packet carries this information. Until the receive window is valid,
+	   write a marker that means there is no receipt report. */
 	virtual bool write_packet(long identifier, s_bitstream *stream, long stream_bits, long reserved_bits);
 	virtual bool should_close(long *reason);
 
-	/* Report outstanding packets or receipts without changing pending. */
-	virtual bool has_data(bool *pending);
+	/* Return true if outstanding sends or receipts give the connection a reason to send a packet.
+	   Leave the output unchanged. This stream does not request a new packet number. */
+	virtual bool has_data(bool *reliable);
 
-	/* Advance past received packets and estimate the bits for the header and gaps. The estimate omits
-	   the acknowledged sequence and, with no gaps, the bit reporting an empty peer window. */
+	/* Advance past received packets and estimate the bits for the header and gaps.
+	   The estimate omits the acknowledged sequence. With no gaps, it also omits the bit
+	   that tells whether the peer has processed all its sends. */
 	virtual long reserve_bits(long capacity, long available);
 
-	/* Write the peer sequence through identifier for the other readers. Return an e_packet_read_result. */
+	/* Read the peer's packet header and apply its receipt report if present.
+	   Give the other readers the packet sequence through identifier, or NONE for an unnumbered packet.
+	   In skip mode, use the local send window's newest sequence for a numbered packet
+	   and leave the receipt report unapplied. Return an e_packet_read_result. */
 	virtual long read_packet(long *identifier, s_bitstream *stream);
 	virtual void message_retired(long identifier, bool delivered) { __asm { int 3 } __assume(0); }
 
@@ -204,19 +222,20 @@ public:
 	   Return false if the next packet is absent or still waiting. */
 	bool get_next_send(long *event_type, long *sequence, long *size, long *elapsed_time);
 
-	/* Return an e_packet_event. If the next send still waits, look for an early delivery among
-	   the packets before the newest. Return _packet_event_none if none qualify. */
+	/* Return the next packet's delivery or loss event in send order if its outcome is known.
+	   If it still waits, look for an early delivery among the packets before the newest.
+	   Return _packet_event_none if none qualify. */
 	long get_next_event(long *sequence, long *size, long *elapsed_time);
 
 	/* Open a send slot and return the new packet's sequence number. Record the send time in milliseconds.
 	   Return NONE on error or if the window cannot advance. */
 	long allocate_sequence(long send_time);
 
-	/* Expand the peer's eight-bit sequence into message_sequence, or store NONE for an unnumbered packet.
+	/* Expand the peer's eight-bit sequence into packet_sequence, or store NONE for an unnumbered packet.
 	   distance counts packets back to the last one the peer processed in send order. Drop older gaps.
 	   Return _packet_read_rejected below the window or at its lower bound for a numbered packet,
 	   otherwise _packet_read_done. */
-	long read_acknowledgement(long *message_sequence, long sequence, bool has_sequence, long distance);
+	long read_acknowledgement(long *packet_sequence, long sequence, bool has_sequence, long distance);
 
 	/* Mark a packet received and leave gaps for earlier packets still missing. Ignore NONE. */
 	void mark_received(long sequence);
@@ -227,8 +246,10 @@ public:
 	/* Applies the peer's report to the send window. sequence gives the low eight bits of the upper bound of the
 	   peer's receive window, which counts as received. The peer can move that bound past packets that never
 	   arrived. Bit 0 of missing_bits marks its predecessor missing. Return _packet_read_rejected for a report
-	   too far behind the send window, otherwise _packet_read_done. A complete report covering the newest send
-	   sets is_send_window_clear if all sends have been processed. */
+	   too far behind the send window, otherwise _packet_read_done.
+	   complete is true when the peer reports no gaps and echoes that we had processed all our sends.
+	   Processed packets can still occupy slots in the send window.
+	   If that report covers the newest send and all sends have been processed, set is_send_window_clear. */
 	long apply_acknowledgements(long sequence, long bit_count, dword const *missing_bits, bool complete);
 
 	bool m_active;
@@ -243,7 +264,8 @@ public:
 	long m_last_sequence;  /* highest sequence acknowledged by the peer */
 	long last_ack_sent;  /* upper bound of the receive window in our last report */
 	long peer_window_base;  /* highest lower bound advertised by the peer */
-	bool is_peer_window_empty;
+	/* A zero distance in the last report means the peer processed even its newest send. */
+	bool peer_has_processed_all_sends;
 	bool is_send_window_clear;
 
 	/* The most recent acknowledgement and round trip estimates. All times are in milliseconds. */
@@ -283,8 +305,9 @@ void __fastcall acknowledgement_stream_reset(s_network_stream_header *header);
 void __fastcall acknowledgement_stream_set_message_size(
 	c_network_acknowledgement_stream *stream, long sequence, long size);
 
-/* Takes the oldest packet out of the send window if the stream is done with it. Returns true with its sequence
-   and _packet_event_forgotten, or false with _packet_event_none and sequence left alone.
+/* Return true if the stream removes the oldest packet from the send window.
+   On success, give its sequence and _packet_event_forgotten.
+   Otherwise return false with _packet_event_none and leave the sequence alone.
    A lost packet can retire on a late acknowledgement or once its age reaches the current timeout plus the
    extra retention time. Forced retirement skips the wait but still requires the connection to have
    processed the packet. */

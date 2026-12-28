@@ -38,8 +38,8 @@ struct s_havok_description_property_array
 /* Settings shared by entity and query volume descriptions. The object retains the shape on construction. */
 struct s_havok_world_object_description
 {
-	/* A new description has the broad phase type of an entity (1), no shape, a zero filter and an empty
-	   property list. The broad phase searches for objects whose bounding boxes overlap. */
+	/* Initialize the description with the broad phase type of an entity (1), no shape, a zero filter
+	   and an empty property list. The broad phase searches for objects whose bounding boxes overlap. */
 	s_havok_world_object_description();
 
 	long collision_filter;
@@ -71,8 +71,8 @@ public:
 	/* Copy the shape, broad phase type and filter. Appending the properties requires an empty list. */
 	void havok_world_object_get_description(s_havok_world_object_description *description) const;
 
-	/* Applying a description replaces the filter and properties. The constructor sets the
-	   shape and broad phase type separately. */
+	/* Replace the filter and properties with those in the description.
+	   The constructor sets the shape and broad phase type separately. */
 	void havok_world_object_apply_properties(s_havok_world_object_description const *description);
 };
 CHECK_OFFSET(c_havok_object_property_view, collision_shape, 0xc);
@@ -96,7 +96,9 @@ struct s_havok_entity_description : s_havok_world_object_description
 	short contact_report_delay; /* Unsigned number of processed-contact calls to skip. */
 };
 
-/* The live entity also keeps its motion, island and deactivator. */
+/* The live entity also keeps its motion, island and deactivator. An island is a group
+   of bodies that sleep and wake together. The deactivator tests whether the body can
+   sleep. The shared deactivator always votes against sleep. */
 class c_havok_entity_configuration : public c_havok_object_property_view
 {
 public:

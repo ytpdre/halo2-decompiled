@@ -1,6 +1,9 @@
 // @flags /O2 /arch:SSE /Gr
 /* The cache holds names, appearances and highest levels of local players, players met recently and players
    requested by a screen. It is saved in a file and supplies requests to read and write online statistics.
+   Two linked lists share the same entries. The use list decides which player to evict.
+   The meeting list orders the recent players shown in the menu. Even entries without the
+   met flag have a place in that list, but the menu skips them.
    Start at player_configuration_cache_update_player and player_configuration_cache_get_player near the end.
    The last lines also define the globals of the network transport (transport_and_bandwidth.h), which lie
    right before the cache in the original's memory. */
@@ -11,6 +14,7 @@
 #include <xtl.h>
 #include <wchar.h>
 #include "recent_players_cache.h"
+#include "layout_checks.h"
 #include "network_session_records.h"
 #include "recent_player_records.h"
 #include "file_search.h"
@@ -32,8 +36,7 @@ enum
 	k_unknown_player_level = 0xff,
 	k_unknown_player_color = 10,
 
-	k_bits_per_dword = 32,
-	k_cache_visited_words = (k_recent_player_limit + k_bit_vector_dword_mask) / k_bits_per_dword
+	k_cache_visited_words = (k_recent_player_limit + k_bit_vector_dword_mask) / k_bit_vector_dword_bits
 };
 
 #define k_statistic_text_size (k_cached_player_name_length * (long)sizeof(word))
@@ -52,6 +55,7 @@ struct s_cache_chain_ends
 };
 
 // Tells whether an account exists only on this console.
+// The high bits of the Xbox Live account ID (XUID) mark offline accounts.
 static inline bool xuid_is_offline(unsigned __int64 xuid)
 {
 	return (xuid >> k_offline_account_mark_shift) == k_offline_account_mark;
@@ -121,7 +125,7 @@ void player_configuration_cache_build_read_requests(long record_capacity, s_cach
 		{
 			if (record_capacity <= 0 || property_capacity < k_recent_player_statistic_count || buffer_capacity <= 0)
 				break;
-			memcpy(records[record_index].identity, &entry->player, sizeof(records[record_index].identity));
+			memcpy(records[record_index].identity, &entry->player.identity, sizeof(records[record_index].identity));
 			s_cache_property *first_property = &properties[property_index];
 			records[record_index].board = k_recent_player_statistics_board;
 			records[record_index].count = k_recent_player_statistic_count;
@@ -200,7 +204,7 @@ long __stdcall player_configuration_cache_find(const void *identity, long *posit
 	{
 		last_candidate = lower == upper;
 		middle = (lower + upper) >> 1;
-		long comparison = memcmp(identity, &RECENT_PLAYER_ENTRIES[middle].player, sizeof(s_cached_player_identity));
+		long comparison = memcmp(identity, &RECENT_PLAYER_ENTRIES[middle].player.identity, sizeof(s_cached_player_identity));
 		if (comparison == 0)
 			result = middle;
 		else if (comparison < 0)
@@ -228,9 +232,11 @@ struct s_cached_player_source
 	byte emblem_flags;
 	// The rest of s_player_appearance. As a 64-bit field it aligns the record to match the original's code.
 	unsigned __int64 unused_appearance_bytes;
-	byte unused_properties_before_level[0x7f - 0x50];
+	byte unused_properties_before_level[(long)offsetof(s_player_properties, highest_level) -
+		(long)offsetof(s_player_properties, appearance) - (long)sizeof(s_player_appearance)];
 	byte highest_level;
-	byte unused_properties_after_level[0x10];
+	byte unused_properties_after_level[(long)sizeof(s_player_properties) -
+		(long)offsetof(s_player_properties, highest_level) - (long)sizeof(byte)];
 };
 CHECK_SIZE(s_cached_player_source, sizeof(s_player_properties));
 CHECK_OFFSET(s_cached_player_source, colors, offsetof(s_player_properties, appearance));
@@ -282,7 +288,7 @@ void player_configuration_cache_mark_used(long index)
 
 // Moves an entry to the front of the meeting chain without setting the met flag.
 // @retail 0x7fe40
-void player_configuration_cache_mark_met(long index)
+void player_configuration_cache_move_to_front_of_met_list(long index)
 {
 	if (g_recent_players_file.newest_met_index != index)
 	{
@@ -313,7 +319,7 @@ bool player_configuration_cache_is_valid(void)
 	for (long i = 0; valid && i < g_recent_players_file.entry_count; i++)
 	{
 		s_player_configuration_cache_entry *entry = &RECENT_PLAYER_ENTRIES[i];
-		if (i > 0 && memcmp(&entry[-1].player, &entry->player, sizeof(s_cached_player_identity)) >= 0)
+		if (i > 0 && memcmp(&entry[-1].player.identity, &entry->player.identity, sizeof(s_cached_player_identity)) >= 0)
 			valid = false;
 		if (valid)
 		{
@@ -466,8 +472,9 @@ char const g_player_configuration_cache_path[] = "z:\\player_configuration_cache
 bool g_player_configuration_cache_write_done = true;
 s_file_handle g_player_configuration_cache_file = { INVALID_HANDLE_VALUE };
 
-/* Loads the cache from its file. Returns false if the file is missing or has another size, if the checksum is
-   wrong or if the cache in it is not sound; the caller then has to reset the cache. */
+/* Loads the cache from its file and returns true if it passes validation.
+   Returns false if the file is missing, has the wrong size or contains a bad checksum or invalid cache.
+   The caller must reset the cache on failure. */
 // @retail 0x7fa40
 bool player_configuration_cache_load(void)
 {
@@ -477,7 +484,7 @@ bool player_configuration_cache_load(void)
 	file.signature = FILE_REFERENCE_SIGNATURE;
 	file.location = NONE;
 	// This path starts empty. The file reference still goes through the usual path append steps.
-	if ((byte)file.flags & _file_reference_flag_is_file)
+	if (file.low_flags & _file_reference_flag_is_file)
 		file_path_string_cut_last_part(file.path);
 	file_path_append_name(file.path, g_player_configuration_cache_path);
 	file.low_flags |= (long)_file_reference_flag_is_file;
@@ -517,7 +524,7 @@ bool player_configuration_cache_save(void)
 	file_ref_create(&file, false, g_player_configuration_cache_path);
 	if (g_player_configuration_cache_file.handle == INVALID_HANDLE_VALUE)
 	{
-		async_create_file_blocking((s_file_location const *)&file, _async_file_access_write,
+		async_create_file_blocking(&file, _async_file_access_write,
 			_async_file_open_or_create_with_directories,
 			_async_file_flag_sequential_access,
 			_async_category_map_tags, &g_player_configuration_cache_file);
@@ -562,7 +569,7 @@ void player_configuration_cache_build_write_requests(long record_capacity, s_cac
 			s_player_configuration_cache_entry *entry = &RECENT_PLAYER_ENTRIES[i];
 			long packed_appearance_and_level[k_recent_player_number_count];
 			memcpy(packed_appearance_and_level, &entry->player.colors, sizeof(packed_appearance_and_level));
-			memcpy(records[record_index].identity, &entry->player, sizeof(records[record_index].identity));
+			memcpy(records[record_index].identity, &entry->player.identity, sizeof(records[record_index].identity));
 			records[record_index].board = k_recent_player_statistics_board;
 			records[record_index].count = k_recent_player_statistic_count;
 			s_cache_property *record_properties = &properties[property_index];
@@ -614,8 +621,7 @@ void player_configuration_cache_store_read_results(s_cache_property_record *reco
 	long remaining_count = count;
 	do
 	{
-		const s_cached_player_identity *identity =
-			(const s_cached_player_identity *)CACHE_PROPERTY_RECORD_OF(record_properties)->identity;
+		byte const *identity = CACHE_PROPERTY_RECORD_OF(record_properties)->identity;
 		if (CACHE_PROPERTY_RECORD_OF(record_properties)->board == k_recent_player_statistics_board &&
 			CACHE_PROPERTY_RECORD_OF(record_properties)->count == k_recent_player_statistic_count)
 		{
@@ -675,13 +681,13 @@ long player_configuration_cache_insert(const s_cached_player_identity *identity,
 // Moves the updated player to the front of the meeting chain without changing the met flag.
 // The wrappers limit inline expansion to match the original's code.
 #pragma inline_depth(0)
-static __forceinline void player_configuration_cache_mark_updated_met(long index)
+static __forceinline void player_configuration_cache_move_updated_player_to_front_of_met_list(long index)
 {
-	player_configuration_cache_mark_met(index);
+	player_configuration_cache_move_to_front_of_met_list(index);
 }
 #pragma inline_depth(8)
 
-// Adds or updates the player and queues changed local properties for a statistics write.
+// Adds or updates the player and marks changed local properties for a later statistics write.
 // Every update moves the player to the front of the meeting list. A true recent flag marks
 // the player as recently met, and false leaves that mark unchanged.
 // A new player, changed player data, a new meeting mark or a changed refresh time marks the cache for
@@ -730,7 +736,7 @@ void player_configuration_cache_update_player(const s_cached_player_identity *id
 		changed = changed || !(entry->flags & k_recent_player_met_flag);
 		entry->flags |= k_recent_player_met_flag;
 	}
-	player_configuration_cache_mark_updated_met(index);
+	player_configuration_cache_move_updated_player_to_front_of_met_list(index);
 	if (changed || refresh_time_changed)
 		g_player_configuration_cache_dirty = true;
 }
@@ -762,7 +768,8 @@ long __stdcall player_configuration_cache_insert_unknown(const s_cached_player_i
 
 /* Inserts a player at the position from player_configuration_cache_find and returns its index. If the cache
    is full, the player not used for the longest time is removed. The entries between the two places move by
-   one, and the chains are corrected for it. The new player is the newest in use and the oldest met. */
+   one, and the chains are corrected for it. The new player goes to the front of the use list and the end
+   of the meeting list. The met flag starts clear. */
 // @retail 0x7fe90
 long player_configuration_cache_insert(const s_cached_player_identity *identity, long position,
 	const s_cached_player_source *source)
@@ -882,10 +889,12 @@ long player_configuration_cache_insert(const s_cached_player_identity *identity,
 // @retail 0x805d0
 void __fastcall player_configuration_cache_record_session_player(s_network_session_player *player)
 {
-	player_configuration_cache_update_player((const s_cached_player_identity *)player,
+	// The identity spans user_id and user_flags. The assigned properties follow the session layout.
+	player_configuration_cache_update_player((const s_cached_player_identity *)&player->user_id,
 		(const s_cached_player_source *)&player->assigned_properties, false, true);
 }
 
+// Moves the displayed entry to the front of the use list with the same inlining limit as for meetings.
 #pragma inline_depth(0)
 static __forceinline void player_configuration_cache_mark_shown_used(long index)
 {
@@ -909,8 +918,9 @@ void player_configuration_cache_get_player(const s_cached_player_identity *ident
 bool g_player_configuration_cache_save_enabled;
 dword g_player_configuration_cache_save_time;
 
-// Saves the cache if it has changed and marks the players whose details are to be read again.
-// A save needs saving enabled and more than ten seconds since the last attempt.
+// Queues a save if the cache is marked for saving and marks players whose details need a refresh.
+// Saving must be enabled and more than ten seconds must pass since the last attempt.
+// A queued write clears the mark. A statistics reply can change player details without setting it.
 // Players are due for refresh when the six-minute counter advances by more than 72 (7.2 hours).
 // @retail 0x80390
 void player_configuration_cache_update(void)

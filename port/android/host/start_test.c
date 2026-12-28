@@ -1,8 +1,12 @@
-/* Start the Android library twice under QEMU with static Bionic.
+/* Test startup, pause, resume, shutdown and restart under QEMU with static Bionic.
+   The last two starts have the wide picture and the one that is stretched over the screen,
+   as a player chooses them in the app.
+   Also check that Bionic lets only one writer at a time enter the shared log callback.
    Stand-ins supply the log and window calls without Android services. */
 #define _GNU_SOURCE
 #include "app.h"
 #include "screen.h"
+#include "../../window/window_backend.h"
 #include <assert.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -23,9 +27,20 @@ int __android_log_print(int priority, const char *tag, const char *format, ...)
 }
 
 void port_window(struct ANativeWindow *window) { (void)window; }
+
+/* How long each look at the running game waits for the next one. */
+enum { POLL_INTERVAL_US = 50000 };
+
+/* Where the game's window places its picture on a phone of 20:9. */
+enum { PHONE_WIDTH = 2400, PHONE_HEIGHT = 1080 };
+static atomic_uint picture_left, picture_width;
+
 int port_android_show(const struct port_frame *frame)
 {
-	(void)frame;
+	unsigned across, down;
+	frame->fit(frame, PHONE_WIDTH, PHONE_HEIGHT, &across, &down);
+	atomic_store(&picture_left, frame->picture->x);
+	atomic_store(&picture_width, frame->picture->width);
 	return 0;
 }
 void port_android_screen_driver(int answers) { (void)answers; }
@@ -63,6 +78,39 @@ static void check_log_stream(void)
 	puts("PASS Bionic serializes log callbacks from four writers");
 }
 
+/* Return 1 once the menu appears in the log and enough frames have passed, or 0 on early exit. */
+static int wait_for_menu(uint64_t minimum_frames, char *log, size_t size)
+{
+	for (;;)
+	{
+		usleep(POLL_INTERVAL_US);
+		struct port_progress p = port_status();
+		port_last(log, size);
+		if (p.state == PORT_ENDED)
+			return 0;
+		if (p.frames >= minimum_frames && strstr(log, "mainmenu.map"))
+			return 1;
+	}
+}
+
+/* Start the game with the supplied settings and check the picture's width and horizontal position on the phone.
+   The test leaves the graphics driver at its default. It has no Vulkan driver or window, so nothing is shown.
+   Return 1 if the game reaches the menu, the picture has the expected width and is centered horizontally,
+   and the game stops successfully. Return 0 otherwise. */
+static int start_and_place(const struct port_setting_pair *settings, size_t count, unsigned width)
+{
+	char log[4096];
+	atomic_store(&picture_width, 0);
+	if (port_start(settings, count))
+		return 0;
+	int runs = wait_for_menu(1, log, sizeof(log));
+	while (runs && !atomic_load(&picture_width) && port_status().state != PORT_ENDED)
+		usleep(POLL_INTERVAL_US);
+	if (port_stop() || !runs || port_status().result)
+		return 0;
+	return atomic_load(&picture_width) == width && atomic_load(&picture_left) == (PHONE_WIDTH - width) / 2;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc != 4)
@@ -79,19 +127,11 @@ int main(int argc, char **argv)
 	fprintf(stderr, "Bionic page size %ld\n", sysconf(_SC_PAGESIZE));
 	if (port_start(settings, sizeof(settings) / sizeof(*settings)))
 		return 1;
-	for (;;)
+	if (!wait_for_menu(150, log, sizeof(log)))
 	{
-		usleep(50000);
-		struct port_progress p = port_status();
-		port_last(log, sizeof(log));
-		if (p.state == PORT_ENDED)
-		{
-			fprintf(stderr, "%s\n", log);
-			port_stop();
-			return 1;
-		}
-		if (p.frames >= 150 && strstr(log, "mainmenu.map"))
-			break;
+		fprintf(stderr, "%s\n", log);
+		port_stop();
+		return 1;
 	}
 	if (port_pause() || port_status().state != PORT_PAUSED || port_resume() || port_stop())
 		return 1;
@@ -101,25 +141,17 @@ int main(int argc, char **argv)
 		return 1;
 	puts("PASS Bionic start, log, pause, resume and stop");
 
-	/* Restart with just the root and drive D settings. Leave the graphics
-	   defaults in place even though this test has no Vulkan driver or window. */
-	if (port_start(settings, 2))
+	enum { normal_width = PHONE_HEIGHT * 4 / 3, wide_width = PHONE_HEIGHT * 16 / 9 };
+	struct port_setting_pair chosen[] = {settings[0], settings[1], {"HALO2_PORT_WIDESCREEN", "1"}};
+	if (!start_and_place(chosen, 2, normal_width))
 		return 1;
-	for (;;)
-	{
-		usleep(50000);
-		struct port_progress p = port_status();
-		port_last(log, sizeof(log));
-		if (p.state == PORT_ENDED)
-		{
-			port_stop();
-			return 1;
-		}
-		if (p.frames && strstr(log, "mainmenu.map"))
-			break;
-	}
-	if (port_stop() || port_status().result)
+	puts("PASS restart with only the two folders and no surface, 4:3");
+	if (!start_and_place(chosen, 3, wide_width))
 		return 1;
-	puts("PASS restart with only the two folders and no surface");
+	puts("PASS restart with the wide picture, 16:9");
+	chosen[2] = (struct port_setting_pair){"HALO2_PORT_WINDOW_FIT", "stretch"};
+	if (!start_and_place(chosen, 3, PHONE_WIDTH))
+		return 1;
+	puts("PASS restart with the picture stretched over the phone");
 	return 0;
 }

@@ -1,5 +1,6 @@
-// An event of a multiplayer game, such as a kill or a captured flag. The game has a table of texts and sounds for nine
-// groups of events, and the four bits of the message can say 15.
+// Tests which groups the game accepts for multiplayer events such as a kill or a captured flag.
+// Nine groups have text and sound responses. Their numbers run from 0 through 10 with gaps at 5 and 7.
+// The four bits in the message can name any number from 0 through 15.
 // @with src/bitstream_reading_and_writing.cpp
 
 #include "../../../src/simulation_item_events.cpp"
@@ -9,7 +10,7 @@
 static bool takes(long group)
 {
 	static byte packet[64];
-	static long definition[16];
+	static c_game_engine_event definition;
 	s_event event;
 	s_bitstream stream;
 
@@ -18,8 +19,7 @@ static bool takes(long group)
 	packet[0] = (byte)(0xf0 | group);
 	stream_set_buffer(&stream, packet, sizeof(packet));
 	bitstream_begin_reading(&stream);
-	stream.error = false;
-	return ((c_game_engine_event *)definition)->c_game_engine_event::decode(sizeof(event), &event, &stream) && event.type == group;
+	return definition.decode(sizeof(event), &event, &stream) && event.type == group;
 }
 
 static void port_test(void)

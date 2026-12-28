@@ -1,6 +1,9 @@
-"""port/winplay/tests/test_runs.py: whole runs against the stand-ins: how each ends, what its report says, and two of them
-compared."""
+"""Test how the Windows harness runs the stand-ins, reports each stop and compares two runs.
 
+Start with whole_run_to_the_limit for a complete run. The first checks also verify the names other programs
+import and the messages and exit statuses in the Windows startup source."""
+
+import argparse
 import ast
 import glob
 import importlib.util
@@ -12,14 +15,16 @@ import subprocess
 import sys
 import time
 
-from winplay import faults, frame_compare, image, paths, report, title_times, wine
+from winplay import faults, frame_compare, image, options, paths, report, session, title_times, wine
+from winplay.dry_run import gamepad_text
 from winplay.paths import ROOT
 from winplay.tests.support import HERE, Skip, capture, check, scratch_folder
 from winplay.tests.stage import Stage
 
 
 def start_up_text():
-    """The source of the Windows start-up: start.c's parts and itself; none where it is not there."""
+    """Return the text of the Windows start_*.h files in name order, followed by start.c.
+    Return an empty string if none of these files exist."""
     paths = sorted(glob.glob(os.path.join(ROOT, "port", "runtime", "windows", "start_*.h")))
     text = ""
     for path in paths + glob.glob(os.path.join(ROOT, "port", "runtime", "windows", "start.c")):
@@ -88,13 +93,14 @@ def start_up_lines():
               "port windows: still running after "]
     for piece in pieces:
         assert '"%s"' % piece in text, "the start-up no longer writes %r" % piece
-    # a crash line put together from the start-up's own pieces
-    line = pieces[0] + "0xc0000005" + pieces[1] + "0x00b1e3d3" + pieces[2] + "0x00400000)" + pieces[4] + \
-        "0x00000000" + pieces[5] + "0x00b1e638 0x006f0001"
-    m = faults.CRASH_RE.search(line)
-    assert m and m.group(1) == "c0000005" and m.group(2) == "00b1e3d3" and m.group(4) == "reading" and \
-        m.group(6).split() == ["0x00b1e638", "0x006f0001"], "the crash line's pattern does not read %r" % line
-    assert faults.TIME_RE.search(pieces[6] + "420 s; the program ends itself").group(1) == "420"
+    crash, at, base, writing, reading, stack, timeout = pieces
+    for access, action in ((reading, "reading"), (writing, "writing")):
+        line = (f"{crash}0xc0000005{at}0x00b1e3d3{base}0x00400000)"
+                f"{access}0x00000000{stack}0x00b1e638 0x006f0001")
+        m = faults.CRASH_RE.search(line)
+        assert m and m.group(1) == "c0000005" and m.group(2) == "00b1e3d3" and m.group(4) == action and \
+            m.group(6).split() == ["0x00b1e638", "0x006f0001"], "the crash line's pattern does not read %r" % line
+    assert faults.TIME_RE.search(timeout + "420 s; the program ends itself").group(1) == "420"
     # each ends the program with its own status: the last call of its function
     def ends_with_status(body, status):
         # the status written as its number or as a name the start-up defines to it
@@ -113,6 +119,81 @@ def start_up_lines():
     return "the start-up's line before main, its crash line's pieces, the time limit's line and both statuses"
 
 
+def dry_run_fields(out):
+    """Read the labelled lines of a single dry run, keeping any further colons in each value."""
+    return dict(line.split(": ", 1) for line in out.splitlines() if ": " in line)
+
+
+@check
+def dry_run_ways():
+    """Report the names prepared by the run, including absent and multiple way files."""
+    args = options.parser("").parse_args(["--answer-view", "--answer-volume", "--answer-level"])
+    for way in (None, "one.txt, two.txt"):
+        run = argparse.Namespace(args=args, settings={"answer_level": {"way": way}})
+        text = gamepad_text(run)
+        assert ("way file " in text) == bool(way)
+        if way:
+            assert "way file %s first" % way in text
+
+
+@check
+def frame_requests():
+    """The answer defaults and both report sections recognise all frame requests and ignore empty selections."""
+    def parsed(*words, **more):
+        args = options.parser("").parse_args(words)
+        vars(args).update(more)
+        return args
+    for option in ({"frames": [1]}, {"every": 2}, {"at": [0.0]}, {"frames": [], "every": 0, "at": []}, {}):
+        lines = report.reached_text(dict(option, script="test", data=True), {"reached": {"frames": 7}})
+        counted = any(option.values())
+        args = parsed("--answer-view", **option)
+        options.add_answer_watches(args)
+        assert args.every == (option.get("every") if counted else options.ANSWER_FRAME_EVERY)
+        run = session.Run(parsed("--no-data", "--rebuild", **option), None, "msvcrt", "test", None, [])
+        assert (run.frame_file is not None) == counted, option
+        assert ("reached: frame 7 " in lines[0]) == counted, lines
+        assert ("the frame notes show no pause" in lines[1]) == counted, lines
+
+
+@check
+def executable_path_forms():
+    """Reports hide the entire path, including Wine's drive letter with either separator."""
+    path = os.path.join(ROOT, "build", "example.exe")
+    before = paths.HIDDEN[:]
+    try:
+        paths.HIDDEN[:] = options.executable_paths(path)
+        for name in (path, "Z:" + path, "Z:" + path.replace("/", "\\")):
+            assert paths.tidy(name) == "(the player's executable)"
+    finally:
+        paths.HIDDEN[:] = before
+
+
+@check
+def answer_errors_in_order():
+    """The first unmet dependency, range or gamepad condition still gives the reason for refusal."""
+    for extra, reason in (([], "--answer-level needs --answer-view"),
+                          (["--answer-view", "--scripts", "0.1"], "--scripts is 0.2 seconds or more"),
+                          (["--answer-view"], "--answer-view needs --pad follow"),
+                          (["--answer-view", "--pad", "follow"], "--answer-level needs --answer-volume")):
+        args = options.parser("").parse_args(["--answer-level", *extra])
+        try:
+            options.needs(args)
+        except SystemExit as e:
+            assert str(e).startswith("run.py: " + reason), str(e)
+        else:
+            raise AssertionError(extra)
+
+
+@check
+def answer_watch_order():
+    """Keep the user's order and repetitions, appending each extra watch once without changing the original list."""
+    args = options.parser("").parse_args(["--answer-view", "--pad", "follow", "--watch", "camera", "--watch", "camera"])
+    original = args.watch
+    options.add_answer_watches(args)
+    assert original == ["camera", "camera"]
+    assert args.watch == original + list(options.LOOK_COUNTS)
+
+
 @check
 def dry_run():
     """The commands and the environment of a run, with nothing built or started: no display, the harness's own prefix, the
@@ -123,7 +204,7 @@ def dry_run():
                                               stage.data, "--env", "HALO2_PORT_LANGUAGE=1", "--script-delay", "0"),
                                    stage.env())
         assert status == 0, err
-        lines = dict(l.split(": ", 1) for l in out.splitlines() if ": " in l)
+        lines = dry_run_fields(out)
         assert "--windows" in lines["build (no image yet)"] and "--define A=1" in lines["build (no image yet)"] \
             and "--port-opt 3" in lines["build (no image yet)"], out
         assert "--run" not in lines["build (no image yet)"] and "--windows-run" not in lines["build (no image yet)"]
@@ -142,7 +223,7 @@ def dry_run():
         status, out, err = capture(stage.argv("--dry-run", "--script", "title", "--name", "dry", "--data",
                                               stage.data), stage.env())
         assert status == 0, err
-        lines = dict(l.split(": ", 1) for l in out.splitlines() if ": " in l)
+        lines = dry_run_fields(out)
         play = paths.load_play()
         first = title_times.first_press(play.read_script(play.find_script("title"))[0])
         want = title_times.auto_delay(first, [])[0]
@@ -178,11 +259,12 @@ def whole_run_to_the_limit():
         assert status == 0, err + out
         written, text, run = stage.report("one"), stage.text("one"), os.path.join(stage.out, "one")
         summary = written["summary"]
+        assert summary["output"]["standard output lines"] == 1, summary["output"]
         calls = stage.link_calls()
         assert len(calls) == 1 and "--windows" in calls[0], calls
         check_wine_environment(stage, script)
         stop = summary["stop"]
-        assert stop["kind"] == "time limit" and stop["status"] == 5 and stop["started"], stop
+        assert stop["kind"] == "time limit" and stop["status"] == faults.TIME_STATUS and stop["started"], stop
         assert summary["reached"]["frames"] == 9 and "still going at the time limit of 2 s" in text, summary["reached"]
         check_kept_frames(written["frames"])
         assert "pixels that differ from the kept frame before" in text
@@ -273,7 +355,7 @@ def stop_at_a_crash():
         status, out, err = capture(stage.argv("--no-data", "--name", "crash"), stage.env("crash"))
         assert status == 0, err + out
         stop = stage.report("crash")["summary"]["stop"]
-        assert stop["kind"] == "crash" and stop["status"] == 3 and stop["exception"] == "0xc0000005", stop
+        assert stop["kind"] == "crash" and stop["status"] == faults.CRASH_STATUS and stop["exception"] == "0xc0000005", stop
         assert stop["at"]["offset"] == "0x63" and "function_example" in stop["at"]["function"], stop["at"]
         assert stop["at"]["source"] == "src/%s.cpp" % stage.source, stop["at"]
         assert stop["access"] == "writing 0x00000010"
@@ -302,6 +384,39 @@ def stop_at_a_crash():
 
 
 @check
+def report_only_menu_and_map():
+    """A supplied image uses its own map in both reports. An absent line count and zero have different meanings."""
+    with Stage() as stage:
+        program = os.path.join(stage.dir, "test.build.exe")
+        with open(program, "wb") as f:
+            f.write(b"stand-in")
+        with open(os.path.join(stage.dir, "test.build.map"), "w") as f:
+            f.write(" 0001:00000000 _test_caller 00403000 test.obj\n")
+        argv = stage.argv("--no-data", "--image", program, "--name", "custom")
+        status, out, err = capture(argv, stage.env("missing"))
+        assert status == 0, err + out
+        data = stage.report("custom")
+        caller = data["summary"]["stop"]["called from"]
+        assert caller["function"] == "test_caller" and caller["offset"] == "0xf"
+        folder = os.path.join(stage.out, "custom")
+        with open(os.path.join(folder, "progress.tsv"), "w") as f:
+            f.write("seconds\tframe\n1\t1\n")
+        data["summary"]["gamepad"] = [{"script second": t, "run second": t, "line": 1, "what": "a-button " + what,
+                                      "note": ""} for t, what in ((0, "down"), (2, "up"))]
+        del data["settings"]["script_lines"]
+        for count in (None, 0):
+            if count is not None:
+                data["settings"]["script_lines"] = count
+            with open(os.path.join(folder, "report.json"), "w") as f:
+                json.dump(data, f)
+            status, out, err = capture(argv + ["--report-only"], stage.env())
+            assert status == 0, err + out
+            summary = stage.report("custom")["summary"]
+            assert summary["stop"]["called from"] == caller
+            assert len(summary["presses"]) == (1 if count is None else 0), (count, summary["presses"])
+
+
+@check
 def both_libraries():
     """--library both: one run for each C library DLL's image and their frames compared."""
     with Stage() as stage:
@@ -321,6 +436,12 @@ def both_libraries():
     return "2 runs and their comparison"
 
 
+def check_wine_gone(stage):
+    """Check that no process still runs this stage's stand-in Wine."""
+    assert subprocess.run(["pgrep", "-f", stage.wine], capture_output=True).returncode != 0, \
+        "the stand-in program is still there"
+
+
 @check
 def outlives_its_limit():
     """A program that does not end itself is stopped by the harness, by its own process group, and the report says so."""
@@ -334,15 +455,14 @@ def outlives_its_limit():
         stop = stage.report("hang")["summary"]["stop"]
         assert stop["kind"] == "stopped by the harness" and "after its time limit" in stop["why"], stop
         assert not os.path.exists(os.path.join(stage.out, "hang", "root"))
-        assert subprocess.run(["pgrep", "-f", stage.wine], capture_output=True).returncode != 0, \
-            "the stand-in program is still there"
+        check_wine_gone(stage)
     return "stopped 2 s after its limit"
 
 
 @check
 def stopped_from_outside():
     """The harness stopped (SIGTERM) while a run goes: the program is gone, and the scratch folders with it."""
-    # (an answer's own guard must not take the stop for a fault)
+    # The player's handlers catch Exception. A request to stop must pass through them.
     assert not issubclass(image.Stopped, Exception)
     with Stage() as stage:
         argv = [sys.executable, os.path.join(HERE, "run.py")] + stage.argv("--no-data", "--name", "stopped")
@@ -358,8 +478,7 @@ def stopped_from_outside():
         proc.send_signal(signal.SIGTERM)
         proc.wait(60)
         assert not os.path.exists(root), "the scratch root was left"
-        assert subprocess.run(["pgrep", "-f", stage.wine], capture_output=True).returncode != 0, \
-            "the stand-in program is still there"
+        check_wine_gone(stage)
     return "the run and its scratch root gone"
 
 
@@ -367,12 +486,12 @@ def stopped_from_outside():
 def comparison():
     """Two runs' frames side by side, a port/play run's report among them: the same number and the same picture, and a
     picture both saw under different numbers; a run's stop line at the time limit, its own end and a signal's."""
-    def frame(number, crc, lit=10, second=1.0):
-        return {"number": number, "second": second, "size": "8 x 4", "lit": lit, "pixels": 32, "colours": 2,
+    def frame(number, crc, lit=10):
+        return {"number": number, "second": 1.0, "size": "8 x 4", "lit": lit, "pixels": 32, "colours": 2,
                 "crc": crc, "why": "test"}
     windows = {"settings": {"name": "w"}, "frames": [frame(1, "aa"), frame(5, "bb"), frame(9, "cc")],
                "summary": {"reached": {"frames": 9, "frames_last_changed": 2.0},
-                           "stop": {"kind": "time limit", "seconds": 2, "status": 5, "started": True}}}
+                           "stop": {"kind": "time limit", "seconds": 2, "status": faults.TIME_STATUS, "started": True}}}
     linux = {"settings": {"name": "l"}, "frames": [frame(1, "aa"), frame(5, "xx", 11), frame(12, "cc")],
              "summary": {"reached": {"frames": 12, "frames_last_changed": 3.0, "seconds": 3.0},
                          "stop": {"signal": 11, "at": {"text": "function_example+0x63 (src/example.cpp)"},
@@ -386,7 +505,7 @@ def comparison():
     assert "     10 pixels: frames 1,5,9 | 1,12: the same picture (colours 2,2,2 | 2,2)" in text, text
     assert "l: frame 12 (last change at 3.0 s); stopped: signal 11 at function_example+0x63" in text
     assert "w: frame 9 (last change at 2.0 s); stopped: still going at the time limit of 2 s" in text
-    # the time limit's own end, and one a signal ended after the runtime's lines (once in 13 runs)
+    # After the runtime reports the time limit, the program either exits on its own or ends on a signal.
     limit = windows["summary"]["stop"]
     assert report.stop_text(limit) == ["stopped: still going at the time limit of 2 s (the program ended itself, "
                                     "exit status 5)"], report.stop_text(limit)

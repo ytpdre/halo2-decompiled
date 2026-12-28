@@ -1,6 +1,6 @@
-/* Start with s_actor_view, the main record for one actor in g_actors.
-   Each actor remembers what it has seen and runs behaviors that choose where to move, look and fire.
+/* Each actor remembers what it has seen and runs behaviors that choose where to move, look and fire.
    The actor turns those choices into orders for its unit or swarm.
+   Its main record in g_actors is s_actor_view.
    The block of layout checks after s_actor_view starts with s_joint_invitation and lists record
    sizes and field offsets in bytes. */
 
@@ -17,22 +17,34 @@
 enum
 {
 	k_maximum_actors = 0x100,
-	k_actor_behavior_depth = 4,
+	k_actor_behavior_depth = k_slot_stack_depth,
 	k_actor_child_timer_count = 14,
 	k_actor_firing_line_flag_count = 4,
 	k_actor_animation_mode_flag_count = 2,
+	k_fire_override_priority = 1, /* A temporary direction can override even an aim to fire. */
 	k_actor_firing_override_count = 3,
 	k_actor_crouch_request_flag = 1,
 	k_firing_position_history_count = 4,
 	k_dynamic_firing_position_flag = 0x8000,
+	k_actor_team_unspecified = 0,
 	k_character_default_team_count = 20,
 	_behavior_class_mounted_weapon = 15
 };
 
+/* Indices in s_actor_view::times shared by the behaviors that set and test the timers. */
+enum
+{
+	k_melee_timer = 3,
+	k_cover_pressure_timer = 9,
+	_vehicle_board_timer = 13
+};
+
+#define k_board_retry_seconds 1.0f
+
 enum
 {
 	_actor_direction_path = 0,
-	_actor_direction_prop = 1,
+	_actor_direction_prop = 1, /* A prop is the group's record of an object or swarm. */
 	_actor_direction_target = 2,
 	_actor_direction_point = 3,
 	_actor_direction_vector = 4,
@@ -102,7 +114,9 @@ struct s_location_view
 	long sector_index;
 };
 
-/* One entry in the actor's circular history of firing positions. An empty entry holds g_firing_position_none. */
+/* One entry in the actor's circular history of firing positions. An empty entry holds g_firing_position_none.
+   When the actor switches positions, it asks to mark the old one. Recording a position again can
+   clear its mark but cannot add one. Both marked and unmarked positions count in the history test. */
 struct s_reference_entry
 {
 	bool is_marked;
@@ -249,11 +263,11 @@ struct s_actor_view
 	byte unknown052[2];
 	long character_index;
 
-	/* Each prop reference records what this actor knows about one object. */
+	/* Each prop reference records what this actor knows about one object or swarm. */
 	long first_prop_ref_index;
 	byte tracked_prop_ref_indices[0x7c - 0x5c]; /* Eight long indices, cleared to NONE. See props.h. */
 	long clump_index; /* Group of nearby actors on the same team. */
-	long next_index; /* Next actor in the clump. */
+	long next_clump_actor_index; /* Next actor in the clump. */
 
 	/* Alertness rises with danger. The decay timer accumulates while a drop in alertness is pending. */
 	short activity_mode;
@@ -276,7 +290,7 @@ struct s_actor_view
 	byte unknown192[0x194 - 0x192];
 	/* Other actors can invite this one to share a behavior, called a joint. */
 	s_joint_invitation joint_invitations[k_maximum_joint_invitations];
-	s_slot_entry behavior_requests[NUMBEROF(((s_slot_owner_entry *)0)->entries)];
+	s_slot_entry behavior_requests[k_slot_request_count];
 	/* Each child timer holds the tick when it was last set or NONE. Melee uses 3, leap melee 4,
 	   cover pressure 9 and sideways evasion 10. */
 	long times[k_actor_child_timer_count];
@@ -445,7 +459,7 @@ struct s_actor_view
 		point3f hazard_midpoint;
 		long hazard_midpoint_bits[sizeof(point3f) / sizeof(long)];
 	};
-	short hazard_ticks; /* Time remaining, or NONE if unknown. */
+	short hazard_ticks; /* Time remaining, or NONE if unknown. Moving vehicles leave this at zero. */
 	byte unknown3ae[2];
 
 	/* Events that can interrupt a behavior or bring the actor to an ally's aid. */
@@ -485,10 +499,13 @@ struct s_actor_view
 	bool has_evaded;
 	bool uses_search_areas;
 	byte unknown3f3;
+	/* An object can supply a set of moving firing points. Passing the attachment test
+	   resets the failure count even if the set then proves unusable. */
 	long location_record_index;
 	long location_record_owner_index;
-	short location_record_update_count;
-	short position_history_index; /* Last entry written. The next write wraps to zero at the end. */
+	short location_record_failed_update_ticks;
+	short position_history_index; /* Last new entry. Changing a mark leaves the index alone.
+	                                The next insertion wraps to zero at the end. */
 	s_reference_entry firing_position_history[k_firing_position_history_count];
 	s_reference claimed_firing_position; /* g_firing_position_none until the actor claims one. */
 
@@ -558,7 +575,7 @@ struct s_actor_view
 		struct
 		{
 			point3f requested_target_point;
-			short target_output_index; /* NONE for a point in world space. */
+			short target_binding_index; /* NONE for a point in world space. */
 		};
 		s_path_node_position requested_target_position;
 	};
@@ -608,15 +625,13 @@ struct s_actor_view
 
 	/* The goal resolves to this destination before the search builds the path. */
 	s_path_node_position destination;
-	long destination_node;
+	long destination_sector_index;
 	real destination_radius;
 	short route_status;
 	bool has_attempted_path_search;
 	byte path_failure_data[0x50c - 0x507]; /* s_slot_owner_entry counts failed attempts at 0x508. */
 
-	/* The current route and the links to exclude on a new search.
-	   saved_link_data holds up to three s_path_link_target records. saved_link_count gives the
-	   number in use. */
+	/* The current route and the links to exclude on a new search. */
 	bool has_valid_path;
 	byte unknown50d[0x510 - 0x50d];
 	s_path_node_position path_destination;
@@ -641,8 +656,8 @@ struct s_actor_view
 	short path_exclusion_mask; /* Bit i excludes saved link i. The bit after the last saved link
 	                              lets the search try a route through destructible obstacles.
 	                              This field starts the s_path_location record in path.h. */
-	short saved_link_count;
-	byte saved_link_data[0x5d0 - 0x5b8];
+	short saved_link_count; /* Number of targets in use. */
+	byte saved_link_targets[0x5d0 - 0x5b8]; /* Three s_path_link_target records in s_path_location. */
 
 	/* Steering follows the route one waypoint at a time and checks for lack of progress. */
 	union
@@ -799,7 +814,8 @@ struct s_actor_view
 	short shot_delay; /* Ticks. */
 	short blocked_ticks;
 	byte special_cooldown_bytes[sizeof(short)]; /* Ticks before another special fire attempt. */
-	short remaining_charge_count; /* A gunner attack also takes three vehicle charge starts before another attempt. */
+	short remaining_vehicle_charge_attempts; /* After a gunner special attack, three charge attempts with a gunner special weapon
+	                                         must pass before another special attack. Attempts without a target count. */
 	byte special_fire_flags[0x710 - 0x70c]; /* Pending special fire and barrel choices. */
 	real firing_pattern_blend;
 	union
@@ -810,7 +826,12 @@ struct s_actor_view
 	byte unknown715[3];
 	long burst_start_time; /* Game tick of the last burst start. NONE initially and during primary-only fire. */
 	real burst_distance; /* Head to initial target in world units, including scatter. */
-	/* Shots falling short raise it. Target hits and shots reaching the burst distance lower it. Movement resets it. */
+	/* Counts short impacts across bursts. Only shots fired since the current burst at a prop began
+	   can change the count. Shots affected by gravity do not count.
+	   A shot at least half a unit short of the burst distance raises the count unless it hits an object
+	   with the same root as the target. The root is the topmost object in a chain of attachments.
+	   Such hits and shots that travel far enough lower the count. Movement resets the count and
+	   prevents further changes from shots in that burst. */
 	short short_impact_count;
 
 	/* The current shot can follow a prop or a point. s_actor_combat_view spells out the aim and burst fields. */
@@ -834,7 +855,7 @@ struct s_actor_view
 	short grenade_attempt_ticks;
 	bool uses_alternate_throw_arc;
 	byte unknown7c7;
-	long last_throw_time; /* NONE before the first throw. */
+	long last_throw_time; /* Tick when the unit last accepted a grenade throw request, or NONE before the first acceptance. */
 	union
 	{
 		bool tracks_target;
@@ -963,7 +984,7 @@ CHECK_OFFSET(s_actor_view, steering_mode, 0x270);
 CHECK_OFFSET(s_actor_view, weapon_holder_index, 0x274);
 CHECK_OFFSET(s_actor_view, has_cached_location, 0x278);
 CHECK_OFFSET(s_actor_view, cached_location_flag, 0x278);
-CHECK_OFFSET(s_actor_view, path_location.point.output_index, 0x288);
+CHECK_OFFSET(s_actor_view, path_location.point.binding_index, 0x288);
 CHECK_OFFSET(s_actor_view, path_location.sector_index, 0x28c);
 CHECK_OFFSET(s_actor_view, forward, 0x290);
 CHECK_OFFSET(s_actor_view, aim_direction, 0x29c);
@@ -1040,7 +1061,7 @@ CHECK_OFFSET(s_actor_view, last_vehicle_charge_time, 0x3e8);
 CHECK_OFFSET(s_actor_view, uses_search_areas, 0x3f2);
 CHECK_OFFSET(s_actor_view, location_record_index, 0x3f4);
 CHECK_OFFSET(s_actor_view, location_record_owner_index, 0x3f8);
-CHECK_OFFSET(s_actor_view, location_record_update_count, 0x3fc);
+CHECK_OFFSET(s_actor_view, location_record_failed_update_ticks, 0x3fc);
 CHECK_OFFSET(s_actor_view, claimed_firing_position, 0x418);
 CHECK_OFFSET(s_actor_view, unused_look_parameter, 0x444);
 CHECK_OFFSET(s_actor_view, unused_retreat_flag, 0x448);
@@ -1061,7 +1082,7 @@ CHECK_OFFSET(s_actor_view, goal_facing, 0x4d8);
 CHECK_OFFSET(s_actor_view, firing_position_reference, 0x4b8);
 CHECK_OFFSET(s_actor_view, destination, 0x4ec);
 CHECK_OFFSET(s_actor_view, destination_radius, 0x500);
-CHECK_OFFSET(s_actor_view, destination_node, 0x4fc);
+CHECK_OFFSET(s_actor_view, destination_sector_index, 0x4fc);
 CHECK_OFFSET(s_actor_view, has_valid_path, 0x50c);
 CHECK_OFFSET(s_actor_view, path_entries, 0x53c);
 CHECK_OFFSET(s_actor_view, signed_path_count, 0x539);
@@ -1071,6 +1092,8 @@ CHECK_OFFSET(s_actor_view, blocking_object_index, 0x5ac);
 CHECK_OFFSET(s_actor_view, obstacle_action, 0x5b0);
 CHECK_OFFSET(s_actor_view, path_destination_sector_index, 0x520);
 CHECK_OFFSET(s_actor_view, path_exclusion_mask, 0x5b4);
+CHECK_OFFSET(s_actor_view, saved_link_count, 0x5b6);
+CHECK_OFFSET(s_actor_view, saved_link_targets, 0x5b8);
 CHECK_OFFSET(s_actor_view, is_moving, 0x5d0);
 CHECK_OFFSET(s_actor_view, moving_flag, 0x5d0);
 CHECK_OFFSET(s_actor_view, movement_aiming_valid, 0x5d1);
@@ -1137,6 +1160,7 @@ CHECK_OFFSET(s_actor_view, firing_state_ticks, 0x700);
 CHECK_OFFSET(s_actor_view, firing_delay_ticks, 0x702);
 CHECK_OFFSET(s_actor_view, shot_delay, 0x704);
 CHECK_OFFSET(s_actor_view, blocked_ticks, 0x706);
+CHECK_OFFSET(s_actor_view, remaining_vehicle_charge_attempts, 0x70a);
 CHECK_OFFSET(s_actor_view, firing_pattern_blend, 0x710);
 CHECK_OFFSET(s_actor_view, moved_during_burst_flag, 0x714);
 CHECK_OFFSET(s_actor_view, has_moved_during_burst, 0x714);
@@ -1170,6 +1194,7 @@ CHECK_OFFSET(s_actor_view, aiming_mode, 0x41c);
 CHECK_OFFSET(s_actor_view, requested_animation_mode, 0x450);
 CHECK_OFFSET(s_actor_view, axis_override, 0x454);
 CHECK_OFFSET(s_actor_view, firing_position_history, 0x400);
+CHECK_OFFSET(s_actor_view, target_binding_index, 0x49c);
 CHECK_OFFSET(s_actor_view, goal_type, 0x4ac);
 CHECK_OFFSET(s_actor_view, has_attempted_path_search, 0x506);
 CHECK_OFFSET(s_actor_view, animation_mode, 0x7fc);

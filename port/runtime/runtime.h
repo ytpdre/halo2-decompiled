@@ -1,13 +1,14 @@
-/* port/runtime/runtime.h: what the runtime's own files share (host code
-   only, never included by a game file): the export macro that gives each
-   call the game's symbol and calling convention, the handle table, the
-   last-error helpers and the console-path mapping.
+/* This header declares what the runtime's host files share. Game files
+   never include it.
 
-   The runtime includes the platform layer's system headers, so each call
-   defined with PORT_EXPORT is checked against the game's declaration:
-   PORT_EXPORT declares port_<name> with the type of the header's <name>
-   (calling convention included) under the game's symbol, and the
-   definition that follows must agree with it. */
+   Start at PORT_EXPORT to see how the game calls the runtime. The sections
+   below cover errors and handles, paths and map packs, settings and drives,
+   messages and logs, fixed memory addresses, files, gamepads and time.
+
+   The runtime includes the platform layer's system headers. PORT_EXPORT
+   declares port_<name> under the game's symbol with the type and calling
+   convention of <name> in those headers. The compiler checks that the
+   definition that follows agrees with the game's declaration. */
 #ifndef PORT_RUNTIME_H
 #define PORT_RUNTIME_H
 
@@ -99,7 +100,9 @@ void *port_handle_hold_any(HANDLE handle, enum port_handle_kind *kind);
 void port_handle_drop(HANDLE handle);
 /* frees a handle of any kind; FALSE (last error set) for a bad one */
 BOOL port_handle_close(HANDLE handle);
-/* frees a handle only if it is of that kind */
+/* Closes a handle of the requested kind. PORT_HANDLE_FREE accepts any
+   open kind. Returns TRUE on success or FALSE with the last error set
+   for an invalid handle or a handle of the wrong kind. */
 BOOL port_handle_close_kind(HANDLE handle, enum port_handle_kind kind);
 
 /* ---- console paths (paths.c) ---- */
@@ -127,6 +130,9 @@ void port_make_folders(const char *folder);
 #ifndef _WIN32
 /* the player's home; -1 when it does not fit */
 int port_home_path(char *folder, size_t size);
+/* the folder the program is in; -1 when it cannot be told or does not fit
+   (on Windows host_windows.c has it) */
+int port_host_program_folder(char *folder, size_t size);
 #endif
 /* makes a drive's folder and those above it, once for each place it is given: one
    that was there and has gone (a drive unplugged) is not made again, where
@@ -198,21 +204,30 @@ enum port_drive_use { PORT_DRIVE_READ, PORT_DRIVE_WRITE };
    words on the standard error, once for each, when it is the disk's or the
    folder's (a missing file is none). errno and the last error stay */
 void port_drive_fault(char drive, int e, enum port_drive_use use);
+/* Returns 1 if the drive's folder is gone or errno's number e, of a failed call, means that its disk fails.
+   With 0 for e it only looks for the folder. */
+int port_drive_lost(char drive, int e);
+/* A drive that had gone is there again: tries to lock the folders for this program once more, and tells the player if
+   the player had heard of the loss */
+void port_drive_back(char drive);
 /* the game asks for the console's page for making room for its saves, which
    ends the program: tells the player which folder is full and how much is
    missing, of so many of the game's blocks; 0 blocks: too many saves */
 void port_drives_want_room(char drive, unsigned long blocks);
-/* how many saves a drive's folder has, and the bytes their files hold
-   (save_folders.c) */
-unsigned long port_saves_count(const char *folder, uint64_t *bytes);
+/* Count readable folders with the eight-digit names the runtime gives saves.
+   Store the total size of their regular files in *bytes. Skip files whose
+   size cannot be read. Return 0 for a missing drive folder or -1 for other
+   errors reading that folder (save_folders.c). */
+long port_saves_count(const char *folder, uint64_t *bytes);
 /* whether the disks have the room that all copies of the maps may still take;
    1 also when the room cannot be told */
 int port_copies_fit(void);
 /* the look at the drives' folders as the game starts; ends the program when
    another copy of the game has them */
 void port_drives_start(void);
-/* takes away unfinished saves whose folders are at least a day old and
-   have nothing of the player's to keep (save_folders.c) */
+/* at the game's start: keeps room for a campaign, finishes what an ended
+   program left undone, takes away unfinished saves whose folders are at least
+   a day old, and gives each save a name of its own (save_folders.c) */
 void port_saves_start(void);
 #ifndef _WIN32
 /* a folder for this program alone until it is let go or the program ends: 1
@@ -224,8 +239,11 @@ void port_host_folder_let_go(intptr_t lock);
    does not say */
 int port_host_folder_identity(const char *folder, uint64_t identity[2]);
 #endif
-/* the same for one call of the game's: 1 at once for a folder this program
-   has as long as it runs (drives.c) */
+/* Lock the folder for one game call. Return 1 on success, 0 if the lock
+   is busy or -1 if the folder cannot be locked. Return 1 immediately if
+   the program already holds the lock for its lifetime. After either kind
+   of success, pass *lock to port_host_folder_unlock. It leaves a lifetime
+   lock in place (drives.c). */
 int port_host_folder_lock(const char *folder, intptr_t *lock);
 void port_host_folder_unlock(intptr_t lock);
 
@@ -246,6 +264,10 @@ void port_player_settings(void);
    most, and no other begins, so the report's lines stay. From the fault's
    handler */
 void port_log_settle(void);
+
+/* the disk of the log was away and is back (drives.c): the lines go to the
+   log again, behind those it has. Does nothing on Windows (player.c) */
+void port_player_log_back(void);
 
 #ifndef _WIN32
 /* ---- a start with no terminal (player.c), Linux's alone ---- */
@@ -322,19 +344,6 @@ int port_make_writable(const char *host_path);
 /* a file's attributes for the game: a folder's or a normal file's */
 DWORD port_attributes_of(int is_folder);
 
-/* ---- searches (file_search.c), shared with the searches for saved games
-   (save_search.c) ---- */
-
-/* a search of a console pattern ("u:\\*" and the like), with its first
-   name; NULL (last error set) when the folder is missing or nothing
-   matches */
-void *port_find_open(const char *console_pattern, WIN32_FIND_DATA *data);
-/* the next name; FALSE with ERROR_NO_MORE_FILES at the end */
-BOOL port_find_continue(void *find, WIN32_FIND_DATA *data);
-/* the host folder a search lists */
-const char *port_find_folder(void *find);
-void port_find_free(void *find);
-
 /* ---- gamepads (input.c, gamepad_evdev.c, gamepad_windows.c,
    gamepad_script.c) ---- */
 
@@ -343,15 +352,19 @@ void port_find_free(void *find);
    system's gamepad library on Windows */
 void port_evdev_start(void);
 void port_windows_gamepads_start(void);
-/* gamepads on Windows that that library does not present and that the port
-   reads by their own reports (gamepad_reports.c); gamepad_windows.c calls
-   these four. A search for new ones, with LIBRARY as in
-   port_host_other_gamepads (host_windows.h); whether gamepads of the library
-   play, one of which may be such a gamepad, shown to Windows twice, and when
-   the newest of them came (the steady clock, in milliseconds); what
-   each has to be sent: its start-up, and the motor speeds the game has asked
-   for, changed or due again; and every motor off for good with a short
-   wait for the lock, for a crash */
+/* gamepad_reports.c reads gamepads directly from their device reports
+   when the Windows gamepad library does not provide them. Windows can
+   also present the same pad through both routes. gamepad_windows.c calls
+   these four functions. The two that send are in gamepad_reports_send.c.
+
+   port_report_pads_search looks for new pads. Pass the same library as
+   to port_host_other_gamepads (host_windows.h).
+   port_report_pads_beside records whether any library pads are in play
+   and when the newest arrived, in milliseconds on the steady clock.
+   port_report_pads_send sends startup commands and the requested motor
+   speeds when they change or need to be sent again.
+   port_report_pads_off stops all motors for good. It waits only briefly
+   for the lock so it can run after a crash. */
 void port_report_pads_search(void *library);
 void port_report_pads_beside(int others_play, long long newest);
 void port_report_pads_send(void);
@@ -359,11 +372,15 @@ void port_report_pads_off(void);
 /* whether the program is at its end, and the motors stand still for good
    (input.c) */
 int port_gamepad_ending(void);
-/* and what that file asks gamepad_windows.c: which gamepad of the library in
-   a port has had a press since a moment (the steady clock, in milliseconds)
-   and has its sticks where these four are, or -1, with the moment of its
-   last press and how many it has had in all; with no sticks, these two of
-   the gamepad SINCE; and a gamepad into another port, which is free */
+/* port_windows_gamepad_like finds a library pad assigned to a port with
+   similar stick positions and a press at or after since. Give since in
+   milliseconds on the steady clock. It returns the pad number or -1.
+   With stick NULL, pass a previously matched pad number in since instead.
+   In either case a match gives the last press time in *when and the
+   total press count in *presses.
+
+   port_windows_gamepad_moves moves a library pad to another port if it
+   can claim that port. gamepad_reports_twice.c calls both functions. */
 int port_windows_gamepad_like(const short stick[4], long long since, long long *when, unsigned *presses);
 void port_windows_gamepad_moves(int number, int port);
 

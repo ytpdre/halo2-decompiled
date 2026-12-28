@@ -1,7 +1,10 @@
 // @flags /O2 /arch:SSE /Gr
-/* Two cameras: the director, which flies freely, circles the player or follows a script, and the spectator,
-   which watches a dead player or somebody else. Start at camera_director_on_update and camera_spectator_on_update. */
+/* Builds views for the director and spectator cameras. Start at camera_director_on_update and
+   camera_spectator_on_update. The spectator watches a dead player or another target.
+   The game never selects director control in camera_modes.cpp. The director can fly freely
+   or follow a script. Its own camera mode stays set to free flight, so it never selects orbit. */
 
+#include "angles.h"
 #include "object_kinds.h"
 #include "player_datum.h"
 #include "unit_record.h"
@@ -16,6 +19,7 @@
 #include "globals.h"
 #include "data_array.h"
 #include "object_iterator.h"
+#include "object_regions.h"
 #include "effects.h"
 #include "slot_handler.h"
 
@@ -44,7 +48,7 @@ static __forceinline void view_face_direction(s_camera_view_point *view, vector3
 struct s_camera_saved_views
 {
 	s_camera_director_state free_view;
-	dword unknown1c;
+	dword unused_between_views;
 	s_camera_director_state orbit_view;
 	byte has_orbit_view;
 };
@@ -98,7 +102,8 @@ s_camera_state_procs const g_camera_director_state_table[k_camera_director_mode_
 };
 
 // Starts the director at the place where it was last or, the first time, at the first start location of the
-// scenario. For local user zero it saves the state pointer that camera_free_set_reference_object uses.
+// scenario. Without a start location it uses the origin. For user zero it shares the position field
+// with camera_free_set_reference_object.
 // @retail 0x23cea0
 void camera_director_initialize(s_camera_director_state *state, long local_user_index)
 {
@@ -126,7 +131,7 @@ void camera_director_initialize(s_camera_director_state *state, long local_user_
 	state->position = g_camera_director_start_pose.position;
 	view_face_direction(state, &forward);
 	if (!local_user_index)
-		g_camera_director_primary_state = (point3f *)state;
+		g_camera_director_primary_state = &state->position;
 	if (g_camera_director_mode)
 		g_camera_director_state_table[g_camera_director_mode].on_enter(state);
 	g_camera_free_snap_frames_remaining = g_camera_director_snap_frames;
@@ -150,6 +155,7 @@ void __stdcall camera_director_on_update(void *state, void *input, s_observer_co
 		if (!((s_camera_update_input *)input)->is_active)
 		{
 			camera_scripting_on_director_update(0, (long)input, command);
+			// The observer stores the view setup at the start of its larger view record.
 			s_view_setup const *view = 0;
 			if (g_scenario_loaded_structure != NONE)
 				view = (s_view_setup const *)&g_camera_observer_cameras[0].view;
@@ -157,6 +163,7 @@ void __stdcall camera_director_on_update(void *state, void *input, s_observer_co
 			g_camera_director_last_view = *view;
 			goto finished;
 		}
+		// The free camera shares the position at the start of user zero's director state.
 		s_camera_director_state *kept = (s_camera_director_state *)g_camera_director_primary_state;
 		kept->position = g_camera_director_last_view.position;
 		view_face_direction(kept, &g_camera_director_last_view.forward);
@@ -182,11 +189,13 @@ finished:
 
 #define PLAYER(array, index) ((s_player_datum *)((array)->data + sizeof(s_player_datum) * (index)))
 
+// Returns true for a multiplayer match.
 PRIVATE __forceinline bool camera_spectator_is_multiplayer(void)
 {
 	return g_current_game->game_type == _game_state_multiplayer;
 }
 
+// Returns the player in the slot named by the low half of the index. The identifier goes unchecked.
 PRIVATE __forceinline s_player_datum *camera_spectator_get_player(long player_index)
 {
 	return PLAYER(g_player_records, player_index & k_record_pool_index_mask);
@@ -223,7 +232,8 @@ void __stdcall camera_orbit_on_enter(s_camera_director_state *state)
 	view_face_direction(state, &g_camera_director_last_view.forward);
 }
 
-/* Advances index to the next occupied slot and returns false at the end of the pool. */
+/* Advances index to the next occupied slot and returns true if it finds one.
+   Returns false at the end of the pool. */
 PRIVATE __forceinline bool camera_spectator_has_next_slot(s_record_pool *players, long *index)
 {
 	++*index;
@@ -241,15 +251,15 @@ PRIVATE __forceinline bool camera_spectator_has_next_slot(s_record_pool *players
 	return false;
 }
 
-/* Returns the next player of the pool, or NULL at the end. index receives the slot in the pool. datum receives the
-   full player index: the slot with the player's identifier above it. */
+/* Returns the next player of the pool, or NULL at the end. index receives the pool slot.
+   full_player_index combines that slot with the player's identifier in the high half. */
 PRIVATE __forceinline s_player_datum *camera_spectator_next_player_record(
-	s_record_pool *players, long *index, long *datum)
+	s_record_pool *players, long *index, long *full_player_index)
 {
 	if (!camera_spectator_has_next_slot(players, index) || *index == NONE)
 		return NULL;
 	s_player_datum *player = (s_player_datum *)(g_player_records->data + players->size * *index);
-	*datum = (player->identifier << k_record_pool_salt_shift) | *index;
+	*full_player_index = (player->identifier << k_record_pool_salt_shift) | *index;
 	return player;
 }
 
@@ -262,11 +272,11 @@ bool camera_spectator_has_teammate(long player_index)
 	long index = NONE;
 	bool result = false;
 
-	long datum;
+	long full_player_index;
 	s_player_datum *player;
-	while ((player = camera_spectator_next_player_record(players, &index, &datum)) != NULL)
+	while ((player = camera_spectator_next_player_record(players, &index, &full_player_index)) != NULL)
 	{
-		if (datum != player_index && player->team == team)
+		if (full_player_index != player_index && player->team == team)
 		{
 			result = true;
 			break;
@@ -299,14 +309,14 @@ long camera_spectator_find_next_player(long player_index, long last_index, bool 
 		if (index == NONE)
 			break;
 		s_player_datum *player = (s_player_datum *)(players->data + players->size * index);
-		long datum = (player->identifier << k_record_pool_salt_shift) | index;
-		if (datum != player_index && player->unit_index != NONE && (!same_team || player->team == team))
+		long full_player_index = (player->identifier << k_record_pool_salt_shift) | index;
+		if (full_player_index != player_index && player->unit_index != NONE && (!same_team || player->team == team))
 		{
 			if (result == NONE)
-				result = datum;
-			else if ((datum & k_record_pool_index_mask) > (last_index & k_record_pool_index_mask))
+				result = full_player_index;
+			else if ((full_player_index & k_record_pool_index_mask) > (last_index & k_record_pool_index_mask))
 			{
-				result = datum;
+				result = full_player_index;
 				break;
 			}
 		}
@@ -317,14 +327,14 @@ long camera_spectator_find_next_player(long player_index, long last_index, bool 
 	return result;
 }
 
-// Returns the last scenery object that is attached to nothing and lies in a cluster, or NONE. Outside
-// multiplayer the spectator uses it when the search for a unit to watch fails.
+// Returns the last scenery object that is attached to nothing and lies in a cluster (a region of the level),
+// or NONE. Outside multiplayer the spectator uses it when the search for a unit to watch fails.
 // @retail 0x23dd30
 long camera_spectator_find_scenery(void)
 {
 	struct
 	{
-		s_object *object;
+		s_object *object; // The iterator returns this view. The common object record also has the cluster.
 		s_object_table_cursor iterator;
 	} state;
 	long result = NONE;
@@ -336,7 +346,7 @@ long camera_spectator_find_scenery(void)
 	state.iterator.object_index = NONE;
 	while ((state.object = object_advance_walk(&state.iterator)) != 0)
 	{
-		if (((s_object_common_datum *)state.object)->parent_index == NONE &&
+		if (state.object->parent_index == NONE &&
 			((s_object_common_datum *)state.object)->location.cluster_index != NONE)
 			result = state.iterator.object_index;
 	}
@@ -353,8 +363,6 @@ long camera_spectator_find_scenery(void)
 /* This much time left prevents both automatic advance and a skip with A. */
 #define k_spectator_never k_real_max
 
-#define k_two_pi_radians 6.2831855f
-
 /* The move to a new target takes this long and starts this far from it. */
 #define k_spectator_blend_seconds 3.f
 #define k_spectator_start_distance 0.5f
@@ -370,6 +378,7 @@ long camera_spectator_find_scenery(void)
 
 void camera_spectator_advance_target(s_camera_spectator_state *spectator);
 
+// Picks a distance or angle between the two limits.
 PRIVATE inline real camera_spectator_random_range(real minimum, real maximum)
 {
 	real random = random_next_real(&g_random_seeds->seed, 0, 0);
@@ -390,7 +399,7 @@ void camera_spectator_initialize(s_camera_spectator_state *spectator, long local
 	spectator->position = *position;
 	spectator->field_of_view = g_camera_default_fov;
 	spectator->distance = camera_spectator_random_range(k_spectator_least_distance, k_spectator_greatest_distance);
-	spectator->yaw = camera_spectator_random_range(0.f, k_two_pi_radians);
+	spectator->yaw = camera_spectator_random_range(0.f, k_radians_per_turn);
 	spectator->pitch =
 		(real)(-(double)camera_spectator_random_range(k_spectator_least_pitch, k_spectator_greatest_pitch));
 	spectator->blend_seconds = k_spectator_blend_seconds;
@@ -420,6 +429,7 @@ void camera_spectator_initialize(s_camera_spectator_state *spectator, long local
 	}
 }
 
+// Returns true when a multiplayer engine is present and the variant enables teams.
 PRIVATE inline bool camera_spectator_is_team_game(s_current_game *options)
 {
 	bool result = false;
@@ -428,8 +438,9 @@ PRIVATE inline bool camera_spectator_is_team_game(s_current_game *options)
 	return result;
 }
 
-// Goes on to the next player and restarts the time for this target. Only teammates are watched in a team game and,
-// outside multiplayer, when the player has any. The camera blends to a new target.
+// Searches for the next player to watch and restarts the timer even if the search fails.
+// The search admits only teammates in a team game and, outside multiplayer, when the watcher has any.
+// The camera blends to a different unit if it finds one. Otherwise it keeps the current target.
 // @retail 0x23dda0
 void camera_spectator_advance_target(s_camera_spectator_state *spectator)
 {
@@ -464,25 +475,23 @@ void camera_spectator_advance_target(s_camera_spectator_state *spectator)
 	spectator->target_seconds = delay;
 }
 
+// Returns the local player's last view, or NULL if the index is NONE or no level part is loaded.
+// The original makes a separate call to look up the player's view here.
 __declspec(noinline) s_camera_observer_view *camera_observer_player_get_view_state(long index);
 
 /* The bit of s_biped_record::biped_flags for a fatal fall or a kill volume. */
 enum { _biped_fatal_fall_checked_bit = 15 };
 
+// Converts the spectator's yaw and pitch to the direction of the view.
 PRIVATE __forceinline void camera_spectator_get_forward(s_camera_spectator_state const *spectator, vector3f *direction)
 {
-#if GAME_BUILD
-	double cosine = cos(spectator->pitch); /* The PC keeps the original precision here. */
-	direction->i = (real)(cos(spectator->yaw) * cosine);
-	direction->j = (real)(sin(spectator->yaw) * cosine);
-#else
 	real cosine = (real)cos(spectator->pitch);
 	direction->i = (real)cos(spectator->yaw) * cosine;
 	direction->j = (real)sin(spectator->yaw) * cosine;
-#endif
 	direction->k = (real)sin(spectator->pitch);
 }
 
+// Computes the cross product of a and b. The result can share storage with either input.
 PRIVATE __forceinline void camera_spectator_cross_product(vector3f const *a, vector3f const *b, vector3f *result)
 {
 	real k = a->i * b->j;
@@ -494,12 +503,14 @@ PRIVATE __forceinline void camera_spectator_cross_product(vector3f const *a, vec
 	result->k = k;
 }
 
+// Sets one command flag by bit number.
 PRIVATE __forceinline void camera_spectator_set_command_flag(s_observer_command *command, long bit)
 {
 	command->flags |= (1u << bit);
 }
 
-/* Gives a channel of the camera (e_camera_channel) a time of its own. */
+/* Sets the blend flags and timer for one part of the view, such as position or distance.
+   Each such part is a channel in e_camera_channel. */
 PRIVATE __forceinline void camera_spectator_set_channel(
 	s_observer_command *command, long channel, byte flags, real timer)
 {
@@ -532,57 +543,68 @@ PRIVATE __forceinline void camera_spectator_set_channel(
 	}
 }
 
+// Returns true while the active game clock is paused.
 PRIVATE __forceinline bool camera_game_time_is_paused(void)
 {
 	return g_game_time_globals->active && g_game_time_globals->is_paused;
 }
 
-PRIVATE __forceinline dword camera_spectator_target_is_biped(byte const *object)
+// Returns the biped type mask for a biped and zero for any other object.
+PRIVATE __forceinline dword camera_spectator_target_is_biped(s_object_common_datum const *object)
 {
-	return (1u << ((s_object_common_datum const *)object)->object_type) & (dword)k_object_biped_flag;
+	return (1u << object->object_type) & (dword)k_object_biped_flag;
 }
 
-PRIVATE __forceinline bool camera_target_has_fall_flag(byte const *object)
+// Returns true if the biped has the flag for a fatal fall or a kill volume.
+// The caller must first identify the object as a biped.
+PRIVATE __forceinline bool camera_target_has_fall_flag(s_object_common_datum const *object)
 {
-	return (bool)(((dword)((s_biped_record *)object)->biped_flags >> _biped_fatal_fall_checked_bit) & 1);
+	return (bool)(((dword)((s_biped_record const *)object)->biped_flags >> _biped_fatal_fall_checked_bit) & 1);
 }
 
+// Returns the position of the target's root node.
 PRIVATE __forceinline point3f const *camera_spectator_get_root_position(long object_index)
 {
 	return &object_node_matrix(object_get(object_index), 0)->position;
 }
 
-PRIVATE inline s_camera_observer_view *local_player_state(long local_index)
+/* Returns the last view, or NULL without a local user or a loaded structure. */
+PRIVATE inline s_camera_observer_view *camera_spectator_get_observer_view(long local_index)
 {
 	s_camera_observer_view *result = NULL;
 
 	if (local_index != NONE && g_scenario_loaded_structure != NONE)
 	{
-		s_camera_observer_state_view *player = &g_camera_observer_cameras[local_index];
-		result = &player->view;
+		s_camera_observer_state_view *observer = &g_camera_observer_cameras[local_index];
+		result = &observer->view;
 	}
 	return result;
 }
 
+// Returns the previous up vector. The local user and a loaded level are required.
 PRIVATE __forceinline vector3f camera_spectator_get_previous_up(long local_index)
 {
-	return local_player_state(local_index)->up;
+	return camera_spectator_get_observer_view(local_index)->up;
 }
 
+// Returns the target if it still exists, accepting every object type.
 PRIVATE __forceinline s_object *camera_spectator_get_target_object(long object_index)
 {
 	return object_try_get(object_index, NONE);
 }
 
-// Builds the spectator's view of its target from a distance, and moves on to the next target after a while. Once a
-// falling target has fallen for long enough, the camera stays where it is and looks after it. The delay expires even
-// while the game is paused, but then only the A button can skip a target that is still there.
+// Builds the spectator's view from a distance and decides when to change targets.
+// The fall counter starts when the biped's fatal fall or kill volume flag is set.
+// Once it reaches its limit, the camera looks at the target from the saved fall position.
+// Each update that still finds a biped saves the previous camera position there.
+// The target timer keeps running while the game is paused. During a pause only the A button
+// can skip a target that is still there.
 // @retail 0x23de50
 void __stdcall camera_spectator_on_update(void *state, void *input, s_observer_command *output)
 {
 	s_camera_spectator_state *spectator = (s_camera_spectator_state *)state;
 	s_camera_update_input *controls = (s_camera_update_input *)input;
-	s_observer_command *command = (s_observer_command *)output;
+	s_observer_command *command = output;
 	bool advance = false;
 
 	/* The target. Outside multiplayer the spectator looks for scenery if it finds no unit. */
@@ -603,7 +625,9 @@ void __stdcall camera_spectator_on_update(void *state, void *input, s_observer_c
 	/* Where the target is, and how many updates have passed since the fall flag was seen. */
 	if (spectator->target_object_index != NONE)
 	{
-		byte *object = (byte *)camera_spectator_get_target_object(spectator->target_object_index);
+		// The common record gives the object type needed for the fall check.
+		s_object_common_datum const *object =
+			(s_object_common_datum const *)camera_spectator_get_target_object(spectator->target_object_index);
 		if (object)
 		{
 			command->position = *camera_spectator_get_root_position(spectator->target_object_index);

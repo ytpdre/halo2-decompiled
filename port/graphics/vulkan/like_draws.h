@@ -43,24 +43,36 @@ static void port_vk_reduce(struct port_pixel_state const *pixel, struct port_pix
 	}
 }
 
+enum { PORT_VK_PROJECT_2D = 1, PORT_VK_PROJECT_3D = 2 };
+
 /* the texture modes that read a texel */
 static int port_vk_mode_reads(DWORD mode)
 {
-	return mode == 1 || mode == 2 || mode == 3 || mode == 6 || mode == 9 || mode == 11 || mode == 12;
+	return mode == PORT_VK_PROJECT_2D || mode == PORT_VK_PROJECT_3D || mode == PORT_VK_BUMP_ENV_MAP ||
+		port_pixel_mode_looks_up(mode);
 }
 
-/* the pipeline's states of a draw, but for its shader. pass: 0 the colour
-   image's, 1 with the depth buffer, 2 the depth buffer's alone; write: the
-   colour channels written; over_w: the depth buffer holds one over the word
-   (the lighter way), so the nearer is the larger there, and each compare of less
-   becomes one of greater */
+/* Build the pipeline key for a PORT_VK_PASS_* pass, leaving the shader for the caller.
+   write selects color channels. With over_w, the lighter path stores reciprocal depth,
+   so nearer pixels have larger values and ordered comparisons reverse. */
 static void port_vk_states_of(struct port_pixel_state const *pixel, int pass, VkFlags write, int over_w,
 	struct port_vulkan_pipeline_key *key)
 {
-	static uint32_t const reversed_compare[8] = { 0, 4, 2, 6, 1, 5, 3, 7 };
+	/* Indexed by the Vulkan comparison from port_vk_compare. */
+	enum { never, less, equal, less_equal, greater, not_equal, greater_equal };
+	static uint32_t const reversed_compare[] = {
+		[never] = never,
+		[less] = greater,
+		[equal] = equal,
+		[less_equal] = greater_equal,
+		[greater] = less,
+		[not_equal] = not_equal,
+		[greater_equal] = less_equal,
+		[VK_COMPARE_OP_ALWAYS] = VK_COMPARE_OP_ALWAYS
+	};
 	memset(key, 0, sizeof(*key));
 	key->pass = pass;
-	key->write = write;
+	key->write = pass == PORT_VK_PASS_STENCIL_BYTES ? 1 : write;  /* (the bytes are the only channel, the first) */
 	/* the blend as the pipeline's state, where the shader does not do it
 	   itself (port_vk_blend_reads) */
 	if (pixel->blend && !port_vk_blend_reads)

@@ -1,7 +1,8 @@
-/* The game's streams. Each plays a queue of packets, one behind the other
-   without a gap, and is a voice with settings of its own. When a packet is
-   over the device writes that into the game's words for it at once, and the
-   game's function for it is called later, at its work call. */
+/* Plays each stream's queued packets without gaps, with the stream's own
+   voice settings. Follow a packet from submit through sound_stream_mix to
+   finish_first. The device writes the completed size and status at once.
+   It delivers pending callbacks at the game's work call or when a stream
+   is flushed or released. */
 #include "state.h"
 #include <stdlib.h>
 
@@ -21,8 +22,9 @@ struct sound_packet {
 static struct sound_packet *notifications;
 static struct sound_packet **notification_tail = &notifications;
 
-/* The first packet is over: it leaves the queue, the game's words for it get
-   BYTES and RESULT, and its function waits for the next work call. */
+/* Removes the first packet and writes BYTES and RESULT to the game's
+   completion fields if supplied. Queues its callback, if any, for
+   sound_stream_notify. */
 static void finish_first(LPDIRECTSOUNDSTREAM s, DWORD result, DWORD bytes)
 {
     struct sound_packet *p = s->first;
@@ -46,7 +48,8 @@ static void finish_first(LPDIRECTSOUNDSTREAM s, DWORD result, DWORD bytes)
 }
 
 #ifdef PORT_APP
-/* In an app the game's function needs a stack at an address of 4 bytes. */
+/* Calls the game's completion function for one packet.
+   In an app the game needs a stack whose address fits in four bytes. */
 static void port_notify(void *argument)
 {
     struct sound_packet *p = argument;
@@ -55,8 +58,8 @@ static void port_notify(void *argument)
 }
 #endif
 
-/* Calls the game's functions for the packets that are over, at its work call
-   and at a flush. */
+/* Delivers pending packet callbacks for all streams. The game's work call,
+   a synchronous flush and a stream release all call this function. */
 void sound_stream_notify(void)
 {
     while (notifications) {
@@ -110,13 +113,14 @@ unsigned sound_stream_interval(LPDIRECTSOUNDSTREAM s, unsigned frames)
         return frames;
     if (s->flushing && s->flush_at > sound_device.frame && s->flush_at - sound_device.frame < frames)
         frames = (unsigned)(s->flush_at - sound_device.frame);
-    uint64_t end = s->first->samples.frames * frame_unit;
     if (!s->pause) {
+        uint64_t end = s->first->samples.frames * frame_unit;
         if (end <= s->player.phase)
             return 0;
-        uint64_t until = 1 + (end - s->player.phase - 1) / s->player.step;
-        if (until < frames)
-            frames = (unsigned)until;
+        /* Round up as sound_mix_span does. Even a fraction of the last sample takes an output frame. */
+        uint64_t remaining = 1 + (end - s->player.phase - 1) / s->player.step;
+        if (remaining < frames)
+            frames = (unsigned)remaining;
     }
     return frames;
 }
@@ -192,8 +196,8 @@ void sound_stream_sync(void)
     }
 }
 
-/* Ends the stream and gives its packets back. A function that hears of one can
-   ask for the same again, which CLOSING leaves without effect. */
+/* Releases the stream and returns its packets to the game. A packet callback
+   can release the same stream again. CLOSING makes that second call harmless. */
 void sound_stream_release(LPDIRECTSOUNDSTREAM s)
 {
     if (s->closing)
@@ -208,7 +212,8 @@ void sound_stream_release(LPDIRECTSOUNDSTREAM s)
     free(s);
 }
 
-/* sound_driver_dispose calls slot 1 before forgetting the stream. */
+/* Returns the packets and frees the stream under the device lock.
+   sound_driver_dispose calls this method in slot 1 before it forgets the stream. */
 static void METHOD release(LPDIRECTSOUNDSTREAM s)
 {
     sound_lock_and_mix();
@@ -289,9 +294,7 @@ static HRESULT METHOD submit(LPDIRECTSOUNDSTREAM s, XMEDIAPACKET *in, XMEDIAPACK
    says that it has played out. More can come at any time (sound_stream_update). */
 static void METHOD discontinuity(LPDIRECTSOUNDSTREAM s)
 {
-    sound_lock_and_mix();
-    s->end_of_segment = 1;
-    sound_unlock();
+    STORE(s->end_of_segment, 1);
 }
 
 /* Gives all packets back before it returns: sound_stream_stop clears its list
@@ -326,8 +329,10 @@ struct stream_methods {
 static const struct stream_methods methods = {NULL, release, NULL, status, submit, discontinuity, flush};
 #endif
 
-/* sound_driver_create_channel gives the format, room for two packets, and the
-   function that hears of a packet's end, with the channel's number for it. */
+/* Creates a stream and puts it in OUT on success. Returns S_OK on success
+   or E_FAIL on failure. On failure, OUT holds NULL if supplied.
+   sound_driver_create_channel supplies the format, room for two packets
+   and a completion callback that receives the channel number. */
 ENTRY(IDirectSound_CreateSoundStream, 16);
 HRESULT WINAPI IDirectSound_CreateSoundStream(LPDIRECTSOUND sound, const DSSTREAMDESC *desc,
                                               PORT_ADDRESS(LPDIRECTSOUNDSTREAM) *out, void *outer)
@@ -378,25 +383,27 @@ HRESULT WINAPI IDirectSound_CreateSoundStream(LPDIRECTSOUND sound, const DSSTREA
 ENTRY(IDirectSoundStream_Pause, 8);
 void WINAPI IDirectSoundStream_Pause(LPDIRECTSOUNDSTREAM s, DWORD pause)
 {
-    sound_lock_and_mix();
-    s->pause = pause;
-    sound_unlock();
+    STORE(s->pause, pause);
 }
 
-/* A flush that lets the envelope fall first, for sound_stream_flush, which
-   always gives time zero and both flags. The packets are given back when the
-   fall is over, or at the next mix when there is none, and the game hears of
-   them at its work call. The envelope's lengths are in steps of 512 frames
-   (sound_stream_set_envelope). */
+/* Schedules a flush that lets the envelope fall while queued packets play.
+   sound_stream_flush always supplies time zero and both flags.
+   Packets that finish during the fall complete normally. The flush ends
+   when the queue empties or the fall ends, whichever comes first.
+   Any packets left at the end of the fall come back as failed. With
+   no fall, the next mix returns them. The game's work call delivers
+   pending callbacks. The release uses the same time step as the attack
+   in modulation.c (sound_stream_set_envelope). */
 ENTRY(IDirectSoundStream_FlushEx, 16);
 void WINAPI IDirectSoundStream_FlushEx(LPDIRECTSOUNDSTREAM s, __int64 time, DWORD flags)
 {
     sound_lock_and_mix();
     s->end_of_segment = 1;
     if (s->first && !s->flushing) {
+        enum { envelope_frames = 512 };
         uint64_t ticks = flags & DSSTREAMFLUSHEX_ENVELOPE ? s->envelope.dwRelease : 0;
         s->release_gain = sound_attack_gain(s, s->age);
-        s->release_frames = ticks * 512;
+        s->release_frames = ticks * envelope_frames;
         s->flush_at = sound_device.frame + s->release_frames;
         s->flushing = 1;
         if (!ticks)
@@ -433,8 +440,8 @@ void WINAPI IDirectSoundStream_SetPitch(LPDIRECTSOUNDSTREAM s, LONG pitch)
     sound_unlock();
 }
 
-/* This can come with no stream: sound_stream_create calls it even where the
-   stream could not be made. */
+/* Sets the stream's headroom. A NULL stream is allowed because
+   sound_stream_create makes this call even when stream creation fails. */
 ENTRY(IDirectSoundStream_SetHeadroom, 8);
 void WINAPI IDirectSoundStream_SetHeadroom(LPDIRECTSOUNDSTREAM s, DWORD value)
 {
@@ -483,8 +490,9 @@ void WINAPI IDirectSoundStream_SetLFO(LPDIRECTSOUNDSTREAM s, const DSLFODESC *lf
     }
 }
 
-/* A new envelope (sound_stream_set_envelope). The rise starts again when its
-   length changes, and not when only the release does. */
+/* Sets the stream's envelope (sound_stream_set_envelope). The rise starts
+   again when its length or the envelope mode changes. A change to the
+   release alone leaves the rise in progress. */
 ENTRY(IDirectSoundStream_SetEG, 8);
 void WINAPI IDirectSoundStream_SetEG(LPDIRECTSOUNDSTREAM s, const DSENVELOPEDESC *envelope)
 {

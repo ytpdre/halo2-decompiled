@@ -5,7 +5,7 @@
 #include "base_definitions.h"
 #include "object_datum.h"
 #include "globals.h"
-#include "unit_weapon_views.h"
+#include "unit_object_type.h"
 #include "unit_weapon_zoom.h"
 #include "unit_record.h"
 #include "weapon_definition.h"
@@ -17,6 +17,7 @@
 #include "player_lifecycle.h"
 
 // Returns the tag index of the sound that the weapon makes when zoom ends, or NONE.
+// The weapon tag is its definition in the map. Its zoom_out_sound identifies a separate sound tag.
 static __forceinline long weapon_get_zoom_out_sound(long weapon_index)
 {
 	if (weapon_index == NONE)
@@ -37,19 +38,20 @@ void unit_zoom_cancel(long unit_index, bool keep_weapon_zoom)
 	s_unit_record *unit = UNIT_RECORD_AT(unit_index);
 	long user_index;
 
+	// The second player lookup on success matches the original's code.
 	if (unit_get_player_index(unit_index) == NONE)
 		user_index = NONE;
 	else
-		user_index = ((s_player_datum *)(g_player_records->data +
-			(unit_get_player_index(unit_index) & k_player_slot_mask) * (long)sizeof(s_player_datum)))->user_index;
+		user_index = PLAYER_DATUM_AT(unit_get_player_index(unit_index))->user_index;
 
 	// The unit is looked up again, through a reference to the pool, to match the original's code.
 	s_record_pool *objects = g_object_headers;
 	s_record_pool *&pool = objects;
-	s_unit_weapon_view *weapon_unit =
-		(s_unit_weapon_view *)((s_object_header_weapon_view *)pool->data)[unit_index & k_object_pool_index_mask].object;
+	s_unit_record *weapon_unit = ((s_unit_header *)pool->data)[unit_index & k_object_pool_index_mask].unit;
 	short slot_index = weapon_unit->current_weapon_index;
-	long weapon_index = unit_weapon_in_slot(weapon_unit, slot_index);
+	long weapon_index = NONE;
+	if (slot_index != NONE)
+		weapon_index = weapon_unit->weapon_object_indices[slot_index];
 	bool weapon_can_zoom_now = weapon_index == NONE ? false : weapon_can_zoom(weapon_index);
 	bool was_zoomed = false;
 
@@ -62,9 +64,7 @@ void unit_zoom_cancel(long unit_index, bool keep_weapon_zoom)
 		unit->zoom_transition = 0.0f;
 		if (user_index != NONE)
 		{
-			// The globals declare each user's controls as s_player_control_view.
-			s_player_control_action_state *controls =
-				(s_player_control_action_state *)&g_player_control_globals->entries[user_index];
+			s_player_control_view *controls = &g_player_control_globals->entries[user_index];
 
 			controls->desired_zoom_level = NONE;
 			controls->is_zoom_held = false;

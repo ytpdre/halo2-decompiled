@@ -49,21 +49,28 @@ enum
 	_text_new_profile = 0x12000195,
 
 	/* How many file indices refresh_cached_records sets aside. The two lists show four and six rows. */
-	k_profile_row_limit = 16
+	k_profile_row_limit = 16,
+	_profile_hidden_label = 3,
+	_profile_stick_layout_label = 4,
+	_profile_button_layout_label = 5,
+	_profile_map_label = 6,
+	_profile_difficulty_label = 7,
+	_profile_new_image = 6
 };
 
 // Returns true if the keyboard opens to name a new profile. A storage error opens a dialog and returns false.
 // In edit mode, the controller gets the new profile and its settings open.
-// In sign-in mode, the player signs in with it if nobody is signed in yet.
-// If somebody is signed in, only the new profile's settings open.
+// In sign-in mode, the new profile starts sign-in if nobody is signed in yet.
+// The player may need to choose an online account. If somebody is signed in,
+// only the new profile's settings open.
 // @retail 0x24a2e7
 bool c_profile_selection_list_base::profile_list_prompt_new_name(long controller)
 {
-	long type = _virtual_keyboard_new_profile;
+	long keyboard_type = _virtual_keyboard_new_profile;
 	if (!is_edit_mode)
-		type = player_slot_count_active() ? _virtual_keyboard_new_profile_to_edit :
+		keyboard_type = player_slot_count_active() ? _virtual_keyboard_new_profile_to_edit :
 			_virtual_keyboard_new_profile_to_sign_in;
-	return profile_edit_prompt_new_name(controller, type);
+	return profile_edit_prompt_new_name(controller, keyboard_type);
 }
 
 // Gets the colors, model and emblem of a cached profile by its file index, or null if it is not cached.
@@ -139,7 +146,8 @@ bool c_profile_select_screen::profile_select_is_new_entry()
 	return is_new_entry_focused;
 }
 
-// Gets the focused profile and keeps a copy of it, which is the result while no saved profile has the focus.
+// Returns the focused profile's cache entry and saves a copy.
+// Returns the saved copy if the focused row has no cached profile or no row has focus.
 // @retail 0x24a828
 s_profile_list_cached_entry *c_profile_select_screen::profile_select_get_current_entry()
 {
@@ -292,6 +300,7 @@ void c_profile_selection_list_base::refresh_cached_records()
 	}
 }
 
+// Creates the list with room for all saved profiles and the row for creating a new one.
 // @retail 0x249f0d abstract
 c_profile_selection_list_base::c_profile_selection_list_base(word user_flags) :
 	c_list_widget_with_items(user_flags),
@@ -358,16 +367,16 @@ void profile_list_rebuild(void *profile_list)
 }
 
 extern long g_profile_pending_delete_index;
-bool __stdcall online_find_automatic_signin_user(long controller, XONLINE_USER *user, char const *name);
+bool __stdcall online_find_automatic_signin_user(long controller, XONLINE_USER *user, char const *gamertag);
 bool online_user_requires_passcode(XONLINE_USER const *user);
 
 // Prompts for a new name, opens profile actions in edit mode or signs in with the selected profile.
 // Online sign-in may require an account or passcode and stops if the network is down.
 // A profile that cannot be read can be deleted.
 // @retail 0x24a30e
-void c_profile_selection_list_base::profile_list_on_selection(s_controller_reference **controller, long *item)
+void c_profile_selection_list_base::profile_list_on_selection(s_controller_reference **controller, long *datum_index)
 {
-	s_profile_list_datum *datum = (s_profile_list_datum *)record_pool_lookup(data, *item);
+	s_profile_list_datum *datum = (s_profile_list_datum *)record_pool_lookup(data, *datum_index);
 	if (datum)
 	{
 		/* the row for a new profile */
@@ -387,7 +396,7 @@ void c_profile_selection_list_base::profile_list_on_selection(s_controller_refer
 					s_screen_parameters actions_parameters;
 					actions_parameters.unused0c = 0;
 					profile_edit_begin((*controller)->controller_index, &settings, datum->index);
-					screen_parameters_initialize((s_screen_parameters *)&actions_parameters, 0, 0,
+					screen_parameters_initialize(&actions_parameters, 0, 0,
 						1 << (*controller)->controller_index, _window_channel_submenu, k_window_channel_shared_window,
 						(long)actions_screen_load_profile);
 					c_ui_screen *screen = actions_parameters.load(&actions_parameters);
@@ -410,6 +419,7 @@ void c_profile_selection_list_base::profile_list_on_selection(s_controller_refer
 						if (transport_is_started())
 						{
 							// A matching gamertag can skip the account picker.
+							// The profile stores the account name as bytes. The lookup takes a narrow string.
 							XONLINE_USER matched_user = {0};
 							if (online_find_automatic_signin_user((*controller)->controller_index, &matched_user,
 								(char const *)settings.gamertag))
@@ -420,7 +430,7 @@ void c_profile_selection_list_base::profile_list_on_selection(s_controller_refer
 							{
 								s_screen_parameters sign_in_parameters;
 								sign_in_parameters.unused0c = 0;
-								screen_parameters_initialize((s_screen_parameters *)&sign_in_parameters,
+								screen_parameters_initialize(&sign_in_parameters,
 									k_screen_skips_history_flag | k_screen_clears_history_flag, 0,
 									1 << (*controller)->controller_index, _window_channel_submenu,
 									k_window_channel_shared_window, (long)online_open_account_picker);
@@ -432,7 +442,7 @@ void c_profile_selection_list_base::profile_list_on_selection(s_controller_refer
 							{
 								s_screen_parameters sign_in_parameters;
 								sign_in_parameters.unused0c = 0;
-								screen_parameters_initialize((s_screen_parameters *)&sign_in_parameters,
+								screen_parameters_initialize(&sign_in_parameters,
 									k_screen_skips_history_flag | k_screen_clears_history_flag, 0,
 									1 << (*controller)->controller_index, _window_channel_submenu,
 									k_window_channel_shared_window, (long)passcode_screen_load);
@@ -496,7 +506,8 @@ void c_profile_select_screen::restore_focus(s_screen_focus *focus)
 	profile_list_focus_preferred(&profile_choices);
 }
 
-// Shows only the matching model with the profile's colors and emblem. The new profile row hides both models.
+// Shows this model with the profile's colors and emblem if it matches the profile.
+// Hides it for a different model or the new profile row. The screen calls this once per model.
 // @retail 0x24a7ec
 void profile_select_update_model(dword const *appearance, c_ui_model_view *widget, long model_index, bool is_new_entry)
 {
@@ -539,10 +550,10 @@ void c_profile_select_screen::update_tree()
 		layout.flags = k_widget_item_has_text_flag | k_widget_item_has_appearance_flag;
 	}
 	widget_populate_item_groups(&layout, this, 1);
-	set_child_visible(_ui_widget_label, 3, false);
+	set_child_visible(_ui_widget_label, _profile_hidden_label, false);
 
 	/* the thumbstick layout */
-	c_label_widget_base *text = (c_label_widget_base *)find_child(_ui_widget_label, 4, false);
+	c_label_widget_base *text = (c_label_widget_base *)find_child(_ui_widget_label, _profile_stick_layout_label, false);
 	if (text)
 	{
 		long shown_id = _string_id_default;
@@ -572,7 +583,7 @@ void c_profile_select_screen::update_tree()
 	}
 
 	/* the button layout */
-	text = (c_label_widget_base *)find_child(_ui_widget_label, 5, false);
+	text = (c_label_widget_base *)find_child(_ui_widget_label, _profile_button_layout_label, false);
 	if (text)
 	{
 		long shown_id = _string_id_default;
@@ -601,14 +612,16 @@ void c_profile_select_screen::update_tree()
 		text->is_visible = true;
 	}
 
-	/* the next level of the campaign */
-	text = (c_label_widget_base *)find_child(_ui_widget_label, 6, false);
+	// The preview reads the same profile twice, once for the next map and once for difficulty.
+	// The file and menu views share the furthest_levels array.
+	text = (c_label_widget_base *)find_child(_ui_widget_label, _profile_map_label, false);
 	if (text)
 	{
 		if (!is_new_entry)
 		{
-			long map_id, unused_result;
-			player_profile_get_furthest_level((s_player_profile *)&entry->settings, &map_id, &unused_result);
+			// Both progress queries take the file view of the cached menu settings.
+			long map_id, unused_difficulty;
+			player_profile_get_furthest_level((s_player_profile *)&entry->settings, &map_id, &unused_difficulty);
 			if (map_id != level_last_campaign_map(k_main_campaign_id))
 			{
 				map_id = level_next_campaign_map(k_main_campaign_id, map_id);
@@ -630,14 +643,14 @@ void c_profile_select_screen::update_tree()
 level_text_done:
 
 	/* The hardest difficulty on which the furthest map was completed, or normal without progress. */
-	text = (c_label_widget_base *)find_child(_ui_widget_label, 7, false);
+	text = (c_label_widget_base *)find_child(_ui_widget_label, _profile_difficulty_label, false);
 	if (text)
 	{
 		long shown_id = _text_difficulty_normal;
 		if (!is_new_entry)
 		{
-			long unused_result, difficulty;
-			player_profile_get_furthest_level((s_player_profile *)&entry->settings, &unused_result, &difficulty);
+			long unused_map_id, difficulty;
+			player_profile_get_furthest_level((s_player_profile *)&entry->settings, &unused_map_id, &difficulty);
 			switch (difficulty)
 			{
 			case _game_difficulty_easy:
@@ -656,7 +669,7 @@ level_text_done:
 		}
 		text->widget_text_set_from_screen(shown_id);
 	}
-	set_child_visible(_ui_widget_image, 6, is_new_entry);
+	set_child_visible(_ui_widget_image, _profile_new_image, is_new_entry);
 	/* One preview widget for each model */
 	profile_select_update_model(player_appearance, (c_ui_model_view *)find_child(_ui_widget_model, 0, false),
 		_profile_model_first, is_new_entry);

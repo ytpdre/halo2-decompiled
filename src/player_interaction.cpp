@@ -1,10 +1,11 @@
 // @flags /O2 /arch:SSE /Gr
 /* Chooses what players can use, take, enter or turn over. Start at player_find_interaction_target
    and player_touch_nearby_items near the end. They cover nearby objects, weapons, ammunition
-   and power-ups. players_save_loadouts records what players carry to the next level.
+   and power-ups. players_save_loadouts records the weapons and grenades players carry to the next level.
 
-   player_apply_unit_controls turns a player's action into controls for the unit.
-   players_add_visible_clusters collects the parts of the level visible to players.
+   A unit is a biped or vehicle. player_apply_unit_controls turns a player's action into controls for the unit.
+   Distributed clients send pickup and vehicle requests to the host. Synchronous clients handle them locally.
+   players_add_visible_clusters collects the regions of the level (clusters) visible to players.
 
    For changes to players and their units, see player_leave_game, players_on_object_deleted
    and players_update_dead_flags. players_reapply_configurations checks settings after a team
@@ -43,9 +44,7 @@
 #include "simulation_entity_create.h"
 #include "player_lifecycle.h"
 #include "player_datum.h"
-#if GAME_BUILD
 #include "campaign_players.h"
-#endif
 #include "player_control_view.h"
 #include "player_interaction.h"
 #include "bipeds.h"
@@ -78,6 +77,10 @@
 #include "player_on_foot.h"
 #include "unit_facing_axes.h"
 #include "creature_object_type.h"
+#include "bit_vector.h"
+#include "player_slots.h"
+#include "port_differences.h"
+#include "float_rounding.h"
 
 enum
 {
@@ -174,6 +177,7 @@ void player_interaction_consider_biped(long object_index, long player_index, s_t
 	}
 }
 
+// Converts seconds to whole game ticks using the floating-point unit's rounding mode.
 static inline long game_seconds_to_ticks_round(real seconds)
 {
 	return real_to_long(g_game_time_globals->ticks_per_second * seconds);
@@ -296,6 +300,8 @@ static __forceinline bool player_candidate_has_type(s_target_candidate *candidat
 	return result;
 }
 
+// Returns true if the target object still exists and its type is in the mask.
+// The declaration keeps the type check out of line for callers that use this entry point.
 __declspec(noinline) bool player_interaction_target_has_type(s_target_candidate *candidate, dword type_mask);
 
 // Tells whether the object of a target still exists and is of one of the types in the mask.
@@ -305,7 +311,8 @@ bool player_interaction_target_has_type(s_target_candidate *candidate, dword typ
 	return player_candidate_has_type(candidate, type_mask);
 }
 
-PRIVATE __forceinline void local_player_view_clear(s_weapon_selection_globals *views, short index)
+// Clears the weapon selection for one local user.
+PRIVATE __forceinline void local_player_reset_weapon_selection(s_weapon_selection_globals *views, short index)
 {
 	views->entries[index].reset_weapon_selection();
 }
@@ -319,16 +326,16 @@ void player_reset_weapon_selection(long player_index)
 	short local_index = player->user_index;
 
 	if (local_index != NONE)
-		local_player_view_clear((s_weapon_selection_globals *)g_player_control_globals, local_index);
+		local_player_reset_weapon_selection((s_weapon_selection_globals *)g_player_control_globals, local_index);
 }
 
 // Records whether any player is dead and whether all players are dead.
-// A player waiting for an initial spawn still counts as alive. In the port, a player with only a kept unit
-// who is past the initial spawn counts as neither alive nor dead.
+// A player waiting for an initial spawn still counts as alive. In the port, a kept unit is a campaign unit
+// saved for a later spawn. After the initial spawn a player with only a kept unit counts as neither alive nor dead.
 // @retail 0x152340
 void players_update_dead_flags(void)
 {
-	s_game_players_view *census = (s_game_players_view *)g_local_player_assignments;
+	s_local_player_assignments *census = g_local_player_assignments;
 	s_record_pool_iterator iterator;
 	s_player_datum *player;
 
@@ -346,13 +353,8 @@ void players_update_dead_flags(void)
 		{
 			census->every_player_is_dead = false;
 		}
-#if GAME_BUILD
-		else if (player->kept_unit_index != NONE)
-		{
-			// This player has not fallen, but only a living teammate can bring the player back.
-		}
-#endif
-		else
+		// A player with a kept unit has not fallen, but only a living teammate can bring the player back.
+		else PORT_IF(player->kept_unit_index == NONE)
 		{
 			census->any_player_dead = true;
 		}
@@ -382,16 +384,19 @@ s_player_loadout *player_get_saved_loadout(long player_index)
 		g_scenario->starting_locations[0].representation_index == k_alternate_representation)
 		alternate = true;
 	long i = 0;
+	// The roster stores the player's key as a sequence of bytes.
 	byte const *identifier = (byte const *)player->key;
-	s_session_player *entry = ((s_game_options *)&g_current_game->game_type)->players;
+	// The game options begin at game_type. Each roster entry holds two loadouts.
+	s_game_options_player *entry = g_current_game->players;
 	s_player_loadout *result = 0;
 	while (i < k_variant_player_limit)
 	{
-		long difference = memcmp(&entry->id, identifier, sizeof(entry->id));
+		long difference = memcmp(entry->id, identifier, sizeof(entry->id));
 
 		if (difference == 0)
 		{
-			result = &entry->loadouts[alternate ? k_alternate_representation : k_default_representation];
+			// The running game stores each loadout as a row of bytes.
+			result = (s_player_loadout *)entry->loadouts[alternate ? k_alternate_representation : k_default_representation];
 			break;
 		}
 		++i;
@@ -444,6 +449,7 @@ struct s_horizontal_axes
 	vector3f left;
 };
 
+// Turns the horizontal part of the forward vector a quarter turn to the left.
 static __forceinline void horizontal_left_set(real forward_i, real forward_j, vector3f *left)
 {
 	left->i = 0.0f - forward_j;
@@ -492,10 +498,7 @@ void __stdcall players_on_object_deleted(long object_index)
 				player_set_unit(iterator.datum_index, NONE);
 				players_update_dead_flags();
 			}
-#if GAME_BUILD
-			if (player->kept_unit_index == object_index)
-				player->kept_unit_index = NONE;
-#endif
+			PORT_SET_IF(player->kept_unit_index == object_index, player->kept_unit_index, NONE);
 			if (player->last_shot_target_index == object_index)
 			{
 				player->last_shot_target_index = NONE;
@@ -654,9 +657,7 @@ void player_leave_game(long player_index)
 	}
 
 	// Detach the unit and remove the player from the world before releasing the user and controller slots.
-#if GAME_BUILD
-	campaign_release_kept_unit(*player_reference);
-#endif
+	PORT_ONLY(campaign_release_kept_unit(*player_reference);)
 	player_set_unit(*player_reference, NONE);
 	player->previous_unit_index = NONE;
 	// Read the flag through its address to match the original's code.
@@ -671,8 +672,8 @@ void player_leave_game(long player_index)
 	{
 		player_control_set_unit(local_player->user_index, NONE);
 		first_person_user_set_unit(NONE, local_player->user_index, NONE);
-		s_players_globals *globals = (s_players_globals *)g_local_player_assignments;
-		globals->players_by_user[local_player->user_index] = NONE;
+		s_local_player_assignments *globals = g_local_player_assignments;
+		globals->entries[local_player->user_index] = NONE;
 		globals->user_count--;
 		local_player->user_index = NONE;
 	}
@@ -689,7 +690,7 @@ void player_leave_game(long player_index)
 	player->flags_word |= (long)k_player_has_left_flag;
 	player->leave_time = g_game_time_globals->game_time;
 	player->flags_word &= ~(long)k_player_connected_flag;
-	((s_players_globals *)g_local_player_assignments)->player_count--;
+	g_local_player_assignments->player_count--;
 	game_engine_on_player_left(*player_reference);
 }
 
@@ -721,6 +722,7 @@ static __forceinline void player_evaluate_vehicle_interaction(long object_index,
 			{
 				long target_index = NONE;
 				long seat_index = NONE;
+				// The seat lookup fills the low short of the slot initialized to NONE.
 				short rank = unit_get_enterable_seat(unit_index, object_index, &target_index, (short *)&seat_index);
 				if (rank != _seat_rank_none)
 				{
@@ -782,7 +784,7 @@ void players_save_loadouts(s_game_options *options)
 	// Preserve both loadouts before replacing the one for this starting location.
 	bool alternate = false;
 	for (long i = 0; i < k_variant_player_limit; i++)
-		memcpy(options->players[i].loadouts, ((s_game_options *)&g_current_game->game_type)->players[i].loadouts,
+		memcpy(options->players[i].loadouts, g_current_game->players[i].loadouts,
 			sizeof(options->players[i].loadouts));
 	s_loaded_scenario *scenario = g_scenario;
 	if (scenario->starting_location_count > 0 &&
@@ -807,10 +809,8 @@ void players_save_loadouts(s_game_options *options)
 		if (loadout)
 		{
 			long unit_index = player->unit_index;
-#if GAME_BUILD // a player kept back as the level ends takes along what the kept unit carries
-			if (unit_index == NONE)
-				unit_index = ((s_player_datum *)player)->kept_unit_index;
-#endif
+			// A player kept back as the level ends takes along what the kept unit carries.
+			PORT_SET_IF(unit_index == NONE, unit_index, player->kept_unit_index);
 			if (unit_index != NONE)
 			{
 				s_unit_record *unit = (s_unit_record *)interaction_object_get(g_object_headers, unit_index);
@@ -919,18 +919,19 @@ void player_restrict_weapon_pickup_options(long player_index, long weapon_index,
 	// For a dual-wieldable pickup, discount the offhand weapon only if it stays selected.
 	for (long slot = 0; slot < k_unit_weapon_slot_count; slot++)
 	{
-		long held_weapon = unit->weapon_object_indices[slot];
-		if (held_weapon != NONE && !(bool)((player_weapon_flags(g_tag_instances,
-			held_weapon) >> (long)_weapon_exempt_from_limit_bit) & 1))
+		long inventory_weapon = unit->weapon_object_indices[slot];
+		if (inventory_weapon != NONE && !(bool)((player_weapon_flags(g_tag_instances,
+			inventory_weapon) >> (long)_weapon_exempt_from_limit_bit) & 1))
 		{
-			if (!weapon_can_dual_wield(weapon_index) || held_weapon != held[_unit_hand_offhand] ||
-				held_weapon != pending[_unit_hand_offhand])
+			if (!weapon_can_dual_wield(weapon_index) || inventory_weapon != held[_unit_hand_offhand] ||
+				inventory_weapon != pending[_unit_hand_offhand])
 				weapons_toward_limit++;
 		}
 	}
 
 	// At the limit, a primary weapon that counts must replace one that also counts.
-	// The offhand can still take a weapon if empty or holding an exempt weapon.
+	// The offhand can add a weapon only if it is empty or holds an exempt weapon.
+	// The limit leaves the offhand's swap option unchanged.
 	if (weapons_toward_limit >= k_player_weapon_limit)
 	{
 		for (long hand = 0; hand < k_unit_hand_count; hand++)
@@ -990,7 +991,8 @@ bool player_interaction_flip_vehicle(long player_index, s_target_candidate *cand
 	return result;
 }
 
-// Returns true if the unit accepts the request to drop the weapon or a client asks the host.
+// Returns true if the unit accepts the drop request or a distributed client tries to send it to the host.
+// The client returns true even if the unit is not under local control and no request goes out.
 // Returns false if the player has no unit or the chosen hand is empty.
 // @retail 0x151b80
 bool player_drop_hand_weapon(long player_index, bool primary)
@@ -1036,13 +1038,16 @@ void players_add_visible_clusters(dword *bits, bool local_only)
 		{
 			dword cluster_bits[k_game_cluster_mask_words];
 			cluster_get_visible_clusters(cluster, (s_cluster_visibility_bits_view const *)table, cluster_bits);
-			for (long word_index = ((table->cluster_count + 31) >> 5) - 1; word_index >= 0; --word_index)
+			for (long word_index = ((table->cluster_count + k_bit_vector_dword_mask) >> k_bit_vector_dword_shift) - 1;
+				word_index >= 0; --word_index)
 				bits[word_index] |= cluster_bits[word_index];
 		}
 	}
 }
 
-// Returns true if the unit puts the weapon away or a client asks the host to do so.
+// Returns true if the unit accepts the request to put the weapon away or a distributed client
+// tries to send the request to the host. The weapon can still be in the hand when the call returns.
+// The client returns true even if the unit is not under local control and no request goes out.
 // The pickup options must allow this hand to add the weapon to the inventory without
 // giving up another. If they do not, player_perform_action_requests tries to drop
 // the weapon instead.
@@ -1072,7 +1077,8 @@ bool player_put_away_hand_weapon(long player_index, bool primary)
 	return result;
 }
 
-// Returns true if the unit takes the target weapon or a client asks the host to do so.
+// Returns true if the unit takes the target weapon or a distributed client tries to request the pickup.
+// The client returns true even if the unit is not under local control and no request goes out.
 // Nobody may hold the weapon. Checks the pickup options again for the chosen hand.
 // The hand adds the weapon if it can. Otherwise it swaps its own weapon for it if
 // allowed. A failed swap can still drop the old weapon.
@@ -1124,9 +1130,11 @@ done:
 	return result;
 }
 
-// Returns true if the player requests control use or seat entry, identifies a seat
-// blocker or gets the unit to accept a weapon trade.
-// An identified blocker counts even though the player does not enter the seat.
+// Returns true if the player tries to use a control or enter a seat, finds the
+// occupant of the requested seat or takes the other unit's weapon in a trade.
+// A distributed client can return true even if the unit is not under local control and no request goes out.
+// Finding the occupant counts even when the player cannot enter the seat.
+// A trade succeeds here even if the other unit cannot take the player's weapon.
 // Distributed clients skip trades and return false for them.
 // @retail 0x151c90
 bool player_interaction_use_target(long player_index, s_target_candidate *candidate)
@@ -1216,14 +1224,16 @@ enum
 	k_user_pass_count = 2
 };
 
-// Matches loaded players to active options. Local players get first choice by identity, then by
-// controller, then in any order. Any player can take a remaining option. Unmatched local players
-// prefer their old user and controller slots, with connected controllers taking precedence.
+// Assigns users and controllers to players after the game loads a save.
+// Matches the loaded players to entries for players signed in on this machine.
+// Local players get first choice by identity, then by controller, then in any order.
+// Any player can take a remaining entry. Unmatched local players prefer their old
+// user and controller slots, with connected controllers taking precedence.
 // @retail 0x152f80
-void __stdcall players_rebind_to_controllers(void *local_machine_address, void *player_options)
+void __stdcall players_rebind_to_controllers(void *local_machine_address, void *signed_in_players)
 {
 	byte const *machine_address = (byte const *)local_machine_address;
-	s_session_player const *options = (s_session_player const *)player_options;
+	s_session_player const *options = (s_session_player const *)signed_in_players;
 	long controller_by_player[k_variant_player_limit];
 	long user_by_player[k_variant_player_limit];
 	long option_by_player[k_variant_player_limit];
@@ -1382,6 +1392,8 @@ void __stdcall players_rebind_to_controllers(void *local_machine_address, void *
 		if (user_by_player[index] == NONE)
 			continue;
 		memcpy(player->machine_address.bytes, machine_address, sizeof(s_machine_address));
+		// The binding calls can intervene between iterations. Reusing globals here
+		// removes a pointer load in the port.
 		player->machine_index = (short)((s_players_globals *)g_local_player_assignments)->local_machine_index;
 		if (player->user_index == NONE)
 		{
@@ -1391,8 +1403,9 @@ void __stdcall players_rebind_to_controllers(void *local_machine_address, void *
 			player_set_local_user(state.iterator.datum_index, user);
 			player_update_controller_binding(state.iterator.datum_index, player->machine_controller_index);
 		}
+		// The cast follows the slot lookup to match the original's address calculation.
 		if (TEST_FIELD_BIT(g_player_slots[player->controller_index].signed_in))
-			*(long *)g_player_slots[player->controller_index].session_user_index = player->user_index;
+			((s_player_slot_view *)&g_player_slots[player->controller_index])->session_user_index = player->user_index;
 	}
 }
 
@@ -1405,6 +1418,7 @@ void players_reapply_configurations()
 	iterator.data = g_player_records;
 	iterator.index = NONE;
 	iterator.datum_index = NONE;
+	// The pool iterator returns the bytes of each player record.
 	byte *player;
 	while ((player = data_iterator_next_inlined(&iterator)) != NULL)
 	{
@@ -1414,9 +1428,10 @@ void players_reapply_configurations()
 	}
 }
 
-// Creates the weapon that a loadout slot describes. Uses the first weapon tag whose first barrel or melee damage
-// matches the saved kind, then restores rounds and charge. An empty slot (kind zero) returns NONE without setting
-// failed. A missing tag or failed creation sets failed and returns NONE.
+// Creates the weapon in a saved loadout slot and returns its object index. Uses the first weapon tag
+// whose first barrel or melee damage matches the saved kind, then restores rounds and charge.
+// An empty slot (kind zero) returns NONE without setting failed.
+// A missing tag or failed creation sets failed and returns NONE.
 // @retail 0x152a50
 long weapon_create_from_loadout(s_saved_weapon_state const *state, long owner_index, bool *failed)
 {
@@ -1515,12 +1530,7 @@ void player_align_facing_to_movement(long player_index, vector3f const *forward,
 		real square = xy.y * xy.y + xy.x * xy.x;
 		if (square > 1.0f)
 		{
-#if GAME_BUILD
-			/* The PC version keeps the scale in double precision to match the original calculation. */
-			double inverse = 1.0 / sqrt(square);
-#else
-			real inverse = 1.0f / (real)sqrt(square);
-#endif
+			unrounded_real inverse = 1.0f / (unrounded_real)sqrt(square);
 			xy.x *= inverse;
 			xy.y *= inverse;
 		}
@@ -1592,12 +1602,7 @@ void player_apply_unit_controls(long player_index, long unit_index, s_player_act
 	long controlled_unit_index = player->unit_index;
 	long player_unit_index = player->unit_index;
 
-#if GAME_BUILD
-	/* The PC version keeps the cosine in double precision to match the original calculation. */
-	double cos_pitch = cos(input->facing_pitch);
-#else
-	real cos_pitch = (real)cos(input->facing_pitch);
-#endif
+	unrounded_real cos_pitch = (unrounded_real)cos(input->facing_pitch);
 	vector3f facing;
 	facing.i = (real)(cos(input->facing_yaw) * cos_pitch);
 	facing.j = (real)(sin(input->facing_yaw) * cos_pitch);
@@ -1618,6 +1623,7 @@ void player_apply_unit_controls(long player_index, long unit_index, s_player_act
 	control.desired_heading = desired_heading;
 	control.throttle = projected_movement;
 
+	// The control record carries the bits of each pressure in a long.
 	*(real *)&control.main_fire_pull = input->main_weapon_pressure;
 	*(real *)&control.offhand_fire_pull = input->offhand_weapon_pressure;
 	control.weapons = input->desired_weapons;
@@ -1637,8 +1643,9 @@ void player_apply_unit_controls(long player_index, long unit_index, s_player_act
 	unit_apply_control_state(unit_index, &control);
 }
 
-// Finds the best thing near the player to use, take, enter or flip, and the enemy in melee reach. The output
-// is an s_target_candidate followed by the index of that enemy. A player who rides finds nothing.
+// Finds the best thing near the player to use, take, enter or flip, and the enemy in melee reach. The search
+// treats the reference in s_player_action_target as an s_target_candidate. Its melee index follows
+// that reference. A player riding in another object or without a unit gets NONE for both indices.
 // @retail 0x151110
 void __stdcall player_find_interaction_target(long player_index, void *output)
 {
@@ -1646,7 +1653,7 @@ void __stdcall player_find_interaction_target(long player_index, void *output)
 	/* Both clears match the original's code. */
 	memset(output, 0, sizeof(s_player_action_target));
 	memset(output, 0, sizeof(s_target_candidate));
-	((s_target_candidate *)output)->object_index = NONE;
+	((s_player_action_target *)output)->reference.index = NONE;
 	((s_player_action_target *)output)->melee_target_index = NONE;
 	long unit_index = player->unit_index;
 	if (unit_index == NONE)
@@ -1802,8 +1809,9 @@ void __stdcall player_touch_item(long player_index, long object_index)
 	game_engine_on_player_at_weapon(object_index, player_index);
 }
 
-// Checks up to 16 nearby objects for weapons and equipment to touch. Children of crates and machines
-// share that limit with the initial search results.
+// Lets a player on foot collect nearby weapons, ammunition and equipment by touch.
+// The search checks up to 16 objects. Children of crates and machines share that limit
+// with the initial search results.
 // @retail 0x1508e0
 void __stdcall player_touch_nearby_items(long player_index)
 {
@@ -1854,8 +1862,9 @@ PRIVATE inline s_unit_record *trading_unit_get(long object_index)
 	return object;
 }
 
-// Read the primary hand's weapon as unit_get_current_weapon does. The repeated evaluation of the unit index and
-// unused local_header match the original's code.
+// Read the primary hand's weapon as unit_get_current_weapon does.
+// unit_weapon_in_slot takes a view of the same hand slots and weapon indices as s_unit_record.
+// The repeated evaluation of the unit index and unused local_header match the original's code.
 #define BIPED_INTERACTION_CURRENT_WEAPON(unit_index_expr, out_weapon) \
 	do \
 	{ \
@@ -1864,8 +1873,9 @@ PRIVATE inline s_unit_record *trading_unit_get(long object_index)
 		(out_weapon) = unit_weapon_in_slot(local_unit, local_unit->current_weapon_index); \
 	} while (0)
 
-// Tests whether a player can trade primary weapons with a nonhostile AI unit. The player must be close,
-// stand in front of the unit and aim toward its head. Each must be able to take the other's weapon.
+// Returns true if the player and an AI unit can trade primary weapons. The caller rules out enemies.
+// The player must be close, stand in front of the unit and aim toward its head.
+// Each must be able to take the other's weapon.
 // Even a failed trade check can request weapon animations.
 // @retail 0xe5470
 bool __stdcall player_can_trade_weapons(long player_index, long unit_index)

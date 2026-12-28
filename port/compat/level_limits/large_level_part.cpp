@@ -1,5 +1,6 @@
-// A part of a level on its way into memory. The game has room for 512 clusters, 512 portals of 64 points, 1,024
-// instances, 64 background sounds and 64 sound environments.
+// Tests that the game refuses to load a level part if any one count exceeds its limit.
+// A part can have 512 clusters, 512 portals of 64 points each, 1,024 instances, 64 background sounds
+// and 64 sound environments.
 
 #include "../../../src/map_tags_and_load_progress.cpp"
 #include "../network_limits/limits.h"
@@ -22,7 +23,7 @@ static s_structure_bsp_tag part;
 static s_structure_portal portals[PORTALS + 1];
 static s_tag_instance tags[1];
 
-/* Loads the part with another number in one of its counts, which then gets its old number back. */
+/* Returns true if the part loads with the given count. Restores the original count after the attempt. */
 static bool loads_with(long &count, long number)
 {
 	long before = count;

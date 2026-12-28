@@ -1,5 +1,8 @@
 // @flags /O2 /arch:SSE /Gr
 /* Actors run up to their targets and strike them or leap at them. Three triggers enable aggressive pursuit.
+   All three triggers return no replacement behavior. A prop reference links the actor to a target.
+   The observation comes from the shared prop or the actor's private tracking record.
+   The observation and tracking lookups take the full reference behind the node view.
    Start at actor_behavior_melee_move and actor_behavior_leap_melee_move. */
 
 #include "unit_request_dispatch.h"
@@ -44,7 +47,6 @@ enum
 	k_melee_states = 0x7c0, // Alert states 6 through 9 on foot.
 	k_allow_restricted_strike_flag = 1,
 	k_aggressive_pursuit_flag = 2,
-	_melee_end_time = 3,
 	_leap_end_time = 4,
 	_melee_cooldown_modifier = 0x15,
 	_dialogue_start_melee = 0x1f,
@@ -90,7 +92,7 @@ struct s_actor_melee_state
 	real extended_strike_reach;
 };
 
-// The move callbacks also test the whole slot before taking a pointer to local_variables.
+// The move callbacks test attack flags through the slot before taking a pointer to the attack state after the header.
 struct s_actor_melee_slot
 {
 	s_slot_header header;
@@ -134,7 +136,7 @@ short __stdcall actor_behavior_lone_aggression_trigger(long actor_index, s_slot 
 				break;
 			}
 			other = actor_get(other_index);
-			other_index = other->next_index;
+			other_index = other->next_clump_actor_index;
 		} while (other == actor || other->behavior_class != actor->behavior_class);
 	}
 	return g_actor_behavior_result_none;
@@ -167,7 +169,7 @@ short __stdcall actor_behavior_threat_aggression_trigger(long actor_index, s_slo
 // Otherwise ends the attack if a strike has started or the behavior is disabled.
 // In all other cases the attack continues.
 // @retail 0x1a9cf0
-short __stdcall actor_behavior_melee_evaluate(long actor_index, s_slot *slot, bool candidate_slot)
+short __stdcall actor_behavior_melee_evaluate(long actor_index, s_slot *slot, bool candidate_slot_byte)
 {
 	short result = g_actor_behavior_result_continue;
 	s_actor_melee_slot *state = (s_actor_melee_slot *)slot;
@@ -193,8 +195,9 @@ done:
 	return result;
 }
 
-// Renew the approach to the requested distance. If the goal fails, hold position and prevent
-// another path update this tick.
+// Renews the path to the current target with the requested goal radius while the actor is approaching.
+// A failed request clears approaching and sets approach_failed. The actor holds position and
+// skips further path updates this tick.
 // @retail 0x1a9d80
 void actor_melee_update_approach(long actor_index, real distance, bool *approaching, bool *approach_failed)
 {
@@ -277,7 +280,8 @@ void __stdcall actor_behavior_melee_face_target(long actor_index, s_slot *slot)
 		actor->firing_line_crouch_ticks = 0;
 }
 
-// Starts a melee attack if the actor is grounded and enables aggressive pursuit when configured.
+// Tries to start a melee attack and returns true if it starts. The actor must be grounded.
+// A successful start enables aggressive pursuit when the melee settings call for it.
 // @retail 0x1aa990
 bool __stdcall actor_behavior_melee_start(long actor_index, s_slot *slot)
 {
@@ -368,7 +372,7 @@ void __stdcall actor_behavior_leap_melee_control(long actor_index, s_slot *slot)
 	}
 }
 
-// Returns true if the actor can start a melee attack with the timing of the leap animation.
+// Initializes a melee attack with the timing of the leap animation and returns true on success.
 // @retail 0x1ab380
 bool __stdcall actor_behavior_leap_melee_start(long actor_index, s_slot *slot)
 {
@@ -433,8 +437,9 @@ static c_slot_mask_initializer actor_leap_melee_initialize_mask(g_actor_behavior
 	g_actor_behavior_leap_melee_mask);
 
 // Pursues the target and returns true while the attack can continue.
-// Requests a strike when the target's predicted position is in reach and in front of the actor,
-// or when the actor can strike a close target behind it.
+// At close range the actor can strike behind it or try a forward strike without
+// predicting the target's motion. Farther away it tests the predicted position
+// against the reach of the normal strike, then the extended strike if available.
 // Returns false once the strike is over or the actor gives up the attack.
 // @retail 0x1aa0d0
 bool __stdcall actor_behavior_melee_move(long actor_index, s_slot *slot)
@@ -445,7 +450,7 @@ bool __stdcall actor_behavior_melee_move(long actor_index, s_slot *slot)
 		!((s_actor_melee_slot *)slot)->attack.should_abort && !((s_actor_melee_slot *)slot)->attack.approach_failed)
 	{
 		// Check the pursuit limits while the actor is still closing on the target.
-		s_actor_melee_state *state = (s_actor_melee_state *)slot->local_variables;
+		s_actor_melee_state *state = &((s_actor_melee_slot *)slot)->attack;
 		s_prop_node_view *target_prop = NULL;
 		if (actor->prop_ref_index != NONE)
 		{
@@ -490,7 +495,7 @@ bool __stdcall actor_behavior_melee_move(long actor_index, s_slot *slot)
 		else if (target_prop)
 		{
 			s_actor_object_observation *target_motion = prop_state_get_from_ref((s_prop_datum *)target_prop);
-			s_prop_view_fields *target_view = (s_prop_view_fields *)prop_view_get_from_node((s_prop_datum *)target_prop);
+			s_prop_tracking_view *target_view = prop_view_get_from_node((s_prop_datum *)target_prop);
 			long unit_index = actor->unit_index;
 			if (!unit_animation_blocks_new_action(unit_index))
 			{
@@ -558,7 +563,8 @@ bool __stdcall actor_behavior_melee_move(long actor_index, s_slot *slot)
 						goto update_movement;
 				}
 
-				// Forward strikes need the horizontal strike direction within 30 degrees of the facing direction.
+				// Check facing for forward strikes unless the actor can ignore it or the strike has no horizontal
+				// direction. For an actor facing level, the strike must be within 30 degrees of its heading.
 				if (!state->can_ignore_facing && (state->strike_type == _actor_strike_normal ||
 					state->strike_type == _actor_strike_restricted || state->strike_type == _actor_strike_extended))
 				{
@@ -574,7 +580,9 @@ bool __stdcall actor_behavior_melee_move(long actor_index, s_slot *slot)
 				memset(&request, 0, sizeof(request));
 				request.melee_animation.animation_variant = state->strike_type;
 				request.type = _unit_request_melee;
-				// Copy only the horizontal heading. Keep byte addressing for the local request's stack layout.
+				// Copy only the horizontal heading into request.melee_animation.facing.xy.
+				// Both addresses below are &request.melee_animation.facing.xy.
+				// Keep byte addressing for the local request's stack layout.
 				*(point2f *)((byte *)&request + (long)offsetof(s_unit_request, melee_animation.facing.xy)) =
 					strike_direction.xy;
 				request.melee_animation.has_melee_facing = true;
@@ -618,8 +626,9 @@ bool __stdcall actor_behavior_melee_move(long actor_index, s_slot *slot)
 // A previous recovery, abort or failed approach gives false. An abort on this call takes effect
 // on the next call. Preparing an attack requires a tracked target.
 // The actor closes on the target and uses its predicted distance to decide whether to leap
-// at its current position. Before takeoff, a nonflying target below the minimum distance
-// prompts a switch to ordinary melee.
+// at its current position. Before a strike starts or a leap is pending or requested,
+// a nonflying target already inside the minimum distance prompts a switch to ordinary melee.
+// A predicted distance inside that limit can abort the leap without requesting a switch.
 // @retail 0x1aab50
 bool __stdcall actor_behavior_leap_melee_move(long actor_index, s_slot *slot)
 {
@@ -631,7 +640,7 @@ bool __stdcall actor_behavior_leap_melee_move(long actor_index, s_slot *slot)
 		result = !((s_actor_melee_slot *)slot)->attack.should_abort && !((s_actor_melee_slot *)slot)->attack.approach_failed;
 		if (result)
 		{
-			s_actor_melee_state *state = (s_actor_melee_state *)slot->local_variables;
+			s_actor_melee_state *state = &((s_actor_melee_slot *)slot)->attack;
 			s_actor_view *actor = actor_get(actor_index);
 			s_character_melee_settings *settings = (s_character_melee_settings *)actor_get_character_melee_settings(
 				actor_index);
@@ -676,7 +685,7 @@ bool __stdcall actor_behavior_leap_melee_move(long actor_index, s_slot *slot)
 			else if (!state->is_leap_pending)
 			{
 				s_actor_object_observation *target_motion = prop_state_get_from_ref((s_prop_datum *)target_prop);
-				s_prop_view_fields *target_view = (s_prop_view_fields *)prop_view_get_from_node((s_prop_datum *)target_prop);
+				s_prop_tracking_view *target_view = prop_view_get_from_node((s_prop_datum *)target_prop);
 				bool should_strike = false;
 				vector3f strike_direction;
 				if (k_close_strike_distance > target_prop->distance)
@@ -720,7 +729,8 @@ bool __stdcall actor_behavior_leap_melee_move(long actor_index, s_slot *slot)
 						}
 						else if (settings->maximum_leap_distance > target_distance)
 						{
-							// If the first arc fails, retry just above the minimum launch speed.
+							// If the first arc fails and the minimum launch speed is below the retry limit,
+// try again just above that minimum.
 							real speed = settings->launch_speed;
 							real arc_vertical_speed;
 							real arc_horizontal_speed;
@@ -756,8 +766,8 @@ bool __stdcall actor_behavior_leap_melee_move(long actor_index, s_slot *slot)
 						else if (0.0f > target_distance)
 						{
 							vector3f relative_velocity;
-							vector3d_from_points3d((point3f const *)&object->velocity,
-								(point3f const *)&target_motion->velocity, &relative_velocity);
+							vector3d_from_points3d(&object->velocity.xyz,
+								&target_motion->velocity.xyz, &relative_velocity);
 							if (dot3f(&relative_velocity, &strike_direction) > k_relative_speed_threshold)
 								should_strike = true;
 						}
@@ -777,7 +787,9 @@ bool __stdcall actor_behavior_leap_melee_move(long actor_index, s_slot *slot)
 					point2f horizontal_direction = strike_direction.xy;
 					if (normalize2d(&horizontal_direction) > 0.0f)
 					{
-						/* The facing limit is about 18 degrees before the leap request and 90 degrees after. */
+						/* For an actor facing level, the limit is about 18 degrees before the leap request
+   and 90 degrees after. The test uses the horizontal part of the actor's forward
+   vector without normalizing it. */
 						real minimum_alignment = state->has_requested_leap ? k_after_leap_request_facing_cosine : k_leap_facing_cosine;
 						if (minimum_alignment > actor->forward.i * horizontal_direction.x + actor->forward.j *
 							horizontal_direction.y)
@@ -795,7 +807,8 @@ bool __stdcall actor_behavior_leap_melee_move(long actor_index, s_slot *slot)
 					memset(&request, 0, sizeof(request));
 					request.melee_animation.animation_variant = _actor_strike_normal;
 					request.type = _unit_request_melee;
-					// As in the running strike, keep the byte offset to the local request's horizontal heading.
+					// request_facing points to request.melee_animation.facing.xy.
+					// As in the running strike, keep the byte offset for the local request's stack layout.
 					point2f *request_facing = (point2f *)((byte *)&request +
 						(long)offsetof(s_unit_request, melee_animation.facing.xy));
 					*request_facing = strike_direction.xy;
@@ -871,7 +884,7 @@ short __stdcall actor_behavior_melee_priority(long actor_index)
 			{
 				s_prop_node_view *target_prop = prop_node_get(actor->prop_ref_index);
 				s_actor_object_observation *target_state = prop_state_get_from_ref((s_prop_datum *)target_prop);
-				s_prop_view_fields *target_view = (s_prop_view_fields *)prop_view_get_from_node((s_prop_datum *)target_prop);
+				s_prop_tracking_view *target_view = prop_view_get_from_node((s_prop_datum *)target_prop);
 				vector3f const *facing = &actor->forward;
 				// Ground attackers rule out flying targets here.
 				if ((actor->is_flying || !target_state->is_flying) && target_prop->visual_detection_level >= _detection_faint)
@@ -893,8 +906,8 @@ short __stdcall actor_behavior_melee_priority(long actor_index)
 							result = k_actor_priority_urgent;
 						}
 						else if (target_state->vehicle_index == NONE && settings->initiation_range >= target_prop->distance &&
-							(actor->times[_melee_end_time] == NONE ||
-								(real)(game_time_clock_tick_count() - actor->times[_melee_end_time]) *
+							(actor->times[k_melee_timer] == NONE ||
+								(real)(game_time_clock_tick_count() - actor->times[k_melee_timer]) *
 								g_game_time_globals->seconds_per_tick >
 								game_get_campaign_modifier(_melee_cooldown_modifier) * settings->cooldown_time))
 						{
@@ -913,6 +926,7 @@ short __stdcall actor_behavior_melee_priority(long actor_index)
 
 // Initializes the attack and returns true if combat restrictions allow it and melee settings are present.
 // Resets the attack, sets the strike timing and reach and requests a callout if there is a target.
+// With melee restricted but firing allowed, the restriction test itself needs the settings.
 // A leap uses the configured reach, while a running strike can gain reach from the animation's travel.
 // @retail 0x1aa750
 bool __stdcall actor_melee_initialize_attack(long actor_index, s_slot *slot, bool is_leap)
@@ -948,7 +962,8 @@ bool __stdcall actor_melee_initialize_attack(long actor_index, s_slot *slot, boo
 				&duration_ticks, &total_travel))
 			{
 				short delay_ticks = event_ticks;
-				/* Without an event, predict the strike halfway through the animation, a leap at once. */
+				/* Without a hit event, use half the animation time and travel for the ordinary
+				   strike. For a leap, use zero time and travel. */
 				if (delay_ticks == NONE)
 				{
 					if (is_leap)
@@ -990,7 +1005,9 @@ bool __stdcall actor_melee_initialize_attack(long actor_index, s_slot *slot, boo
 				if (unit_animation_get_timing(unit_index, _string_id_current, animation_set, &extended_event_ticks,
 					&extended_event_travel, &extended_duration_ticks, &extended_total_travel))
 				{
-					// The extended strike uses travel over the whole animation, but leads only to the event.
+					// The extended strike gets its reach from the whole animation.
+					// Prediction uses a fraction of the time to the hit event.
+					// With no event, the delay stays NONE. There is no halfway fallback here.
 					state->extended_strike_delay_ticks = extended_event_ticks;
 					state->extended_strike_reach = extended_total_travel;
 				}

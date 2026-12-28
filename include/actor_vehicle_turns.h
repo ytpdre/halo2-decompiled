@@ -45,18 +45,20 @@ union point3f;
 union vector3f;
 struct s_obstacle_list;
 
-/* Returns true if the turn counts as clear, even if one edge is blocked.
+/* Return true if the center and at least one edge get through the turn and no tested obstacle overlaps it.
+   Without a starting sector, return true without testing the turn.
    Trace the center and both edges in steps of at most 45 degrees. Each blocked edge costs 20%
-   of the score. A blocked center or two blocked edges stop the arc at the blocked step and return
-   false. The optional obstacle list can also lower the score and block the turn, ignoring bipeds
-   controlled by hostile actors. Without a starting sector the turn counts as clear. */
+   of the score, even when the turn passes. A blocked center or two blocked edges stop the arc
+   at the blocked step and return false. An overlap with an obstacle on the optional list lowers
+   the score and returns false. Ignore bipeds controlled by hostile actors. */
 bool __fastcall actor_vehicle_is_turn_clear(
 	long actor_index, s_actor_vehicle_turn *turn, s_character_vehicle_entry const *settings,
 	point3f const *position, vector3f const *facing, vector3f const *left, real turn_radius,
 	s_obstacle_list const *obstacle_list);
 
-/* Choose the highest scoring arc and calculate facing and throttle.
-   A blocked arc can still win after the clearance penalty.
+/* Choose an arc for the waypoint and calculate facing and throttle.
+   Test the highest scoring arc first. Accept it if it counts as clear.
+   A blocked arc can still win if it ranks first again after the clearance penalty.
    Between path updates, keep the turn until the vehicle nearly faces or passes its exit.
    Pass zero saves the previous throttle. Throttle ranges from -1 to 1.
    Reverse arcs request full reverse speed. Speed correction can also give a forward arc

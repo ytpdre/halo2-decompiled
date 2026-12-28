@@ -1,4 +1,5 @@
 /* Joints and contacts write rows for the physics solver, one per direction of force or torque.
+   s_havok_rotation_matrix multiplies rotations and expresses an inertia tensor in a new frame.
    The joint frames, starting at s_havok_hinge_frames, give the pivots and axes in each body.
    A joint header identifies the two bodies, the first row and the space for the results.
    Contact modifiers can also schedule callbacks. */
@@ -17,7 +18,8 @@
 struct s_havok_rotation_matrix
 {
 	hkRotation columns;
-	/* Stores left times right in this matrix. The destination must be separate from left. */
+	/* Stores left times right in this matrix. The second function transposes right first.
+	   Both functions require a destination separate from left. */
 	void havok_rotation_multiply(hkRotation const *left, hkRotation const *right);
 	void havok_rotation_multiply_by_transpose(hkRotation const *left, hkRotation const *right);
 	/* Expresses the tensor in the new frame by computing R * M * R^T. */
@@ -25,17 +27,13 @@ struct s_havok_rotation_matrix
 };
 CHECK_SIZE(s_havok_rotation_matrix, 0x30);
 
-/* The builder uses c_query_transform at motion offset 0x80. s_havok_joint_body_view
-   in havok_joint_solver.h reads the same transform as vector columns. */
-struct s_havok_constraint_body_view
+/* The builders read a rigid body's world pose as three axes and an origin.
+   The hinge and ragdoll solvers use s_havok_joint_body_view for the same columns. */
+struct s_havok_constraint_body_view : hkRigidBody
 {
-	unsigned char unknown00[8];
-	void *world;
-	unsigned char unknown0c[0x3c - 0xc];
-	unsigned char *motion;
 	__forceinline c_query_transform const *transform() const
 	{
-		return (c_query_transform const *)(motion + (long)offsetof(c_havok_body_motion_state, m_transform));
+		return (c_query_transform const *)&m_motion->m_transform;
 	}
 };
 
@@ -48,16 +46,18 @@ void __cdecl havok_solver_set_spring_error(float length_error, __m128 const *sol
 void __cdecl havok_solver_begin_contact_modifier(s_havok_contact_modifier_pair const *pair,
 	s_havok_contact_operation_cursors *output);
 
-/* Reserves payload_bytes after the eight-byte callback header and returns their address. input is unused. */
+/* Schedules a callback for the solver and returns space for the caller to fill in its arguments.
+   The eight-byte header and payload_bytes together must fit in 255 bytes. unused_input is ignored. */
 void *__cdecl havok_solver_append_callback(t_havok_solver_callback callback, long payload_bytes,
-	void const *input, s_havok_contact_operation_cursors *output);
+	void const *unused_input, s_havok_contact_operation_cursors *output);
 
+/* Returns the world pose of either body of a joint. */
 static __forceinline c_query_transform const *havok_constraint_get_body_transform(void const *body)
 {
 	return ((s_havok_constraint_body_view const *)body)->transform();
 }
 
-/* Each description of a joint takes the two bodies and the joint's frame in each of them. */
+
 struct s_havok_hinge_frames
 {
 	hkRigidBody *body_a;
@@ -121,7 +121,8 @@ struct s_havok_prismatic_frames
 		__m128 const *axis_b, __m128 const *perpendicular_a, __m128 const *perpendicular_b);
 };
 
-/* This view of s_havok_spring_description uses the rigid bodies to transform the pivots. */
+/* Initializes the spring's rest length to the distance between its anchors in world space.
+   This view of s_havok_spring_description uses the rigid bodies to transform the pivots. */
 struct s_havok_spring_anchors
 {
 	hkRigidBody *body_a;

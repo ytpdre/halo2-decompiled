@@ -1,8 +1,10 @@
 // @flags /O2 /arch:SSE /Gr
 /* Multiplayer scoring uses the victim's damage history to credit kills, assists and betrayals.
    Start at game_engine_score_unit_death. The scores stand in one table, s_statborg, with a row for each player
-   and each team. They carry across rounds, and the host replicates them: it sends every row that has changed to
-   the other machines. Taking the address of an argument keeps its stack slot for later reads. */
+   and each team. A kill streak ends at death or at the end of a round. A kill chain counts successive
+   kills at most four seconds apart. Scores carry across rounds. The host sends a row to the other machines when any of its
+   nine shared columns changes. Player streaks and the last kill time stay local.
+   Taking the address of an argument keeps its stack slot for later reads. */
 
 #include "game_loop.h"
 #include "game_time.h"
@@ -116,17 +118,18 @@ void game_engine_record_kill(long player_index, s_statborg *statistics, long cha
 		game_results_add_category_statistic(index, _category_headshots, damage_category, 1);
 
 	// Save a new personal best within the limits of the results table.
-	// The lookup below reaches statistics->players[index] from the table header.
-	// Its player member skips the four header bytes after stepping by the size of each row.
 	long previous_best = NONE;
 	if (g_game_results.enabled)
 	{
 		long result = NONE;
 		if (index != NONE)
-			result = g_game_results.counters.groups[index][k_longest_streak_counter].value;
+			result = g_game_results.counters.player_counters[index][k_longest_streak_counter].value;
 		previous_best = result;
 	}
 	++statistics->players[index].kill_streak;
+	// The lookup reaches statistics->players[index] from the table header.
+	// Its player member skips the four header bytes after stepping by the size of each row.
+	// The streak, chain and last kill time all use this same base.
 	s_statborg_player_lookup *row = (s_statborg_player_lookup *)((byte *)statistics + index * (long)sizeof(s_statborg_player));
 	short streak = row->player.kill_streak;
 	if ((short)previous_best < streak)
@@ -139,7 +142,7 @@ void game_engine_record_kill(long player_index, s_statborg *statistics, long cha
 			long maximum = g_game_results_statistic_table[k_longest_streak_counter].maximum;
 			if (index != NONE)
 			{
-				s_game_results_counter *counter = &g_game_results.counters.groups[index][k_longest_streak_counter];
+				s_game_results_counter *counter = &g_game_results.counters.player_counters[index][k_longest_streak_counter];
 				counter->value = streak_length < minimum ? minimum : (streak_length > maximum ? maximum : streak_length);
 			}
 		}
@@ -154,7 +157,7 @@ void game_engine_record_kill(long player_index, s_statborg *statistics, long cha
 		{
 			long result = NONE;
 			if (team != NONE)
-				result = g_game_results.counters.counters[team][k_longest_streak_counter].value;
+				result = g_game_results.counters.team_counters[team][k_longest_streak_counter].value;
 			team_maximum = result;
 		}
 		if ((short)team_maximum < row->player.kill_streak)
@@ -173,9 +176,10 @@ void game_engine_record_kill(long player_index, s_statborg *statistics, long cha
 
 void game_results_record_kill(long player_index, long victim_index, byte damage_code);
 
-void game_results_add_versus_statistic(long player_index, long statistic_index, long opponent_index, long delta);
+void game_results_add_versus_statistic(long player_slot, long statistic_index, long opponent_slot, long delta);
 void game_engine_record_betrayal_assist(long victim_index, long player_index, s_statborg_columns *table);
 
+// Returns true if this player appears earlier in the list of assists or betrayal assists.
 static inline bool player_list_contains(long const *players, long count, long player_index)
 {
 	for (long i = 0; i < count; ++i)
@@ -208,11 +212,11 @@ void __stdcall game_engine_score_unit_death(s_statborg *score_table, long object
 	s_unit_record *unit = (s_unit_record *)OBJECT_DATUM_AT(object_index);
 
 	// An enemy named in the report has exclusive claim to the kill.
-	short reported_slot = NONE;
+	short reported_damage_source_index = NONE;
 	bool consider_other_attackers = true;
 	if (reported_player != NONE && game_is_team_hostile((short)victim_team, (short)reported_team))
 		consider_other_attackers = false;
-	short credited_slot = NONE;
+	short credited_damage_source_index = NONE;
 	real most_damage = -FLT_MAX;
 	s_unit_damage_source *record;
 	short i;
@@ -225,7 +229,7 @@ void __stdcall game_engine_score_unit_death(s_statborg *score_table, long object
 		if (player_index == NONE)
 			continue;
 		if (player_index == reported_player)
-			reported_slot = i;
+			reported_damage_source_index = i;
 		else
 		{
 			if (!consider_other_attackers)
@@ -237,22 +241,22 @@ void __stdcall game_engine_score_unit_death(s_statborg *score_table, long object
 		// The unsigned cutoff excludes all normal hit times during the first six seconds.
 		if ((dword)record->time > (dword)credit_cutoff && record->amount > most_damage)
 		{
-			credited_slot = i;
+			credited_damage_source_index = i;
 			most_damage = record->amount;
 		}
 	}
 
 	// Only a valid damage source can set the threshold for assists.
-	if (credited_slot == NONE)
-		credited_slot = reported_slot;
+	if (credited_damage_source_index == NONE)
+		credited_damage_source_index = reported_damage_source_index;
 	bool kill_uncredited = false;
 	real assist_threshold = 0.0f;
 	long assist_count = 0;
 	long betrayal_assist_count = 0;
-	if (credited_slot != NONE)
+	if (credited_damage_source_index != NONE)
 	{
-		s_unit_damage_source const *selected_record = &unit->damage_sources[credited_slot];
-		damage_code = unit->damage_codes[credited_slot];
+		s_unit_damage_source const *selected_record = &unit->damage_sources[credited_damage_source_index];
+		damage_code = unit->damage_codes[credited_damage_source_index];
 		if (datum_get_inlined(g_player_records, selected_record->player_index))
 		{
 			killer = selected_record->player_index;
@@ -374,7 +378,8 @@ void __stdcall game_engine_score_unit_death(s_statborg *score_table, long object
 }
 
 // Adds delta, as a signed short, to one column of a player's row and keeps it within the score limits.
-// The game results get the new total in their own table under counter, or nothing if counter is NONE.
+// If counter is not NONE and game results are enabled and unlocked, the results table records
+// the new total under counter, subject to its own limits.
 // Team variants can apply the same change to the player's team.
 // @retail 0x1e9ce0
 void game_engine_add_player_statistic(long player_index, long counter, s_statborg *statistics,
@@ -417,8 +422,8 @@ void game_engine_reset_player_statistics(long player_index, s_statborg_columns *
 		simulation_entity_mark_changed(g_multiplayer_match_state->statborg_entity_index, 1 << index);
 }
 
-// Round scores carry into the totals and player streaks start over. During the finish
-// countdown the last round's scores stay in the table.
+// Adds each player's and team's round score to its match total and resets player kill streaks
+// and multiple-kill counts. Clears the round scores unless the finish countdown has started.
 // @retail 0x1e97b0
 void game_engine_accumulate_round_scores(s_statborg *table)
 {
@@ -463,7 +468,8 @@ struct s_score_update_packet
 };
 CHECK_SIZE(s_score_update_packet, 0x1b0);
 
-// Copy the changed columns and tell the caller whether it can omit this row.
+// Copy the changed columns and return true if all columns already matched.
+// The caller can omit an unchanged row from the update.
 PRIVATE __forceinline bool update_player_score_row(short *destination, const short *source)
 {
 	bool same = true;
@@ -639,7 +645,7 @@ bool __stdcall game_engine_apply_statistics_update(void *statistics_state, long 
 							if (index < g_player_records->high_water_index)
 							{
 								s_player_datum *entry = (s_player_datum *)(g_player_records->data + index * g_player_records->size);
-								if (entry->identifier && entry->identifier == player_index >> 16)
+								if (entry->identifier && entry->identifier == player_index >> k_record_pool_salt_shift)
 									player = entry;
 							}
 							if (player && player->user_index != NONE)

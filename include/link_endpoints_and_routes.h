@@ -1,5 +1,5 @@
-/* The packet link opens the game, message and loopback endpoints, routes packets to connections and keeps
-   traffic samples. */
+/* The packet link opens the game, message and loopback endpoints, routes packets to connections and counts
+   traffic. The network observer uses the sample functions to track packet loss and congestion. */
 
 #ifndef LINK_ENDPOINTS_AND_ROUTES_H
 #define LINK_ENDPOINTS_AND_ROUTES_H
@@ -40,7 +40,8 @@ bool __fastcall network_link_open(c_packet_link *link);
 bool __fastcall network_link_initialize(c_packet_link *link);
 
 /* Returns the first matching connection index or NONE. The address comparison ignores the port.
-   A loopback receiving endpoint selects the connection at the opposite end. */
+   Use endpoint 0 for an ordinary connection. Loopback endpoints 1 and 2 each select the connection
+   that sends through the other endpoint. */
 long __fastcall network_link_find_connection(
 	c_packet_link *link, long endpoint_index, s_network_address_and_port const *address);
 
@@ -52,17 +53,18 @@ bool __fastcall network_link_add_route(
 	c_packet_link *link, long connection_index, long local_sequence, s_network_address_and_port const *address);
 
 /* Discards all routes and closes the connections the loop visits.
-   Closing a connection moves the last route into its slot.
+   Closing a connection moves the last route into its slot unless the removed route is already last.
    The loop skips that replacement, so some connections can stay open. */
 void __fastcall network_link_close_connections(c_packet_link *link);
 
-/* Updates the connections in route order and closes one whose machine cannot be reached. A connection that closes
-   can bring the last route into its slot. The loop skips that connection's update and can clear its
-   host_unreachable flag without closing it. */
+/* Updates connections in route order and closes each one it visits if its route reports an unreachable host
+   and the connection is still open. Closing a connection can move the last route into its slot.
+   The loop skips the replacement's update and can clear its host_unreachable flag without closing it. */
 void __fastcall network_link_update_connections(c_packet_link *link);
 
-/* Sends a message without a connection. If supplied, size_out receives the estimated bytes on the wire
-   including transport overhead, even on send failure. A payload too large for the payload buffer gives zero.
+/* Sends the gateway's packet without a connection. The packet can contain several messages.
+   If supplied, size_out receives the estimated bytes on the wire including transport overhead,
+   even on send failure. A payload too large for the payload buffer gives zero.
    One that fits the buffer but exceeds k_maximum_packet_bytes gets an estimate and is never sent. */
 void network_link_send_out_of_band(
 	c_packet_link *link, s_bitstream const *stream, s_network_address_and_port const *address, long *size_out);
@@ -78,8 +80,9 @@ void __fastcall network_link_send_connection_packet(
 	c_packet_link *link, long connection_index, s_bitstream const *stream, long voice_size,
 	void const *voice, long *size_out);
 
-/* Receives the packets that wait at the endpoints and passes them on. After each packet the search starts again at
-   endpoint zero. A full pass without a packet from a valid address ends the receive loop. */
+/* Receives nonempty packets and passes on those that have a valid address and format.
+   A nonempty packet from a valid address restarts the search at endpoint zero, even if its format is invalid.
+   A full pass without such a packet ends the receive loop. */
 void __fastcall network_link_receive(c_packet_link *link);
 
 /* Returns true if the address is the IPv4 loopback address, 127.0.0.1. */

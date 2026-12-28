@@ -7,6 +7,7 @@
 
 #include "saved_game_variant_types.h"
 #include "object_kinds.h"
+#include "object_datum.h"
 #include "object_placement_data.h"
 #include "base_definitions.h"
 #include "model_tag.h"
@@ -196,9 +197,9 @@ s_scenario_object_placement *scenario_lookup_spawn_record(long type, long index)
 	return result;
 }
 
-// Tells whether an object without a name outlives a BSP switch, hidden while its section is unloaded.
-// Units, items, machines, controls, crates and creatures can persist by type alone.
-// Unnamed scenery persists only if its model has damage data.
+// Returns true if a BSP switch hides an unnamed object instead of deleting it when it cannot stay.
+// Units, items, machines, controls, crates and creatures qualify by type alone.
+// Unnamed scenery qualifies only if its model has damage data.
 // @retail 0xd5990 standard
 bool object_placement_can_persist(long type, long tag_index)
 {
@@ -283,8 +284,10 @@ long object_placement_get_bsp_policy(s_scenario_object_placement const *record)
 	return result;
 }
 
-/* Tells whether the map load creates this placement. It includes named objects, persistent objects and
-   any placement not restricted to its origin BSP, but no placement marked to skip automatic creation. */
+/* Returns true if the placement qualifies for automatic creation at map load. Named objects, persistent
+   objects and placements with a policy other than origin only qualify unless they skip automatic creation.
+   An explicit BSP mask qualifies even if it lists only the origin BSP.
+   The caller can still skip an existing object, and creation can fail. */
 // @retail 0xd59f0
 bool object_placement_is_map_spawn(s_scenario_object_placement const *record)
 {
@@ -451,7 +454,7 @@ bool object_can_use_bsp_transition(long object_index, long key)
 
 				if (object_index != NONE &&
 					trigger_volume_contains_point(trigger_volume_index,
-						&((s_placement_object_header *)objects->data)
+						&((s_object_header_datum *)objects->data)
 							[object_index & k_object_pool_index_mask].object->bounds_center))
 				{
 					result = true;
@@ -464,8 +467,9 @@ bool object_can_use_bsp_transition(long object_index, long key)
 	return result;
 }
 
-// Checks whether the object can cross into the requested BSP through the transition volumes.
-// The object's own BSP is the departure point. Both directions share the same volume references.
+// Returns true if the object can enter the requested BSP. A destination of NONE fails.
+// The object's own BSP is the departure point. If it is NONE or already matches the destination,
+// the object passes without a volume test. Otherwise both directions use the same volume references.
 // @retail 0xd5460
 bool object_placement_can_cross_bsp(short previous_bsp_index, short bsp_index, long object_index)
 {
@@ -489,8 +493,9 @@ bool object_placement_can_cross_bsp(short previous_bsp_index, short bsp_index, l
 	return result;
 }
 
-/* Tells whether an object may stay when the BSP changes. The object's policy selects the test. Only the
-   origin and mask tests use the scenario placement, which can be absent for objects from other sources. */
+/* Returns true if the object's policy lets it stay when the BSP changes. The caller must supply the
+   scenario placement for the origin and mask tests. Other policies accept NULL, since objects from
+   other sources can have no scenario placement. */
 // @retail 0xd54e0
 bool object_placement_can_stay(long object_index, s_scenario_object_placement const *record,
 	short bsp_index, short previous_bsp_index)
@@ -515,7 +520,8 @@ bool object_placement_can_stay(long object_index, s_scenario_object_placement co
 	return result;
 }
 
-// Shows an object again and puts it back into the clusters of the loaded structure.
+// Clears the flag that hides the object from placement.
+// If a structure is loaded and the object is outside the clusters, adds it to the clusters.
 __forceinline void object_placement_unhide(long object_index)
 {
 	s_placement_object *object = PLACEMENT_OBJECT(object_index);
@@ -560,8 +566,9 @@ void object_placement_hide_or_delete(long object_index)
 	}
 }
 
-/* Unhide an object that a BSP switch hid and assign it to the loaded structure.
-   Rejoining inactive clusters can mark it for deletion. */
+/* Show an object that a BSP switch hid and assign it to the loaded structure.
+   Putting it back into the map can request deletion if it lies outside all active clusters,
+   has the flag for deletion on deactivation and is not a client copy. */
 // @retail 0xd4ff0
 void object_placement_restore_hidden(long object_index)
 {
@@ -725,7 +732,9 @@ bool object_placement_build_from_scenario(s_scenario_block *palette, long type, 
 	return result;
 }
 
-// Creates the objects that the map load places. Distributed clients leave replicated objects to the host.
+// Creates automatic placements that have a name, can persist or have a policy other than origin only.
+// An explicit BSP mask qualifies even if it lists only the origin BSP.
+// Distributed clients leave replicated objects to the host.
 // With skip_existing set, a placement whose object already exists is skipped.
 // @retail 0xd5560
 void object_placement_spawn_map_objects(bool skip_existing)
@@ -772,8 +781,9 @@ struct s_scenario_object_bits
 	}
 };
 
-// Checks whether a placement can spawn in the loaded BSP. Under /Ob1 the BSP pass inlines this copy of
-// object_placement_can_spawn_here to match the original's code.
+// Returns true if the placement qualifies for creation in the loaded BSP.
+// force bypasses the initial check for automatic creation. The BSP restrictions still apply.
+// Under /Ob1 the BSP pass inlines this copy of object_placement_can_spawn_here to match the original's code.
 PRIVATE __forceinline bool object_placement_is_bsp_eligible(s_scenario_object_placement const *record, bool force)
 {
 	bool creatable = !(record->flags & k_scenario_placement_skip_automatic_flag);

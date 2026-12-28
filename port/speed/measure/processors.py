@@ -1,4 +1,4 @@
-"""Which of the host's processors a run is held to."""
+"""Measure processor use and host load. Choose processors for a run and reserve them where possible."""
 import fcntl
 import glob
 import os
@@ -6,6 +6,10 @@ import re
 import time
 
 from measure.folders import OUT
+
+# Per-processor counters in /proc/stat, up to the last one that contributes to the total.
+CPU_FIELDS = ("user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal")
+IDLE, IO_WAIT = CPU_FIELDS.index("idle"), CPU_FIELDS.index("iowait")
 
 
 def allowed():
@@ -28,15 +32,19 @@ def memory_nodes():
 
 
 def processor_times(text=None):
-    """{processor: (seconds at work, seconds of all)}, from /proc/stat's TEXT."""
+    """Return each processor's busy and total seconds from the /proc/stat text.
+    Sum the first eight counters, from user time through steal time. The later guest
+    counters repeat time already included in user and nice time.
+    Busy time excludes idle time and time waiting for I/O."""
     if text is None:
         with open("/proc/stat") as f:
             text = f.read()
     hz = float(os.sysconf("SC_CLK_TCK"))
     out = {}
     for number, counts in re.findall(r"^cpu(\d+)\s+(.*)$", text, re.M):
-        ticks = [int(x) for x in counts.split()[:8]]
-        out[int(number)] = ((sum(ticks) - ticks[3] - ticks[4]) / hz, sum(ticks) / hz)        # (3 is idle, 4 is I/O wait)
+        ticks = [int(x) for x in counts.split()[:len(CPU_FIELDS)]]
+        total = sum(ticks)
+        out[int(number)] = ((total - ticks[IDLE] - ticks[IO_WAIT]) / hz, total / hz)
     return out
 
 
@@ -51,8 +59,12 @@ def quietest(before, after, count, free, nodes=()):
     Keep them on one memory node if any node has enough eligible processors."""
     def busy(c):
         return after.get(c, (0, 0))[0] - before.get(c, (0, 0))[0]
-    groups = [sorted((c for c in node if c in free), key=lambda c: (busy(c), c)) for node in nodes]
-    groups = [g for g in groups if len(g) >= count] or [sorted(free, key=lambda c: (busy(c), c))]
+
+    def busy_order(c):
+        return busy(c), c
+
+    groups = [sorted((c for c in node if c in free), key=busy_order) for node in nodes]
+    groups = [g for g in groups if len(g) >= count] or [sorted(free, key=busy_order)]
     if len(groups[0]) < count:
         raise ValueError("%d processors asked for, and only %d allowed" % (count, len(groups[0])))
     return sorted(min((g[:count] for g in groups), key=lambda g: sum(busy(c) for c in g)))

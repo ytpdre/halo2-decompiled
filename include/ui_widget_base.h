@@ -28,7 +28,9 @@ struct s_text_interface
 	virtual void set_text(word *text) {}
 };
 
-/* Slot 15 returns the widget's text buffer. The numbered methods only fill the slots before it. */
+/* Slot 15 returns the widget's text object, or NULL if it has none.
+   Call set_text on that object to change its character buffer.
+   The numbered methods only fill the slots before it. */
 struct c_widget_text_provider
 {
 	virtual void v0() {}
@@ -90,21 +92,26 @@ public:
 		k_list_item_handler_bytes = 0x18
 	};
 
-	/* Drawing waits for the start of the animation and requires a visible, drawable widget. */
+	/* Return true if the widget is visible and drawable and its animation delay has elapsed. */
 	virtual bool can_render() { return ((c_ui_widget *)(void *)this)->c_ui_widget::can_render(); }
-	/* Slot 17 attaches the items as children (ui_list_navigation.cpp). */
+	/* Attaches the rows as children and gives them the list's controller mask.
+	   This calls the implementation of list slot 17 in ui_list_navigation.cpp. */
 	virtual void attach_items() { ((c_ui_item_list *)(void *)this)->c_ui_item_list::attach_items(); }
-	/* Slots 18 and 19 supply the first row and the number of row widgets. */
+	/* Return the row array and the number of row widgets, respectively.
+	   These correspond to list slots 18 and 19. */
 	virtual void *get_item_data() { return items; }
 	virtual long get_item_count() { return k_default_list_row_count; }
-	/* Slots 20 to 23 are those of c_postgame_statistics_list, which bind a row to its record, test its focus,
-	   fill in its statistics and answer its activation. */
+	/* Stand in for slots 20 through 23 of c_postgame_statistics_list. The bodies here are unused.
+	   The postgame methods fill a row from its current record, test its focus, write its statistics
+	   into the row's text fields and handle activation. The focus test returns true when selection
+	   is enabled and the row or one of its descendants has focus. */
 	virtual void bind_item_row(s_widget_event *item, long unused) {}
 	virtual bool focus_is_on_item(s_widget_event *item) { return false; }
 	virtual void fill_row(c_widget *item, long row) {}
-	virtual void handle_item(s_controller_reference **controller, long *item) {}
+	virtual void handle_item(s_controller_reference **controller, long *record_index) {}
 	virtual ~c_widget() {}
-	/* Slots 1, 2 and 3 assign IDs, release records and update the list (ui_list_navigation.cpp). */
+	/* Call the list methods that assign IDs and fill rows, release owned records and update the list.
+	   These are list slots 1 through 3 in ui_list_navigation.cpp. */
 	virtual void initialize() { ((c_ui_item_list *)(void *)this)->c_ui_item_list::initialize(); }
 	virtual void dispose() { ((c_ui_item_list *)(void *)this)->c_ui_item_list::dispose(); }
 	virtual void update_tree() { ((c_ui_item_list *)(void *)this)->c_ui_item_list::update_tree(); }
@@ -118,7 +125,7 @@ public:
 	   This is slot 10 in ui_list_navigation.cpp. */
 	virtual bool handle_event(s_widget_event *event)
 	{
-		return ((c_ui_item_list *)(void *)this)->c_ui_item_list::handle_event((s_widget_event *)event);
+		return ((c_ui_item_list *)(void *)this)->c_ui_item_list::handle_event(event);
 	}
 	virtual long get_screen_channel() { return 0; }
 	virtual long get_screen_window_slot() { return 0; }
@@ -126,8 +133,14 @@ public:
 	virtual void on_focus_lost() {}
 	virtual c_ui_text_base *widget_get_text_buffer() { return 0; }
 
-	/* These calls use the widget tree shared with c_ui_widget and c_ui_item_list. */
-	bool widget_has_valid_type() { return ((c_ui_widget *)(void *)this)->has_valid_type(); }
+	/* widget_type_can_take_focus returns true if the widget's type allows focus.
+	   These methods use the widget tree shared with c_ui_widget and c_ui_item_list.
+	   widget_set_focus(true) requests focus for this widget. With false, it requests focus for
+	   the parent or clears focus if there is no parent, but only if this subtree has focus.
+	   widget_is_in_focus_chain returns true if this widget or one of its descendants has the window's focus.
+	   widget_get_screen treats the topmost parent as a screen without checking its type.
+	   With no parent, it returns the widget itself if it is a screen and NULL otherwise. */
+	bool widget_type_can_take_focus() { return ((c_ui_widget *)(void *)this)->type_can_take_focus(); }
 	void widget_set_focus(bool focus) { ((c_ui_widget *)(void *)this)->set_focus(focus); }
 	bool widget_is_in_focus_chain() { return ((c_ui_widget *)(void *)this)->has_focus_in_subtree(); }
 	c_widget *widget_get_screen() { return (c_widget *)((c_ui_widget *)(void *)this)->get_screen(); }
@@ -145,27 +158,33 @@ public:
 	void widget_release_child_resources() { ((c_ui_widget *)(void *)this)->c_ui_widget::dispose(); }
 	void widget_update_tree() { ((c_ui_widget *)(void *)this)->c_ui_widget::update_tree(); }
 	void widget_assign_tree_ids() { ((c_ui_widget *)(void *)this)->c_ui_widget::initialize(); }
-	void widget_set_animation(s_widget_event *event)
+	/* Sets the widget's animation. The event pointer carries the transition state. */
+	void widget_set_animation(s_widget_event *animation)
 	{
-		((c_ui_widget *)(void *)this)->set_animation((s_ui_transition_state *)event);
+		((c_ui_widget *)(void *)this)->set_animation((s_ui_transition_state *)animation);
 	}
+	/* Passes input to the parent and returns true if the parent handles it.
+	   Returns false without a parent. */
 	bool widget_forward_event(s_widget_event *event)
 	{
-		return ((c_ui_widget *)(void *)this)->c_ui_widget::handle_event((s_widget_event *)event);
+		return ((c_ui_widget *)(void *)this)->c_ui_widget::handle_event(event);
 	}
 
-	/* Return true if the given row or one of its descendants has focus.
-	   The event pointer carries the row widget. */
-	bool list_has_selected_item(s_widget_event *event)
+	/* Return true if the given row matches the list's focused row.
+	   A row counts as focused when it or one of its descendants has focus.
+	   A null row matches when no row has focus. The event pointer carries the row widget. */
+	bool list_has_selected_item(s_widget_event *row)
 	{
-		return ((c_ui_item_list *)(void *)this)->c_ui_item_list::focus_is_on_item((c_ui_widget *)event);
+		return ((c_ui_item_list *)(void *)this)->c_ui_item_list::focus_is_on_item((c_ui_widget *)row);
 	}
 
 	/* Copies a string of the screen's string list into a 256-word buffer. The function takes this for a
 	   c_ui_screen, so it works only on the screen itself. NONE or missing text gives an empty string. */
 	void screen_get_string(long string_handle, word *buffer);
 
-	/* Count children of this type from zero. A recursive search retries the same index below each child. */
+	/* Return the child at the given index among children of this type, or NULL if absent.
+	   Indices start at zero. If the direct children have no match, a recursive search
+	   retries the same index below each child. */
 	c_widget_text_provider *widget_find_child(long type, long index, long recursive)
 	{
 		return (c_widget_text_provider *)((c_ui_widget *)(void *)this)->find_child(
@@ -211,7 +230,7 @@ public:
 	byte handler[k_list_item_handler_bytes]; /* c_list_item_handler */
 	byte selection_disabled;
 	byte unknown8a1[3];
-	long count; /* rows in use */
+	long count; /* rows in use among the 16 row widgets that get_item_count reports */
 	long row_kind; /* player or team statistics */
 };
 
@@ -237,18 +256,19 @@ struct s_sprite_element
 	short height;
 };
 
-/* The list reads the up arrow from the first bitmap and the down arrow from the second. */
+/* The list reads the up arrow from the first bitmap and the down arrow from the second.
+   Text entry uses this layout to draw a selection with the second bitmap. */
 struct s_sprite
 {
 	s_sprite_element main;
-	byte unknown08[sizeof(s_bitmap_element) - sizeof(s_sprite_element)];
+	byte remaining_bitmap_fields[sizeof(s_bitmap_element) - sizeof(s_sprite_element)];
 	s_sprite_element second;
 };
 
 /* The bitmap tag points to the array of images. */
 struct s_sprite_tag
 {
-	byte unknown00[offsetof(s_bitmap_tag, bitmaps)];
+	byte fields_before_bitmaps[offsetof(s_bitmap_tag, bitmaps)];
 	s_sprite *sprite;
 };
 
@@ -313,15 +333,16 @@ inline long list_get_skin_index(c_widget *widget) { return ((c_ui_item_list *)(v
    outside the skin list. */
 s_sprite_placement *ui_definition_get_skin(short index);
 
-/* Depth is the animation offset along z. */
+/* Return the widget's depth, which is its animation offset along z. */
 inline real widget_get_depth(c_widget *widget) { return ((c_ui_widget *)(void *)widget)->get_depth(); }
 
 /* Project both corners at the same depth in place and return rect. */
 s_float_rect *ui_project_rectangle(s_float_rect *rect, real depth, short_rectangle2d const *bounds);
 
-/* Draws a sprite in the rectangle to, with the given tint and blend mode, if its texture is ready. Sampling starts
-   at the image's top left and covers the width and height of from in pixels. A nonzero low byte of clamp limits it
-   to the image edges. */
+/* Draws a sprite in the rectangle to with the given tint and blend mode if the cache supplies a texture.
+   The caller must supply a full s_bitmap_element because the texture flags follow the s_sprite_element prefix.
+   Sampling starts at the image's top left and covers the width and height of from in pixels.
+   A nonzero low byte of clamp limits sampling to the image edges. */
 void ui_draw_sprite(
 	s_sprite_element *element, s_float_rect *from, s_float_rect *to, dword color, long clamp, long mode);
 

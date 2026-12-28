@@ -75,8 +75,10 @@ struct port_device_words
    (texture_cache_bitmap_build_texture). Its own physical memory runs from 0x61000 to
    0x3145000 (physical_memory_reserve_game_range, kept by port/runtime); the device takes
    what lies above it, up to the console's 64 MB, for the resources it
-   creates: 0x3145000 to 0x4000000, mapped at 0x83145000 and again at
-   0xf3145000 (one memory, two views). */
+   creates. This range runs from 0x3145000 to 0x4000000. The device maps
+   the same memory at 0x83145000 and 0xf3145000. If it cannot map both
+   views, it tries the cached view at 0x83145000 alone.
+   port_video_has_write_combined_view reports whether the second view exists. */
 #define PORT_VIDEO_PHYSICAL_START 0x3145000u
 #define PORT_VIDEO_PHYSICAL_END 0x4000000u
 #define PORT_VIDEO_CACHED 0x80000000u
@@ -114,6 +116,8 @@ int port_format_linear(DWORD format);       /* unswizzled (bitmap_format_from_su
    (bitmap_get_swizzled_offsets's order; graphics_texel_reads.c): the textures' reads and
    the swizzled colour targets' copies (graphics_target.c) */
 DWORD port_swizzle(DWORD x, DWORD y, DWORD width, DWORD height);
+/* row ROW of a swizzled image of 32-bit texels, both its sides powers of two, copied to PIXELS or, with BACK, from there */
+void port_swizzled_row(DWORD *image, DWORD row, DWORD width, DWORD height, DWORD *pixels, int back);
 DWORD port_format_linear_of(DWORD format);  /* the linear twin of a swizzled format, or itself */
 /* a level of a pixel container as the device lays it out */
 struct port_level
@@ -130,8 +134,10 @@ int port_container_level(struct D3DPixelContainer const *container, DWORD face, 
 DWORD port_container_bytes(struct D3DPixelContainer const *container);
 /* the size word of a linear container */
 DWORD port_linear_size_word(DWORD width, DWORD height, DWORD pitch);
-/* a header the device made (its bookkeeping sits after the header, which
-   the game sees); NULL for a header the game made itself */
+/* A device-created resource starts with the header the game sees.
+   The device keeps its bookkeeping after the header.
+   port_resource_lookup returns the enclosing resource for a registered
+   device header and NULL for a header the game makes itself. */
 struct port_resource
 {
 	union
@@ -149,10 +155,13 @@ struct port_resource *port_resource_lookup(void const *header);
 /* a header and its video memory; the common word gets the type, the
    created bit and one reference */
 struct port_resource *port_resource_new(DWORD type, size_t bytes);
-/* frees a header the device made */
+/* Free a device-created header and any video memory it owns.
+   Wait for queued software draws first because they may still use
+   that memory. */
 void port_resource_free(struct port_resource *resource);
-/* (graphics_resources.c) a texture stage was given another texture or palette than this header: it
-   goes now where the game has released its last reference and no other stage has it set */
+/* Free a stage's previous device-created texture or palette when its
+   reference count is zero and no stage still uses it. The device keeps
+   its frame buffers even then. See graphics_resources.c. */
 void port_resource_unset(void *header);
 
 /* ---- the device's state (one device, as on the console) ---- */
@@ -228,22 +237,34 @@ static inline struct port_device_words *port_device_words(void)
 	return (struct port_device_words *)port_graphics.device;
 }
 
-/* (graphics_state.c) the render state index a simple state's method word gives, unchecked against the table size */
+/* Returns the render state index encoded in a simple state's method word.
+   Returns -1 if the address is below the first method or falls between
+   methods. The caller must check the index against the table size.
+   See graphics_state.c. */
 int port_simple_state(DWORD method);
-/* the push buffer (graphics_push.c): a pointer with room for that many words, which
-   the game fills and hands back through the device's push pointer */
+/* Reserves room for the requested number of words in the push buffer.
+   Returns NULL if the device or buffer is absent or the buffer cannot grow.
+   The game writes the words and sets the device's push pointer just past
+   them. See graphics_push.c. */
 DWORD *port_push_reserve(DWORD words);
-/* the push buffer at the size the game asked for (or the default) */
+/* Creates the push buffer at the requested size or the default size.
+   Increases it if needed to hold at least two segments and the extra
+   space past the limit. Returns 1 on success and 0 if allocation fails. */
 int port_push_create(void);
 void port_push_destroy(void);
-/* the push words the game wrote itself (graphics_push.c): those written
-   since the device last read them, up to the push pointer, are run
-   before calls that need them. After a space
-   request or a new buffer the reading goes on from the pointer. The
-   attribute table the game passes with its vertex program (vertex_shader_build_inputs's)
-   lays out the inline vertex array. With a second thread for the
-   drawing the words go into its queue (graphics_second.h), which runs
-   them by port_push_words. */
+/* port_push_run processes the words the game writes between the last
+   read and the current push pointer. Call it before a device call that
+   needs those words. It runs them through port_push_words or sends
+   them to the drawing thread's queue for port_push_words to run.
+   See graphics_push.c and graphics_second.h.
+
+   After a space request or a new buffer, port_push_resync resumes
+   reading at the current push pointer. It also calls or queues
+   port_push_vertex_anew, which discards any partial inline vertex.
+
+   port_inline_attributes keeps the table the game passes with its
+   vertex program. The table from vertex_shader_build_inputs describes
+   the layout of the inline vertex array. NULL leaves the table in place. */
 void port_push_run(void);
 void port_push_words(DWORD const *words, DWORD count);
 void port_push_resync(void);
@@ -278,10 +299,16 @@ int port_addresses_left(unsigned megabytes);
 /* (graphics_files.c) the path of a file of this name in the port's own folder, which need not exist.
    0 when the path does not fit */
 int port_own_file(char *out, size_t room, char const *name);
-/* a file that was written whole beside another takes its name and its place, so that a run stopped
-   before leaves the old one; where it cannot, it goes. 1 when it is there */
+/* Replaces path with the completed temporary file written beside it.
+   Writing that file first keeps the old file intact if the program stops
+   before the replacement. Returns 1 on success. If the rename fails,
+   tries to remove the temporary file and returns 0. */
 int port_file_replace(char const *written, char const *path);
-/* sums over bytes, going on from the one given: FNV-1a, a byte at a time, and a faster one of its kind, eight at a time */
+/* Both functions continue from the supplied hash. port_hash32 uses
+   FNV-1a one byte at a time. port_hash64 uses a faster variant that
+   mixes eight bytes at a time, then each remaining byte. Each call
+   starts a new group of eight, so splitting the input between calls
+   can change the 64-bit result. */
 #define PORT_HASH32 2166136261u
 #define PORT_HASH64 0xcbf29ce484222325ull
 uint32_t port_hash32(uint32_t hash, void const *bytes, size_t count);

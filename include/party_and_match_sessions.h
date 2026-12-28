@@ -147,7 +147,11 @@ inline void session_state_dispose(s_session_state_view *state)
 /* Register the joining state with no lookup or probe and a failed result until a join starts. */
 void session_state_joining_initialize(c_session_state_joining *joining, s_session_owner *owner);
 
-/* Returns true when player counts are available for a live match that is gathering or registering players.
+/* Returns true when matchmaking is running and the party can read player counts from a live match
+   that it has not begun to leave. The party must be gathering players, preparing its match to start
+   or waiting for the other host to start. Counts stop when the manager enters the start-match state.
+   Opening a match also counts as the gathering step, but its player counts are not available yet.
+   The match can already have the ID of its online round.
    Supply the addresses of three longs for the player count, maximum and minimum. Pass 0 for an unwanted count.
    Without a playlist, asking for the maximum writes the session capacity to both limits, so both addresses
    must be valid. Asking for the minimum alone then leaves it unchanged even though the result is true. */
@@ -173,16 +177,17 @@ bool __fastcall network_session_manager_has_active_party(void);
    this session. During a round the session must be in use and have a session key. */
 void __fastcall network_session_end_round_early(c_network_game_session *session);
 
-/* Advance the current state and both listings once the manager is initialized.
-   If the tracked session disappears, end the round early and keep its statistics. */
+/* Advance the current state and update the listings that advertise the party and the match.
+   Do this only when the manager is initialized.
+   If the tracked session disappears, request an early end to the round and allow statistics. */
 void __fastcall network_session_manager_update(void);
 
-/* Leave the party session if it is active. Close it immediately when close is true.
-   Otherwise request to leave it. */
+/* Leave the party session if it is still in use, even if departure has begun.
+   Close it immediately when close is true. Otherwise request to leave it. */
 void __fastcall network_session_manager_leave_party(bool close);
 
-/* Leave the match session if it is active. Close it immediately when close is true.
-   Otherwise request to leave it. */
+/* Leave the match session if it is still in use, even if departure has begun.
+   Close it immediately when close is true. Otherwise request to leave it. */
 void __fastcall network_session_manager_leave_match(bool close);
 
 /* Close both sessions and enter the no-session state immediately. */
@@ -198,14 +203,15 @@ long __fastcall network_session_manager_get_matchmaking_status(void);
 /* Return the party's e_matchmaking_status or _matchmaking_status_inactive without a live party. */
 long __fastcall network_session_manager_get_lobby_status_code(void);
 
-/* Clears the status that the party's session reports, if this machine leads the party. */
+/* Clears the lobby status if this machine hosts the party or asks the host to clear it.
+   Only the leader of a live party can do either. */
 void __fastcall network_session_manager_clear_lobby_status_code(long unused_value);
 
 /* Returns the seconds left before the match starts, or NONE when no countdown runs. */
 long __fastcall network_session_manager_get_countdown_seconds(void);
 
-/* Ask the party to stop the search and end the online round without statistics.
-   This applies only during matchmaking. */
+/* Ask the party to stop the search. The manager first requests an early end to any online round
+   without statistics. Both actions apply only during matchmaking. */
 void __fastcall network_session_manager_request_matchmaking_stop(void);
 
 /* Returns true if the party is already in the pre-game lobby or a request to return there succeeds.
@@ -230,12 +236,13 @@ bool __fastcall network_session_manager_get_hosted_session(c_network_game_sessio
 void __fastcall session_property_value_set_gathering(s_session_property_value *value, long remaining_gather_time);
 void __fastcall session_property_value_set_waiting_to_start(s_session_property_value *value, long remaining_start_time);
 
-/* Clamp both search steps to 0 through 15, results to 0 through 63 and players to 0 through 1023. */
+/* Reports that matchmaking is searching for games. Clamps both search steps to 0 through 15,
+   results to 0 through 63 and players to 0 through 1023. */
 void __fastcall session_property_value_set_searching(
 	s_session_property_value *value, long search_step, long maximum_search_step, long valid_result_count,
 	long public_player_count);
 
-/* Clear all counts and timers while waiting for members. */
+/* Reports that matchmaking is waiting for members to be ready and clears all counts and timers. */
 void __fastcall session_property_value_set_waiting_for_members(s_session_property_value *value);
 
 /* Initializes the session manager and always returns true.
@@ -248,13 +255,15 @@ bool __fastcall network_session_manager_initialize(
    wait. */
 void __fastcall network_session_manager_dispose(void);
 
-/* Starts to join a friend's session: looks up the session ID in target, an XONLINE_FRIEND. can_join_private lets the
-   party take private slots. Both join requests take up to four local XUIDs and end any online round early without
-   statistics, even if the join fails. */
+/* Starts to join a friend's session using the session ID in target, an XONLINE_FRIEND.
+   can_join_private lets the party take private slots. For both join requests, users points to the
+   account IDs (XUIDs) of user_count local players, up to four. Both requests end any online round
+   early without statistics, even if the join fails. */
 void __fastcall network_session_manager_join(
 	const void *target, long user_count, const void *users, bool can_join_private);
 
-/* Use the session description returned by the search instead of looking up a friend. */
+/* Start joining a session found by a search. The description supplies the destination,
+   so the join skips the friend lookup. */
 void __fastcall network_session_manager_join_description(
 	const s_session_description *description, long user_count, const void *users);
 

@@ -1,6 +1,10 @@
 /* port/runtime/gamepad_windows_maps.c reads gamepads through the Windows
    joystick calls. A map translates their numbered buttons and axes into
    the state that gamepad_windows.c reads from the gamepad library.
+
+   Start at port_joypad_open. It gets the model's map from port_joy_map,
+   matches the controls to the pad and calls port_joypad_read for the
+   first sample. port_joypad_read also translates each later sample.
    gamepad_windows.c assigns the ports. On Linux gamepad_evdev.c reads
    every kind of pad.
 
@@ -24,7 +28,8 @@
    - +aN and -aN are the halves of an axis, aN~ the axis turned round;
    - the only hat is the direction pad: 1 up, 2 right, 4 down, 8 left.
 
-   The GUID must match the pad's vendor and product. Skip lines for
+   The GUID, the 32-digit hexadecimal identifier at the start of the line,
+   must match the pad's vendor and product. Skip lines for
    another system, lines with a nonzero GUID byte 14 (counting from 0)
    and lines whose hint condition fails.
 
@@ -64,16 +69,20 @@ struct port_joy_caps
 	char registry[32], driver[260];
 };
 typedef char port_joy_caps_check[sizeof(struct port_joy_caps) == 404 ? 1 : -1];
+#define PORT_JOY_SONY 0x054c
 #define PORT_JOY_HAS_Z 1
 #define PORT_JOY_HAS_R 2
 #define PORT_JOY_HAS_U 4
 #define PORT_JOY_HAS_V 8
 #define PORT_JOY_HAS_DIRECTION 16
 
+/* Windows orders the six readings differently from an SDL map. */
+enum { PORT_JOY_STATE_X, PORT_JOY_STATE_Y, PORT_JOY_STATE_Z, PORT_JOY_STATE_R, PORT_JOY_STATE_U, PORT_JOY_STATE_V };
+
 struct port_joy_state
 {
 	unsigned long size, asked;
-	unsigned long axis[6]; /* X, Y, Z, R, U, V */
+	unsigned long axis[PORT_JOYPAD_AXES]; /* X, Y, Z, R, U, V */
 	unsigned long buttons, button_number;
 	unsigned long direction; /* in hundredths of a degree from up, to the right */
 	unsigned long rest[2];
@@ -148,15 +157,21 @@ static const struct
 
 /* ---- the maps ---- */
 
+/* Combine the maker and product numbers in the order used by the device list. */
+static unsigned long port_joy_combine_ids(unsigned short maker, unsigned short product)
+{
+	return (unsigned long)maker << 16 | product;
+}
+
 /* the fields of a player's line for the model; NULL when the line is for
    another pad, another system or another way to read pads */
 static const char *port_joy_line(const char *line, const char *end, unsigned long model)
 {
-	unsigned char guid[16];
+	unsigned char guid[PORT_GUID_BYTES];
 	if (port_map_line(&line, end, "Windows", guid) != PORT_MAP_GOOD ||
-		((unsigned long)(guid[4] | guid[5] << 8) << 16 | (unsigned long)(guid[8] | guid[9] << 8)) != model)
+		port_joy_combine_ids(port_guid_read(guid, PORT_GUID_VENDOR), port_guid_read(guid, PORT_GUID_PRODUCT)) != model)
 		return NULL;
-	return line + 33;
+	return line + PORT_GUID_FIELD_LENGTH;
 }
 
 /* Returns the fields after the GUID in the last applicable Windows map line for the model,
@@ -212,54 +227,57 @@ static const char *port_joy_own_map(unsigned long model);
 static const char port_joy_form_of_4[] = PORT_JOY_PLAYSTATION_4, port_joy_form_of_3[] = PORT_JOY_PLAYSTATION_3;
 
 /* Cache the port's map file and SDL's. port_joy_find reads SDL's on demand. */
-static const char *port_joy_file, *port_joy_other_file;
+static const char *port_joy_player_file, *port_joy_sdl_file;
 
 /* Read the port's file once and check both of the port's map settings. */
 static void port_joy_load_player_maps(void)
 {
 	const char *lines = port_setting("HALO2_PORT_GAMEPAD_MAP");
-	if (port_joy_file)
+	if (port_joy_player_file)
 		return;
-	port_joy_file = port_joy_file_text("HALO2_PORT_GAMEPAD_MAP_FILE");
+	port_joy_player_file = port_joy_file_text("HALO2_PORT_GAMEPAD_MAP_FILE");
 	if (lines)
 		port_map_tell("HALO2_PORT_GAMEPAD_MAP", lines, strlen(lines), "Windows");
-	if (*port_joy_file)
-		port_map_tell("HALO2_PORT_GAMEPAD_MAP_FILE", port_joy_file, strlen(port_joy_file), "Windows");
+	if (*port_joy_player_file)
+		port_map_tell("HALO2_PORT_GAMEPAD_MAP_FILE", port_joy_player_file, strlen(port_joy_player_file), "Windows");
 }
 
-/* a model's fields from the first place that has any, or NULL. *CHOSEN: the
-   port's own settings have them (a launcher sets SDL's two for pads that
-   need none) */
-static const char *port_joy_find(unsigned long model, size_t *length, int *chosen)
+/* Return the model's map fields from the first source that supplies them,
+   or NULL if none does. Set *SKIP_REPORTS to 1 if the port's own settings
+   supply the map and to 0 otherwise. A launcher can set SDL's two
+   settings even for pads that need no map. */
+static const char *port_joy_find(unsigned long model, size_t *length, int *skip_reports)
 {
 	const char *fields = port_joy_text_map(port_setting("HALO2_PORT_GAMEPAD_MAP"), model, length);
 	if (!fields)
-		fields = port_joy_text_map(port_joy_file, model, length);
-	*chosen = fields != NULL;
+		fields = port_joy_text_map(port_joy_player_file, model, length);
+	*skip_reports = fields != NULL;
 	/* A pad with its own reader needs only the player's choice. Probing
 	   its shape here would load the system joystick calls too soon. */
-	if (*chosen || port_host_report_pad(model))
+	if (*skip_reports || port_host_report_pad(model))
 		return fields;
 	fields = port_joy_text_map(port_setting("SDL_GAMECONTROLLERCONFIG"), model, length);
 	if (!fields)
 	{
-		if (!port_joy_other_file)
-			port_joy_other_file = port_joy_file_text("SDL_GAMECONTROLLERCONFIG_FILE");
-		fields = port_joy_text_map(port_joy_other_file, model, length);
+		if (!port_joy_sdl_file)
+			port_joy_sdl_file = port_joy_file_text("SDL_GAMECONTROLLERCONFIG_FILE");
+		fields = port_joy_text_map(port_joy_sdl_file, model, length);
 	}
 	if (!fields && (fields = port_joy_own_map(model)) != NULL)
 		*length = strlen(fields);
 	return fields;
 }
 
-/* the map of a model: its fields, or NULL with none. *CHOSEN: as above, or a
-   launcher's list keeps the pad from the game */
-static const char *port_joy_map(unsigned long model, size_t *length, int *chosen)
+/* Return the model's map fields or NULL if there is no map for the game.
+   Set *SKIP_REPORTS to 1 if the report reader must skip this model. Either the
+   port's own settings supply a map or a launcher's list keeps the pad
+   from the game. Otherwise set *SKIP_REPORTS to 0. */
+static const char *port_joy_map(unsigned long model, size_t *length, int *skip_reports)
 {
 	/* what was found for the last few models, since the search asks for the
 	   same ones every second */
 	enum { KEPT = 8 };
-	static struct { unsigned long model; const char *fields; size_t length; int chosen; } kept[KEPT];
+	static struct { unsigned long model; const char *fields; size_t length; int skip_reports; } kept[KEPT];
 	static int count, next;
 	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 	const char *fields = NULL;
@@ -271,16 +289,16 @@ static const char *port_joy_map(unsigned long model, size_t *length, int *chosen
 	{
 		fields = kept[k].fields;
 		*length = kept[k].length;
-		*chosen = kept[k].chosen;
+		*skip_reports = kept[k].skip_reports;
 	}
 	else
 	{
 		*length = 0;
-		*chosen = 1;
+		*skip_reports = 1;
 		port_joy_load_player_maps();
 		if (!port_joy_kept_elsewhere(model))
 		{
-			fields = port_joy_find(model, length, chosen);
+			fields = port_joy_find(model, length, skip_reports);
 			/* Leave an unrecognised model out of the cache. A later search
 			   may identify its layout once the player lets go. */
 			known = fields != NULL || port_host_report_pad(model);
@@ -291,7 +309,7 @@ static const char *port_joy_map(unsigned long model, size_t *length, int *chosen
 			kept[k].model = model;
 			kept[k].fields = fields;
 			kept[k].length = *length;
-			kept[k].chosen = *chosen;
+			kept[k].skip_reports = *skip_reports;
 		}
 	}
 	pthread_mutex_unlock(&lock);
@@ -301,23 +319,23 @@ static const char *port_joy_map(unsigned long model, size_t *length, int *chosen
 int port_joypad_mapped(unsigned long model)
 {
 	size_t length;
-	int chosen;
-	return port_joy_map(model, &length, &chosen) != NULL;
+	int skip_reports;
+	return port_joy_map(model, &length, &skip_reports) != NULL;
 }
 
-int port_joypad_chosen(unsigned long model)
+int port_joypad_skip_reports(unsigned long model)
 {
 	size_t length;
-	int chosen;
-	port_joy_map(model, &length, &chosen);
-	return chosen;
+	int skip_reports;
+	port_joy_map(model, &length, &skip_reports);
+	return skip_reports;
 }
 
 int port_joypad_guessed(unsigned long model)
 {
 	size_t length;
-	int chosen;
-	const char *fields = port_joy_map(model, &length, &chosen);
+	int skip_reports;
+	const char *fields = port_joy_map(model, &length, &skip_reports);
 	return fields == port_joy_form_of_4 || fields == port_joy_form_of_3;
 }
 
@@ -383,11 +401,12 @@ void port_joypads_changed(void *library)
 static void port_joy_axes(struct port_joypad *pad, const struct port_joy_caps *caps)
 {
 	const struct { int there; unsigned char place; unsigned int least, most; } axes[PORT_JOYPAD_AXES] = {
-		{1, 0, caps->x_least, caps->x_most}, {1, 1, caps->y_least, caps->y_most},
-		{(caps->has & PORT_JOY_HAS_Z) != 0, 2, caps->z_least, caps->z_most},
-		{(caps->has & PORT_JOY_HAS_U) != 0, 4, caps->u_least, caps->u_most},
-		{(caps->has & PORT_JOY_HAS_V) != 0, 5, caps->v_least, caps->v_most},
-		{(caps->has & PORT_JOY_HAS_R) != 0, 3, caps->r_least, caps->r_most}};
+		{1, PORT_JOY_STATE_X, caps->x_least, caps->x_most},
+		{1, PORT_JOY_STATE_Y, caps->y_least, caps->y_most},
+		{(caps->has & PORT_JOY_HAS_Z) != 0, PORT_JOY_STATE_Z, caps->z_least, caps->z_most},
+		{(caps->has & PORT_JOY_HAS_U) != 0, PORT_JOY_STATE_U, caps->u_least, caps->u_most},
+		{(caps->has & PORT_JOY_HAS_V) != 0, PORT_JOY_STATE_V, caps->v_least, caps->v_most},
+		{(caps->has & PORT_JOY_HAS_R) != 0, PORT_JOY_STATE_R, caps->r_least, caps->r_most}};
 	int i;
 	for (i = 0; i < PORT_JOYPAD_AXES; i++)
 	{
@@ -415,20 +434,33 @@ static int port_joy_playstation_form(const struct port_joy_caps *caps)
 	return (caps->buttons == 13 || caps->buttons == 14) && (caps->has & PORT_JOY_HAS_DIRECTION);
 }
 
+enum port_joy_rest { PORT_JOY_LOW, PORT_JOY_CENTERED, PORT_JOY_OTHER };
+
+/* Classify a map axis at rest. A trigger rests below half the first
+   quarter and a stick strictly inside the middle two quarters. */
+static enum port_joy_rest port_joy_axis_rest(const struct port_joypad *pad, const struct port_joy_state *now, int i)
+{
+	const unsigned long quarter = (pad->most[i] - pad->least[i]) / 4;
+	const unsigned long raw = now->axis[pad->axis[i]] - pad->least[i];
+	if (raw < quarter / 2)
+		return PORT_JOY_LOW;
+	if (raw > quarter && raw < 3 * quarter)
+		return PORT_JOY_CENTERED;
+	return PORT_JOY_OTHER;
+}
+
 /* whether a pad has the two sticks alone, X and Y, and Z and the turn about
    it, and both rest in the middle (a throttle or a pedal does not) */
 static int port_joy_two_sticks(const struct port_joypad *pad)
 {
 	struct port_joy_state now;
 	int i;
-	if (pad->axes != 4 || pad->axis[2] != 2 || pad->axis[3] != 3 || port_joy_look(pad->id, &now) != 0)
+	if (pad->axes != 4 || pad->axis[2] != PORT_JOY_STATE_Z || pad->axis[3] != PORT_JOY_STATE_R ||
+		port_joy_look(pad->id, &now) != 0)
 		return 0;
 	for (i = 0; i < 4; i++)
-	{
-		const unsigned long quarter = (pad->most[i] - pad->least[i]) / 4, raw = now.axis[pad->axis[i]] - pad->least[i];
-		if (raw <= quarter || raw >= 3 * quarter)
+		if (port_joy_axis_rest(pad, &now, i) != PORT_JOY_CENTERED)
 			return 0;
-	}
 	return 1;
 }
 
@@ -437,44 +469,57 @@ static int port_joy_two_sticks(const struct port_joypad *pad)
    Returns 1 on success or 0 with the order unchanged if it cannot tell them apart. */
 static int port_joy_look_at_rest(struct port_joypad *pad)
 {
-	struct { int order; unsigned char axis; unsigned long least, most; } last[3], one;
+	struct { unsigned char axis; unsigned long least, most; } ordered[3], swap;
 	struct port_joy_state now;
-	int i, k, middle = 0, low = 0;
+	int i, triggers = 0, centered = 0;
 	if (port_joy_look(pad->id, &now) != 0)
 		return 0;
-	for (i = 0; i < 3; i++)
+	for (i = 3; i < PORT_JOYPAD_AXES; i++)
 	{
-		unsigned long quarter, raw;
-		last[i].axis = pad->axis[3 + i];
-		last[i].least = pad->least[3 + i];
-		last[i].most = pad->most[3 + i];
-		last[i].order = last[i].axis;
-		quarter = (last[i].most - last[i].least) / 4;
-		raw = now.axis[last[i].axis] - last[i].least;
-		if (raw < quarter / 2)
-			low++;
-		else if (raw > quarter && raw < 3 * quarter)
+		const enum port_joy_rest rest = port_joy_axis_rest(pad, &now, i);
+		int slot;
+		if (rest == PORT_JOY_LOW && triggers < 2)
+			slot = triggers++;
+		else if (rest == PORT_JOY_CENTERED && !centered)
 		{
-			middle++;
-			last[i].order = PORT_JOYPAD_AXES; /* the stick: to the end, where the map has it */
+			centered = 1;
+			slot = 2;
 		}
+		else
+			return 0;
+		ordered[slot].axis = pad->axis[i];
+		ordered[slot].least = pad->least[i];
+		ordered[slot].most = pad->most[i];
 	}
-	if (low != 2 || middle != 1)
-		return 0;
-	for (i = 1; i < 3; i++)
-		for (k = i; k > 0 && last[k].order < last[k - 1].order; k--)
-		{
-			one = last[k];
-			last[k] = last[k - 1];
-			last[k - 1] = one;
-		}
+	/* The lower Windows index is the left trigger. */
+	if (ordered[0].axis > ordered[1].axis)
+	{
+		swap = ordered[0];
+		ordered[0] = ordered[1];
+		ordered[1] = swap;
+	}
 	for (i = 0; i < 3; i++)
 	{
-		pad->axis[3 + i] = last[i].axis;
-		pad->least[3 + i] = last[i].least;
-		pad->most[3 + i] = last[i].most;
+		pad->axis[3 + i] = ordered[i].axis;
+		pad->least[3 + i] = ordered[i].least;
+		pad->most[3 + i] = ordered[i].most;
 	}
 	return 1;
+}
+
+/* Return 1 if Windows supplied the joystick's capabilities. */
+static int port_joy_read_caps(unsigned id, struct port_joy_caps *caps)
+{
+	memset(caps, 0, sizeof(*caps));
+	return port_joy_caps_of(id, caps, sizeof(*caps)) == 0;
+}
+
+/* Set the pad's identity and clear its axes and bindings before applying a map. */
+static void port_joy_init_pad(struct port_joypad *pad, unsigned id, unsigned long model)
+{
+	memset(pad, 0, sizeof(*pad));
+	pad->id = id;
+	pad->model = model;
 }
 
 /* the port's own map for a model that no line is for, or NULL: by the model,
@@ -493,12 +538,10 @@ static const char *port_joy_own_map(unsigned long model)
 	{
 		struct port_joy_caps caps;
 		struct port_joypad pad;
-		memset(&caps, 0, sizeof(caps));
-		if (port_joy_caps_of(id, &caps, sizeof(caps)) != 0 || ((unsigned long)caps.maker << 16 | caps.model) != model ||
+		if (!port_joy_read_caps(id, &caps) || port_joy_combine_ids(caps.maker, caps.model) != model ||
 			!port_joy_playstation_form(&caps))
 			continue;
-		memset(&pad, 0, sizeof(pad));
-		pad.id = id;
+		port_joy_init_pad(&pad, id, model);
 		port_joy_axes(&pad, &caps);
 		if (pad.axes == PORT_JOYPAD_AXES && port_joy_look_at_rest(&pad))
 			return port_joy_form_of_4;
@@ -514,19 +557,16 @@ int port_joypad_open(void *library, unsigned id, const unsigned long *models, in
 	struct port_joy_caps caps;
 	const char *fields, *end;
 	size_t length;
-	int i, chosen;
-	memset(&caps, 0, sizeof(caps));
-	if (!port_joy_calls(library) || port_joy_caps_of(id, &caps, sizeof(caps)) != 0)
+	int i, skip_reports;
+	if (!port_joy_calls(library) || !port_joy_read_caps(id, &caps))
 		return 0;
-	memset(pad, 0, sizeof(*pad));
-	pad->id = id;
-	pad->model = (unsigned long)caps.maker << 16 | caps.model;
+	port_joy_init_pad(pad, id, port_joy_combine_ids(caps.maker, caps.model));
 	for (i = 0; i < count && models[i] != pad->model; i++)
 		;
-	if (i == count || (fields = port_joy_map(pad->model, &length, &chosen)) == NULL)
+	if (i == count || (fields = port_joy_map(pad->model, &length, &skip_reports)) == NULL)
 		return 0;
 	port_joy_axes(pad, &caps);
-	if (pad->axes == PORT_JOYPAD_AXES && (caps.maker == 0x054c || port_joy_playstation_form(&caps)))
+	if (pad->axes == PORT_JOYPAD_AXES && (caps.maker == PORT_JOY_SONY || port_joy_playstation_form(&caps)))
 		port_joy_look_at_rest(pad);
 	for (end = fields + length; fields < end; fields++)
 	{
@@ -555,8 +595,11 @@ static unsigned port_joy_hat(unsigned long angle)
 	return bits;
 }
 
-/* An axis as a bind takes it: *VALUE from -32768 to 32767, or from 0 to 32767
-   for one of its halves. 0 while the axis is on the other half. */
+/* Converts the axis reading to the range the binding uses.
+   Returns 1 and sets *VALUE to a number from -32768 to 32767 for a
+   full axis or from 0 to 32767 for half an axis.
+   Returns 0 if the reading falls on the other half. In that case
+   the caller must ignore *VALUE. */
 static int port_joy_axis(const struct port_joypad *pad, const struct port_joypad_bind *bind,
 	const struct port_joy_state *now, long *value)
 {
@@ -579,6 +622,16 @@ static int port_joy_axis(const struct port_joypad *pad, const struct port_joypad
 	return 1;
 }
 
+/* Convert a button, half axis or full axis to the library's trigger byte. */
+static inline unsigned char port_joy_trigger(const struct port_joypad_bind *bind, long value, int down)
+{
+	if (bind->from != 'a')
+		return down ? 255 : 0;
+	if (bind->half)
+		return (unsigned char)(value * 255 / 32767);
+	return (unsigned char)((value + 32768) * 255 / 65535);
+}
+
 int port_joypad_read(const struct port_joypad *pad, struct port_winpad_state *state)
 {
 	struct port_joy_state now;
@@ -591,14 +644,14 @@ int port_joypad_read(const struct port_joypad *pad, struct port_winpad_state *st
 	{
 		const struct port_joypad_bind *bind = &pad->bind[i];
 		const unsigned short bit = port_joy_elements[bind->target].bit;
-		const int axis = port_joy_elements[bind->target].axis, slides = bind->from == 'a';
+		const int axis = port_joy_elements[bind->target].axis, from_axis = bind->from == 'a';
 		long value = 0; /* -32768 to 32767, or 0 to 32767 for half an axis */
 		int down;
-		if (slides)
+		if (from_axis)
 		{
 			if (!port_joy_axis(pad, bind, &now, &value))
 				continue;
-			down = value > (bind->half ? 16383 : 0);
+			down = value > (bind->half ? 32767 / 2 : 0);
 		}
 		else
 			down = bind->from == 'b' ? now.buttons >> bind->number & 1 : (port_joy_hat(now.direction) & bind->number) != 0;
@@ -606,14 +659,13 @@ int port_joypad_read(const struct port_joypad *pad, struct port_winpad_state *st
 			state->buttons = (unsigned short)(state->buttons | (down ? bit : 0));
 		else if (axis <= PORT_JOY_RIGHT_TRIGGER)
 		{
-			const unsigned char pull = (unsigned char)(!slides ? (down ? 255 : 0) :
-				bind->half ? value * 255 / 32767 : (value + 32768) * 255 / 65535);
+			const unsigned char pull = port_joy_trigger(bind, value, down);
 			if (axis == PORT_JOY_LEFT_TRIGGER)
 				state->left_trigger = pull;
 			else
 				state->right_trigger = pull;
 		}
-		else if (slides)
+		else if (from_axis)
 			/* (the map's sticks have down positive, the library's up) */
 			*sticks[axis - PORT_JOY_LEFT_X] = (short)(axis == PORT_JOY_LEFT_Y || axis == PORT_JOY_RIGHT_Y ? ~value : value);
 	}

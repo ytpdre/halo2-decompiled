@@ -50,10 +50,10 @@ static inline __m128 port_m128i(port_v4si v) { return port_m128((port_v4sf)v); }
 #define PORT_MAXPS(a, b) __builtin_ia32_maxps((a), (b))
 #define PORT_CMPLTPS(a, b) __builtin_ia32_cmpltps((a), (b))
 #define PORT_CMPLEPS(a, b) __builtin_ia32_cmpleps((a), (b))
-#define PORT_SQRTSS(a) port_sqrtss(a)
 #define PORT_MOVMSKPS(a) __builtin_ia32_movmskps(a)
 #define PORT_SHUFPS(a, b, i) __builtin_ia32_shufps((a), (b), (i))
-/* The instruction itself: newer versions of clang have no built-in call for it. It leaves elements 1 to 3. */
+/* Take the square root of element 0 and leave elements 1 to 3 unchanged.
+   Use the instruction directly because newer versions of clang have no built-in call for it. */
 static inline port_v4sf port_sqrtss(port_v4sf a) { __asm__("sqrtss %0, %0" : "+x"(a)); return a; }
 #else
 #include "x86_in_c.h"
@@ -73,7 +73,6 @@ static inline int port_movmskps(port_v4sf a)
 #define PORT_MAXPS(a, b) port_maxps((a), (b))
 #define PORT_CMPLTPS(a, b) ((port_v4sf)((a) < (b)))
 #define PORT_CMPLEPS(a, b) ((port_v4sf)((a) <= (b)))
-#define PORT_SQRTSS(a) port_sqrtss(a)
 #define PORT_MOVMSKPS(a) port_movmskps(a)
 #define PORT_SHUFPS(a, b, i) \
 	__builtin_shufflevector((a), (b), (i) & 3, (i) >> 2 & 3, 4 + ((i) >> 4 & 3), 4 + ((i) >> 6 & 3))
@@ -91,7 +90,7 @@ static inline __m128 _mm_add_ss(__m128 a, __m128 b) { a.m128_f32[0] += b.m128_f3
 static inline __m128 _mm_sub_ss(__m128 a, __m128 b) { a.m128_f32[0] -= b.m128_f32[0]; return a; }
 static inline __m128 _mm_mul_ss(__m128 a, __m128 b) { a.m128_f32[0] *= b.m128_f32[0]; return a; }
 static inline __m128 _mm_div_ss(__m128 a, __m128 b) { a.m128_f32[0] /= b.m128_f32[0]; return a; }
-static inline __m128 _mm_sqrt_ss(__m128 a) { return port_m128(PORT_SQRTSS(a.v)); }
+static inline __m128 _mm_sqrt_ss(__m128 a) { return port_m128(port_sqrtss(a.v)); }
 /* Use the table on other processors and on x86 when requested.
    Standalone ELF tests can omit the runtime and its selector. */
 #ifdef PORT_X86_VECTORS
@@ -162,7 +161,8 @@ static inline void _mm_store_ss(float *p, __m128 a) { *p = a.m128_f32[0]; }
 /* Clang provides the x86 register calls. Elsewhere the game only
    needs to read back the mask it sets. */
 #if !defined(__i386__) && !defined(__x86_64__)
-static unsigned int port_csr = 0x1f80;
+enum { port_sse_mask_all_exceptions = 0x1f80 };
+static unsigned int port_csr = port_sse_mask_all_exceptions;
 static inline unsigned int _mm_getcsr(void) { return port_csr; }
 static inline void _mm_setcsr(unsigned int x) { port_csr = x; }
 #elif !defined(__clang__)

@@ -1,7 +1,8 @@
 /* Compare console and port functions on identical generated inputs. Count differences
    in their return values and the memory they change.
    console_code_test.py generates functions.h and loads this library into the port.
-   Its constructor runs the comparisons and exits before the game starts. */
+   Start at the constructor start for setup and differences for one comparison.
+   Each function runs in its own process. The constructor exits before the game starts. */
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -19,6 +20,7 @@
 #include <sys/resource.h>
 #include <sys/time.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "call.h"
@@ -29,9 +31,9 @@
 struct part { unsigned address, offset, size, writable; };
 #include "functions.h"
 
-enum { AT_ONCE = 6, SECONDS = 3, SHOWN = 3, NUMBERS_SHOWN = 12, MOST_LOOKS = 60 };
+enum { AT_ONCE = 6, SECONDS = 5, SHOWN = 3, NUMBERS_SHOWN = 12, MOST_LOOKS = 60 };
 /* what a line says instead of a count of differences (console_code_test.py, WHY_NOT) */
-enum { NO_WAY = -1, SEVERAL_WAYS = -2, NOT_LEARNT = -3 };
+enum { NO_WAY = -1, SEVERAL_WAYS = -2, NOT_LEARNT = -3, NO_TIME = -4 };
 
 static void tell_shape(struct function const *f)
 {
@@ -39,15 +41,16 @@ static void tell_shape(struct function const *f)
 	int i;
 	printf("# %s: ", f->name);
 	for (i = 0; f->arguments[i]; i++)
-		if (best.way.where[i] >= 'X')
-			printf("xmm%d ", best.way.where[i] - 'X');
+		if (best.way.where[i] >= FIRST_VECTOR_REGISTER)
+			printf("xmm%d ", best.way.where[i] - FIRST_VECTOR_REGISTER);
 		else
-			printf("%s ", best.way.where[i] == 'S' ? "stack" : places[best.way.where[i]]);
+			printf("%s ", best.way.where[i] == STACK_ARGUMENT ? "stack" :
+				best.way.where[i] == LEFT_OUT ? "nowhere" : places[best.way.where[i]]);
 	printf("(%d of %d tries far off)%s\n", best.far, TRIES, best.way.from_unit ? ", back on the float unit" : "");
-	for (i = 0; i < shape.blocks * NUMBERS; i++)
+	for (i = 0; i < shape.blocks * WORDS_PER_BLOCK; i++)
 		if (shape.kind[i] != NUMBER || shape.truths[i])
 		{
-			printf("# block %d, +0x%x: ", i / NUMBERS + 1, i % NUMBERS * 4);
+			tell_block_position(i);
 			printf(shape.kind[i] == POINTER ? "points to block %d\n" : shape.kind[i] == WHOLE ? "a small number\n" :
 				"has truths\n", shape.to[i] + 1);
 		}
@@ -56,17 +59,18 @@ static void tell_shape(struct function const *f)
 /* Report each non-pointer block word whose replacement makes the two results agree. */
 static void tell_causes(struct function const *f, struct trial *input)
 {
+	const unsigned sign_and_two_fraction_bits = 0x80400040u;
 	int i;
 	show = 0;
-	for (i = 0; i < shape.blocks * NUMBERS; i++)
+	for (i = 0; i < shape.blocks * WORDS_PER_BLOCK; i++)
 	{
 		const unsigned word = input->words[i];
 		if (shape.kind[i] == POINTER)
 			continue;
-		input->words[i] = shape.kind[i] == WHOLE ? !word : word ^ 0x80400040;
-		if (apart_with(f, input) == SAME)
+		input->words[i] = shape.kind[i] == WHOLE ? !word : word ^ sign_and_two_fraction_bits;
+		if (compare_with_best_way(f, input) == SAME)
 			printf("#     by block %d, +0x%x: %08x (%.9g)\n",
-				i / NUMBERS + 1, i % NUMBERS * 4, word, *(float const *)&word);
+				i / WORDS_PER_BLOCK + 1, i % WORDS_PER_BLOCK * 4, word, *(float const *)&word);
 		input->words[i] = word;
 	}
 }
@@ -80,15 +84,24 @@ static int difference_of(struct function const *f, unsigned number, struct trial
 	do
 	{
 		make_input(f, number, input);
-		apart = apart_with(f, input);
+		apart = compare_with_best_way(f, input);
 	} while ((apart == NEAR || apart == OTHERWISE) && looked++ < MOST_LOOKS && learn_truth(f, input));
 	return apart == NEAR || apart == OTHERWISE;
 }
 
+/* Whether the way found may be wrong: another fits as well, or nearly as well where this one has answers far off. */
+static int is_doubtful(void)
+{
+	enum { DOUBTFUL_RUNNER_UP_PERCENT = 95 };
+	return best.next == best.score || (best.far && best.next * 100 >= best.score * DOUBTFUL_RUNNER_UP_PERCENT);
+}
+
 /* Counts fresh inputs on which the port and console functions differ after learning the layout and calling convention.
-   Returns a negative reason code if learning fails, no calling convention scores above zero or several tie for
-   first place and the functions differ. Prints details when told is set and a convention scores above zero. */
-static int differences(struct function const *f, unsigned many, int told)
+   Leaves in *tried how many there were time for.
+   Returns a negative reason code if learning fails, no calling convention scores above zero, the search for one leaves
+   no time for a fresh input, or the functions differ and the convention is doubtful. Prints details when told is set
+   and a convention scores above zero. */
+static int differences(struct function const *f, unsigned many, int told, unsigned *tried)
 {
 	static struct trial input;
 	unsigned i;
@@ -103,49 +116,58 @@ static int differences(struct function const *f, unsigned many, int told)
 	only_truths = 0;
 	if (best.score <= 0)
 		return NO_WAY;
-	for (i = 0; i < many; i++)
+	for (i = 0; i < many && clock() < (SECONDS - 1) * CLOCKS_PER_SEC; i++)
 		if (difference_of(f, TRIES + i, &input) && ++differ <= SHOWN && told)
 		{
 			show = NUMBERS_SHOWN;
-			apart_with(f, &input);
+			compare_with_best_way(f, &input);
 			tell_causes(f, &input);
 		}
+	*tried = i;
 	if (told)
 		tell_shape(f);
-	return differ && best.ways > 1 ? SEVERAL_WAYS : differ;
+	if (!i)
+		return NO_TIME;
+	return differ && is_doubtful() ? SEVERAL_WAYS : differ;
 }
 
 /* ---- a process for each function: called the wrong way, it may write anywhere ---- */
 
-/* the test itself cannot go on */
+/* The exit status when the test itself cannot go on. A comparison's process takes one that no function under test
+   ends its program with. */
+enum { BROKEN = 2, COMPARISON_BROKEN = 97 };
+static int broken = BROKEN;
 static void __attribute__((noreturn)) give_up(char const *what)
 {
 	perror(what);
-	_exit(2);
+	_exit(broken);
 }
 
 static void __attribute__((noreturn)) test_one(struct function const *f, unsigned many, int told)
 {
 	const struct rlimit limit = {SECONDS, SECONDS};
-	const struct itimerval clock = {{0, 10000}, {0, 10000}};
+	enum { TICK_MICROSECONDS = 10000 };  /* call.h stops a call on its second tick. */
+	const struct itimerval clock = {{0, TICK_MICROSECONDS}, {0, TICK_MICROSECONDS}};
+	broken = COMPARISON_BROKEN;
 	if (setrlimit(RLIMIT_CPU, &limit) || setitimer(ITIMER_VIRTUAL, &clock, NULL))
 		give_up("the time limits of a comparison");
-	const int differ = differences(f, many, told);
-	printf("%s\t%d\t%d\n", f->name, best.variety, differ);
+	unsigned tried = 0;
+	const int differ = differences(f, many, told, &tried);
+	printf("%s\t%d\t%d\t%u\n", f->name, best.variety, differ, tried);
 	if (fflush(stdout) || ferror(stdout))
 		give_up("the results of a comparison");
 	_exit(0);
 }
 
-/* Reap one child. A signal or WRITTEN_OVER leaves the function untested.
-   Return 0 for any other nonzero exit status so the parent stops launching tests. */
+/* Reap one child. A signal, WRITTEN_OVER or a function that ends the program leaves the function untested.
+   Return 0 if the comparison itself broke so the parent stops launching tests. */
 static int wait_for_one(void)
 {
 	int status;
 	while (wait(&status) < 0)
 		if (errno != EINTR)
 			give_up("waiting for a comparison");
-	return !WIFEXITED(status) || WEXITSTATUS(status) == 0 || WEXITSTATUS(status) == WRITTEN_OVER;
+	return !WIFEXITED(status) || WEXITSTATUS(status) != COMPARISON_BROKEN;
 }
 
 /* Run up to AT_ONCE children. On a test harness failure, stop starting children,
@@ -200,8 +222,9 @@ static void load_console(char const *path)
 	close(file);
 }
 
-/* Some console globals are constants in the port. Make the port's data writable
-   so copy_globals can supply the same input to both programs. */
+/* Make the main program's loaded data writable so copy_globals can supply
+   the same input to both programs. Some console globals are constants in
+   the port. Return 1 to stop before visiting any libraries. */
 static int open_constants(struct dl_phdr_info *program, size_t size, void *state)
 {
 	int i;
@@ -209,7 +232,7 @@ static int open_constants(struct dl_phdr_info *program, size_t size, void *state
 	for (i = 0; i < program->dlpi_phnum; i++)
 	{
 		const ElfW(Phdr) *part = &program->dlpi_phdr[i];
-		const unsigned start = (program->dlpi_addr + part->p_vaddr) & ~4095u;
+		const unsigned start = (program->dlpi_addr + part->p_vaddr) & ~(unsigned)PAGE_OFFSET_MASK;
 		if (part->p_type == PT_LOAD && !(part->p_flags & PF_X))
 			mprotect((void *)start, program->dlpi_addr + part->p_vaddr + part->p_memsz - start, PROT_READ | PROT_WRITE);
 	}

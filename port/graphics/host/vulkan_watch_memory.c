@@ -1,18 +1,18 @@
-/* port/graphics/host/vulkan_watch_memory.c: the Vulkan watch tracks images, their views, buffers and the memory
-   they occupy. It checks their uses and bindings and the ranges the processor maps, flushes or invalidates. */
+/* port/graphics/host/vulkan_watch_memory.c tracks images, their views, buffers and the memory they occupy
+   for the Vulkan watch. It checks their uses and the ranges the processor maps, flushes or invalidates.
+   Start at object_place to see how the watch checks and records both image and buffer bindings.
+   vkAllocateMemory applies the simulated memory limits. check_ranges tracks which writes the
+   processor and the card can see. */
 
 #include "vulkan_watch.h"
 
 /* names the watch uses for image properties and errors */
 enum
 {
-	LAYOUT_PREINITIALIZED = 8, USED_AS_STORAGE = 0x8, STORAGE_FORMAT = 0x2, TILING_LINEAR = 1, VIEW_OF_CUBES = 6,
+	USED_AS_STORAGE = 0x8, STORAGE_FORMAT = 0x2, TILING_LINEAR = 1, VIEW_OF_CUBES = 6,
 	NO_SUCH_FORMAT = -11,                /* VK_ERROR_FORMAT_NOT_SUPPORTED */
-	NOT_MAPPED = -5,                     /* VK_ERROR_MEMORY_MAP_FAILED */
-	REFUSED = -3                         /* VK_ERROR_INITIALIZATION_FAILED: the answer to a call that does not go on */
+	NOT_MAPPED = -5                     /* VK_ERROR_MEMORY_MAP_FAILED */
 };
-/* the two parts of a depth and stencil image */
-enum { BOTH_PARTS = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT };
 /* The watch uses this alignment in bytes for both flushes and invalidations. */
 enum { FLUSHED_AT_ONCE = 256 };
 
@@ -69,11 +69,11 @@ EXPORT VkResult vkCreateImage(VkDevice d, const VkImageCreateInfo *i, const void
 		chain++;
 	if (i->mipLevels > chain)
 		report("an image of more levels than its size has");
-	if (side > 4096)
+	if (side > LEAST_IMAGE_SIDE)
 		report("an image over 4096 a side (the least a card promises)");
 	if (option_layers && i->arrayLayers > option_layers)
 		report("an image of more layers than the device takes");
-	if (i->arrayLayers > 256)
+	if (i->arrayLayers > LEAST_IMAGE_LAYERS)
 		report("an image of over 256 layers (the least a card promises)");
 	if ((i->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) && (i->extent.width != i->extent.height || i->arrayLayers < 6))
 		report("a cube image that is not square or has fewer than six layers");
@@ -89,14 +89,14 @@ EXPORT void vkDestroyImage(VkDevice d, VkImage i, const void *a)
 	real_vkDestroyImage(d, i, a);
 }
 
-EXPORT void vkGetImageMemoryRequirements(VkDevice d, VkImage i, VkMemoryRequirements *m)
+/* Apply the simulated type mask, if any, and save the requirements for the binding checks. */
+static void record_requirements(int kind, uint64_t handle, uint32_t kinds, VkMemoryRequirements *m)
 {
 	struct object *o;
-	real_vkGetImageMemoryRequirements(d, i, m);
 	if (memory_kind_count)
-		m->memoryTypeBits = image_kinds;
+		m->memoryTypeBits = kinds;
 	pthread_mutex_lock(&watch_lock);
-	if ((o = object_find(IMAGE, i)))
+	if ((o = object_find(kind, handle)))
 	{
 		o->kinds_allowed = m->memoryTypeBits;
 		o->alignment = m->alignment;
@@ -105,16 +105,22 @@ EXPORT void vkGetImageMemoryRequirements(VkDevice d, VkImage i, VkMemoryRequirem
 	pthread_mutex_unlock(&watch_lock);
 }
 
-/* Record an image or buffer binding at byte offset AT. Return 0 only if the allocation is gone.
+EXPORT void vkGetImageMemoryRequirements(VkDevice d, VkImage i, VkMemoryRequirements *m)
+{
+	real_vkGetImageMemoryRequirements(d, i, m);
+	record_requirements(IMAGE, i, image_kinds, m);
+}
+
+/* Record an image or buffer binding at byte offset AT. Return the allocation, or NULL if it is gone.
    Report other violations and let the driver handle the call. */
-static int object_place(struct object *o, VkDeviceMemory m, VkDeviceSize at)
+static struct object *object_place(struct object *o, VkDeviceMemory m, VkDeviceSize at)
 {
 	struct object *k = object_find(MEMORY, m);
 	char const *const what = kind_names[o->kind];
 	if (!k)
 	{
 		report("%s %s put into memory that is gone", A_KIND(o->kind), what);
-		return 0;
+		return NULL;
 	}
 	if (o->memory)
 		report("%s %s put into memory twice", A_KIND(o->kind), what);
@@ -131,8 +137,9 @@ static int object_place(struct object *o, VkDeviceMemory m, VkDeviceSize at)
 		report("%s %s that does not fit in its memory", A_KIND(o->kind), what);
 	if (!o->needed)
 		report("%s %s put into memory before its requirements were asked", A_KIND(o->kind), what);
-	/* Check images for overlap. If the card's buffer-image granularity exceeds one byte,
-	   report any allocation shared by an image and a buffer. */
+	/* Check for overlap with other live images in this allocation.
+	   If the card's buffer-image granularity exceeds one byte, report an allocation
+	   used for both an image and a buffer, even if the earlier object is gone. */
 	if (o->kind == IMAGE && k->bound_images)
 	{
 		struct object *other;
@@ -152,22 +159,24 @@ static int object_place(struct object *o, VkDeviceMemory m, VkDeviceSize at)
 		k->bound_images++;
 	else
 		k->bound_buffers++;
-	return 1;
+	return k;
 }
 
 EXPORT VkResult vkBindImageMemory(VkDevice d, VkImage i, VkDeviceMemory m, VkDeviceSize at)
 {
-	struct object *o;
+	struct object *o, *allocation;
 	FAIL_IF_ASKED(vkBindImageMemory);
 	pthread_mutex_lock(&watch_lock);
-	if (!(o = object_find(IMAGE, i)) || !object_place(o, m, at))
+	o = object_find(IMAGE, i);
+	allocation = o ? object_place(o, m, at) : NULL;
+	if (!allocation)
 	{
 		if (!o)
 			report("an image put into memory that is gone itself");
 		pthread_mutex_unlock(&watch_lock);
 		return REFUSED;
 	}
-	if ((o = object_find(MEMORY, m)) && o->hollow)
+	if (allocation->hollow)
 		report("an image in memory that has no addresses");
 	pthread_mutex_unlock(&watch_lock);
 	return real_vkBindImageMemory(d, i, m, at);
@@ -195,11 +204,11 @@ EXPORT VkResult vkCreateImageView(VkDevice d, const VkImageViewCreateInfo *i, co
 		return r;
 	pthread_mutex_lock(&watch_lock);
 	o = object_make(VIEW, *v);
-	o->of = i->image;
+	o->image_handle = i->image;
 	image = object_find(IMAGE, i->image);
 	if (image)
 	{
-		o->of_serial = image->serial;
+		o->image_serial = image->serial;
 		if (i->viewType == VIEW_OF_CUBES)
 			check_feature(F_CUBE_ARRAY, "a view of cube maps in rows");
 		if ((i->viewType == VK_IMAGE_VIEW_TYPE_CUBE || i->viewType == VIEW_OF_CUBES) &&
@@ -254,46 +263,33 @@ EXPORT void vkDestroyBuffer(VkDevice d, VkBuffer b, const void *a)
 
 EXPORT void vkGetBufferMemoryRequirements(VkDevice d, VkBuffer b, VkMemoryRequirements *m)
 {
-	struct object *o;
 	real_vkGetBufferMemoryRequirements(d, b, m);
-	if (memory_kind_count)
-		m->memoryTypeBits = buffer_kinds;
-	pthread_mutex_lock(&watch_lock);
-	if ((o = object_find(BUFFER, b)))
-	{
-		o->kinds_allowed = m->memoryTypeBits;
-		o->alignment = m->alignment;
-		o->needed = m->size;
-	}
-	pthread_mutex_unlock(&watch_lock);
+	record_requirements(BUFFER, b, buffer_kinds, m);
 }
 
 EXPORT VkResult vkBindBufferMemory(VkDevice d, VkBuffer b, VkDeviceMemory m, VkDeviceSize at)
 {
-	struct object *o, *k;
+	struct object *o, *allocation;
 	FAIL_IF_ASKED(vkBindBufferMemory);
 	pthread_mutex_lock(&watch_lock);
 	o = object_find(BUFFER, b);
-	k = object_find(MEMORY, m);
-	if (!o || !object_place(o, m, at))
+	allocation = o ? object_place(o, m, at) : NULL;
+	if (!allocation)
 	{
 		if (!o)
 			report("a buffer put into memory that is gone itself");
 		pthread_mutex_unlock(&watch_lock);
 		return REFUSED;
 	}
-	if (o && k)
-	{
-		VkFlags const kind = kind_flags(k->memory_kind), both = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
-			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
-		if (k->hollow)
-			report("a buffer in memory that has no addresses");
-		/* (the card's own memory that the processor writes) */
-		if (memory_kind_count && (kind & both) == both)
-			seen_buffers++;
-		if (o->usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT)
-			k->copied_into = o->usage;
-	}
+	VkFlags const kind = kind_flags(allocation->memory_kind), both = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+	if (allocation->hollow)
+		report("a buffer in memory that has no addresses");
+	/* (the card's own memory that the processor writes) */
+	if (memory_kind_count && (kind & both) == both)
+		seen_buffers++;
+	if (o->usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT)
+		allocation->copied_into = o->usage;
 	pthread_mutex_unlock(&watch_lock);
 	return real_vkBindBufferMemory(d, b, m, at);
 }
@@ -365,7 +361,7 @@ EXPORT VkResult vkAllocateMemory(VkDevice d, const VkMemoryAllocateInfo *i, cons
 	if (++allocations_live > allocations_most)
 	{
 		allocations_most = allocations_live;
-		if (allocations_live == 4097)
+		if (allocations_live == LEAST_ALLOCATIONS + 1)
 			report("over 4096 allocations at once (the least a card promises)");
 	}
 	pthread_mutex_unlock(&watch_lock);
@@ -404,19 +400,24 @@ static int has_cached_coherent_host_memory(void)
 	return k < memory_kind_count;
 }
 
-/* Hollow memory maps successfully with all address bits set. */
+/* Check the allocation and the requested range. Record the mapping and where it ends.
+   WATCH_HOLLOW can give the caller an allocation with no usable addresses when a memory
+   limit is exceeded. Mapping such an allocation succeeds with all address bits set. */
 EXPORT VkResult vkMapMemory(VkDevice d, VkDeviceMemory m, VkDeviceSize at, VkDeviceSize n, VkFlags f, void **p)
 {
 	struct object *o;
+	int can_map, hollow = 0;
 	FAIL_IF_ASKED(vkMapMemory);
 	pthread_mutex_lock(&watch_lock);
 	o = object_find(MEMORY, m);
+	can_map = o && (!memory_kind_count || (kind_flags(o->memory_kind) & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT));
 	if (!o)
 		report("memory mapped that is gone");
-	else if (memory_kind_count && !(kind_flags(o->memory_kind) & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+	else if (!can_map)
 		report("memory the processor cannot see is mapped");
 	else
 	{
+		hollow = o->hollow;
 		if (o->mapped)
 			report("memory mapped that is mapped already");
 		if (at >= o->size || (n != VK_WHOLE_SIZE && n > o->size - at))
@@ -428,9 +429,9 @@ EXPORT VkResult vkMapMemory(VkDevice d, VkDeviceMemory m, VkDeviceSize at, VkDev
 			report("a buffer copies go into (usage %x) in memory the processor reads uncached", o->copied_into);
 	}
 	pthread_mutex_unlock(&watch_lock);
-	if (!o || (memory_kind_count && !(kind_flags(o->memory_kind) & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)))
+	if (!can_map)
 		return NOT_MAPPED;
-	if (o->hollow)
+	if (hollow)
 	{
 		*p = (void *)(uintptr_t)-1;
 		return 0;
@@ -441,8 +442,10 @@ EXPORT VkResult vkMapMemory(VkDevice d, VkDeviceMemory m, VkDeviceSize at, VkDev
 EXPORT void vkUnmapMemory(VkDevice d, VkDeviceMemory m)
 {
 	struct object *o;
+	int forward;
 	pthread_mutex_lock(&watch_lock);
 	o = object_find(MEMORY, m);
+	forward = o && !o->hollow;
 	if (!o)
 		report("memory unmapped that is gone");
 	else if (!o->mapped)
@@ -450,13 +453,13 @@ EXPORT void vkUnmapMemory(VkDevice d, VkDeviceMemory m)
 	if (o)
 		o->mapped = 0;
 	pthread_mutex_unlock(&watch_lock);
-	if (o && !o->hollow)
+	if (forward)
 		real_vkUnmapMemory(d, m);
 }
 
 /* Check mapped ranges and track visibility for WATCH_STALE.
    A flush makes the processor's writes visible to the card. An invalidation does the reverse. */
-static VkResult check_ranges(VkDevice d, uint32_t n, const mapped_range *r, int flush)
+static VkResult check_ranges(VkDevice d, uint32_t n, const VkMappedMemoryRange *r, int flush)
 {
 	uint32_t k;
 	pthread_mutex_lock(&watch_lock);
@@ -484,15 +487,17 @@ static VkResult check_ranges(VkDevice d, uint32_t n, const mapped_range *r, int 
 			o->card_wrote = 0;
 	}
 	pthread_mutex_unlock(&watch_lock);
-	return flush ? (real_flush ? real_flush(d, n, r) : 0) : (real_invalidate ? real_invalidate(d, n, r) : 0);
+	if (flush)
+		return real_vkFlushMappedMemoryRanges ? real_vkFlushMappedMemoryRanges(d, n, r) : VK_SUCCESS;
+	return real_vkInvalidateMappedMemoryRanges ? real_vkInvalidateMappedMemoryRanges(d, n, r) : VK_SUCCESS;
 }
 
-EXPORT VkResult vkFlushMappedMemoryRanges(VkDevice d, uint32_t n, const mapped_range *r)
+EXPORT VkResult vkFlushMappedMemoryRanges(VkDevice d, uint32_t n, const VkMappedMemoryRange *r)
 {
 	return check_ranges(d, n, r, 1);
 }
 
-EXPORT VkResult vkInvalidateMappedMemoryRanges(VkDevice d, uint32_t n, const mapped_range *r)
+EXPORT VkResult vkInvalidateMappedMemoryRanges(VkDevice d, uint32_t n, const VkMappedMemoryRange *r)
 {
 	return check_ranges(d, n, r, 0);
 }

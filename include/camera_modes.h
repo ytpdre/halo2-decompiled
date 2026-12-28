@@ -1,7 +1,8 @@
 /* Chooses and runs the cameras of the local players. One control mode for all of them says who moves the cameras,
    and the game only ever sets _camera_control_player. Each local player has an update routine, its state and its last
    command to the camera observer, which moves the view. The routine changes as the player enters a vehicle or dies,
-   and when a script takes over all the cameras. */
+   and when a script takes over all the cameras. camera_compute_pose also gives a unit's camera position
+   and direction without changing any local camera. */
 
 #ifndef CAMERA_MODES_H
 #define CAMERA_MODES_H
@@ -10,12 +11,15 @@
 #include "layout_checks.h"
 #include "local_players.h"
 #include "camera_command.h"
+#include "unit_cameras.h"
+#include "camera_free_and_orbit.h"
+#include "camera_director_and_spectator.h"
 
 /* Who moves the cameras (s_camera_mode_globals::mode). */
 enum e_camera_control_mode
 {
 	_camera_control_player = 0,
-	_camera_control_player_1,    /* Same updates as player, but camera_reset_player_view ignores this mode. */
+	_camera_control_player_without_view_reset,    /* Same updates as player, but camera_reset_player_view ignores this mode. */
 	_camera_control_director,
 	_camera_control_unchanged,    /* the present update routines go on */
 	_camera_control_first_person  /* first person view, on a reset only */
@@ -48,7 +52,7 @@ enum { k_camera_axis_count = 4, k_camera_mode_header_words = 3 }; /* Time, mode 
 /* Reset copies the defaults for each local camera's axes. Nothing reads them afterwards. */
 struct s_camera_axis_state
 {
-	dword initial_value; /* a real, copied as a word */
+	dword initial_value; /* The bits of a real, copied as a dword. */
 	real current;
 	real target;
 };
@@ -60,14 +64,22 @@ struct s_camera_mode_state
 	real transition_time_remaining; /* seconds left of the transition to this camera */
 	byte unknown08[4];
 	void *proc; /* the update routine */
-	/* The update routine's state starts here. First person keeps the last field of view in the first word.
-	   Following, director and spectator cameras each use a different record starting at the same address. */
-	real mode_state_data;
-	real second_state_word;
-	byte mode_state_tail[0x50 - 0x18]; /* Remainder of the update routine's state. */
+	/* The callback in proc determines which state occupies these 64 bytes. */
+	union
+	{
+		struct
+		{
+			real previous_field_of_view; /* radians, compared against the new zoom angle */
+			real second_state_word; /* Cleared on entry. No use is known. */
+		} first_person;
+		s_camera_follow_mode_state follow;
+		s_camera_director_state director;
+		s_camera_spectator_state spectator;
+		byte storage[0x40];
+	} state;
 	long unknown50;
 	byte unknown54;
-	byte blocks_look;  /* the player's look input has no effect */
+	byte blocks_look;  /* The game skips applying yaw and pitch changes. Pitch input still affects recentering. */
 	byte blocks_input; /* player_control_build_action drops all input but the confirm button */
 	byte unknown57;
 	word seat_phase; /* an e_camera_seat_phase */
@@ -99,6 +111,8 @@ struct s_camera_mode_globals
 	};
 };
 CHECK_SIZE(s_camera_mode_state, 0x140);
+CHECK_OFFSET(s_camera_mode_state, state, 0x10);
+CHECK_OFFSET(s_camera_mode_state, unknown50, 0x50);
 CHECK_OFFSET(s_camera_mode_state, blocks_look, 0x55);
 CHECK_OFFSET(s_camera_mode_state, blocks_input, 0x56);
 CHECK_OFFSET(s_camera_mode_state, seat_phase, 0x58);
@@ -113,8 +127,9 @@ extern byte g_camera_director_scripting_enabled;
    Only _camera_control_player allows this reset. */
 void __fastcall camera_reset_player_view(long local_index);
 
-/* True while the spectator camera controls this local slot. */
-bool __fastcall camera_is_observer(long local_index);
+/* Returns true if this local player uses the spectator camera.
+   The camera observer receives commands from every kind of camera. */
+bool __fastcall camera_is_spectator(long local_index);
 
 /* Returns an e_camera_view_type. A transition to first person returns _camera_view_other until it ends.
    The spectator and the director without scripting also return _camera_view_other. */
@@ -125,7 +140,8 @@ long __fastcall camera_get_view_type(long local_index);
 void __stdcall camera_scripting_set_enabled(byte is_enabled);
 
 /* Lets the unit's controlling player watch it fall if that player is local.
-   The spectator tries to switch targets after two seconds, even in multiplayer. */
+   Sets the spectator's target timer to two seconds, even in multiplayer. The target can
+   change sooner. Pausing stops the automatic switch when the timer runs out. */
 void __fastcall camera_start_fall_observer(long unit_index);
 
 /* Sets up each local player's camera and input axes and clears the scripted camera's mode and object. Each

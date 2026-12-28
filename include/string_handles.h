@@ -47,7 +47,10 @@ enum string_handle
 	/* Unit and vehicle function. */
 	_unit_function_boost = 0x5000581,
 
-	/* Dialogue gesture slots in g_vocalization_animation_table. */
+	/* Dialogue gestures in g_vocalization_animation_table. The number is the table slot.
+	   For a directed gesture the speaker turns toward the target first. Without a target it plays
+	   at once, as an immediate gesture does. */
+	_animation_gesture_directed_1 = 0x900077e,
 	_animation_gesture_immediate_2 = 0x5000768,
 	_animation_gesture_directed_5 = 0x5000769,
 	_animation_gesture_directed_6 = 0x500076a,
@@ -129,7 +132,9 @@ enum string_handle
 	_animation_revival_release = 0xf00003a,
 	_animation_revival_end_alternate = 0xe00003b,
 
-	/* Weapon and grenade actions in unit_action_play_weapon_animation and first_person_weapon_state_animation. */
+	/* Weapon and grenade actions in unit_action_play_weapon_animation and first_person_weapon_state_animation.
+	   The suffix 0 or 1 selects a barrel for firing or a failed shot, a magazine for reloading or
+	   chambering, and a trigger for charging. The same numbering applies to the offhand weapon. */
 	_animation_draw = 0x5000024,
 	_animation_draw_alternate = 0x1000006e,
 	_animation_put_away = 0x8000025,

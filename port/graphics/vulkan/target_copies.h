@@ -1,8 +1,9 @@
-/* port/graphics/vulkan/target_copies.h: a target read as a texture through a copy that the card makes. Three kinds need one:
-   the target that the draw itself draws into, read as it was before the draw, a picture drawn a level at a time, each
-   level of which is a target of its own; and a depth buffer, whose words are read as colours or as depths. The copy lies
-   in the texture table like any texture and is kept for the next time. At the end is the same work for a depth buffer's
-   image that is parked: its words go to the carry buffer.
+/* port/graphics/vulkan/target_copies.h makes copies on the card so a draw can read a target as a texture.
+   Start at port_vk_target_snapshot for the draw's own target as it looks before the draw.
+   port_vk_target_levels combines targets that each hold one mip level.
+   port_vk_depth_colour supplies a depth buffer's words as colors or its depths as floats.
+   The texture table keeps these copies for reuse.
+   port_vk_depth_carry also copies a depth image's words to the carry buffer when the image is parked.
    Part of graphics_vulkan.c. */
 
 static void port_vk_texture_layout(VkCommandBuffer commands, struct port_vulkan_texture *texture, uint32_t layout);
@@ -36,9 +37,10 @@ static struct port_vulkan_texture *port_vk_copy_kept(struct port_sampler const *
 static struct port_vulkan_texture *port_vk_copy_make(struct port_sampler const *s, struct port_vulkan_image const *held,
 	uint64_t draw, DWORD format, int kind)
 {
+	enum { base_bytes_per_pixel = 4, bytes_per_pixel_with_mips = 6 };
 	DWORD const levels = kind == PORT_VK_COPY_LEVELS ? s->mip_levels : 1;
-	struct port_vulkan_texture *texture =
-		port_vk_texture_room((size_t)held->width * held->height * (levels > 1 ? 6 : 4), draw);
+	size_t const estimate = levels > 1 ? bytes_per_pixel_with_mips : base_bytes_per_pixel;
+	struct port_vulkan_texture *texture = port_vk_texture_room((size_t)held->width * held->height * estimate, draw);
 	VkImageCreateInfo image_info;
 	VkImageViewCreateInfo view_info;
 	VkMemoryRequirements requirements;
@@ -104,7 +106,30 @@ static struct port_vulkan_texture *port_vk_copy_make(struct port_sampler const *
 	return texture;
 }
 
-/* Record a copy of the whole target into mip level level of texture.
+/* Reuse a matching copy or make room for one. Return NULL if allocation fails. */
+static inline __attribute__((always_inline)) struct port_vulkan_texture *port_vk_copy_texture(
+	struct port_sampler const *s, struct port_vulkan_image const *held, uint64_t draw, DWORD format, int kind)
+{
+	struct port_vulkan_texture *texture = port_vk_copy_kept(s, held, kind);
+	return texture ? texture : port_vk_copy_make(s, held, draw, format, kind);
+}
+
+/* Record both the draw that validated this copy and the last read that protects it from eviction. */
+PORT_VK_INLINE void port_vk_copy_read(struct port_vulkan_texture *texture, uint64_t draw)
+{
+	texture->snapshot_at = draw;
+	texture->used_at = draw;
+}
+
+/* Returns 1 if another stage of this draw already checked or made this copy of the image.
+   An unchanged depth image can use a copy from an earlier draw. */
+static inline __attribute__((always_inline)) int port_vk_copy_used_by_draw(struct port_vulkan_texture const *texture,
+	struct port_vulkan_image const *held, uint64_t draw)
+{
+	return texture && texture->snapshot_of == held && texture->snapshot_at == draw && texture->used_at == draw;
+}
+
+/* Copy the whole target to the requested mip level of the texture.
    The layout barriers order successive copies into the same texture. */
 static void port_vk_copy_level(struct port_vulkan_image *image, struct port_vulkan_texture *texture, DWORD level)
 {
@@ -133,11 +158,8 @@ static void port_vk_copy_level(struct port_vulkan_image *image, struct port_vulk
 static struct port_vulkan_texture *port_vk_target_snapshot(struct port_sampler const *s,
 	struct port_vulkan_image *held, uint64_t draw, DWORD format)
 {
-	struct port_vulkan_texture *texture = port_vk_copy_kept(s, held, PORT_VK_COPY_TARGET);
-	if (!texture)
-		texture = port_vk_copy_make(s, held, draw, format, PORT_VK_COPY_TARGET);
-	/* another stage of this draw already has the copy */
-	if (texture && texture->snapshot_of == held && texture->snapshot_at == draw && texture->used_at == draw)
+	struct port_vulkan_texture *texture = port_vk_copy_texture(s, held, draw, format, PORT_VK_COPY_TARGET);
+	if (port_vk_copy_used_by_draw(texture, held, draw))
 		return texture;
 	/* what the game wrote into the target's memory goes to its image first */
 	if (!texture || !port_vk_bring_memory(held) || !port_vk_begin())
@@ -145,18 +167,17 @@ static struct port_vulkan_texture *port_vk_target_snapshot(struct port_sampler c
 	port_vk_copy_level(held, texture, 0);
 	port_vk_texture_layout(port_vk_commands, texture, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 	texture->snapshot_of = held;
-	texture->snapshot_at = draw;
-	texture->used_at = draw;
+	port_vk_copy_read(texture, draw);
 	port_vk_pixel_count[PORT_VKP_TARGET_READS]++;
 	port_vk_carry_count[PORT_CARRY_SNAPSHOTS]++;
 	return texture;
 }
 
-/* render_target_fill_levels draws each mip level into a separate target.
-   Combine their images into one texture on the card, starting with held
-   at level 0. Reuse the copy until a level changes. This avoids a wait
-   for each level when many draws read the same light's texture.
-   Return NULL if a level lacks a matching image or the copy fails. */
+/* Returns one texture on the card that combines the target images, with held at level 0.
+   render_target_fill_levels draws each mip level into a separate target.
+   The copy stays valid until a level changes. Reusing it avoids a wait for each
+   level when many draws read the same light's texture.
+   Returns NULL if a level lacks a matching image or the copy fails. */
 static struct port_vulkan_texture *port_vk_target_levels(struct port_sampler const *s,
 	struct port_vulkan_image *held, uint64_t draw, DWORD format)
 {
@@ -177,9 +198,7 @@ static struct port_vulkan_texture *port_vk_target_levels(struct port_sampler con
 	for (level = 0; level < s->mip_levels; level++)
 		if (!port_vk_bring_memory(images[level]))
 			return NULL;
-	texture = port_vk_copy_kept(s, held, PORT_VK_COPY_LEVELS);
-	if (!texture)
-		texture = port_vk_copy_make(s, held, draw, format, PORT_VK_COPY_LEVELS);
+	texture = port_vk_copy_texture(s, held, draw, format, PORT_VK_COPY_LEVELS);
 	if (!texture || !port_vk_begin())
 		return NULL;
 	/* (the stamps are one clock's, so the latest stands for them all) */
@@ -194,8 +213,7 @@ static struct port_vulkan_texture *port_vk_target_levels(struct port_sampler con
 		texture->snapshot_of = held;
 		texture->snapshot_changes = changes;
 	}
-	texture->snapshot_at = draw;
-	texture->used_at = draw;
+	port_vk_copy_read(texture, draw);
 	port_vk_pixel_count[PORT_VKP_TARGET_READS]++;
 	return texture;
 }
@@ -223,11 +241,8 @@ static struct port_vulkan_texture *port_vk_depth_colour(struct port_sampler cons
 		port_vk_depth_reads_of[raw].left++;
 		return NULL;
 	}
-	texture = port_vk_copy_kept(s, held, kind);
-	if (!texture)
-		texture = port_vk_copy_make(s, held, draw, format, kind);
-	/* another stage of this draw already has it */
-	if (texture && texture->snapshot_of == held && texture->snapshot_at == draw && texture->used_at == draw)
+	texture = port_vk_copy_texture(s, held, draw, format, kind);
+	if (port_vk_copy_used_by_draw(texture, held, draw))
 		return texture;
 	/* what the game wrote into the depth buffer's memory goes to its
 	   image first */
@@ -237,20 +252,13 @@ static struct port_vulkan_texture *port_vk_depth_colour(struct port_sampler cons
 	   draw of a light pass reads the one shadow map) */
 	if (texture->snapshot_of == held && texture->snapshot_changes == held->changes)
 	{
-		texture->snapshot_at = draw;
-		texture->used_at = draw;
+		port_vk_copy_read(texture, draw);
 		port_vk_depth_reads_of[raw].again++;
 		return texture;
 	}
-	memset(&region, 0, sizeof(region));
+	port_vk_copy_region(held, &region);
 	region.bufferOffset = port_vk_depth_words(held, raw);
 	region.bufferRowLength = held->width;
-	region.bufferImageHeight = held->height;
-	region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-	region.imageSubresource.layerCount = 1;
-	region.imageExtent.width = held->width;
-	region.imageExtent.height = held->height;
-	region.imageExtent.depth = 1;
 	port_vk_memory_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
 		VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
 	port_vk_texture_layout(port_vk_commands, texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -259,9 +267,8 @@ static struct port_vulkan_texture *port_vk_depth_colour(struct port_sampler cons
 		1, &region);
 	port_vk_texture_layout(port_vk_commands, texture, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 	texture->snapshot_of = held;
-	texture->snapshot_at = draw;
 	texture->snapshot_changes = held->changes;
-	texture->used_at = draw;
+	port_vk_copy_read(texture, draw);
 	port_vk_pixel_count[PORT_VKP_TARGET_READS]++;
 	port_vk_depth_reads_of[raw].made++;
 	return texture;
@@ -274,9 +281,7 @@ static unsigned long port_vk_depth_carried;      /* depth images carried, for th
    rows do not lie as the memory's. 1 when carried */
 static int port_vk_depth_carry(struct port_vulkan_image *image)
 {
-	if (!image->depth || image->swizzled || image->shadow || image->pitch != image->width * 4 ||
-		image->physical >= PORT_VULKAN_CARRY_BYTES ||
-		(uint64_t)image->pitch * image->height > PORT_VULKAN_CARRY_BYTES - image->physical)
+	if (!image->depth || image->swizzled || !port_vk_carry_fits(image))
 		return 0;
 	if (!port_vk_carry_ready() || !port_vk_depth_words_ready(image) || !port_vk_begin() ||
 		!port_vk_ranges_add(&port_vk_carried, image->physical, image->physical + image->pitch * image->height))

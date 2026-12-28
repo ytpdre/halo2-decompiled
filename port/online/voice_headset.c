@@ -1,8 +1,13 @@
-/* port: the headsets and the speakers that the voice engine talks and
-   listens through (online_host.h, "the headset" and "the speakers"): which
-   ports have a headset, the scripted headset, whose frames carry numbers in
-   place of sound, and the talkers' way to the speakers. The headset with sound
-   is voice_sound.c. Host code; the game's main loop makes every call. */
+/* port: This file connects the voice engine to the headsets and speakers
+   described in online_host.h under "the headset" and "the speakers".
+   It runs on the host. The game's main loop makes every call.
+
+   Start with port_voice_read_settings to see which ports have headsets.
+   Follow port_voice_capture for outgoing frames. The scripted headset
+   puts numbers in each frame in place of sound. The headset that records
+   and plays sound is in voice_sound.c.
+   Follow port_voice_play for incoming frames and their paths to the
+   earpiece and speakers. */
 
 #ifdef PORT_ONLINE_NATIVE
 
@@ -26,6 +31,7 @@
 #define PORT_VOICE_TALKERS (PORT_VOICE_MAIL_EAR + PORT_VOICE_PORTS)
 /* a scripted frame's first byte: this marker and the port */
 #define PORT_VOICE_MARKER 0xa4
+#define PORT_VOICE_PORT_MASK 0x03
 
 /* the settings */
 static int port_voice_ports[PORT_VOICE_PORTS];        /* the port has a headset */
@@ -110,7 +116,8 @@ int PORT_NET_CALL port_voice_headset(int port)
 	return port >= 0 && port < PORT_VOICE_PORTS && port_voice_ports[port];
 }
 
-/* the host's own microphone ignores this switch */
+/* Sets the port's talk button for the scripted headset and the file
+   microphone. The host's own microphone ignores this switch. */
 void PORT_NET_CALL port_voice_talk(int port, int on)
 {
 	if (port >= 0 && port < PORT_VOICE_PORTS)
@@ -207,6 +214,22 @@ void PORT_NET_CALL port_voice_headset_anew(unsigned int talker)
 		port_voice_headset_off[talker] = 0;
 }
 
+/* Returns 1 for a scripted frame with a valid marker and check word.
+   The headset reads the port and number. The speakers only need the result. */
+static int port_voice_scripted(const unsigned char *frame, unsigned int *port, unsigned int *number)
+{
+	unsigned int sender = frame[0] & PORT_VOICE_PORT_MASK;
+	unsigned int sequence = port_read_le32(frame + 1);
+	if ((frame[0] & ~PORT_VOICE_PORT_MASK) != PORT_VOICE_MARKER ||
+		port_read_le32(frame + 5) != port_voice_check(sender, sequence))
+		return 0;
+	if (port)
+		*port = sender;
+	if (number)
+		*number = sequence;
+	return 1;
+}
+
 /* a frame heard: counted on the talker's ear, and played in the sound headset's
    earpiece when it is for that one */
 static void port_voice_hear(unsigned int talker, const unsigned char *frame, int for_earpiece)
@@ -227,9 +250,7 @@ static void port_voice_hear(unsigned int talker, const unsigned char *frame, int
 	}
 	if (!frame)
 		return;   /* the numbers tell */
-	port = frame[0] & 3;
-	number = port_read_le32(frame + 1);
-	if ((frame[0] & ~3) != PORT_VOICE_MARKER || port_read_le32(frame + 5) != port_voice_check(port, number))
+	if (!port_voice_scripted(frame, &port, &number))
 	{
 		ear->unknown++;
 		return;
@@ -291,19 +312,14 @@ static struct
 	struct port_voice_bin_pair pairs[PORT_VOICE_SPEAKER_BINS];
 } port_voice_speaker_bins[PORT_VOICE_MAIL_EAR];
 
-/* a frame of the scripted headset: its marker and a good check word */
-static int port_voice_scripted(const unsigned char *frame)
-{
-	unsigned int port = frame[0] & 3, number = port_read_le32(frame + 1);
-	return (frame[0] & ~3) == PORT_VOICE_MARKER && port_read_le32(frame + 5) == port_voice_check(port, number);
-}
-
 static void port_voice_speak(unsigned int talker, const unsigned char *frame)
 {
 	short samples[PORT_VOICE_CODEC_SAMPLES];
 	if (talker >= PORT_VOICE_TALKERS)
 		return;
-	if (frame ? port_voice_scripted(frame) : !port_voice_speaker_started[talker])
+	if (frame && port_voice_scripted(frame, NULL, NULL))
+		return;
+	if (!frame && !port_voice_speaker_started[talker])
 		return;
 	if (!port_voice_speaker_started[talker])
 	{

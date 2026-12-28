@@ -259,10 +259,10 @@ class ArmLink:
             own.update({name: HERE + "/" + name + ".c" for name in ("app_image", "app_threads")})
             # Process hooks, relaunch and the desktop chooser belong to the executables.
             omit = {"port__link__thread_start", "port__link__time_limit", "port__runtime__arm_faults",
-                    "port__runtime__start_beside", "port__link__first_start"}
+                    "port__runtime__start_beside", "port__link__first_start", "port__link__ask_player"}
         if self.args.android:
             own.update(android_window="port/android/host/window.c", aaudio="port/sound/android/aaudio.c",
-                       pads="port/android/host/pads.c")
+                       pads="port/android/host/pads.c", tilt="port/android/host/tilt.c")
             omit |= {"port__sound__alsa", "port__sound__pulse"}
             omit |= {stem for stem in own if stem.startswith(("port__runtime__gamepad_evdev", "port__window__window_library"))}
         return {stem: f for stem, f in own.items() if stem not in omit}, omit
@@ -364,7 +364,7 @@ class ArmLink:
                 sys.exit("no ARM form of " + path.name)
         # what no PC link has
         more = ["app_image", "app_threads"] if self.args.app else ["port__runtime__arm_faults"]
-        more += ["pads", "android_window", "aaudio"] if self.args.android else []
+        more += ["pads", "tilt", "android_window", "aaudio"] if self.args.android else []
         more += ["low_memory"] if self.args.arm64 else []
         self.objects += [own / (stem + ".o") for stem in more if own / (stem + ".o") not in self.objects]
 

@@ -1,6 +1,9 @@
-/* On AArch64 the game stores addresses in four bytes. Allocate its
-   heap below 4 GiB and start the standalone program on a low stack
-   with low copies of its arguments and environment. The app shares
+/* Keep the game's heap and stacks below 4 GiB on AArch64 because
+   the game stores addresses in four bytes. Start at malloc for the
+   heap, __wrap_pthread_create for standalone threads and main for
+   startup with low copies of the arguments and environment.
+   In standalone builds PORT_LOW_HEAP selects the heap alone.
+   PORT_LOW_IMAGE leaves the heap to the loader. The app shares
    this heap code but manages its stacks in app_threads.c. */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -169,7 +172,9 @@ void free(void *memory)
 	__atomic_clear(&port_low_busy, __ATOMIC_RELEASE);
 }
 
-/* Prevent clang from folding malloc and memset into a recursive call. */
+/* Allocate and zero count items. Return NULL if their total size
+   overflows or allocation fails. The attribute keeps clang from
+   turning malloc and memset into a recursive call to calloc. */
 __attribute__((no_builtin)) void *calloc(size_t count, size_t size)
 {
 	size_t whole;
@@ -217,7 +222,9 @@ void *aligned_alloc(size_t alignment, size_t size)
 	return memalign(alignment, size);
 }
 
-/* Assumes valid alignment. Failure sets *memory to NULL. */
+/* Store the aligned address in *memory and return zero on success.
+   The caller must supply a valid alignment. On failure set *memory
+   to NULL and return ENOMEM. */
 int posix_memalign(void **memory, size_t alignment, size_t size)
 {
 	*memory = memalign(alignment, size);
@@ -336,8 +343,11 @@ int pthread_detach(pthread_t thread)
 	return detach ? detach(thread) : EAGAIN;
 }
 
-/* Scan whole stacks, leaving a guard step between neighbours. The lock
-   covers both the reservation and publication of the new thread ID. */
+/* Map a low stack of the requested size and return its base, or NULL
+   if no mapping succeeds. Scan whole stacks and reclaim those of
+   finished detached threads. Leave a guard step between neighbors.
+   The caller holds stack_lock from reservation until it records the
+   new thread ID or releases the mapping. */
 static void *take_stack(size_t size)
 {
 	size_t gap = 0;
@@ -364,7 +374,10 @@ static void *take_stack(size_t size)
 	return NULL;
 }
 
-/* Keep only the stack size and detach state from attributes. */
+/* Start a thread on a low stack. Keep only the requested stack size
+   and detach state from attributes. Create a joinable thread even
+   when the caller requests detachment so take_stack can reclaim its
+   stack after it finishes. */
 int __wrap_pthread_create(pthread_t *thread, const pthread_attr_t *attributes,
 	void *(*function)(void *), void *argument)
 {
@@ -409,6 +422,7 @@ extern char **environ;
    These symbols are optional in programs without game constructors. */
 extern const uint32_t __start_game_starts[] __attribute__((weak)), __stop_game_starts[] __attribute__((weak));
 
+enum { PORT_LOW_START_FAILURE = 125 };
 static int port_low_count, port_low_status;
 static port_low_word *port_low_words;
 
@@ -429,13 +443,13 @@ static char **port_low_copies(char **texts)
 
 static void *port_low_start(void *unused)
 {
+	(void)unused;
 	const uint32_t *start;
 	for (start = __start_game_starts; start && start < __stop_game_starts; start++)
 		if (*start) /* Skip zero padding between object files. */
 			((void (*)(void))(uintptr_t)*start)();
 	port_low_status = port_low_main(port_low_count, port_low_words);
 	exit(port_low_status);
-	return unused;
 }
 
 int main(int count, char **words)
@@ -456,9 +470,9 @@ int main(int count, char **words)
 		static const char line[] = "low_memory.c: no memory below 4 GB for the heap or the first stack\n";
 		if (write(2, line, sizeof(line) - 1) < 0)
 			; /* nothing else to tell it to */
-		return 125;
+		return PORT_LOW_START_FAILURE;
 	}
-	return pthread_join(thread, NULL) ? 125 : port_low_status;
+	return pthread_join(thread, NULL) ? PORT_LOW_START_FAILURE : port_low_status;
 }
 #endif
 #endif

@@ -9,9 +9,13 @@ from runner.memory import read_block
 
 # the setting that says where a type's things are marked, how high over the thing the marker stands
 # (ctf_build_objective_marker, marker_list_build_for_item)
-MARKS, MARK_HEIGHT = {1: 0x3a, 9: 0x43, 3: 0x2f}, {1: 0.8, 9: 0.1, 3: 0.1}
+MARKS = {CTF: 0x3a, ASSAULT: 0x43, ODDBALL: 0x2f}
+MARK_HEIGHT = {CTF: 0.8, ASSAULT: 0.1, ODDBALL: 0.1}
 # how much of a stack's end is read; how large a piece of memory with threads' records may be
 STACK_READ, RECORDS_MOST = 0x8000, 0x200000
+# how many looks a second of the game must have had, for the game runs on while a busy PC keeps the runner waiting; and
+# how many real seconds the runner goes on for them
+LOOKS_LEAST, LOOKS_WAIT = 4, 60
 # the function that has a game's type draw its marks for one player of the screen (draw_player_hud's only caller), and
 # more bytes than it is long
 DRAWS_FOR, DRAWS_MOST = "game_engine_render_hud_for_player", 0x40
@@ -29,7 +33,7 @@ def marker_due(engine, value, side, state, carrier, own):
         if carrier is None:
             return value != 3
         return value in (1, 2) if engine == CTF else value == 0 or value == 2 and bool(state & ARMED)
-    if (side == own) == (engine == ASSAULT):
+    if side == own if engine == ASSAULT else side != own:
         return True                 # The opposing team's flag or the viewer's own team's bomb.
     if engine == CTF:
         return value == 1 or value == 0 and away and carrier is None or value == 2 and away
@@ -59,7 +63,7 @@ def stack_ends(lines, look):
 
 
 def stacks(probe):
-    """The same for the game that is running, looked for once a run."""
+    """Return the running game's stack top addresses in order. Save them for the rest of this run."""
     if "stacks" not in probe.kept:
         with open("/proc/%s/maps" % probe.mem.name.split("/")[2]) as f:
             probe.kept["stacks"] = stack_ends(f, lambda at, size: read_block(probe.mem, at, size))
@@ -74,9 +78,11 @@ def drawn_for(raw, at, code):
 
 
 def find_records(probe, records, seconds):
-    """Scans the game's stacks for marker RECORDS drawn for the probe's player for up to SECONDS of real time.
-    Returns ({record index: address}, scan count). Markers exist briefly, and local players reuse the same
-    stack space. Once a match identifies the drawing thread, later scans check only its stack."""
+    """Scan the game's stacks for markers drawn for the probe's player for up to SECONDS of real time.
+    Each entry in RECORDS pairs a prefix pattern with an exact byte string that follows it.
+    None in the prefix matches any byte. Return ({record index: address of the exact byte string},
+    scan count). Markers exist briefly, and local players reuse the same stack space.
+    Once a match identifies the drawing thread, later scans check only its stack."""
     found, count, end = {}, 0, time.time() + seconds
     while time.time() < end and len(found) < len(records):
         count += 1
@@ -93,12 +99,13 @@ def find_records(probe, records, seconds):
 
 
 def watch_markers(probe, seconds):
-    """Watch the player's objective markers for SECONDS of game time and check them against the variant.
+    """Watch the player's objective markers for SECONDS of game time, or longer until there were looks enough, and check
+    them against the variant.
     A visible marker must appear in more than one sample. A missing marker counts as evidence only
     once this run has found the drawing thread."""
     me = player_at(probe)
-    seen, looks, reads, asks, start = {}, 0, 0, {}, probe.tick
-    while probe.tick < start + seconds * TICKS:
+    seen, looks, reads, asks, start, late = {}, 0, 0, {}, probe.tick, probe.now + LOOKS_WAIT
+    while probe.tick < start + seconds * TICKS or looks < seconds * LOOKS_LEAST and probe.now < late:
         got = read_game(probe.mem, probe.at)
         if not got or me not in got["players"]:
             break

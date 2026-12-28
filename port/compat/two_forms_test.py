@@ -36,15 +36,24 @@ def numbers(data):
     return parts
 
 
-def judged(with_part, without, agree):
+def judged(game_build_on, game_build_off, agree):
     """Check one part against the known console results and its @part rule. Return (passed, report)."""
-    known = [n for n in with_part if n[0]]
+    known = [n for n in game_build_on if n[0]]
     right = sum(console == found for _, console, found in known)
-    differ = sum(a[2] != b[2] for a, b in zip(with_part, without))
-    good = bool(with_part) and len(with_part) == len(without) and right == len(known) and (differ == 0) == agree
+    differ = sum(a[2] != b[2] for a, b in zip(game_build_on, game_build_off))
+    same_count = len(game_build_on) == len(game_build_off)
+    good = bool(game_build_on) and same_count and right == len(known) and (differ == 0) == agree
     return good, "%d of %d numbers differ without the part%s; with it %s" % (
-        differ, len(with_part), " (they must not)" if agree else " (so the port needs it)",
+        differ, len(game_build_on), " (they must not)" if agree else " (so the port needs it)",
         "%d of %d are the console's" % (right, len(known)) if known else "the console's are not known")
+
+
+def read_form_results(on, off):
+    """Decode both runs by part, or return the first failure for all parts at this level."""
+    for run in (on, off):
+        if run.returncode:
+            return None, None, "exit %d\n%s" % (run.returncode, run.stderr.decode(errors="replace")[-1500:])
+    return numbers(on.stdout), numbers(off.stdout), None
 
 
 def main():
@@ -57,16 +66,17 @@ def main():
             "%s/%s%s%d" % (folder, test.stem, level, on), text=False)
             for test in tests for level, flags in compiler.levels.items() for on in (1, 0)}
         for test in tests:
+            by_level = {}
             for part in game_tests.words_of(test, "part"):
                 letter, form, what = re.fullmatch(r"(\w) (agree|differ): (.*)", part).groups()
                 for level in compiler.levels:
-                    done = [runs[test, level, on].result() for on in (1, 0)]
-                    bad = next((d for d in done if d.returncode), None)
-                    if bad:
-                        good, words = False, "exit %d\n%s" % (
-                            bad.returncode, bad.stderr.decode(errors="replace")[-1500:])
+                    if level not in by_level:
+                        by_level[level] = read_form_results(runs[test, level, 1].result(), runs[test, level, 0].result())
+                    on, off, error = by_level[level]
+                    if error:
+                        good, words = False, error
                     else:
-                        good, words = judged(*(numbers(d.stdout).get(letter, []) for d in done), form == "agree")
+                        good, words = judged(on.get(letter, []), off.get(letter, []), form == "agree")
                     total += 1
                     failed += not good
                     print("%s %s, %s: %s" % ("ok  " if good else "FAIL", what, level, words))

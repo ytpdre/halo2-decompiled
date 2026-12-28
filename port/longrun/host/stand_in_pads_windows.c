@@ -12,13 +12,19 @@
 #define NOT_THERE 1167 /* the system's own number for a gamepad that is not connected */
 #define PADS 4
 
+/* WindowsPads.PLACE in pads.py always writes the 16-byte Windows form of
+   port_winpad_state. Its unsigned long packet is wider in the Linux host test. */
+#define WINPAD_STATE_BYTES 16
+
 struct place
 {
 	unsigned int there;
-	unsigned char state[16];
+	unsigned char state[WINPAD_STATE_BYTES];
 };
 
-/* gives the state of a gamepad (0 to 3), or NOT_THERE while it is pulled out */
+/* Copy the state of gamepad 0 to 3 into state and return 0 on success.
+   Return NOT_THERE without changing state if the number is out of range,
+   the gamepad is unplugged or its record cannot be read. */
 unsigned long __stdcall stand_in_state(unsigned long number, void *state)
 {
 	const char *name = getenv("STAND_IN_PADS");
@@ -35,7 +41,8 @@ unsigned long __stdcall stand_in_state(unsigned long number, void *state)
 	return 0;
 }
 
-/* takes the motors' speeds, which nobody feels */
+/* Return 0 to report success. The simulated gamepads have no motors,
+   so the call ignores the gamepad number and both motor speeds. */
 unsigned long __stdcall stand_in_motors(unsigned long number, void *speeds)
 {
 	(void)number;

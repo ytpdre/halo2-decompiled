@@ -14,7 +14,8 @@
    auxiliary read leaves it at _saved_game_error_failed.
    The worker watches for cancellation. The menu watches progress instead, through the volatile field in
    s_saved_game_file_task_view. A background save from the menu uses s_storage_request, which starts with the
-   fields of a task and has its own copy of the data. */
+   fields of a task. The request holds its own copy of a profile or variant. A background campaign save
+   keeps its checkpoint in a separate buffer borrowed from the texture cache. */
 struct s_saved_game_file_task
 {
 	volatile bool done;
@@ -40,16 +41,19 @@ bool __fastcall saved_game_file_read_begin(
 s_saved_game_file *__fastcall saved_game_file_new(
 	s_saved_game_file *file, long file_index, const s_saved_game_file_location *location);
 
-/* Initializes and returns file for a rename. Keeps the old directory in the ID and copies up to
-   k_saved_game_name_length characters of display_name. Supply k_saved_game_copy_chunk_size bytes in buffer.
+/* Initializes and returns file for a rename. The old directory serves as the file ID while the location
+   changes to the new directory. Copies up to k_saved_game_name_length characters of display_name.
+   Supply k_saved_game_copy_chunk_size bytes in buffer.
    The worker sets *lock_free when the copy finishes or fails. */
 s_saved_game_file *__fastcall saved_game_file_new_from_id(
 	s_saved_game_file *file, long file_index, const wchar_t *display_name,
 	const s_saved_game_file_location *location, void *buffer, bool *lock_free);
 
 /* Returns true if it queues a write of size bytes using the file in task->path.
-   For a rename the worker first copies the auxiliary file if it opens. It then tries to delete the old save
-   and update the location. It ignores both results and writes the main file. */
+   For a rename the worker first copies the auxiliary file if it opens. If any step of the rename
+   fails, the worker tries to delete the save under the proposed name and stops. It does this even
+   if it could not create the directory. Otherwise it tries to delete the old save and update the
+   location. It ignores both results and writes the main file. */
 bool __fastcall saved_game_file_copy_begin(
 	void *buffer, dword size, bool non_roamable, s_saved_game_file_task *task);
 

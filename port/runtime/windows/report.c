@@ -1,5 +1,10 @@
-/* Builds report.txt for check-pc.exe. It decodes lines to wide text, removes private names, paths,
-   addresses and identifiers, and writes UTF-8. Stable numbers let a reader follow an item across log lines.
+/* Builds report.txt for check-pc.exe. Start with port_report_begin, which records the names to hide
+   and the player's settings before the check changes them. port_report_write assembles the report
+   and writes UTF-8.
+
+   For the rules that remove private information, start at clean. It takes a line of wide text.
+   hide applies rules for particular log messages. clean_line then checks paths, identifiers,
+   addresses and names. Stable numbers let a reader follow an item across log lines.
    pc_check_test.py and linux/report_checks.py use the same report cases. */
 
 #include "../host_windows.h"
@@ -24,6 +29,7 @@ PORT_IMPORT int __stdcall GetComputerNameW(port_wide *name, unsigned long *size)
 PORT_IMPORT port_wide __stdcall RtlUpcaseUnicodeChar(port_wide letter);
 
 #define UTF_8 65001u
+enum { CP_ACP = 0, MB_ERR_INVALID_CHARS = 8 };
 #define NAME_ROOM 1024
 
 /* ---- a text that grows ---- */
@@ -93,8 +99,13 @@ static const char PLAIN[] = REPORT_PLAIN_WORDS;
 
 static port_wide folded(port_wide letter)
 {
-	return letter == '/' ? '\\' : letter < 0x80 ? (letter >= 'a' && letter <= 'z' ? (port_wide)(letter - 32) : letter) :
-		RtlUpcaseUnicodeChar(letter);
+	if (letter == '/')
+		return '\\';
+	if (letter >= 0x80)
+		return RtlUpcaseUnicodeChar(letter);
+	if (letter >= 'a' && letter <= 'z')
+		return (port_wide)(letter + ('A' - 'a'));
+	return letter;
 }
 
 static int is_digit(port_wide c) { return c >= '0' && c <= '9'; }
@@ -133,7 +144,9 @@ static int begins_words(const port_wide *line, size_t length, size_t at, const c
 	return 1;
 }
 
-/* the longest first, so that a folder goes before the one it is in */
+/* Records a name and its replacement, longest names first so a folder
+   matches before its parent. If the name is already present, keep the
+   first replacement. Cut the line if either entry calls for it. */
 static void put_name(struct name *list, int *count, const port_wide *text, size_t length, const char *word, int cut)
 {
 	int i, at;
@@ -159,7 +172,8 @@ static void put_name(struct name *list, int *count, const port_wide *text, size_
 	++*count;
 }
 
-/* A whole drive or share says nothing about the folders on it. */
+/* Returns true for a path that names a folder below a root.
+   A drive or network share alone says nothing about the folders on it. */
 static int is_folder(const port_wide *path, size_t length)
 {
 	size_t at = 0;
@@ -258,10 +272,13 @@ static int environment(const char *name, port_wide *value)
 static port_wide *widened(const char *from, size_t size, size_t *length)
 {
 	unsigned int letters = UTF_8;
-	int need = size ? MultiByteToWideChar(letters, 8, from, (int)size, NULL, 0) : 0, i;
+	int need = size ? MultiByteToWideChar(letters, MB_ERR_INVALID_CHARS, from, (int)size, NULL, 0) : 0, i;
 	port_wide *text;
 	if (size && need <= 0 && GetACP() != UTF_8)
-		need = MultiByteToWideChar(letters = 0, 8, from, (int)size, NULL, 0);
+	{
+		letters = CP_ACP;
+		need = MultiByteToWideChar(letters, MB_ERR_INVALID_CHARS, from, (int)size, NULL, 0);
+	}
 	text = (port_wide *)malloc(((need > 0 ? (size_t)need : size) + 1) * sizeof(*text));
 	if (!text)
 		return NULL;
@@ -307,10 +324,11 @@ static void learn_home(void)
 	}
 	if (environment("WINEHOMEDIR", value) && wide_length(value) > 8)
 	{
-		const int below = value[4] == 'u' && value[7] == 'x';
+		const int has_unix_prefix = value[4] == 'u' && value[7] == 'x';
+		const port_wide *path = value + (has_unix_prefix ? 8 : 4);
 		drive[0] = 'Z';
 		drive[1] = ':';
-		memcpy(drive + (below ? 2 : 0), value + (below ? 8 : 4), (wide_length(value + (below ? 8 : 4)) + 1) * sizeof(*value));
+		memcpy(drive + (has_unix_prefix ? 2 : 0), path, (wide_length(path) + 1) * sizeof(*value));
 		put_folder(drive, "(home)", 1);
 		put_folder(drive + 2, "(home)", 1);
 		put_person(last_part(value), "(user)", 0);
@@ -319,6 +337,7 @@ static void learn_home(void)
 
 static void learn_pc(void)
 {
+	enum { ComputerNameMax = 8 };
 	static const char *const settings[] = {"USERDOMAIN", "USERDOMAIN_ROAMINGPROFILE", "COMPUTERNAME"};
 	int (__stdcall *name_of)(int, port_wide *, unsigned long *) = NULL;
 	port_wide value[NAME_ROOM];
@@ -335,7 +354,7 @@ static void learn_pc(void)
 	library = dlopen("kernel32.dll", RTLD_NOW);
 	if (library)
 		*(void **)&name_of = dlsym(library, "GetComputerNameExW");
-	for (kind = 0; name_of && kind < 8; kind++)
+	for (kind = 0; name_of && kind < ComputerNameMax; kind++)
 	{
 		size = NAME_ROOM;
 		if (name_of(kind, value, &size) && size)
@@ -345,6 +364,7 @@ static void learn_pc(void)
 
 static void learn_user(void)
 {
+	enum { NameDisplay = 3 };
 	unsigned char (__stdcall *name_of)(int, port_wide *, unsigned long *) = NULL;
 	port_wide value[NAME_ROOM];
 	unsigned long size = NAME_ROOM;
@@ -360,7 +380,7 @@ static void learn_user(void)
 	library = dlopen("secur32.dll", RTLD_NOW);
 	if (library)
 		*(void **)&name_of = dlsym(library, "GetUserNameExW");
-	if (name_of && name_of(3, value, &size) && size)
+	if (name_of && name_of(NameDisplay, value, &size) && size)
 		put_person(value, "(user)", 1);
 }
 
@@ -378,31 +398,39 @@ static void learn_names(const char *own, const char *saves)
 
 /* Number each kind separately. Repeated matches keep their number.
    Items that do not fit in the table get a label without a number. */
-enum thing { AN_ADDRESS, A_NUMBER, A_MAP_FILE, A_FILM_FILE, THING_KINDS };
-static const char *const thing_words[THING_KINDS] = {"address", "number", "map file", "film file"};
-#define THINGS 128
-static struct { port_wide text[120]; size_t length; enum thing kind; unsigned long number; } things[THINGS];
-static unsigned long thing_numbers[THING_KINDS];
-static int thing_count;
+enum replacement_kind { AN_ADDRESS, A_NUMBER, A_MAP_FILE, A_FILM_FILE, REPLACEMENT_KINDS };
+static const char *const replacement_labels[REPLACEMENT_KINDS] = {"address", "number", "map file", "film file"};
+#define MAX_REPLACEMENTS 128
+static struct
+{
+	port_wide text[120];
+	size_t length;
+	enum replacement_kind kind;
+	unsigned long number;
+} replacements[MAX_REPLACEMENTS];
+static unsigned long replacement_numbers[REPLACEMENT_KINDS];
+static int replacement_count;
 
-static void add_thing(struct wide_text *out, enum thing kind, const port_wide *text, size_t length)
+static void put_replacement(struct wide_text *out, enum replacement_kind kind, const port_wide *text, size_t length)
 {
 	int i;
-	for (i = 0; i < thing_count; i++)
-		if (things[i].kind == kind && things[i].length == length && begins(text, length, 0, things[i].text, length))
+	for (i = 0; i < replacement_count; i++)
+		if (replacements[i].kind == kind && replacements[i].length == length &&
+			begins(text, length, 0, replacements[i].text, length))
 			break;
-	if (i == thing_count && i < THINGS && length <= sizeof(things[0].text) / sizeof(things[0].text[0]))
+	if (i == replacement_count && i < MAX_REPLACEMENTS &&
+		length <= sizeof(replacements[0].text) / sizeof(replacements[0].text[0]))
 	{
-		memcpy(things[i].text, text, length * sizeof(*text));
-		things[i].length = length;
-		things[i].kind = kind;
-		things[i].number = ++thing_numbers[kind];
-		thing_count++;
+		memcpy(replacements[i].text, text, length * sizeof(*text));
+		replacements[i].length = length;
+		replacements[i].kind = kind;
+		replacements[i].number = ++replacement_numbers[kind];
+		replacement_count++;
 	}
 	add(out, "(");
-	add(out, thing_words[kind]);
-	if (i < thing_count)
-		add_number(out, " %lu", things[i].number);
+	add(out, replacement_labels[kind]);
+	if (i < replacement_count)
+		add_number(out, " %lu", replacements[i].number);
 	add(out, ")");
 }
 
@@ -441,10 +469,13 @@ static size_t spaces(const port_wide *line, size_t length, size_t at)
 /* the length of "serial number: " and its like, 0 where no such words are */
 static size_t serial_words(const port_wide *line, size_t length, size_t at)
 {
-	size_t i = at, after;
-	int number = 1;
+	size_t i = at, after, separator_start;
+	int allows_space = 1;
 	if (begins_words(line, length, at, "serial"))
-		i += 6, number = 0;
+	{
+		i += 6;
+		allows_space = 0;
+	}
 	else if (begins_words(line, length, at, "s/n"))
 		i += 3;
 	else if (begins_words(line, length, at, "sn"))
@@ -453,26 +484,32 @@ static size_t serial_words(const port_wide *line, size_t length, size_t at)
 		return 0;
 	after = i + (i < length && (line[i] == ' ' || line[i] == '_' || line[i] == '-'));
 	if (begins_words(line, length, after, "number"))
-		i = after + 6, number = 1;
+	{
+		i = after + 6;
+		allows_space = 1;
+	}
 	else if (begins_words(line, length, after, "no") || begins_words(line, length, after, "nr"))
-		i = after + 2, i += i < length && line[i] == '.', number = 1;
+	{
+		i = after + 2;
+		i += i < length && line[i] == '.';
+		allows_space = 1;
+	}
 	i += i < length && (line[i] == '"' || line[i] == '\'');
 	after = spaces(line, length, i);
-	if (after < length && (line[after] == ':' || line[after] == '=' || line[after] == '#'))
-		while (after < length && (line[after] == ':' || line[after] == '=' || line[after] == '#'))
-			after++;
-	else if (begins_words(line, length, after, "is "))
-		after += 3;
-	else if (!number || after == i)
-		return 0;
+	separator_start = after;
+	while (after < length && (line[after] == ':' || line[after] == '=' || line[after] == '#'))
+		after++;
+	if (after == separator_start)
+	{
+		if (begins_words(line, length, after, "is "))
+			after += 3;
+		else if (!allows_space || after == i)
+			return 0;
+	}
 	after = spaces(line, length, after);
 	after += after < length && (line[after] == '"' || line[after] == '\'' || line[after] == '(');
 	return after - at;
 }
-
-/* Match disk, device and account identifiers at AT. Return the length
-   to hide, or 0 for no match. Where present, *keep counts the characters
-   to copy before the identifier. */
 
 /* Finds a serial number after its label and gives its length if it contains a digit. */
 static size_t announced_number(const port_wide *line, size_t length, size_t at, size_t *keep)
@@ -540,18 +577,25 @@ static size_t grouped_number(const port_wide *line, size_t length, size_t at)
    It requires a letter beyond F and excludes color formats such as R32G32B32A32. */
 static size_t capitals_number(const port_wide *line, size_t length, size_t at)
 {
-	int digits = 0, high = 0, pairs = 1;
+	enum { MIN_IDENTIFIER_LENGTH = 10, MIN_IDENTIFIER_DIGITS = 3 };
+	int digits = 0, has_letter_beyond_f = 0, looks_like_color_format = 1;
 	size_t end;
 	for (end = at; end < length && (is_digit(line[end]) || (line[end] >= 'A' && line[end] <= 'Z')); end++)
 	{
 		digits += is_digit(line[end]);
-		high |= line[end] >= 'G';
-		pairs &= is_digit(line[end]) ? end > at : end + 1 < length && is_digit(line[end + 1]);
+		has_letter_beyond_f |= line[end] >= 'G';
+		looks_like_color_format &= is_digit(line[end]) ? end > at : end + 1 < length && is_digit(line[end + 1]);
 	}
-	return end - at >= 10 && (end == length || !is_letter_or_digit(line[end])) && high && digits >= 3 && !pairs ? end - at : 0;
+	if (end - at < MIN_IDENTIFIER_LENGTH || digits < MIN_IDENTIFIER_DIGITS ||
+		!has_letter_beyond_f || looks_like_color_format)
+		return 0;
+	return end == length || !is_letter_or_digit(line[end]) ? end - at : 0;
 }
 
-static size_t own_number(const port_wide *line, size_t length, size_t at, size_t *keep)
+/* Match disk, device and account identifiers at AT. Return the length
+   to hide, or 0 for no match. Where present, *keep counts the characters
+   to copy before the identifier. */
+static size_t identifier_length(const port_wide *line, size_t length, size_t at, size_t *keep)
 {
 	size_t found = announced_number(line, length, at, keep);
 	if (!found)
@@ -642,15 +686,37 @@ static size_t email_length(const port_wide *line, size_t length, size_t at)
 
 static size_t hex_bytes_length(const port_wide *line, size_t length, size_t at)
 {
-	size_t end, i;
-	for (end = at; end < length && is_hex(line[end]); end++)
-		;
+	size_t end = at + run_of(line, length, at, is_hex), i;
 	if (end - at >= 12 && (end == length || !is_letter_or_digit(line[end])))
 		return end - at;
 	if (begins_words(line, length, at, "0x") && (i = run_of(line, length, at + 2, is_hex)) >= 12 &&
 		(at + 2 + i == length || !is_letter_or_digit(line[at + 2 + i])))
 		return 2 + i;
 	return byte_row(line, length, at);
+}
+
+enum { MAC_PAIRS = 6, MAC_LENGTH = MAC_PAIRS * 3 - 1 };
+
+/* Match six hexadecimal byte pairs with any of the given separators.
+   The caller decides what may follow the address. */
+static int matches_mac(const port_wide *line, size_t length, size_t at, const char *separators)
+{
+	size_t pair;
+	if (at > length || length - at < MAC_LENGTH)
+		return 0;
+	for (pair = 0; pair < MAC_PAIRS; pair++)
+	{
+		if (pair)
+		{
+			const port_wide separator = line[at++];
+			if (!separator || separator >= 0x80 || !strchr(separators, (char)separator))
+				return 0;
+		}
+		if (!all_hex(line, length, at, 2))
+			return 0;
+		at += 2;
+	}
+	return 1;
 }
 
 static size_t ipv6_or_mac_length(const port_wide *line, size_t length, size_t at)
@@ -672,10 +738,8 @@ static size_t ipv6_or_mac_length(const port_wide *line, size_t length, size_t at
 			twice |= i > at && line[i] == ':' && line[i - 1] == ':';
 			group_too_long |= digits > 4;
 		}
-		for (i = 0; marks == 5 && i < 6 && all_hex(line, end, at + i * 3, 2) && (i == 5 || line[at + i * 3 + 2] == ':'); i++)
-			;
-		if (marks == 5 && i == 6 && end - at == 17)
-			return 17;
+		if (end - at == MAC_LENGTH && matches_mac(line, end, at, ":"))
+			return MAC_LENGTH;
 		if (!group_too_long && end - at > 2 && (twice || marks == 7))
 		{
 			/* (an older address may stand at its end, ::ffff:1.2.3.4) */
@@ -685,11 +749,9 @@ static size_t ipv6_or_mac_length(const port_wide *line, size_t length, size_t at
 			return end - at;
 		}
 	}
-	for (i = 0; i < 6 && all_hex(line, length, at + i * 3, 2) &&
-		(i == 5 || (at + i * 3 + 2 < length && (line[at + i * 3 + 2] == '-' || line[at + i * 3 + 2] == '_'))); i++)
-		;
-	if (i == 6 && (at + 17 == length || !is_letter_or_digit(line[at + 17])))
-		return 17;
+	if (matches_mac(line, length, at, "-_") &&
+		(at + MAC_LENGTH == length || !is_letter_or_digit(line[at + MAC_LENGTH])))
+		return MAC_LENGTH;
 	return 0;
 }
 
@@ -742,8 +804,10 @@ static int is_systems(const port_wide *line, size_t length, size_t at)
 	return 0;
 }
 
-/* Under Wine the system below may have its own paths in a log. */
-static int is_below(const port_wide *line, size_t length, size_t at)
+/* Returns true if the text at AT looks like a host path to hide.
+   Wine logs can contain paths from the host system. Common system
+   directories such as /usr and /lib are exempt. */
+static int is_host_path_to_hide(const port_wide *line, size_t length, size_t at)
 {
 	size_t end;
 	if (at + 1 >= length || line[at] != '/' || line[at + 1] == ' ' || line[at + 1] == ',' || line[at + 1] == ';')
@@ -763,12 +827,7 @@ static int is_of_file(port_wide c) { return is_of_word(c) && !is_slash(c) && c !
 /* the map files every copy of the game has, named by the port itself */
 static int is_needed(const port_wide *name, size_t length)
 {
-	static const char *const needed[] = {"mainmenu", "shared", "single_player_shared"};
-	size_t i;
-	for (i = 0; i < sizeof(needed) / sizeof(needed[0]); i++)
-		if (length == strlen(needed[i]) && begins_words(name, length, 0, needed[i]))
-			return 1;
-	return 0;
+	return one_of(name, length, "mainmenu shared single_player_shared");
 }
 
 /* the length of a map file's name without its ".map" that begins at AT, or 0 */
@@ -849,8 +908,11 @@ static int rule_finds(const struct rule *rule, const port_wide *line, size_t len
 	return !(*size == 7 && begins_words(line, end, *start, "default")) && !begins_words(line, end, *start, "(its name ");
 }
 
-/* LINE without the names that the rules find, which the caller frees, or NULL
-   when it has none. *length gives its size, without a terminating zero added */
+/* Returns a copy of LINE with the names found by the rules replaced.
+   The caller frees the copy. If no rule matches, return NULL and leave
+   *length unchanged. The copy has *length characters and no terminating
+   zero. If a replacement runs out of memory, set *length to zero so the
+   caller omits the line. Free any buffer returned in that case too. */
 static port_wide *hide(const port_wide *line, size_t *length)
 {
 	port_wide *last = NULL;
@@ -865,7 +927,7 @@ static port_wide *hide(const port_wide *line, size_t *length)
 		if (rules[i].words)
 			add(&out, rules[i].words);
 		else
-			add_thing(&out, strcmp(rules[i].only, FILM_LINE) == 0 ? A_FILM_FILE : A_MAP_FILE, line + start, size);
+			put_replacement(&out, strcmp(rules[i].only, FILM_LINE) == 0 ? A_FILM_FILE : A_MAP_FILE, line + start, size);
 		add_wide(&out, line + rest, *length - rest);
 		if (out.failed)
 		{
@@ -881,29 +943,36 @@ static port_wide *hide(const port_wide *line, size_t *length)
 	return last;
 }
 
-/* of a crash's list of stack words those that are places in the program */
+#define STACK_PREFIX "; stack words:"
+enum { STACK_WORD_WIDTH = sizeof(" 0x00000000") - 1 };
+
 static size_t base, span;
+
+/* Copies the stack words that point inside the program and reports how many
+   it leaves out. Returns the position after the last word it scans.
+   add_program reads the image base and size from the executable. */
 static size_t add_stack_words(struct wide_text *out, const port_wide *line, size_t length, size_t at)
 {
 	unsigned long left = 0;
 	size_t i;
-	while (at + 11 <= length && line[at] == ' ' && line[at + 1] == '0' && line[at + 2] == 'x')
+	while (at + STACK_WORD_WIDTH <= length && line[at] == ' ' && line[at + 1] == '0' && line[at + 2] == 'x')
 	{
 		unsigned long word = 0;
-		for (i = at + 3; i < at + 11; i++)
+		for (i = at + sizeof(" 0x") - 1; i < at + STACK_WORD_WIDTH; i++)
 			word = word << 4 | (unsigned long)(is_digit(line[i]) ? line[i] - '0' : (folded(line[i]) - 'A' + 10) & 15);
 		if (word - base < span)
-			add_wide(out, line + at, 11);
+			add_wide(out, line + at, STACK_WORD_WIDTH);
 		else
 			left++;
-		at += 11;
+		at += STACK_WORD_WIDTH;
 	}
 	add_number(out, " (%lu that are no place in the program are left out)", left);
 	return at;
 }
 
-/* A stop may end the sentence or go on with another folder's name.
-   A space may be in that name too, if a slash follows in the next words. */
+/* Returns true if the path can end at AT. A period may end the sentence
+   or be part of a longer folder name. A space may belong to the name
+   too if a slash follows in the next few words. */
 static int path_end(const port_wide *line, size_t length, size_t at)
 {
 	if (at < length && line[at] == '.')
@@ -1007,7 +1076,7 @@ static size_t clean_path_at(struct wide_text *out, const port_wide *line, size_t
 		add(out, LEFT_OUT); /* a folder on another PC */
 		return length;
 	}
-	if (is_below(line, length, at) || begins_words(line, length, at, "file://"))
+	if (is_host_path_to_hide(line, length, at) || begins_words(line, length, at, "file://"))
 	{
 		add(out, LEFT_OUT);
 		return length;
@@ -1024,14 +1093,14 @@ static size_t clean_identifier_at(struct wide_text *out, const port_wide *line, 
 		if (is_needed(line + at, found))
 			add_wide(out, line + at, found + 4);
 		else
-			add_thing(out, A_MAP_FILE, line + at, found);
+			put_replacement(out, A_MAP_FILE, line + at, found);
 		at += found + 4;
 		return at;
 	}
-	if (start && (found = own_number(line, length, at, &keep)) != 0)
+	if (start && (found = identifier_length(line, length, at, &keep)) != 0)
 	{
 		add_wide(out, line + at, keep);
-		add_thing(out, A_NUMBER, line + at + keep, found);
+		put_replacement(out, A_NUMBER, line + at + keep, found);
 		at += keep + found;
 		return at;
 	}
@@ -1040,7 +1109,7 @@ static size_t clean_identifier_at(struct wide_text *out, const port_wide *line, 
 		if (bytes)
 			add(out, "(bytes left out)");
 		else
-			add_thing(out, AN_ADDRESS, line + at, found);
+			put_replacement(out, AN_ADDRESS, line + at, found);
 		at += found;
 		return at;
 	}
@@ -1049,13 +1118,15 @@ static size_t clean_identifier_at(struct wide_text *out, const port_wide *line, 
 
 static size_t clean_name_at(struct wide_text *out, const port_wide *line, size_t length, size_t at, int first)
 {
+	enum { MIN_NAME_LENGTH_INSIDE_WORD = 5 };
 	size_t found;
 	int i;
 	for (i = 0; i < name_count; i++)
 	{
 		const size_t end = at + names[i].length;
 		if (begins(line, length, at, names[i].text, names[i].length) &&
-			(names[i].length >= 5 || (first && (end == length || !is_word_character(line[end])))))
+			(names[i].length >= MIN_NAME_LENGTH_INSIDE_WORD ||
+				(first && (end == length || !is_word_character(line[end])))))
 			break;
 	}
 	if (i < name_count)
@@ -1095,10 +1166,10 @@ static void clean_line(struct wide_text *out, const port_wide *line, size_t leng
 			at = next;
 			continue;
 		}
-		if (begins_words(line, length, at, "; stack words: 0x"))
+		if (begins_words(line, length, at, STACK_PREFIX " 0x"))
 		{
-			add(out, "; stack words:");
-			at = add_stack_words(out, line, length, at + 14);
+			add(out, STACK_PREFIX);
+			at = add_stack_words(out, line, length, at + sizeof(STACK_PREFIX) - 1);
 			continue;
 		}
 		add_wide(out, line + at, 1);
@@ -1129,31 +1200,37 @@ static void part(struct wide_text *out, const char *title)
 	add(out, " ====\n");
 }
 
+/* Return the line end without trailing carriage returns and advance next past the newline. */
+static size_t line_end(const char *bytes, size_t size, size_t at, size_t *next)
+{
+	size_t end;
+	for (end = at; end < size && bytes[end] != '\n'; end++)
+		;
+	*next = end + 1;
+	while (end > at && bytes[end - 1] == '\r')
+		end--;
+	return end;
+}
+
 /* many lines, each made clean */
 static void add_lines(struct wide_text *out, const char *bytes, size_t size)
 {
 	static const char stack[] = "port link: stack 0x"; /* raw memory, of a program linked for a test */
-	size_t at = 0, end, next, length;
+	size_t at, next, length;
 	unsigned long skipped = 0;
 	port_wide *line;
-	while (at < size)
+	for (at = 0; at < size; at = next)
 	{
-		for (end = at; end < size && bytes[end] != '\n'; end++)
-			;
-		next = end + 1;
-		while (end > at && bytes[end - 1] == '\r')
-			end--;
+		const size_t end = line_end(bytes, size, at, &next);
 		if (end - at > sizeof(stack) && memcmp(bytes + at, stack, sizeof(stack) - 1) == 0)
 		{
 			skipped++;
-			at = next;
 			continue;
 		}
 		if ((line = widened(bytes + at, end - at, &length)) != NULL)
 			clean(out, line, length);
 		free(line);
 		add(out, "\n");
-		at = next;
 	}
 	if (skipped)
 		add_number(out, "(%lu lines with the stack's words are left out)\n", skipped);
@@ -1164,6 +1241,16 @@ static void add_lines(struct wide_text *out, const char *bytes, size_t size)
 #define FIRST_PART (96 * 1024)
 #define LAST_PART (384 * 1024)
 
+/* Read up to SIZE bytes, keeping any bytes already read on EOF or error. */
+static size_t read_up_to(int file, char *bytes, size_t size)
+{
+	size_t total = 0;
+	ssize_t got;
+	while (total < size && (got = read(file, bytes + total, size - total)) > 0)
+		total += (size_t)got;
+	return total;
+}
+
 /* Reads a file's beginning and end into one buffer for the caller to free. A short file goes
    entirely in the first part. *first, *last and *left_out count bytes. *age is in minutes.
    Returns NULL if the file cannot be opened, its status read or the buffer allocated. */
@@ -1172,8 +1259,7 @@ static char *file_parts(const char *path, size_t *first, size_t *last, size_t *l
 	struct stat status;
 	const int file = open(path, O_RDONLY);
 	char *bytes;
-	ssize_t got;
-	size_t all = 0;
+	size_t all;
 	if (file < 0)
 		return NULL;
 	if (fstat(file, &status) != 0 || !(bytes = (char *)malloc(FIRST_PART + LAST_PART)))
@@ -1182,8 +1268,7 @@ static char *file_parts(const char *path, size_t *first, size_t *last, size_t *l
 		return NULL;
 	}
 	*age = (long)((time(NULL) - status.st_mtim.tv_sec) / 60);
-	while (all < FIRST_PART + LAST_PART && (got = read(file, bytes + all, FIRST_PART + LAST_PART - all)) > 0)
-		all += (size_t)got;
+	all = read_up_to(file, bytes, FIRST_PART + LAST_PART);
 	*first = all;
 	*last = *left_out = 0;
 	if (all == FIRST_PART + LAST_PART && status.st_size > (off_t)all)
@@ -1194,8 +1279,7 @@ static char *file_parts(const char *path, size_t *first, size_t *last, size_t *l
 		while (*first && bytes[*first - 1] != '\n')
 			--*first;
 		if (lseek(file, status.st_size - LAST_PART, SEEK_SET) >= 0)
-			while (tail < LAST_PART && (got = read(file, bytes + FIRST_PART + tail, LAST_PART - tail)) > 0)
-				tail += (size_t)got;
+			tail = read_up_to(file, bytes + FIRST_PART, LAST_PART);
 		for (skip = 0; skip < tail && bytes[FIRST_PART + skip] != '\n'; skip++)
 			;
 		skip += skip < tail;
@@ -1211,18 +1295,15 @@ static void learn_copy(const char *bytes, size_t size)
 {
 	static const char words[] = "port runtime: your copy of the game: ";
 	const size_t length = sizeof(words) - 1;
-	size_t at = 0, end, wide_size;
-	for (; at + length < size; at = end + 1)
+	size_t at, next, wide_size;
+	for (at = 0; at + length < size; at = next)
 	{
-		for (end = at; end < size && bytes[end] != '\n'; end++)
-			;
-		if (end > at + length && memcmp(bytes + at, words, length) == 0)
+		const size_t end = line_end(bytes, size, at, &next);
+		/* A bare label followed by LF is skipped. A trailing CR counts as an empty path. */
+		if (memcmp(bytes + at, words, length) == 0 && bytes[at + length] != '\n')
 		{
-			size_t stop = end;
-			port_wide *wide;
-			while (stop > at && bytes[stop - 1] == '\r')
-				stop--;
-			if ((wide = widened(bytes + at + length, stop - at - length, &wide_size)) != NULL)
+			port_wide *wide = widened(bytes + at + length, end - at - length, &wide_size);
+			if (wide)
 				put_folder(wide, "(your copy of the game)", 0);
 			free(wide);
 			return;
@@ -1293,11 +1374,14 @@ void port_build_named(const char *path, char *name)
 	*name = 0;
 }
 
-/* the program's size and the number the shell's cksum gives for it, by which
-   a build is known again, and one that was cut short or changed; its place in
-   memory is noted for a crash's stack words */
+/* Identifies the game's executable in the report and compares its build
+   name with the one in play.cmd. The file size and the checksum from the
+   shell's cksum command help identify a build and detect a changed or
+   incomplete file. Save the executable's address range so the report can
+   recognize addresses in the program on a crash's stack. */
 static void add_program(struct wide_text *out, const char *own, const char *image)
 {
+	enum { FIRST_BLOCK_THRESHOLD = 0x400, PE_HEADER_OFFSET_LIMIT = 0x300 };
 	char play[PORT_HOST_WIDE_SIZE], build[PORT_BUILD_NAME_SIZE], start_build[PORT_BUILD_NAME_SIZE];
 	static unsigned char block[65536];
 	unsigned long sum = 0, table[256], i, bit;
@@ -1320,13 +1404,15 @@ static void add_program(struct wide_text *out, const char *own, const char *imag
 	}
 	while ((got = read(file, block, sizeof(block))) > 0)
 	{
-		if (!size && got > 0x400)
+		if (!size && got > FIRST_BLOCK_THRESHOLD)
 		{
-			const unsigned long header = *(const unsigned long *)(block + 0x3c);
-			if (header < 0x300)
+			/* The first offset is relative to the file, the other two to its PE header. */
+			enum { PE_HEADER_OFFSET = 0x3c, PE_IMAGE_BASE_OFFSET = 0x34, PE_IMAGE_SIZE_OFFSET = 0x50 };
+			const unsigned long header = *(const unsigned long *)(block + PE_HEADER_OFFSET);
+			if (header < PE_HEADER_OFFSET_LIMIT)
 			{
-				base = *(const unsigned long *)(block + header + 0x34);
-				span = *(const unsigned long *)(block + header + 0x50);
+				base = *(const unsigned long *)(block + header + PE_IMAGE_BASE_OFFSET);
+				span = *(const unsigned long *)(block + header + PE_IMAGE_SIZE_OFFSET);
 			}
 		}
 		for (i = 0; i < (unsigned long)got; i++)
@@ -1375,7 +1461,8 @@ static void add_settings(struct wide_text *out)
 		add(out, "none: every setting is as the game has it by itself\n");
 }
 
-/* the text with Windows's line ends as UTF-8; 0, or -1 */
+/* Writes the report as UTF-8 with Windows line endings.
+   Returns 0 on success or -1 on failure. A partial file may remain. */
 static int write_text(const char *path, const struct wide_text *text)
 {
 	const int need = WideCharToMultiByte(UTF_8, 0, text->at, (int)text->length, NULL, 0, NULL, NULL);
@@ -1406,6 +1493,7 @@ void port_report_begin(const char *own, const char *saves)
 
 int port_report_write(const char *path, const char *own, const char *image, const char *check)
 {
+	enum { VERSION_SIZE_LIMIT = 2000 };
 	struct wide_text out = {NULL, 0, 0, 0};
 	char line[200], version[1400];
 	size_t first, last, left_out;
@@ -1424,7 +1512,7 @@ int port_report_write(const char *path, const char *own, const char *image, cons
 	part(&out, "The build");
 	snprintf(version, sizeof(version), "%s\\version.txt", own);
 	bytes = file_parts(version, &first, &last, &left_out, &age);
-	if (bytes && first < 2000)
+	if (bytes && first < VERSION_SIZE_LIMIT)
 		add_lines(&out, bytes, first);
 	else
 		add(&out, "(version.txt is not here, so the source it was made from is not known)\n");

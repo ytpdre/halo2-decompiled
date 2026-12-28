@@ -1,7 +1,10 @@
-/* Report failed assumptions and compiler checks at the game source
-   location. Suppress repeats while the game runs. HALO2_PORT_ASSUME_STOP=1
-   stops on a failed assumption. A failed stack check stops immediately
-   because the return address may be damaged.
+/* Report failed assumptions and compiler checks at their game source
+   locations. Start at port_assume_reached for __assume(0). The three
+   __ubsan_handle_ functions check invalid bool values, indirect calls
+   through the wrong type and overflowing float conversions.
+   Suppress repeat reports while the game runs. HALO2_PORT_ASSUME_STOP=1
+   stops on a failed assumption. __security_check_cookie stops immediately
+   on a failed stack check because the return address may be damaged.
    Part of msvc_runtime.c. */
 #define PORT_ASSUME_PLACES 64
 
@@ -19,29 +22,38 @@ static char *port_line_number(char *end, unsigned int line)
 	return end;
 }
 
+/* "port runtime: WHAT at FILE:LINE" into message (at least 300 bytes) */
+static void port_place_text(char *message, const char *what, const char *file, unsigned int line)
+{
+	char digits[12];
+	strcpy(message, "port runtime: ");
+	strcat(message, what);
+	strcat(message, " at ");
+	strncat(message, file ? file : "?", 200);
+	strcat(message, ":");
+	strcat(message, port_line_number(digits + sizeof(digits), line));
+}
+
 void port_assume_reached(const char *file, int line, const char *function)
 {
 	const char *wanted = port_setting("HALO2_PORT_ASSUME_STOP");
 	int stop = wanted && wanted[0] && strcmp(wanted, "0") != 0;
-	int i, known = 0;
-	char message[700], digits[12];
+	int i, suppress = 0;
+	char message[700];
 	unsigned int value = line > 0 ? (unsigned int)line : 0;
 	port_spin_lock(&port_assume_lock);
-	for (i = 0; i < port_assume_count && !known; i++)
-		known = port_assume_lines[i] == line && !strcmp(port_assume_files[i], file);
-	if (!known && port_assume_count < PORT_ASSUME_PLACES) {
+	for (i = 0; i < port_assume_count && !suppress; i++)
+		suppress = port_assume_lines[i] == line && !strcmp(port_assume_files[i], file);
+	if (!suppress && port_assume_count < PORT_ASSUME_PLACES) {
 		port_assume_files[port_assume_count] = file;
 		port_assume_lines[port_assume_count] = line;
 		port_assume_count++;
-	} else if (!known)
-		known = 1; /* Suppress new locations when full. */
+	} else if (!suppress)
+		suppress = 1; /* Suppress new locations when full. */
 	__sync_lock_release(&port_assume_lock);
-	if (known && !stop)
+	if (suppress && !stop)
 		return;
-	strcpy(message, "port runtime: __assume(0) reached at ");
-	strncat(message, file, 200);
-	strcat(message, ":");
-	strcat(message, port_line_number(digits + sizeof(digits), value));
+	port_place_text(message, "__assume(0) reached", file, value);
 	strcat(message, " (");
 	strncat(message, function ? function : "?", 120);
 	strcat(message, "): the game's source says this place is never reached; the console's "
@@ -60,16 +72,19 @@ int port_assume_places(void)
 
 /* Clang passes each check its source location and type. Use the
    column as a marker for checks reported once per location. */
+struct port_type_description {
+	unsigned short kind, info; /* Float width in bits, or twice log2(integer width) plus the sign bit. */
+	char name[1];
+};
+
 struct port_type_place {
 	const char *file;
 	unsigned int line;
 	volatile unsigned int column;
-	const struct {
-		unsigned short kind, info;
-		char name[1];
-	} *type;
+	const struct port_type_description *type;
 };
 
+#define PORT_REPORT_DONE (~0u)
 #define PORT_BOOL_ODD 0x80000000u
 #define PORT_CALL_PAIRS 16384
 
@@ -81,18 +96,6 @@ static struct {
 
 void __ubsan_handle_load_invalid_value(struct port_type_place *place, unsigned long value);
 void __ubsan_handle_function_type_mismatch(struct port_type_place *place, unsigned long function);
-
-/* "port runtime: WHAT at FILE:LINE" into message (at least 300 bytes) */
-static void port_place_text(char *message, const char *what, const struct port_type_place *place)
-{
-	char digits[12];
-	strcpy(message, "port runtime: ");
-	strcat(message, what);
-	strcat(message, " at ");
-	strncat(message, place->file ? place->file : "?", 200);
-	strcat(message, ":");
-	strcat(message, port_line_number(digits + sizeof(digits), place->line));
-}
 
 static void port_hex_text(char *message, unsigned long value, int digits)
 {
@@ -110,13 +113,13 @@ static void port_hex_text(char *message, unsigned long value, int digits)
 void __ubsan_handle_load_invalid_value(struct port_type_place *place, unsigned long value)
 {
 	char message[400];
-	if (place->column == ~0u || (value & 1 && place->column & PORT_BOOL_ODD))
+	if (place->column == PORT_REPORT_DONE || (value & 1 && place->column & PORT_BOOL_ODD))
 		return;
 	if (value & 1 ? __sync_fetch_and_or(&place->column, PORT_BOOL_ODD) & PORT_BOOL_ODD
-	              : __sync_lock_test_and_set(&place->column, ~0u) == ~0u)
+	              : __sync_lock_test_and_set(&place->column, PORT_REPORT_DONE) == PORT_REPORT_DONE)
 		return;
 	__sync_fetch_and_add(&port_bool_count, 1);
-	port_place_text(message, "bool read", place);
+	port_place_text(message, "bool read", place->file, place->line);
 	strcat(message, " holds ");
 	port_hex_text(message, value & 255, 2);
 	strcat(message, value & 1 ? ": true on the console and here\n"
@@ -130,23 +133,23 @@ void __ubsan_handle_function_type_mismatch(struct port_type_place *place, unsign
 {
 	char message[900];
 	unsigned int slot = (unsigned int)((((unsigned long)place >> 4) * 31 + (function >> 4)) % PORT_CALL_PAIRS);
-	int known = 0;
+	int suppress = 0;
 	port_spin_lock(&port_call_lock);
-	while (port_call_pairs[slot].place && !known) {
-		known = port_call_pairs[slot].place == place && port_call_pairs[slot].function == function;
+	while (port_call_pairs[slot].place && !suppress) {
+		suppress = port_call_pairs[slot].place == place && port_call_pairs[slot].function == function;
 		slot = (slot + 1) % PORT_CALL_PAIRS;
 	}
-	if (!known && port_call_count >= PORT_CALL_PAIRS / 2)
-		known = 1; /* Keep the load at or below half. */
-	if (!known) {
+	if (!suppress && port_call_count >= PORT_CALL_PAIRS / 2)
+		suppress = 1; /* Keep the load at or below half. */
+	if (!suppress) {
 		port_call_pairs[slot].place = place;
 		port_call_pairs[slot].function = function;
 		port_call_count++;
 	}
 	__sync_lock_release(&port_call_lock);
-	if (known)
+	if (suppress)
 		return;
-	port_place_text(message, "call", place);
+	port_place_text(message, "call", place->file, place->line);
 	strcat(message, " of ");
 	port_hex_text(message, function, 8);
 	strcat(message, " through ");
@@ -155,68 +158,64 @@ void __ubsan_handle_function_type_mismatch(struct port_type_place *place, unsign
 	port_tell(message);
 }
 
-/* Report only conversions where the low bits of the console's 64-bit
-   x87 result differ from the 32-bit instruction's overflow value. */
-struct port_cast_type {
-	unsigned short kind, info; /* Float width in bits, or twice log2(integer width) plus the sign bit. */
-	char name[1];
-};
-
 struct port_cast_place {
 	struct port_type_place at; /* its type is the float's */
-	const struct port_cast_type *to;
+	const struct port_type_description *to;
 };
 
 static volatile int port_cast_count;
 
-static int port_print(char *text, size_t size, const char *format, ...)
+static void port_print(char *text, size_t size, const char *format, ...)
 {
 	va_list arguments;
-	int length;
 	va_start(arguments, format);
 #if defined(__aarch64__)
-	length = vsnprintf(text, size, format, arguments);
+	vsnprintf(text, size, format, arguments);
 #else
-	length = port_format(text, 0, size - 1, format, arguments);
+	port_format(text, 0, size - 1, format, arguments);
 #endif
 	va_end(arguments);
 	text[size - 1] = 0;
-	return length;
 }
 
 void __ubsan_handle_float_cast_overflow(struct port_cast_place *place, unsigned long value);
 
+/* Report only conversions where the low bits of the console's 64-bit
+   x87 result differ from the 32-bit instruction's overflow value. */
 void __ubsan_handle_float_cast_overflow(struct port_cast_place *place, unsigned long value)
 {
 	char message[500];
-	int width = 1 << (place->to->info >> 1), exponent;
+	enum { signed_64_value_bits = 63, unsigned_32_info = 10 };
+	int width = 1 << (place->to->info >> 1), significand_shift;
 	unsigned int console = 0, here = 0x80000000u, mask = width < 32 ? (1u << width) - 1 : ~0u;
 	unsigned long long bits;
 	double number;
-	if (place->at.column == ~0u || width > 32)
+	if (place->at.column == PORT_REPORT_DONE || width > 32)
 		return;
 	/* a float comes in the argument itself, a double by its address */
-	if (((const struct port_cast_type *)place->at.type)->info == 32) {
+	if (place->at.type->info == 32) {
 		float single;
 		memcpy(&single, &value, sizeof(single));
 		number = single;
 	} else {
 		memcpy(&number, (const void *)(size_t)value, sizeof(number));
 	}
-	if (number > -2147483649.0 && number < (place->to->info == 10 ? 4294967296.0 : 2147483648.0))
-		return; /* it fits 32 bits (10: an unsigned integer of 32) */
-	/* the low bits of the 64-bit value, from the double's own bits */
+	if (number > -2147483649.0 && number < (place->to->info == unsigned_32_info ? 4294967296.0 : 2147483648.0))
+		return; /* it fits 32 bits */
+	/* The integer significand includes the leading 1 above the fraction.
+	   At magnitude 2^63 or more the x87 result has zero low bits, as it does for NaNs. */
 	memcpy(&bits, &number, sizeof(bits));
-	exponent = (int)(bits >> 52 & 0x7ff) - 1075;
-	if (exponent < 11) {
-		unsigned long long whole = (bits & 0xfffffffffffffULL) | 1ULL << 52;
-		whole = exponent < 0 ? whole >> -exponent : whole << exponent;
+	significand_shift = (int)(bits >> PORT_DOUBLE_FRACTION_BITS & PORT_DOUBLE_EXPONENT_MASK)
+		- PORT_DOUBLE_EXPONENT_BIAS - PORT_DOUBLE_FRACTION_BITS;
+	if (significand_shift < signed_64_value_bits - PORT_DOUBLE_FRACTION_BITS) {
+		unsigned long long whole = (bits & PORT_DOUBLE_FRACTION_MASK) | PORT_DOUBLE_LEADING_BIT;
+		whole = significand_shift < 0 ? whole >> -significand_shift : whole << significand_shift;
 		console = (unsigned int)(bits >> 63 ? 0 - whole : whole);
 	}
-	if (!((console ^ here) & mask) || __sync_lock_test_and_set(&place->at.column, ~0u) == ~0u)
+	if (!((console ^ here) & mask) || __sync_lock_test_and_set(&place->at.column, PORT_REPORT_DONE) == PORT_REPORT_DONE)
 		return;
 	__sync_fetch_and_add(&port_cast_count, 1);
-	port_place_text(message, "float to integer", &place->at);
+	port_place_text(message, "float to integer", place->at.file, place->at.line);
 	port_print(message + strlen(message), 200, " of %.9g to %d bits: 0x%x in the console's x87 code, 0x%x here\n",
 	           number, width, console & mask, here & mask);
 	port_tell(message);

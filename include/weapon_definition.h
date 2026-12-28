@@ -28,8 +28,8 @@ enum
 	_trigger_behavior_lock_on = 5
 };
 
-/* What a press or a hold does on a _trigger_behavior_press_and_hold trigger. Fire uses barrel_index for a
-   press and primary_barrel for a hold. Reversed swaps the two. */
+/* What a press or a hold does on a _trigger_behavior_press_and_hold trigger. Fire uses first_barrel_index
+   for a press and second_barrel_index for a hold. Reversed swaps the two. */
 enum
 {
 	_trigger_action_fire = 0,
@@ -38,7 +38,9 @@ enum
 	_trigger_action_fire_reversed = 3
 };
 
-/* What happens when a full charge has been held for too long, and the flag of a trigger. */
+/* These actions apply when the full charge timer reaches zero. Releasing a full charge
+   without a release delay also clears the timer and runs this check.
+   The last constant is the trigger flag that lets a press block a hold. */
 enum
 {
 	_charge_expired_detonate = 1,
@@ -86,6 +88,13 @@ enum { k_weapon_aim_offset_count = 3 };
 // A barrel controls the rate of fire, the rounds a shot costs and the projectiles it creates.
 // A shot blends the normal spread and damage settings with the alternate ones. The blend comes from the
 // unit's other hand, or from dual wielding if the weapon has uses_dual_wield_spread.
+// A positive accumulator_scale multiplies this barrel's contribution to the heads-up display (HUD)
+// cycle shared by both barrels.
+// A nonzero firing_permutation_threshold sets the firing level above which the model takes on its firing
+// appearance. The model changes back when the level falls below the threshold.
+// A positive shot_output_setting raises the model's shot_output to 1 at each accepted shot.
+// A positive shot_pulse_setting does the same for shot_pulse, but pulses_on_chambering moves
+// that pulse to the chambering animation. Each input then falls at its own rate.
 struct s_weapon_barrel_definition
 {
 	union
@@ -124,7 +133,7 @@ struct s_weapon_barrel_definition
 	short rounds_per_shot; // Rounds charged for each shot, including extra shots in the same tick.
 	short rounds_minimum; // Minimum loaded count even when partial shots are allowed.
 	short tracer_interval;
-	long name;
+	long muzzle_marker_name;  // Zero or NONE selects the default muzzle for this barrel.
 	short projectile_mode;
 	short firing_noise;
 	byte unknown38[8];
@@ -151,6 +160,9 @@ struct s_weapon_barrel_definition
 	long area_damage_index;
 	real shot_pulse_setting;
 	real shot_output_setting;
+	// Extra shots in one tick multiply the rounds required. Each accepted attempt adds heat
+	// and incurs any battery cost once, even on battery failure. Weapons with drains_on_hit
+	// skip the battery cost here and use charge on qualifying melee kills in campaign instead.
 	real heat_per_shot;
 	real battery_cost_per_shot;
 	byte unknownac[4];
@@ -213,8 +225,8 @@ CHECK_SIZE(s_weapon_barrel_definition, 0xec);
 /* The low bit of the barrel flags lets the projectile track an aim target. */
 enum { k_barrel_track_aim = 1 };
 
-/* How much a magazine holds and how it refills. A new weapon loads initial_rounds and puts what does not
-   fit in reserve. */
+/* How much a magazine holds and how it refills. A new weapon loads as many of initial_rounds as fit.
+   The remaining rounds go into reserve up to its capacity. */
 struct s_weapon_magazine_definition
 {
 	byte flags;
@@ -243,16 +255,18 @@ CHECK_OFFSET(s_weapon_magazine_definition, rounds_loaded_maximum, 0xa);
 CHECK_OFFSET(s_weapon_magazine_definition, rounds_unloaded_maximum, 0xc);
 CHECK_SIZE(s_weapon_magazine_definition, 0x5c);
 
-/* One trigger in the weapon tag. Times are in seconds. A barrel index of NONE selects no barrel. */
+/* One trigger in the weapon tag. Times are in seconds. A barrel index of NONE selects no barrel.
+   A zoom-select trigger uses the first barrel without zoom and the second while zoomed. */
 struct s_weapon_trigger_definition
 {
 	byte flags;
 	byte unknown01[3];
 	short input_index;  /* primary, secondary or third input */
 	short behavior;  /* _trigger_behavior_* */
-	short barrel_index;
-	short primary_barrel;
-	short replication_mode;  /* 1 sends a fire request for local projectiles, 2 sends charging or charged */
+	short first_barrel_index;  /* Automatic and once-per-pull triggers use this barrel. */
+	short second_barrel_index; /* A charged shot uses this barrel. */
+	short replication_mode;  /* 1 sends a fire request only if the first barrel uses _weapon_projectile_local.
+	                           2 reports whether the trigger is charging or fully charged. */
 	byte unknown0e[2];
 	real hold_detection_time;
 	real hold_pull_threshold;  /* fraction of a full pull */
@@ -269,8 +283,8 @@ struct s_weapon_trigger_definition
 	byte unknown38[0x40 - 0x38];
 };
 CHECK_OFFSET(s_weapon_trigger_definition, input_index, 0x4);
-CHECK_OFFSET(s_weapon_trigger_definition, barrel_index, 0x8);
-CHECK_OFFSET(s_weapon_trigger_definition, primary_barrel, 0xa);
+CHECK_OFFSET(s_weapon_trigger_definition, first_barrel_index, 0x8);
+CHECK_OFFSET(s_weapon_trigger_definition, second_barrel_index, 0xa);
 CHECK_OFFSET(s_weapon_trigger_definition, replication_mode, 0xc);
 CHECK_OFFSET(s_weapon_trigger_definition, hold_action, 0x18);
 CHECK_OFFSET(s_weapon_trigger_definition, press_action, 0x1a);
@@ -323,7 +337,7 @@ struct s_weapon_definition
 			dword : 3;
 			dword override_melee_damage : 1;
 			dword blocks_unit_zoom : 1;
-			dword : 1;
+			dword holds_firing_animation : 1;
 			dword prevents_sprinting : 1;
 			dword blocks_fire_while_boosting : 1;
 			dword prevents_driver_seat : 1;
@@ -393,7 +407,10 @@ struct s_weapon_definition
 	long animation_weapon_class;
 	long animation_weapon_type;
 	short objective_type;  /* zero for ordinary weapons, see weapon_get_special_kind */
-	short reload_style;  /* 1 allows staged reloads, 2 blends the ammo display, 3 overheats after barrel 1 fires */
+	/* 1 allows staged reloads, 2 blends the ammo display during a reload, 3 follows the second barrel's
+	   firing animation with the overheated animation. The heat threshold still determines whether the
+	   weapon overheats. The _weapon_style_* values are in weapons.h. */
+	short weapon_behavior_style;
 	short tracking_mode;  /* nonzero counts a fully charged trigger as tracking */
 	byte unknown296[0x2a8 - 0x296];
 	long player_animation_count;
@@ -452,7 +469,7 @@ CHECK_OFFSET(s_weapon_definition, hand_marker_name, 0x284);
 CHECK_OFFSET(s_weapon_definition, animation_weapon_class, 0x288);
 CHECK_OFFSET(s_weapon_definition, animation_weapon_type, 0x28c);
 CHECK_OFFSET(s_weapon_definition, objective_type, 0x290);
-CHECK_OFFSET(s_weapon_definition, reload_style, 0x292);
+CHECK_OFFSET(s_weapon_definition, weapon_behavior_style, 0x292);
 CHECK_OFFSET(s_weapon_definition, hud_layout_index, 0x2b4);
 CHECK_OFFSET(s_weapon_definition, magazine_count, 0x2c0);
 CHECK_OFFSET(s_weapon_definition, triggers, 0x2cc);

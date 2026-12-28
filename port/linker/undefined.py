@@ -1,4 +1,5 @@
-"""The names no object defines, each in the group that says where its definition should have come from."""
+"""Group the names no object defines by where their definitions should come from.
+Start at group_missing, which writes undefined.tsv. Grouping.group_of shows which checks run first."""
 
 import collections
 import csv
@@ -12,7 +13,7 @@ from .run_threads import THREAD_REAL, THREAD_WRAP, thread_wrap_on
 # Grouping checks the host, game files, port declarations and functions.csv before falling back to game declarations.
 GROUPS = ("game-not-compiled",          # the source file has no object in this link
           "game-other-signature",       # a built object defines it with another signature or type
-          "game-not-emitted",           # its source is in a built file whose object does not define it
+          "game-not-emitted",           # a built file lacks the definition or emits only another variant
           "game-no-source",             # a game or physics library name with no definition found outside the stubs
           "platform",                   # a name for the port to supply, sometimes optional, including calls the
                                         # host's convention cannot serve
@@ -28,11 +29,19 @@ OPTIONAL_WHERE = "called by the port's own code only where there is one (a weak 
 Missing = collections.namedtuple("Missing", "group name mangled objects where weak named_by")
 
 
+def optional_platform_reference(group, weak, named_by):
+    """Return True for a platform name marked weak and referenced only by the port."""
+    return group == "platform" and bool(weak) and named_by == NAMED_BY_PORT
+
+
 def optional_line(rows):
     """The summary's line for missing platform names only the port's own code asks for, and weakly, or None."""
     found = ["%s (called by %s)" % (r.name, ", ".join(r.objects)) for r in rows if r.where == OPTIONAL_WHERE]
-    return found and "not in the program, and nothing fails for it: %s. A file of the port calls %s only where there is one, and " \
-        "none gives %s" % ("; ".join(found), *(("it", "it") if len(found) == 1 else ("each", "them"))) or None
+    if not found:
+        return None
+    called, missing = ("it", "it") if len(found) == 1 else ("each", "them")
+    return "not in the program, and nothing fails for it: %s. A file of the port calls %s only where there is one, and " \
+        "none gives %s" % ("; ".join(found), called, missing)
 
 
 def named_by(objects, port_objects):
@@ -44,8 +53,8 @@ def named_by(objects, port_objects):
 def platform_work(rows):
     """What the port has still to write, by how many objects ask for each name. One that only the port's own code asks for,
     and weakly, is not on it: nothing waits for it."""
-    return sorted((r for r in rows if r.group == "platform" and not (r.weak and r.named_by == NAMED_BY_PORT)),
-                  key=lambda r: (-len(r.objects), r.name))
+    required = (r for r in rows if r.group == "platform" and not optional_platform_reference(r.group, r.weak, r.named_by))
+    return sorted(required, key=lambda r: (-len(r.objects), r.name))
 
 
 def load_functions_csv():
@@ -62,7 +71,7 @@ def load_functions_csv():
 
 
 def game_owner(owner):
-    return owner in ("game",) or owner.startswith("third:havok")
+    return owner == "game" or owner.startswith("third:havok")
 
 
 class Grouping:
@@ -113,7 +122,7 @@ class Grouping:
             return [d for key, defs in index.defs.items() if key.startswith(cls + "::")
                     for d in defs if d.kind == "function" and d.linkage == "external"]
         defs = index.defs.get(qualified, []) if "::" in qualified else \
-            [d for d in index.defs.get(ident, []) if d.kind != "function" or d.type == ident]
+            [d for d in index.defs.get(ident, []) if d.kind != "function" or d.type_or_qualified_name == ident]
         defs = [d for d in defs if d.file.startswith("src/")]
         found = [d for d in defs if d.linkage in ("external", "weak")]
         # a const global reads as its file's own, but a header's extern declaration of it makes it external
@@ -160,7 +169,10 @@ class Grouping:
         return None
 
     def in_functions_csv(self, qualified, ident):
-        """By the retail address in the name or in the source's @retail line, or by a library function's name."""
+        """Return the missing name's group and explanation from functions.csv, or None if undecided.
+        Look up the retail address in the name or the source's @retail line. For game and Havok
+        entries, check whether the source was built, exists or is missing. Other owners point
+        to the platform. If the address lookup fails, a library name can still identify the platform."""
         m = ADDR_NAME_RE.search(ident)
         address = m.group(1) if m else self.index.retail.get(qualified, "")
         if address and address.zfill(8) in self.by_address:
@@ -241,7 +253,7 @@ def group_missing(link):
         group, where = link.grouping.group_of(mangled)
         asking = symbols.asked_by[mangled]
         weak, by = mangled in symbols.asked_weakly, named_by(asking, link.port_objects)
-        if group == "platform" and weak and by == NAMED_BY_PORT:
+        if optional_platform_reference(group, weak, by):
             where = OPTIONAL_WHERE
         elif mangled in never:
             where += "; the program never comes to it (missing.tsv)"

@@ -19,13 +19,27 @@ long port_test_bridge_level = 3;
 double port_test_bridge_wide = 1.5;
 #define PORT_TEST_SP(v) __asm__ __volatile__("movl %%esp, %0" : "=r"(v))
 unsigned long (__stdcall *volatile port_test_bridge_kept)(unsigned long);
+
+enum { first_result_at = 18, status_at = 33 };
+/* Each delete records its own code plus one for a nonnull block. */
+enum { game_delete_result = 0x51, game_array_delete_result = 0x61, second_array_delete_result = 0x71 };
+
+/* Replace "same" with the four letters of the failure, keeping the newline. */
+static void port_test_bridge_status(char *line, const char *status)
+{
+	for (int i = 0; i < 4; i++)
+		line[status_at + i] = status[i];
+}
+
 extern "C" int __cdecl port_test_bridge_main(int argc, char **argv) __asm__("main");
 extern "C" int __cdecl port_test_bridge_main(int argc, char **argv)
 {
 	unsigned long sp0, sp1, sp2, sp3, sp4, sp5;
 	unsigned long r1, r2, r3;
+	// The test never passes this many arguments. Keep the references for the linker without exercising them.
+	const bool keep_link_only_references = argc > 99;
 	(void)argv;
-	if (argc > 99)
+	if (keep_link_only_references)
 		port_test_bridge_kept = port_test_bridge_bad;
 	PORT_TEST_SP(sp0);
 	r1 = port_test_bridge_s(5, 7);
@@ -40,29 +54,29 @@ extern "C" int __cdecl port_test_bridge_main(int argc, char **argv)
 	unsigned long v[3] = { r1, r2, r3 };
 	for (int i = 0; i < 3; i++)
 		for (int k = 0; k < 4; k++)
-			line[18 + i * 5 + 3 - k] = "0123456789abcdef"[(v[i] >> (4 * k)) & 15];
+			line[first_result_at + i * 5 + 3 - k] = "0123456789abcdef"[(v[i] >> (4 * k)) & 15];
 	if (sp0 != sp1 || sp2 != sp3 || sp4 != sp5)
-		line[33] = 'D', line[34] = 'I', line[35] = 'F', line[36] = 'F';
+		port_test_bridge_status(line, "DIFF");
 	// the other way round: the game names operator delete, never called here,
 	// and the port releases a block by the Microsoft name of that
 	static char block[8];
-	if (argc > 99)
+	if (keep_link_only_references)
 		operator delete(block);
-	if (PORT_TEST_BRIDGE_CPP && port_test_bridge_release(block) != 0x51)
-		line[33] = 'B', line[34] = 'A', line[35] = 'C', line[36] = 'K';
+	if (PORT_TEST_BRIDGE_CPP && port_test_bridge_release(block) != game_delete_result)
+		port_test_bridge_status(line, "BACK");
 	// the array form, which a second port file defines under its Microsoft name
 	// itself: the first port file's call goes to the game's function, and the
 	// second file's call stays with its own
-	if (argc > 99)
+	if (keep_link_only_references)
 		operator delete[](block);
-	if (PORT_TEST_BRIDGE_CPP && (port_test_bridge_release_array(block) != 0x61 ||
-	                             port_test_bridge_own_release_array(block) != 0x71))
-		line[33] = 'S', line[34] = 'I', line[35] = 'D', line[36] = 'E';
+	if (PORT_TEST_BRIDGE_CPP && (port_test_bridge_release_array(block) != game_array_delete_result ||
+	                             port_test_bridge_own_release_array(block) != second_array_delete_result))
+		port_test_bridge_status(line, "SIDE");
 	// a global of this file that the port fills by its Microsoft name, and one that
 	// the port takes for a number of another size, which is left alone
-	if (PORT_TEST_BRIDGE_CPP && (port_test_bridge_fill(argc > 99) != 1 || port_test_bridge_level != 0x29 ||
+	if (PORT_TEST_BRIDGE_CPP && (port_test_bridge_fill(keep_link_only_references) != 1 || port_test_bridge_level != 0x29 ||
 	                             port_test_bridge_wide != 1.5))
-		line[33] = 'D', line[34] = 'A', line[35] = 'T', line[36] = 'A';
+		port_test_bridge_status(line, "DATA");
 	write(1, line, sizeof(line) - 1);
 	return 0;
 }

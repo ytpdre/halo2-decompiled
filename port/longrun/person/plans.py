@@ -111,8 +111,10 @@ class Plans:
         self.note("END %d games" % self.lap)
 
     def party(self, players, minutes=6, games=None):
-        """Play split screen games of MINUTES minutes with PLAYERS gamepads.
-        Normally change maps each game and unplug one gamepad once in the second half of the session.
+        """Play split screen games with PLAYERS gamepads and aim for MINUTES minutes of play per game.
+        Check the time between 50-second walks, so the last walk can run past the target.
+        Normally change maps after each game. Unplug one gamepad at most once, when the session
+        is past halfway and the current game has more than 90 seconds left.
         If GAMES is given, play up to that many games on one map with all gamepads connected."""
         yield from self.part("start", self.to_main_menu())
         pads = list(range(1, players + 1))
@@ -134,10 +136,7 @@ class Plans:
         """Play one game. Skip the unplug test if disabled or already done.
         Return whether subsequent games should skip it."""
         place = "%d players" % len(pads)
-        yield from self.shared_begins()
-        self.note("GAME with players %s on map %s" % (pads, self.game.map))
-        yield from self.wait(12)
-        self.stop(place + " start")
+        yield from self.record_shared_start(pads, place)
         end = self.now + seconds
         while self.now < end and self.game.state == SHARED:
             yield from self.walk(50, pads)

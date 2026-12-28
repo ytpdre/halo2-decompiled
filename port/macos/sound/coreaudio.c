@@ -1,8 +1,11 @@
-/* port/macos/sound/coreaudio.c: the macOS output, an Audio Queue on the
-   default output device. What waits to be played, and the thread that hands
-   it on and makes every call here but done(), are port/sound/host_output.c's.
-   Both frameworks are loaded at run time, as the other outputs' libraries
-   are; HALO2_PORT_SOUND_COREAUDIO_LIBRARY names one library with the same
+/* port/macos/sound/coreaudio.c plays sound through an Audio Queue on the
+   Mac's default output device. Start at sound_coreaudio_speakers for the
+   channel choice and sound_coreaudio_open for the queue and its buffers.
+   play fills and submits a buffer. done makes it available again.
+   port/sound/host_output.c owns the waiting sound and the thread that
+   hands it on. That thread makes every call here except done().
+   Both frameworks load at run time, as the other outputs' libraries do.
+   HALO2_PORT_SOUND_COREAUDIO_LIBRARY names one library with the same
    calls (coreaudio_stand_in.c). */
 #include "coreaudio.h"
 #include <AudioToolbox/AudioToolbox.h>
@@ -17,7 +20,7 @@
 /* Ten blocks of 10 ms: host_output.h's reserve. */
 enum { block_count = sound_host_reserve / sound_host_period };
 /* A block that does not come back this long means the device is lost. */
-enum { patience_ms = 1000 };
+enum { patience_ms = 1000, wait_interval_ms = 10 };
 
 static struct {
     __typeof__(&AudioQueueNewOutput) make;
@@ -87,7 +90,8 @@ static AudioDeviceID default_device(void)
     return device;
 }
 
-/* A property of the device's as long as it says it is; the caller frees. */
+/* Reads the complete output property into a buffer of the size the device reports.
+   The caller frees the buffer. Returns NULL on failure or for an empty property. */
 static void *whole_property(AudioDeviceID device, AudioObjectPropertySelector selector, UInt32 *size)
 {
     AudioObjectPropertyAddress address = {selector, kAudioObjectPropertyScopeOutput, 0};
@@ -163,7 +167,8 @@ static unsigned width; /* channels */
 static unsigned latency; /* the device's own, in frames */
 static int running; /* playing, not paused */
 
-/* On the Audio Queue's own thread. */
+/* Marks the returned buffer available and wakes the waiting writer.
+   The Audio Queue calls this on its own thread. */
 static void done(void *unused, AudioQueueRef from, AudioQueueBufferRef buffer)
 {
     (void)unused;
@@ -189,12 +194,13 @@ static unsigned in_flight(unsigned *many)
     return frames;
 }
 
-/* 1 when block INDEX is ours again, within the patience. */
+/* Waits for block INDEX and returns 1 if it is available when the waits end.
+   Each wait uses up 10 ms of the limit even if another block wakes the writer early. */
 static int take_back(unsigned index)
 {
     pthread_mutex_lock(&lock);
-    for (unsigned waited = 0; frames_in[index] && waited < patience_ms; waited += 10) {
-        const struct timespec pause = {0, 10000000}; /* relative: the wall clock can be set */
+    for (unsigned waited = 0; frames_in[index] && waited < patience_ms; waited += wait_interval_ms) {
+        const struct timespec pause = {0, wait_interval_ms * 1000000L}; /* relative: the wall clock can be set */
         pthread_cond_timedwait_relative_np(&returned, &lock, &pause);
     }
     int ours = !frames_in[index];
@@ -259,7 +265,10 @@ int sound_coreaudio_open(void)
     return 1;
 }
 
-/* The calls that host_output.h describes. */
+/* Submits one buffer and returns 1 when the queue accepts it and any required start succeeds.
+   Wait for a full reserve before starting playback or restarting after an underrun.
+   On failure, release the queue and return 0 so the writer can try to reopen the device.
+   host_output.h gives the contracts for play, holding and finish. */
 static int play(const int16_t *samples, unsigned frames)
 {
     if (!queue || !take_back(next))
@@ -267,7 +276,7 @@ static int play(const int16_t *samples, unsigned frames)
     unsigned many;
     in_flight(&many);
     /* Every block handed over has played: the device ran dry. It is paused
-       until it has all its blocks again or the output closes. */
+       until it has its first few blocks again or the output closes. */
     if (running && !many) {
         sound_host_underrun();
         if (calls.pause(queue))
@@ -284,7 +293,7 @@ static int play(const int16_t *samples, unsigned frames)
         return lost();
     next = (next + 1) % block_count;
     in_flight(&many);
-    if (!running && many == block_count) {
+    if (!running && many >= sound_host_first_writes()) {
         if (calls.start(queue, NULL))
             return lost();
         running = 1;

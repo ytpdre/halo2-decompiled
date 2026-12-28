@@ -17,6 +17,7 @@ import sys
 TABLE = pathlib.Path(__file__).resolve().parent / "settings_table.h"
 FILE_SETTING, FIRST_SETTING, FILE_NAME = "HALO2_PORT_SETTINGS_FILE", "HALO2_PORT_FILE_FIRST", "settings.txt"
 MOST = 1024 * 1024      # the longest settings file read() accepts, in bytes
+ADDRESS_LIMIT = 16
 DRIVE = re.compile(r"HALO2_PORT_DRIVE_[A-Z]")
 CALL = re.compile(r"^(GROUP|GROUP_VARIABLES|GROUP_OUTSIDE|ROW|SETTING)\((.*)\)$", re.M)
 
@@ -36,10 +37,13 @@ def table(text=None):
         words = ast.literal_eval("(%s,)" % words)
         if kind.startswith("GROUP"):
             groups.append((words[0], words[1], kind == "GROUP", []))
-        elif kind == "ROW":
-            groups[-1][3].append((words[0], []))
+            continue
+        _, _, in_file, rows = groups[-1]
+        if kind == "ROW":
+            rows.append((words[0], []))
         else:
-            groups[-1][3][-1][1].append(Setting(*words, groups[-1][2]))
+            _, settings = rows[-1]
+            settings.append(Setting(*words, in_file))
     return groups
 
 
@@ -90,14 +94,14 @@ def takes(forms, value):
             good = is_address(value)
         elif form == "addresses":
             named = [part.strip(" \t") for part in value.split(",")]
-            good = len(named) <= 16 and all(map(is_address, named))
+            good = len(named) <= ADDRESS_LIMIT and all(map(is_address, named))
         elif ".." not in form:
             good = form == value
         else:
             # A form with two ranges allows an optional second number after a comma.
             first, comma, second = value.partition(",")
             ranges = [re.match(r"[0-9.]*?\.\.[0-9.]*", part).group() for part in form.split(",")]
-            good = in_range(ranges[0], first if len(ranges) > 1 else value) and (
+            good = in_range(ranges[0], first) and (
                 not comma or (len(ranges) > 1 and in_range(ranges[1], second)))
         if good:
             return True
@@ -114,7 +118,8 @@ def text_of(data):
 
 def parse(data, path, names=None, home=None):
     """Parse the bytes of the settings file at path. Resolve relative paths
-    beside that file and use home for ~ when supplied.
+    beside that file. Outside Windows, expand ~ and ~/ using home if supplied
+    or the current user's home folder otherwise.
 
     Return (values, errors), where values maps names to strings and errors
     contains (line number, message) pairs. An empty or invalid assignment
@@ -145,6 +150,7 @@ def parse(data, path, names=None, home=None):
                 value = (home or os.path.expanduser("~")) + value[1:]
             elif not (value.startswith("/") or (os.name == "nt" and re.match(r"\\|.:", value))):
                 value = os.path.join(os.path.dirname(path), value)
+        # Keep the first occurrence's position if a later line sets a cleared name again.
         values[name] = value if good else None
     return {name: value for name, value in values.items() if value is not None}, wrong
 

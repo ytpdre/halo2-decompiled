@@ -2,10 +2,11 @@
 /* What the session sends to other machines as a stream of bits. Each kind has a writer and a reader:
    game_variant_encode and game_variant_decode for the game rules, player_properties_encode and
    player_properties_decode for a player's profile, matchmaking_session_encode and matchmaking_session_decode
-   for the host's reply to a matchmaking probe. matchmaking_session_rate_players finds which parties the
-   reply invites and network_session_choose_best_host supplies its bandwidth estimates.
+   for the host's reply to a matchmaking probe. matchmaking_session_rate_players finds which party sizes
+   can join. network_session_choose_best_host supplies the bandwidth estimates for the reply.
+   A member is one machine. A hopper is a matchmaking playlist.
    The functions at the start of the file belong to the transport. They cache addresses, request secure
-   connections and manage the pool of quality of service probes. */
+   connections and manage the pool of quality of service probes, which measure the connection to a host. */
 
 #include "transport_and_bandwidth.h"
 #include "base_definitions.h"
@@ -46,8 +47,7 @@ enum
 	k_maximum_qos_lookups = 32,
 	k_qos_alignment_bits = 0,
 	k_qos_reply_byte_alignment = 1,
-	k_solo_party_mask = 1,
-	k_user_flags_word = offsetof(XUID, dwUserFlags) / sizeof(dword)
+	k_solo_party_mask = 1
 };
 
 /* A random identifier must differ from the first eight zero bytes of g_network_empty_identifier. */
@@ -57,10 +57,15 @@ const byte *g_transport_zero_identifier = g_network_empty_identifier;
 extern const void *g_virtual_memory_allocator;
 c_data_allocator *g_memory_virtual_allocator = (c_data_allocator *)&g_virtual_memory_allocator;
 
-// Convert an IPv4 address between host and network byte order.
+#define k_ipv4_upper_middle_byte_mask 0xff0000
+#define k_ipv4_lower_middle_byte_mask 0xff00
+
+// Converts an IPv4 address between host and network byte order. The masks pick out the two middle
+// bytes, which trade places with one-byte shifts. The outer bytes move three places each.
 static __inline dword byte_swap_long(dword address)
 {
-	return (((address & 0xff0000) | (address >> 16)) >> 8) | (((address << 16) | (address & 0xff00)) << 8);
+	return (((address & k_ipv4_upper_middle_byte_mask) | (address >> 16)) >> 8) |
+		(((address << 16) | (address & k_ipv4_lower_middle_byte_mask)) << 8);
 }
 
 // Looks up this console's own network address and returns true once it has one.
@@ -83,14 +88,15 @@ bool transport_title_address_update(void)
 			if (flags != XNET_GET_XNADDR_NONE)
 			{
 				g_transport_and_bandwidth_globals.has_own_address = true;
+				// The transport keeps the console address as a block of bytes the size of an XNADDR.
 				*(XNADDR *)g_transport_and_bandwidth_globals.title_xnet_address = xna;
 				if (flags & (XNET_GET_XNADDR_STATIC | XNET_GET_XNADDR_DHCP | XNET_GET_XNADDR_PPPOE))
 				{
 					g_transport_and_bandwidth_globals.title_ip_address.address_length = k_ipv4_address_length;
 					// The original has the byte swap written out here, not the helper above.
 					g_transport_and_bandwidth_globals.title_ip_address.ipv4_address =
-						(((xna.ina.s_addr & 0xff0000) | (xna.ina.s_addr >> 16)) >> 8) |
-						(((xna.ina.s_addr << 16) | (xna.ina.s_addr & 0xff00)) << 8);
+						(((xna.ina.s_addr & k_ipv4_upper_middle_byte_mask) | (xna.ina.s_addr >> 16)) >> 8) |
+						(((xna.ina.s_addr << 16) | (xna.ina.s_addr & k_ipv4_lower_middle_byte_mask)) << 8);
 					g_transport_and_bandwidth_globals.title_ip_address.port = 0;
 				}
 				g_transport_and_bandwidth_globals.is_title_address_resolved = true;
@@ -102,10 +108,11 @@ bool transport_title_address_update(void)
 	return g_transport_and_bandwidth_globals.is_title_address_resolved;
 }
 
-// Turns the address a packet came from back into the sender's full XNADDR and returns whether that worked.
-// For a secure address it also finds the session ID, and the key and index of that ID in the key registry.
-// A local address converts directly. A secure address can resolve even when the session
-// has no matching registry entry. In that case the returned index is NONE.
+// Returns true if the packet's source address can be converted to an XNADDR.
+// For a local address, it fills only the IPv4 field and clears the rest.
+// For a secure address, XNet supplies the full address and session ID.
+// The registry supplies the key and its index. If no entry matches, the conversion still
+// succeeds, the key stays zero and the index is NONE.
 // @retail 0x7ab60
 bool transport_security_resolve_address(const s_network_address_and_port *address, long uses_local_addresses,
 	long *index_out, XNKID *kid_out, XNKEY *key_out, XNADDR *xnaddr_out)
@@ -209,13 +216,13 @@ long transport_security_get_connect_status(const s_network_address_and_port *add
 		in_addr.s_addr = ina;
 		switch (XNetGetConnectStatus(in_addr))
 		{
-		case 0:
+		case _transport_connect_status_idle:
 			return _transport_connect_status_idle;
-		case 1:
+		case _transport_connect_status_pending:
 			return _transport_connect_status_pending;
-		case 2:
+		case _transport_connect_status_connected:
 			return _transport_connect_status_connected;
-		case 3:
+		case _transport_connect_status_lost:
 			return _transport_connect_status_lost;
 		}
 	}
@@ -429,15 +436,6 @@ void __stdcall game_variant_encode(s_bitstream *stream, void *variant_data)
 
 #undef STREAM_WRITE_RANGE
 
-// Byte positions in s_player_appearance::model_and_emblem.
-enum
-{
-	_appearance_model,
-	_appearance_emblem_foreground,
-	_appearance_emblem_background,
-	_appearance_emblem_flags
-};
-
 enum
 {
 	k_appearance_color_bits = 5,                   /* a color plus one */
@@ -464,10 +462,10 @@ bool player_appearance_decode(s_bitstream *stream, s_player_appearance *appearan
 	appearance->colors[1] = (char)(bitstream_read_number(stream, k_appearance_color_bits) - 1);
 	appearance->colors[2] = (char)(bitstream_read_number(stream, k_appearance_color_bits) - 1);
 	appearance->colors[3] = (char)(bitstream_read_number(stream, k_appearance_color_bits) - 1);
-	appearance->model_and_emblem[_appearance_model] = (byte)(bitstream_read_number(stream, k_appearance_model_bits) - 1);
-	appearance->model_and_emblem[_appearance_emblem_foreground] = (byte)bitstream_read_number(stream, k_emblem_index_bits);
-	appearance->model_and_emblem[_appearance_emblem_background] = (byte)bitstream_read_number(stream, k_emblem_index_bits);
-	appearance->model_and_emblem[_appearance_emblem_flags] = (byte)bitstream_read_number(stream, k_emblem_flag_bits);
+	appearance->model = (char)(bitstream_read_number(stream, k_appearance_model_bits) - 1);
+	appearance->emblem_foreground = (byte)bitstream_read_number(stream, k_emblem_index_bits);
+	appearance->emblem_background = (byte)bitstream_read_number(stream, k_emblem_index_bits);
+	appearance->emblem_flags = (byte)bitstream_read_number(stream, k_emblem_flag_bits);
 	return player_appearance_is_valid(appearance);
 }
 
@@ -484,7 +482,7 @@ struct s_player_message_properties
 	char highest_level;
 	char has_reached_betrayal_limit;
 	char access_level;
-	byte unknown82[2];
+	byte unused_before_matchmaking_list_index[2];
 	long matchmaking_list_index;
 	short adjusted_level;
 	short hopper_level;
@@ -496,9 +494,10 @@ CHECK_OFFSET(s_player_message_properties, team, offsetof(s_player_properties, te
 CHECK_OFFSET(s_player_message_properties, handicap, offsetof(s_player_properties, handicap));
 CHECK_OFFSET(s_player_message_properties, hopper_rating, offsetof(s_player_properties, hopper_rating));
 
-// Reads a player's properties from the bit stream and returns true if the length of the name, the appearance,
-// the team and the access level are valid. An absent clan ID clears both the ID and the clan name.
-// Missing playlist and rating values become NONE. The enclosing message checks for stream overflow.
+// Reads a player's properties and returns true if the stored name fits and the appearance, team
+// and access level are valid. A missing name terminator truncates the name and sets the stream error.
+// The enclosing message checks for that error and for stream overflow.
+// An absent clan ID clears both the ID and the clan name. Missing playlist and rating values become NONE.
 // @retail 0x7ca70
 byte player_properties_decode(s_bitstream *stream, void *destination)
 {
@@ -654,8 +653,9 @@ bool matchmaking_session_decode_buffer(const byte *reply, long reply_size, s_ses
 #define ASSIGNED_CLAN_ID(block, index) \
 	(((const s_player_message_properties *)(block)->players[index].assigned_properties)->clan_id)
 
-// Returns true if the party's players share a clan and copies its ID to common. That takes at least one player
-// and the same nonzero clan ID for all. The two optional flags report missing and conflicting IDs independently.
+// Returns true if the party has at least one player and all players have the same nonzero clan ID.
+// On success, it copies the ID to common if supplied. On failure, it leaves common unchanged.
+// The two optional flags report missing and conflicting IDs independently.
 // @retail 0x7ed20
 bool session_players_share_group(const s_network_session_membership *membership, s_message_identity *common,
 	bool *missing_out, bool *different_out)
@@ -706,10 +706,10 @@ void player_appearance_encode(s_bitstream *stream, const s_player_appearance *ap
 	stream_write_checked(stream, appearance->colors[1] + 1, k_appearance_color_bits);
 	stream_write_checked(stream, appearance->colors[2] + 1, k_appearance_color_bits);
 	stream_write_checked(stream, appearance->colors[3] + 1, k_appearance_color_bits);
-	stream_write_checked(stream, (char)appearance->model_and_emblem[_appearance_model] + 1, k_appearance_model_bits);
-	stream_write_checked(stream, appearance->model_and_emblem[_appearance_emblem_foreground], k_emblem_index_bits);
-	stream_write_checked(stream, appearance->model_and_emblem[_appearance_emblem_background], k_emblem_index_bits);
-	stream_write_checked(stream, appearance->model_and_emblem[_appearance_emblem_flags], k_emblem_flag_bits);
+	stream_write_checked(stream, appearance->model + 1, k_appearance_model_bits);
+	stream_write_checked(stream, appearance->emblem_foreground, k_emblem_index_bits);
+	stream_write_checked(stream, appearance->emblem_background, k_emblem_index_bits);
+	stream_write_checked(stream, appearance->emblem_flags, k_emblem_flag_bits);
 }
 
 /* Copies this console's own network address in either form and returns whether it has one.
@@ -729,7 +729,8 @@ bool transport_get_title_address(XNADDR *xnaddr, s_network_address_and_port *add
 
 // Chooses a host candidate and calculates the player limit from its upload estimate, subject to the configured minimum.
 // The current host is the default. A replacement must reach every member, meet both bandwidth minimums
-// and improve on the best upload rate by the configured margin.
+// and improve on the best upload rate by the configured margin. The session can also exclude
+// candidates with strict network address translation (NAT).
 // @retail 0x7e100
 void network_session_choose_best_host(long current_host, const s_network_session_membership *membership,
 	long *host_out, long *download_out, long *upload_out, long *player_limit_out)
@@ -749,7 +750,9 @@ void network_session_choose_best_host(long current_host, const s_network_session
 	{
 		const s_session_member *member = &membership->members[i];
 		// The first four bytes of member_latency form a mask of the machines the member can reach.
-		// It includes the member itself, so one that reaches everybody has all the bits.
+		// It includes the member itself and peers with probe results, so a full mask covers the roster.
+		// The session stores the report as bytes. session_local_users.cpp writes the mask as
+		// s_session_member_latency::member_mask.
 		if ((!g_network_configuration.is_strict_nat_restricted ||
 			member->properties.address_translation_mode != _online_nat_type_strict) &&
 			member->properties.downstream_bandwidth >= g_network_configuration.minimum_host_download &&
@@ -1006,8 +1009,9 @@ void player_properties_encode(s_bitstream *stream, const void *source)
 	stream_write_checked(stream, properties->access_level, k_player_access_level_bits);
 }
 
-// Gives the largest difference in size that a playlist, called a hopper in the code, allows between parties
-// that each fill a whole team.
+// Gives the playlist's limit on the size difference between parties that each fill a whole team.
+// The calculation subtracts the first qualifying party's size from the last one's in roster order.
+// The code calls a playlist a hopper.
 static inline long ratings_party_spread(s_matchmaking_hopper *hopper)
 {
 	long result = 0;
@@ -1029,15 +1033,15 @@ static inline long ratings_party_spread(s_matchmaking_hopper *hopper)
 static inline long adjusted_player_level(s_session_summary *summary, long player_index, long hopper_index)
 {
 	// Keep the separate pointer for the original compiler's inline expansion.
-	const s_session_summary *ratings = summary;
-	long level = ratings->hopper_levels[player_index];
+	const s_session_summary *roster = summary;
+	long level = roster->hopper_levels[player_index];
 	long result = level;
 	if (level != NONE)
 	{
 		s_matchmaking_hopper *hopper = matchmaking_hopper_at(hopper_index);
 		if (hopper_index)
 		{
-			long highest = session_summary_get_party_highest_level(summary, ratings->party_indices[player_index]);
+			long highest = session_summary_get_party_highest_level(summary, roster->party_indices[player_index]);
 			if (highest != NONE)
 				// The repeated lookup matches the original code.
 				result = level > matchmaking_hopper_lowest_matched_level(highest, hopper) ?
@@ -1104,12 +1108,14 @@ bool matchmaking_session_rate_players(c_network_game_session *session, s_matchma
 			for (long i = 0; i < out->player_count; i++)
 			{
 				long level = summary->hopper_levels[i];
+				// The ratings copy player and clan IDs as three 32-bit words per Xbox user ID (XUID).
+				// Both guest tests read the flags from the copy to match the original loads.
 				out->identities[i] = *(const s_message_identity *)&summary->player_users[i];
 				out->party_indices[i] = summary->party_indices[i];
 				out->hopper_levels[i] = level;
 				out->hopper_ratings[i] = summary->hopper_ratings[i];
 				out->adjusted_levels[i] = adjusted_player_level((s_session_summary *)summary, i, hopper_index);
-				if (!(out->identities[i].words[k_user_flags_word] & k_user_guest_number_mask))
+				if (!(((const XUID *)&out->identities[i])->dwUserFlags & k_user_guest_number_mask))
 				{
 					out->maximum = out->maximum > level ? out->maximum : level;
 					out->minimum = out->minimum > level ? level : out->minimum;
@@ -1136,7 +1142,7 @@ bool matchmaking_session_rate_players(c_network_game_session *session, s_matchma
 					if (out->party_indices[k] == j)
 					{
 						long level = out->hopper_levels[k];
-						if (!(out->identities[k].words[k_user_flags_word] & k_user_guest_number_mask))
+						if (!(((const XUID *)&out->identities[k])->dwUserFlags & k_user_guest_number_mask))
 						{
 							out->averages[j] += level;
 							out->rated_counts[j]++;
@@ -1191,7 +1197,7 @@ bool matchmaking_session_rate_players(c_network_game_session *session, s_matchma
 					result = false;
 			}
 
-			// Once a party fills a team, admit only whole parties that can fill the remaining teams.
+			// When parties fill some but not all teams, advertise only party sizes that can fill a remaining team.
 			// A nonzero group_mask keeps matchmaking_update_gathering from starting the match.
 			out->add_mask = out->group_mask = 0;
 			if (matchmaking_hopper_has_party_teams(hopper) && party_team_count > 0 &&

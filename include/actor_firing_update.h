@@ -25,7 +25,7 @@ struct s_actor_combat_view
 	byte unknown01c[0x24 - 0x1c];
 	short team;
 	byte unknown026[0x7c - 0x26];
-	long clump_index;
+	long clump_index; /* Group of nearby teammates. */
 	byte unknown080[0x86 - 0x80];
 	short alert_state;
 	byte unknown088[0x223 - 0x88];
@@ -42,10 +42,10 @@ struct s_actor_combat_view
 	byte unknown268[0x26c - 0x268];
 	long vehicle_index;
 	byte unknown270[0x338 - 0x270];
-	long prop_ref_index;
+	long prop_ref_index; /* Actor's reference to its current target, an object or swarm. */
 	byte unknown33c[0x488 - 0x33c];
 	bool wants_to_fire;
-	bool allows_scatter_fire;
+	bool allows_scatter_fire; /* Only takes effect with a positive scatter distance in the weapon settings. */
 	byte ignores_firing_direction;
 	bool is_fire_forced;
 	bool has_point_target;
@@ -72,8 +72,9 @@ struct s_actor_combat_view
 	short shot_delay; /* Ticks until the next primary shot. */
 	short blocked_ticks; /* Capped at 60 seconds. A clear firing line resets the count. */
 	short special_cooldown_ticks;
-	short remaining_charge_count; /* Vehicle charge attempts with a gunner special weapon still needed
-	                                  before another special attack. */
+	/* Vehicle charge attempts with a gunner special weapon still needed before another special attack.
+	   Starting a charge counts even if the driver has no target. */
+	short remaining_vehicle_charge_attempts;
 	bool special_pending; /* Hold the primary trigger until the firing tick. */
 	bool second_barrel; /* Barrel selected for this burst. */
 	bool special_second_barrel; /* Request for the next burst. */
@@ -83,7 +84,14 @@ struct s_actor_combat_view
 	byte unknown715[3];
 	long burst_start_time; /* Start tick of the latest burst. NONE initially and during timed primary fire. */
 	real burst_distance; /* Head to initial aim point in world units, including scatter. */
-	word short_impact_count; /* Shots that fell short since the actor last moved or the count was reset. */
+	/* Counts short misses across bursts. Only shots fired since the latest burst began
+	   can change the count, and the firing target must be a prop.
+	   Movement resets the count and prevents further counting for that burst.
+	   Shots affected by gravity do not count. A shot at least half a unit short of
+	   burst_distance adds one unless it hits an object with the same root as the target.
+	   Such a hit or a shot that travels far enough subtracts two, down to zero.
+	   The root is the outermost object in a chain of attachments. */
+	word short_impact_count;
 	short target_type; /* No target, a prop reference or a point. */
 	union
 	{
@@ -94,7 +102,8 @@ struct s_actor_combat_view
 	bool is_target_visible;
 	bool is_target_submerged;
 	bool uses_high_arc;
-	bool uses_scatter_fire;
+	bool uses_scatter_fire; /* Allows firing without sight and disables movement tracking.
+	                           Burst preparation decides separately whether to scatter the aim point. */
 	bool is_target_cluster_inactive;
 	byte unknown73d;
 	short visibility;
@@ -104,7 +113,7 @@ struct s_actor_combat_view
 	real target_distance;
 	vector3f combat_direction;
 	real aim_distance;
-	s_path_node_position aim_base; /* Point saved at the start of the burst. */
+	s_path_node_position aim_base; /* Aim position before scatter, saved at the start of the burst. */
 	point3f aim_point_base; /* World position before the burst sweep. */
 	vector3f aim_offset;
 	vector3f aim_offset_step; /* Change in aim_offset per tick. */
@@ -128,6 +137,7 @@ CHECK_SIZE(s_actor_combat_view, 0x888);
 CHECK_OFFSET(s_actor_combat_view, firing_state, 0x6fe);
 CHECK_OFFSET(s_actor_combat_view, firing_state_ticks, 0x700);
 CHECK_OFFSET(s_actor_combat_view, special_cooldown_ticks, 0x708);
+CHECK_OFFSET(s_actor_combat_view, remaining_vehicle_charge_attempts, 0x70a);
 CHECK_OFFSET(s_actor_combat_view, burst_distance, 0x71c);
 CHECK_OFFSET(s_actor_combat_view, target, 0x724);
 CHECK_OFFSET(s_actor_combat_view, aim_position, 0x744);
@@ -139,8 +149,10 @@ CHECK_OFFSET(s_actor_combat_view, unit_commands, 0x810);
 CHECK_OFFSET(s_actor_combat_view, primary_weapon_trigger, 0x820);
 CHECK_OFFSET(s_actor_combat_view, offhand_weapon_trigger, 0x824);
 
-/* The character's weapon settings give each difficulty group a pair of blend fractions
-   and the time to go from start to end. */
+/* Each difficulty group sets how the actor mixes the weapon's first two firing patterns.
+   A fraction of zero selects the first pattern and one selects the second.
+   The weapon settings give the starting and ending fractions and the time between them.
+   A weapon with only one pattern always uses it. */
 struct s_combat_ramp
 {
 	real initial_blend;

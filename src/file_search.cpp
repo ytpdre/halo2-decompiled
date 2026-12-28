@@ -99,8 +99,9 @@ void file_search_end(s_file_search *find)
 	}
 }
 
-// Finds the next file or directory. False when there is none left. time is optional and gets the time of the
-// last write. The pattern must also match the names of the subdirectories that the search goes into.
+// Returns true when it writes the next matching file or directory reference to file.
+// Returns false when none remain. The optional time output gets the time of the last write.
+// The pattern must also match the names of the subdirectories that the search goes into.
 // @retail 0x137000
 bool file_search_next(s_file_search *find, s_file_location *file, s_file_time *time)
 {
@@ -223,7 +224,7 @@ void file_path_append_name(char *path, const char *name)
 	}
 }
 
-// Adds an extension to the end of a path, with a dot between.
+// Appends a nonempty extension to a path. Inserts a dot only if the path already contains text.
 // Allow 256 characters and leave room for the dot.
 // @retail 0x137370
 void file_path_append_extension(char *path, const char *extension)
@@ -256,7 +257,10 @@ void file_path_string_cut_last_part(char *path)
 	path[index] = 0;
 }
 
-// Splits path in place. All four results point into path. Scan backwards without testing path[0].
+// Splits path in place into a file name, extension, directory and directory name.
+// All four results point into path. The backward scan skips path[0].
+// An empty name or extension leaves the scan looking for another separator.
+// For example, a.b. gives the name a and the extension b.
 // For d:\maps\level.map, directory is d:\maps and directory_name is maps.
 // For a directory, name and extension both point to the terminating zero.
 // @retail 0x137400

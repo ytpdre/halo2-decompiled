@@ -1,5 +1,10 @@
-"""Checks for port/link/link_test.py covering the bridge between Linux and Microsoft names, replacements for game
-definitions, and C runtime calls."""
+"""Check how the linker connects Linux and Microsoft names, replaces game definitions and routes C runtime calls.
+
+For game objects with Linux names, start with check_bridge for calls and globals and check_members
+for class members and the replacement of a hand-built object.
+For Microsoft names, check_replaced tests which definition wins in either link order.
+check_runtime tests C runtime calls with both kinds of names.
+port/link/link_test.py runs these checks."""
 
 import argparse
 import re
@@ -7,7 +12,7 @@ import shutil
 import subprocess
 import time
 
-from .case import ROOT, built_files, failed, fresh, linked_program, passed, rel, source, verdict
+from .case import ROOT, built_files, failed, fresh, linked_program, passed, read_test_symbols, rel, small_link, source, verdict
 
 
 BRIDGE_GAME = source("bridge_game_test.cpp")
@@ -41,10 +46,24 @@ def port_command(link, asm):
     return link.folder_c_command("port/runtime") or (asm + ["-std=c99", "-O1"])
 
 
+def make_test_bridge(case, folder, command, game, port_built):
+    """Return the bridge, its symbol tables and its report rows, with no definitions from host libraries."""
+    keys = [row["object"] for row in [game] + port_built]
+    tables = read_test_symbols(case.link, keys)
+    host = argparse.Namespace(runtime={}, helper={})
+    bridge = case.link.Bridge(case.args, list(command), folder, [game], port_built, tables, host, 1)
+    rows = bridge.make()
+    if bridge.made:
+        key = bridge.made["object"]
+        tables[key] = case.link.read_symbols(ROOT / key)
+    return bridge, tables, rows
+
+
 def bridge_faults(link, bridge, rows, second, cpp):
     """What is wrong with the bridge's rows, the globals it renames and the definitions it sets aside; second: the object of the
     port file that defines the array form itself; cpp: whether the C++ names could be read."""
-    status, reached = dict((r[0], r[8]) for r in rows), dict((r[0], r[2]) for r in rows)
+    status = {r.name: r.status for r in rows}
+    reached = {r.name: r.target_name for r in rows}
     wanted = dict.fromkeys(BRIDGED_C + ((BRIDGED_CPP, DELETE, DELETE_ARRAY, LEVEL) if cpp else ()), "bridged")
     faults = ["%s: %s (expected %s)" % (name, status.get(name), words)
               for name, words in dict(wanted, **NOT_BRIDGED, **(NOT_BRIDGED_CPP if cpp else {})).items()
@@ -59,32 +78,29 @@ def bridge_faults(link, bridge, rows, second, cpp):
     return faults
 
 
-def check_bridge(link, compile_cmd, out, drv, asm, compiler, ms_names):
+def check_bridge(case, link, out):
     """A Linux-named link's bridge (Bridge): the game file's calls reach the port's Microsoft-named definitions through the
     generated jumps, with the calls' own results and stack pointer, and a name whose declaration disagrees with the definition
     is not bridged."""
-    if ms_names:
+    if case.ms_names:
         return passed("bridge: no part of a link with Microsoft names")
     cpp, folder = bool(link.find_tool("llvm-undname")), fresh(out / "bridge")
-    command = list(compile_cmd) + ["-DPORT_TEST_BRIDGE_CPP=%d" % cpp]
+    command = case.compile_cmd + ["-DPORT_TEST_BRIDGE_CPP=%d" % cpp]
+    port_cmd = port_command(link, case.asm)
     game, port, second = built_files(link, folder, (
-        ("bridge-game.cpp", BRIDGE_GAME, command), ("bridge-port.c", BRIDGE_PORT, port_command(link, asm)),
-        ("bridge-second.c", BRIDGE_SECOND, port_command(link, asm))))
-    keys = [r["object"] for r in (game, port, second)]
-    tables = dict((key, link.read_symbols(ROOT / key)) for key in keys)
-    bridge = link.Bridge(argparse.Namespace(compiler=compiler), command, folder, [game], [port, second], tables,
-                         argparse.Namespace(runtime={}, helper={}), 1)
-    faults = bridge_faults(link, bridge, bridge.make(), keys[2], cpp)
+        ("bridge-game.cpp", BRIDGE_GAME, command), ("bridge-port.c", BRIDGE_PORT, port_cmd),
+        ("bridge-second.c", BRIDGE_SECOND, port_cmd)))
+    bridge, tables, rows = make_test_bridge(case, folder, command, game, [port, second])
+    faults = bridge_faults(link, bridge, rows, second["object"], cpp)
     if faults:
         return verdict("bridge", faults, "")
-    keys.append(bridge.made["object"])
-    tables[keys[3]] = link.read_symbols(ROOT / keys[3])
+    keys = [r["object"] for r in (game, port, second, bridge.made)]
     names = dict(link.link_name_map(tables)[0], **bridge.data)
     objects, _ = link.rename_objects([ROOT / key for key in keys], keys, tables, names, folder / "objects", 1, aside=bridge.aside)
     kinds = [kind for name, kind, _ in link.read_symbols(objects[2]) if name.startswith("??_V")]
     if cpp and kinds != ["t"]:
         faults.append("the definition set aside is not its file's own in the link's copy: %s" % kinds)
-    got, said = linked_program(link, drv, folder / "bridge.elf", objects), "port test: bridge 0057 0234 %s same" % (
+    got, said = linked_program(link, case.drv, folder / "bridge.elf", objects), "port test: bridge 0057 0234 %s same" % (
         "0963" if cpp else "0000")
     if got != (0, said):
         faults.append("exit %d, %r (expected %r)" % (*got, said))
@@ -154,20 +170,18 @@ MEMBERS_BRIDGED = ("_ZN17port_test_libraryC2El", "_ZN16port_test_device5scaleEl"
 MEMBERS_SAY = "port test: members 0006 002a 0007 0013 001b 0003 same"
 
 
-def members_program(link, folder, compile_cmd, drv, compiler, game, port_built):
+def members_program(case, folder, game, port_built):
     """Link and run the member tests. An optional second entry in port_built replaces the game's hand-built object.
     Return (bridge and replacement faults, (exit status, stripped stdout))."""
     folder.mkdir()
-    tables = dict((r["object"], link.read_symbols(ROOT / r["object"])) for r in [game] + port_built)
-    bridge = link.Bridge(argparse.Namespace(compiler=compiler), list(compile_cmd), folder, [game], port_built, tables,
-                         argparse.Namespace(runtime={}, helper={}), 1)
-    status, faults = dict((r[0], r[8]) for r in bridge.make()), []
+    link, faults = case.link, []
+    bridge, tables, rows = make_test_bridge(case, folder, case.compile_cmd, game, port_built)
+    status = {r.name: r.status for r in rows}
     if any(status.get(name) != "bridged" for name in MEMBERS_BRIDGED) or \
             not status.get("_ZTV17port_test_counted", "").startswith("not bridged: the class has a virtual") or \
             bridge.data != {"?count@port_test_device@@2JA": "_ZN16port_test_device5countE"}:
         faults.append("the rows say %s; renames %s" % (status, bridge.data))
     results = [game] + port_built + [bridge.made]
-    tables[bridge.made["object"]] = link.read_symbols(ROOT / bridge.made["object"])
     rows, weaken = link.port_replacements(tables, [game], results[1:])
     replaced = port_built[1:]
     if rows != [["port_test_hand_object", r["file"], "4", game["file"], "4", "replaced"] for r in replaced] or \
@@ -176,26 +190,27 @@ def members_program(link, folder, compile_cmd, drv, compiler, game, port_built):
     keys = [r["object"] for r in results]
     names = dict(link.link_name_map(tables)[0], **bridge.data)
     objects, _ = link.rename_objects([ROOT / key for key in keys], keys, tables, names, folder / "objects", 1, weaken)
-    return faults, linked_program(link, drv, folder / "members.elf", objects, "-Wl,--allow-multiple-definition")
+    return faults, linked_program(link, case.drv, folder / "members.elf", objects, "-Wl,--allow-multiple-definition")
 
 
-def check_members(link, compile_cmd, out, drv, asm, compiler, ms_names):
-    """A Linux-named link's objects and members of a class: the port's replacement of an object whose table the game builds by
-    hand (port_replacements), and the members, datum and table the port's C code defines under Microsoft names (Bridge),
-    linked as port/link.py links them and run; then the same link without the replacement, whose hand-built object must fail."""
-    if ms_names:
+def check_members(case, link, out):
+    """Check that the port's replacement makes the game's hand-built object work in a link with Linux names.
+    Link and run the program as port/link.py does. port_replacements selects the replacement.
+    Bridge connects the game's class members, static variable and table to their Microsoft names in the port's C code.
+    Without the replacement, the program must fail or give different output."""
+    if case.ms_names:
         return passed("members: no part of a link with Microsoft names")
     if not link.find_tool("llvm-undname"):
         return passed("members: skipped (no llvm-undname, so no C++ Microsoft name is read)")
     folder = fresh(out / "members")
     game, port, replacement = built_files(link, folder, (
-        ("members-game.cpp", MEMBERS_GAME, compile_cmd),
-        ("members-port.c", MEMBERS_PORT, port_command(link, asm) + [link.HOST_MEMBER_CALL_DEFINE]),
-        ("members-replace.cpp", MEMBERS_REPLACEMENT, compile_cmd)))
-    faults, got = members_program(link, folder / "replaced", compile_cmd, drv, compiler, game, [port, replacement])
+        ("members-game.cpp", MEMBERS_GAME, case.compile_cmd),
+        ("members-port.c", MEMBERS_PORT, port_command(link, case.asm) + [link.HOST_MEMBER_CALL_DEFINE]),
+        ("members-replace.cpp", MEMBERS_REPLACEMENT, case.compile_cmd)))
+    faults, got = members_program(case, folder / "replaced", game, [port, replacement])
     if got != (0, MEMBERS_SAY):
         faults.append("exit %d, %r (expected %r)" % (*got, MEMBERS_SAY))
-    more, without = members_program(link, folder / "control", compile_cmd, drv, compiler, game, [port])
+    more, without = members_program(case, folder / "control", game, [port])
     if without == (0, MEMBERS_SAY):
         more.append("the link without the replacement gave the replaced object's results")
     return verdict("members", faults + more, "the hand-built object's calls go through the port's replacement, and a constructor, "
@@ -228,24 +243,23 @@ const char port_test_mark = 1;
 
 def check_replaced(link, compile_cmd, out, drv, asm, ms_names):
     """A port file that takes the place of a game's function with a decorated name (port_replacements, rename_objects,
-    replaced_in_image). With the mark, each tool weakens the game's definition and the port's wins in either order.
+    replaced_in_image). Both links use the same marked port object. When the tool weakens the game's definition,
+    the port's wins in either order.
     Without weakening, the first object wins. The replacement count must agree with the running program."""
     if not ms_names:
         return passed("replaced: no part of a link with Linux names")
     rdir = fresh(out / "replaced")
 
-    game, port = rdir / "game.cpp", rdir / "port.c"
-    game.write_text(REPLACED_GAME)
-    port.write_text(REPLACED_PORT)
-    for src, cmd in ((game, list(compile_cmd)), (port, asm + ["-std=c99", "-O1"])):
-        q = link.run(cmd + ["-c", "-o", rel(src.with_suffix(".o")), rel(src)])
-        if q.returncode:
-            return failed("replaced: %s does not compile: %s" % (src.name, q.stderr[-500:]))
+    try:
+        game, port = built_files(link, rdir, (
+            ("game.cpp", REPLACED_GAME, compile_cmd),
+            ("port.c", REPLACED_PORT, asm + ["-std=c99", "-O1"])))
+    except SystemExit as error:
+        return failed("replaced: %s" % error)
     name = "?port_test_decorated@@YGJJPAJ@Z"
-    keys = [rel(game.with_suffix(".o")), rel(port.with_suffix(".o"))]
-    built, port_built = ([{"file": rel(f), "status": "built", "object": k}] for f, k in zip((game, port), keys))
-    tables = dict((k, link.read_symbols(ROOT / k)) for k in keys)
-    rows, weaken = link.port_replacements(tables, built, port_built)
+    keys = [game["object"], port["object"]]
+    tables = read_test_symbols(link, keys)
+    rows, weaken = link.port_replacements(tables, [game], [port])
     if dict(weaken) != {keys[0]: {name}} or [r[5].split(" (")[0] for r in rows] != ["replaced"]:
         return failed("replaced: the marks read as %s, %s" % (rows, dict(weaken)))
     names, unlink = link.link_name_map(tables)
@@ -268,11 +282,11 @@ def check_replaced(link, compile_cmd, out, drv, asm, ms_names):
                     return failed("replaced: %s: the link failed: %s" % (what, q.stderr[-500:]))
                 said = subprocess.run([str(image)], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL).stdout.strip()
                 table = [list(r[:6]) for r in rows]
-                count = link.replaced_in_image(image, table, tables, port_built, unlink)
-                ours = weaken_game or order[0] == 1
+                count = link.replaced_in_image(image, table, tables, [port], unlink)
+                port_wins = weaken_game or order[0] == 1
                 if kind != ("W" if weaken_game else "T") or \
-                        said != "port test: replaced %s" % ("101 40" if ours else "2 7") or \
-                        count != ours or table[0][7].startswith("the port's") != ours:
+                        said != "port test: replaced %s" % ("101 40" if port_wins else "2 7") or \
+                        count != port_wins or table[0][7].startswith("the port's") != port_wins:
                     return failed("replaced: %s: the game's definition is %s, the program says %r, the count is %d of 1, %s" % (
                         what, kind, said, count, table[0][6:]))
     return passed("replaced: a port file's function in the place of the game's with a decorated name: the program calls it in "
@@ -307,7 +321,8 @@ class RuntimeCalls:
         self.defined = sorted(n[len(prefix):] for n, t, _ in self.tables[rel(self.port)]
                               if t in link.STRONG_TYPES and n.startswith(prefix))
         asked = set(n for n, t, _ in self.tables[rel(self.game)] if t in link.UNDEF_TYPES)
-        self.tested, self.absent = ([n for n in self.defined if (n in asked) == there] for there in (True, False))
+        self.tested = [name for name in self.defined if name in asked]
+        self.absent = [name for name in self.defined if name not in asked]
 
     def plan(self):
         """(the port file that answers each name by link.py's plan, or "" for the host, the renames it asks for)"""
@@ -320,7 +335,7 @@ class RuntimeCalls:
         """(the program linked by the plan, the names of the C library its game object still asks for plainly)"""
         link, objects = self.link, [self.game, self.port, self.host]
         keys = [rel(obj) for obj in objects]
-        tables = dict((key, link.read_symbols(ROOT / key)) for key in keys)
+        tables = read_test_symbols(link, keys)
         copies, _ = link.rename_objects(objects, keys, tables, link.link_name_map(tables)[0], self.folder / "objects", 1, None, renames)
         left = sorted(n for n, t, _ in link.read_symbols(copies[0]) if t in link.UNDEF_TYPES and n in self.tested)
         return self.case.linked(self.folder / "runtime.elf", copies), left
@@ -334,7 +349,21 @@ def runtime_answers(text):
 
 def runtime_faults(tested, answers, text, began):
     """What is wrong with the answers, and with what three of the calls do beside: the time, printf's line and atexit's order."""
-    faults = ["%s: %s" % (n, answers.get(n)) for n in tested if answers.get(n, ("",) * 4)[::2] != ("ok", "same")]
+    faults = []
+    for name in tested:
+        answer = answers.get(name)
+        if answer is None:
+            faults.append("%s: None" % name)
+            continue
+        result, _, stack, _ = answer
+        if result != "ok" or stack != "same":
+            faults.append("%s: %s" % (name, answer))
+    # The debug writer, the reader opened before close and the short reads all contribute to these totals.
+    for name, count in (("fwrite", 3), ("fflush", 1), ("fseek", 6), ("ftell", 6), ("fread", 5)):
+        if name in tested and name in answers and answers[name][0] == "ok":
+            _, calls, _, detail = answers[name]
+            if calls != count or detail != "the host's results":
+                faults.append("%s: expected %d calls and the host's results, got %s" % (name, count, answers[name]))
     if "time" in tested and "time" in answers:
         said = re.match(r"\d+", answers["time"][3])
         if not said or abs(int(said.group(0)) - began) > 10:
@@ -348,7 +377,16 @@ def runtime_faults(tested, answers, text, began):
     return faults
 
 
-def check_runtime(case, link, compiler, ms_names):
+def check_runtime_answers():
+    """Check that a missing result, a failed call and a moved stack each get a separate diagnostic."""
+    text = "a ok calls 0 sp same\nb FAIL calls 1 sp same\nc ok calls 2 sp differs\n"
+    faults = runtime_faults(["a", "b", "c", "d"], runtime_answers(text), text, 0)
+    want = ["b: ('FAIL', 1, 'same', '')", "c: ('ok', 2, 'differs', '')", "d: None"]
+    return verdict("runtime answers", [] if faults == want else faults or ["no faults"],
+                   "failed, unbalanced and absent calls reported in order")
+
+
+def check_runtime(case, compiler, ms_names):
     """The game's C runtime calls (game_runtime_plan): linked by the plan, each call tested reaches port/link's
     definition, gives the meaning the game relies on, and leaves the stack pointer as it was; the calls the game seldom
     or never reaches give the host library's own answers."""
@@ -383,3 +421,77 @@ def check_runtime(case, link, compiler, ms_names):
         print("ok   runtime: %-8s not named by this Linux-named build's game object (%s)" % (n, own_code[n]))
     return passed("runtime: %d names %s defines, each the game object's call (none left plain in its copy)" % (
         len(calls.tested), calls.source))
+
+
+def check_name_parts(link):
+    """Parse nested parameters, unmatched parentheses, qualified data and the two decorated C conventions."""
+    signature = "int __cdecl A::f(void (*)(int)) const"
+    if link.split_signature(signature) != ("int __cdecl A::f", "void (*)(int)", " const") or \
+            link.strip_params(signature) != "A::f" or link.bare_name(signature) != "A::f" or \
+            link.linux_key(signature) != "A::f(void (*)(int)) const":
+        return failed("name parts: nested parameters")
+    if link.bare_name("void (*callback)(int)") != "callback" or link.bare_name("f) const") != "f) const" or \
+            link.strip_params("f) const") != "f)" or link.split_signature("f)") or link.linux_key("f)"):
+        return failed("name parts: pointer or malformed signature")
+    if link.name_parts("", "?n@A@B@@3HA") != ("B::A::n", "n", None) or link.MS_DATA_RE.match("?n@A@@Y"):
+        return failed("name parts: data name or scope")
+    for name, convention, pop in (("_f@12", "__stdcall", 12), ("@f@12", "__fastcall", 4), ("@f@0", "__fastcall", 0)):
+        if (link.c_name(name), link.c_convention(name), link.callee_pops(name, "", True, False)) != (
+                "f", convention, (pop, False)):
+            return failed("name parts: " + name)
+    return passed("name parts: nested, qualified, decorated and malformed names")
+
+
+def check_private_names(link, out):
+    """Keep all local names when two weak functions in the same object get private copies."""
+    step = small_link(out, [("a.o", "a.cpp"), ("b.o", "b.cpp")])
+    step.tables = {"a.o": [("one", "T", 4), ("two", "T", 4)], "b.o": [("one", "W", 4), ("two", "W", 4)]}
+    step.renames.local["b.o"] = {"earlier"}
+    link.keep_own_copies(step)
+    if step.renames.local != {"b.o": {"earlier", "one", "two"}} or step.unlink != {"one.b": "one", "two.b": "two"}:
+        return failed("private names: %r, %r" % (step.renames.local, step.unlink))
+    return passed("private names: two weak copies and a previous local name")
+
+
+def check_bridge_forms(link, out, compiler):
+    """Check the bridge's argument sizes, C names, global scopes and assembler command without running the image."""
+    templates = link.abi_check_templates()
+    for form, size in (("R (C::*)()", "4"), ("R __attribute__((stdcall)) ()", "0"),
+                       ("R (C::*)(A0) const", "4 + slot<A0>::size")):
+        if not any(form in line and "port_bytes = %s," % size in line for line in templates.splitlines()):
+            return failed("bridge forms: " + form)
+    folder = fresh(out / "bridge-forms")
+    # Supply tables directly so we can test both calling conventions without compiling a game file.
+    tables = {"p": [("_f@8", "T", 3), ("@f@12", "T", 5), ("?n@@3HA", "U", None), ("?n@A@@3HA", "U", None)],
+              "g": [("n", "D", 4)]}
+    bridge = link.Bridge(argparse.Namespace(compiler=compiler), [], folder, [{"object": "g", "file": "g.cpp"}],
+                         [{"object": "p", "file": "p.c"}], tables, argparse.Namespace(runtime={}, helper={}), 1)
+    with link.replaced(demangle_all=lambda names: {name: "int n" for name in names}):
+        bridge.find_data_back()
+    if bridge.c_forms["f"] != [("_f@8", 2, 8), ("@f@12", 3, 12)] or bridge.data != {"?n@@3HA": "n"}:
+        return failed("bridge forms: %r, %r" % (bridge.c_forms, bridge.data))
+    bridge.folder.mkdir()
+    bridge.jumps = [("entry", "target")]
+    bridge.assemble()
+    if not bridge.made or ("entry", "T", 5) not in link.read_symbols(ROOT / bridge.made["object"]):
+        return failed("bridge forms: missing jump")
+    return passed("bridge forms: implicit object, zero arguments, decorated calls, scoped data and assembled jump")
+
+
+def check_compile_failure(case, link, out):
+    """Keep each test helper's source name, line break and diagnostic length on a compiler failure."""
+    folder = fresh(out / "compile-failure")
+    file = folder / "broken.c"
+    error = "x" * 2100
+    with link.replaced(run=lambda command: argparse.Namespace(returncode=1, stderr=error)):
+        for compile_one, expected in (
+                (lambda: built_files(link, folder, [("broken.c", "", ["cc"])]), "broken.c does not compile: " + error[-500:]),
+                (lambda: case.built(["cc"], folder / "broken.o", file), rel(file) + " does not compile:\n" + error[-2000:])):
+            try:
+                compile_one()
+            except SystemExit as exc:
+                if str(exc) != expected:
+                    return failed("compile failure: wrong diagnostic for " + expected.split()[0])
+            else:
+                return failed("compile failure: accepted " + expected.split()[0])
+    return passed("compile failure: both diagnostic formats and lengths")

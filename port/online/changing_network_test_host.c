@@ -5,7 +5,9 @@
    own. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <dlfcn.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <net/if.h>
 #include <linux/if_tun.h>
 #include <netinet/in.h>
@@ -25,18 +27,22 @@
 
 static volatile unsigned int *counts;   /* shared with the senders: the datagrams that went out, by each */
 
-unsigned int CALL cn_microseconds(void)
+/* Return the low 32 bits of the clock in microseconds so elapsed times wrap by unsigned subtraction. */
+static unsigned int clock_microseconds(clockid_t clock)
 {
 	struct timespec now;
-	clock_gettime(CLOCK_MONOTONIC, &now);
+	clock_gettime(clock, &now);
 	return (unsigned int)now.tv_sec * 1000000u + (unsigned int)(now.tv_nsec / 1000);
+}
+
+unsigned int CALL cn_microseconds(void)
+{
+	return clock_microseconds(CLOCK_MONOTONIC);
 }
 
 unsigned int CALL cn_processor_microseconds(void)
 {
-	struct timespec now;
-	clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &now);
-	return (unsigned int)now.tv_sec * 1000000u + (unsigned int)(now.tv_nsec / 1000);
+	return clock_microseconds(CLOCK_PROCESS_CPUTIME_ID);
 }
 
 /* how long this thread has been ready to run so far while a busy PC had no processor for it */
@@ -58,6 +64,29 @@ void CALL cn_sleep(int milliseconds) { usleep((useconds_t)milliseconds * 1000); 
 int CALL cn_system(const char *command) { return system(command); }
 void CALL cn_setenv(const char *name, const char *value) { setenv(name, value, 1); }
 
+/* The test intercepts getifaddrs to simulate a slow network card list
+   while other programs change the network. cn_slow_cards resets the
+   count and sets how many milliseconds each caller waits before the
+   C library runs. Only calls from the game's main thread count. */
+static volatile int list_takes, asked_by_game;
+
+void CALL cn_slow_cards(int milliseconds)
+{
+	asked_by_game = 0;
+	list_takes = milliseconds;
+}
+
+int CALL cn_asked_by_game(void) { return asked_by_game; }
+
+int getifaddrs(struct ifaddrs **list)
+{
+	int (*real)(struct ifaddrs **) = (int (*)(struct ifaddrs **))dlsym(RTLD_NEXT, "getifaddrs");
+	if (gettid() == getpid())
+		asked_by_game++;
+	usleep((useconds_t)list_takes * 1000);
+	return real(list);
+}
+
 /* a tunnel's interface, as a private network's program opens one: it exists
    while the program has it, and it cannot broadcast. -1 where the system
    gives none */
@@ -78,11 +107,14 @@ int CALL cn_tunnel(const char *name)
 	return s;
 }
 
-/* a process that sends length bytes of data (at most 2048) to an address and port from
-   another address, rate a second for milliseconds; with number_at of 0 or
-   more a running number is written there (4 bytes, low first), and the
-   time in microseconds after it. place is where it counts those
-   that went out (cn_sent). The pid */
+/* Starts a sender and returns its process ID, or -1 if fork fails.
+   The sender tries to send rate datagrams per second for milliseconds
+   from the address from to the address to and port. Each datagram
+   contains length bytes of data, at most 2048.
+   If number_at is nonnegative, leave eight bytes there in the data.
+   The sender writes a four-byte sequence number followed by a four-byte
+   time in microseconds, both low byte first. cn_sent(place) gives the
+   number of datagrams the sender successfully sends. */
 int CALL cn_send(const char *from, const char *to, int port, const unsigned char *data, int length,
 	int number_at, int rate, int milliseconds, int place)
 {
@@ -141,7 +173,9 @@ void CALL cn_wait(int child)
 		waitpid(child, &status, 0);
 }
 
-/* a plain socket of the test's own: reads what comes back to it */
+/* Opens a nonblocking UDP socket for the test to send datagrams and read
+   replies. Returns the socket bound to address_text and port, or -1 if
+   the bind fails. */
 int CALL cn_socket(const char *address_text, int port)
 {
 	struct sockaddr_in address;

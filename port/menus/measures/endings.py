@@ -10,6 +10,10 @@ ROUNDS = {0: 1, 1: 2, 2: 4, 3: 6}
 WINS_NEEDED = {4: 2, 5: 3, 6: 4}
 TEAM_SCORING = {0: "the sum", 1: "the least", 2: "the most"}        # game_engine_add_team_score, by setting 0x17
 
+# read_game starts each score row two words before the player's round score in s_statborg.
+ROUND_POINTS, TOTAL_POINTS, KILLS, DEATHS, ASSISTS, ROUNDS_WON = 2, 3, 4, 5, 8, 9
+END_MATCH_SECONDS = 90
+
 
 class EndedGame:
     """One of GamesSeen's games, once it is over: its variant's values, its rounds, and why each of them ended."""
@@ -18,12 +22,13 @@ class EndedGame:
         self.game, self.rounds = game, game["rounds"]
         self.values, self.engine = values_of_game(game)
         self.teams = has_teams(self.values, self.engine)
-        self.whole = [r for r in self.rounds if r["ended"] is not None]     # (the pause screen cuts the last one short)
-        self.whys = [why_ended(r, self.values, self.teams, game["players"]) for r in self.whole]
+        # The pause screen can cut the last round short.
+        self.completed_rounds = [r for r in self.rounds if r["ended"] is not None]
+        self.end_reasons = [why_ended(r, self.values, self.teams, game["players"]) for r in self.completed_rounds]
 
     def ended_by(self, why):
         """The rounds that ended for that reason."""
-        return [r for r, reason in zip(self.whole, self.whys) if reason == why]
+        return [r for r, reason in zip(self.completed_rounds, self.end_reasons) if reason == why]
 
 
 def judge_end(game, asked):
@@ -38,9 +43,12 @@ def judge_end(game, asked):
 
 
 def why_ended(entry, values, teams, players):
-    """Why a round ended, from what stood there as it did: the time (game_engine_update_round_clock), a side's score
-    (game_engine_add_player_score, game_engine_add_team_score), or fewer than two sides where there were more
-    (game_engine_find_last_side_in_play)."""
+    """Return the first reason that fits the round's final state.
+    "score" means a side reaches the limit (game_engine_add_player_score,
+    game_engine_add_team_score). "time" means the round clock runs out
+    (game_engine_update_round_clock). "left" means fewer than two sides
+    remain where there were more (game_engine_find_last_side_in_play).
+    Treat the end as "menu" if none of these tests applies."""
     limit, best = limit_of(values), max([s[2] for s in entry["scores"]] or [0])
     if teams:
         best = max([s[1] for s in entry["team_scores"]] or [0])
@@ -57,7 +65,7 @@ def why_ended(entry, values, teams, players):
 def judge_reason(ended, asked):
     """Why the game's last round ended."""
     game, values = ended.game, ended.values
-    seen = ended.whys[-1] if ended.whys and ended.rounds[-1]["ended"] is not None else "menu"
+    seen = ended.end_reasons[-1] if ended.end_reasons and ended.rounds[-1]["ended"] is not None else "menu"
     words = {"score": "the score, %s to win" % (limit_of(values) or "none"),
              "time": "the time, %d s a round" % values[0xa], "left": "too few left", "menu": "the pause screen"}
     return [("the end", words.get(asked, asked), "%s, at tick %s of the game, %d player%s, engine %d" % (
@@ -80,8 +88,10 @@ def judge_rounds(ended):
 
 
 def judge_ties(ended):
-    """A round that its time ended with nobody ahead, in a game to so many wins: game_engine_get_sole_leader names no
-    winner when the first place is shared, and game_engine_win_round then counts no win."""
+    """Check that a timed round tied for first place gives nobody a win and another round follows.
+    This check applies to games that end when a side wins a set number of rounds.
+    When first place is shared, game_engine_get_sole_leader names no winner, so
+    game_engine_win_round counts no win."""
     rounds, teams, timed = ended.rounds, ended.teams, ended.ended_by("time")
     tied = [(before, r) for before, r in zip([None] + rounds, rounds) if r in timed and is_tie(r, teams)]
     if not tied or ended.values[0x0] not in WINS_NEEDED:
@@ -93,9 +103,12 @@ def judge_ties(ended):
 
 
 def judge_clock(ended):
-    """The rounds that their time ended. The clock is the host's. A guest counts ticks of its own from the moment it
-    came in, more of them than the host's clock where the host is slow and fewer where it is slow itself, so there only
-    the clock can be held: it ran down to 0."""
+    """Check the clock in rounds that end on time.
+    For a guest with a recorded arrival, check that the host's clock starts
+    above zero and within the round limit at arrival and reaches zero or less.
+    The guest counts its own ticks after joining. Either machine can run slower
+    than the other, so those ticks need not agree with the host's clock.
+    Otherwise, compare elapsed ticks with the round limit plus any extra time."""
     asks, more = ended.values[0xa], ended.game.get("extra", 0.0)    # ({game extends N} held one round open for so long)
     shown, right = [], True
     for r in ended.ended_by("time"):
@@ -132,11 +145,14 @@ def judge_team_scoring(ended):
 
 
 def judge_map_between_rounds(ended):
-    """Setting 0xb (game_engine_clear_map_for_round): with it every thing at the map's places goes after a round and is
-    made anew, else they all stay."""
+    """Check whether objects at the same map locations survive between rounds.
+    Compare each occupied location's object number at the end of one round
+    with its number at the start of the next. With setting 0xb on,
+    game_engine_clear_map_for_round replaces every object. With it off,
+    every object stays."""
     nothing, stood, stayed = (0, -1), 0, 0      # (past the map's places the table is zeros)
     for before, after in zip(ended.rounds, ended.rounds[1:]):
-        for thing, now in zip(before.get("went", ()), after["came"]) if "came" in after else ():
+        for thing, now in zip(before.get("went", ()), after.get("came", ())):
             stood += thing not in nothing
             stayed += thing not in nothing and thing == now
     anew = ended.values[0xb]
@@ -172,7 +188,12 @@ def standings(table, settled):
     score TABLE: rounds won, total points plus the current round's points, and with setting 0xc (SETTLED) the lives
     taken, the fewer lives lost and the assists (game_engine_compare_player_criterion's criteria 4, 6, 7, 8 and 9).
     Players who are equal in all of them share a place."""
-    keys = [(-v[9], -(v[3] + v[2])) + ((-v[4], v[5], -v[8]) if settled else ()) for v in table]
+    keys = []
+    for row in table:
+        key = -row[ROUNDS_WON], -(row[TOTAL_POINTS] + row[ROUND_POINTS])
+        if settled:
+            key += -row[KILLS], row[DEATHS], -row[ASSISTS]
+        keys.append(key)
     return [sum(other < key for other in keys) for key in keys]
 
 
@@ -180,15 +201,16 @@ def judge_standings(game, shown):
     """{game places NAME}: the verdict on the places SHOWN, regardless of which player has each."""
     values, _ = values_of_game(game)
     want = sorted(standings(game["table"], values[0xc]))
-    deaths = ", ".join("%d taken and %d lost" % (v[4], v[5]) for v in game["table"])
+    deaths = ", ".join("%d taken and %d lost" % (row[KILLS], row[DEATHS]) for row in game["table"])
     return ("the places", "setting 0xc at %d, %s: %s" % (
         values[0xc], "ties are settled" if values[0xc] else "ties stay", " ".join(str(n + 1) for n in want)),
             "%s, with lives %s" % (" ".join(str(n + 1) for n in sorted(shown)), deaths), sorted(shown) == want)
 
 
 def team_score(way, scores):
-    """What game_engine_add_team_score makes of a team's players' SCORES by setting 0x17: their sum, or the least or the
-    most of them, which only rises."""
+    """Return the expected team score for game_engine_add_team_score.
+    Setting 0x17 selects the sum (0), minimum (1) or maximum (2) of the
+    players' SCORES. Raise a negative minimum or maximum to zero."""
     return sum(scores) if way == 0 else max(0, min(scores) if way == 1 else max(scores))
 
 
@@ -197,9 +219,9 @@ def same_end_as_others(probe, game):
     copy asked in the past 90 seconds."""
     if not game or not game["rounds"]:
         return []
-    mine = [[i, team, score, wins] for i, team, score, wins in game["rounds"][-1].get("scores") or []]
+    mine = [list(row) for row in game["rounds"][-1].get("scores") or []]
     said = probe.shared.setdefault("ends", [])
-    others = [e for e in said if e[0] is not probe and time.time() - e[1] < 90]
+    others = [e for e in said if e[0] is not probe and time.time() - e[1] < END_MATCH_SECONDS]
     said.append((probe, time.time(), mine))
     if not others:
         return []

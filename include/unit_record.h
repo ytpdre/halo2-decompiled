@@ -18,7 +18,7 @@ enum
 	_unit_suppress_idle_turn_bit = 11,
 	_unit_block_player_entry_bit = 12,
 	_unit_delete_drops_bit = 16,
-	_unit_suppress_function_bit = 18,
+	_unit_suppress_living_function_bit = 18,
 	_unit_motion_stopped_bit = 20,
 	_unit_require_team_one_damage_bit = 31
 };
@@ -72,9 +72,10 @@ struct s_unit_record : s_object_common_datum
 		short actor_slot;
 	};
 	/* Bits 0 and 1 mark an active and a controlled unit. Bits 3 and 4 fade camouflage in,
-	   5 makes the actor pursue aggressively and 6 marks a unit placed dead. Bit 18 suppresses
-	   the living function, 19 disables hit reactions, 21 enables wandering and 22 ignores crew
-	   controls. Bits 25 and 26 mark excess ride acceleration, 27 a lethal region hit, 28 extra
+	   5 makes the actor pursue aggressively and 6 marks a unit placed dead. Bit 18 makes
+	   the animation function "living" report zero even when the unit is alive.
+	   Bit 19 disables hit reactions, 21 enables wandering and 22 ignores crew controls.
+	   Bits 25 and 26 mark excess ride acceleration, 27 a lethal region hit, 28 extra
 	   smoothing for one tick and 29 the flashlight. */
 	union
 	{
@@ -90,6 +91,8 @@ struct s_unit_record : s_object_common_datum
 	};
 	short team;
 	short last_noise_priority;
+	/* The long holds the full player reference. The short reads the slot number from its low
+	   half for network updates. */
 	union
 	{
 		long controlling_player;
@@ -242,13 +245,14 @@ struct s_unit_record : s_object_common_datum
 	byte unknown2c0[0x2c4 - 0x2c0];
 	real crouch; /* 0 standing, 1 crouched. */
 
-	/* Each hit delays the AI report. The unit records the highest sum of lingering body and shield damage,
-	   the latest category and the last attacker whose object index was not NONE. */
+	/* A hit delays the AI report if lingering body and shield damage add up to more than zero.
+	   For these hits the unit keeps the highest sum, the latest category and the last attacker
+	   whose object index is not NONE. */
 	word pending_damage_category;
 	short damage_report_delay_ticks;
 	real peak_recent_damage;
 	long pending_attacker_index;
-	long unknown2d4; /* Initialized to NONE. No code reads it. */
+	long unused2d4; /* Initialized to NONE. No code reads it. */
 	real wander_angle; /* Radians from actor movement, or from world forward without it. */
 	real wander_turn_rate; /* Radians per second. */
 	long death_time; /* NONE while alive before the first death. */
@@ -368,8 +372,9 @@ CHECK_SIZE(s_biped_motion_flags, 2);
 
 /* The common part of s_biped in bipeds.cpp, ending after the first dword of mode-specific storage.
    It keeps the last ground contact for movement, landing effects and pathfinding.
-   Physics reads s_character_motion_header from physics_mode. The eye view reads the crouch bit
-   and the fast lunge flag. */
+   Physics reads s_character_motion_header from physics_mode.
+   For eye height, unit_eye_position.cpp reads bit 13 of biped_flags to tell whether a lunge
+   forces the biped to crouch. It also reads is_fast_lunge from the full s_biped beyond this record. */
 struct s_biped_record : s_unit_record
 {
 	union
@@ -415,7 +420,8 @@ struct s_biped_record : s_unit_record
 	point3f camera_head_offset;
 	long character_definition_index;
 	byte physics_mode; /* e_biped_physics_mode selects the motion state after the carrier indices. */
-	byte lunge_countdown; /* Ticks left to ignore impacts with bodies that have a component. */
+	byte lunge_countdown; /* Ticks left to ignore impacts when the other body's physics component index differs from NONE.
+	   A missing index property gives zero, which also passes this test. */
 	byte unknown3de[2];
 	long physics_object_index;
 	long carrier_object_index; /* Current support object, or NONE. */

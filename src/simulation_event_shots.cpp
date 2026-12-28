@@ -1,8 +1,9 @@
 // @flags /O2 /arch:SSE /Gr
 // Sends weapon fire and projectile impacts to the other machines of a distributed game.
 // Start at simulation_event_send_weapon_fire for a shot or simulation_event_send_projectile_impact for a hit.
-// The receiving side is in weapon_fire_event.cpp, simulation_object_entities.cpp and
-// projectile_object_impact_event.cpp.
+// simulation_item_events.cpp decodes shots and weapon_fire_event.cpp replays them.
+// simulation_object_entities.cpp decodes both kinds of impact and plays world impacts.
+// projectile_object_impact_event.cpp plays impacts on objects.
 
 #include "items.h"
 #include "object_kinds.h"
@@ -23,6 +24,7 @@
 #include "weapon_holder.h"
 #include "actor_behavior_vehicle_enter.h"
 #include "game_loop.h"
+#include "port_differences.h"
 
 enum
 {
@@ -46,8 +48,9 @@ PRIVATE inline bool event_mode_sends(long mode)
 #define EVENT_OBJECT(index) OBJECT_DATUM_AT(index)
 #define EVENT_UNIT(index) ((s_unit_record *)EVENT_OBJECT(index))
 
-/* Returns the player whose machine the host leaves out when it sends the event. That is the unit's controlling
-   player or, if it has none, the player of its gunner. Returns NONE if no machine is left out. */
+/* Returns the player whose machine the host tries to leave out when it sends the event.
+   This is the unit's controlling player or, if it has none, the player of its gunner.
+   Returns NONE if neither supplies a player. The sender still has to find that player's machine. */
 PRIVATE __forceinline long event_player(s_object_header_datum const *headers, long index, long mode)
 {
 	long player = NONE;
@@ -67,23 +70,23 @@ PRIVATE __forceinline long event_player(s_object_header_datum const *headers, lo
 /* The fields that impacts on the world and on objects have in common. A world impact ends here. An object
    impact goes on with the choice of effect and the hit node in s_collision_target_event_data.
    The encoder reads both sizes as s_projectile_impact_payload, which holds the material and the node as
-   unsigned numbers and the position as a vector. The first scale comes from the angle of impact or the damage,
-   the second from the target's remaining vitality. The caller has clamped both to the range 0 to 1. */
+   unsigned numbers and the position as a vector. The effect scale defaults to 1 and can depend on
+   the impact angle or damage. Remaining vitality defaults to 0. The caller clamps both to 0 through 1. */
 struct s_collision_event_data
 {
 	long definition_index;
-	real first_scale;
-	real second_scale;
+	real effect_scale;
+	real remaining_target_vitality;
 	vector3f direction;
 	point3f position;
 	vector3f normal;
 	short material_index;
-	short unknown32;
+	short padding_after_material;
 
 	s_collision_event_data()
 	{
-		memset(&first_scale, 0,
-			offsetof(s_collision_event_data, material_index) - offsetof(s_collision_event_data, first_scale));
+		memset(&effect_scale, 0,
+			offsetof(s_collision_event_data, material_index) - offsetof(s_collision_event_data, effect_scale));
 	}
 };
 CHECK_SIZE(s_collision_event_data, 0x34);
@@ -93,7 +96,7 @@ CHECK_SIZE(s_collision_event_data, 0x34);
 struct s_collision_target_event_data : s_collision_event_data
 {
 	bool use_attached_effect;
-	byte unknown35[3];
+	byte padding_before_node[3];
 	long node_index;
 
 	s_collision_target_event_data()
@@ -104,8 +107,9 @@ struct s_collision_target_event_data : s_collision_event_data
 CHECK_SIZE(s_collision_target_event_data, 0x3c);
 
 // Reports a shot from the host or from the client of the player who fired it.
-// A carried weapon must occupy an inventory slot. If a projectile struck an object as it was fired, target_index
-// names the object and point is relative to its node. Other shots have a target_index of NONE.
+// A carried weapon must occupy an inventory slot. If the caller records an immediate hit on a replicated
+// object, target_index names that object and point is relative to the struck node.
+// Otherwise target_index is NONE, even if the projectile hit something.
 // @retail 0xa7d50
 void simulation_event_send_weapon_fire(
 	long weapon_index, long barrel_index, long target_index, long node_index, point3f const *point)
@@ -119,7 +123,8 @@ void simulation_event_send_weapon_fire(
 		// A barrel of _weapon_projectile_local needs no event: the receivers fire it from the trigger state in the
 		// control packet. One of _weapon_projectile_local_with_event also fires locally but sends the shot.
 		s_weapon_definition *definition = (s_weapon_definition *)g_tag_instances[weapon->definition_index & k_tag_index_mask].bytes;
-		// The byte stride preserves the stack layout to match the original's code.
+		// barrel points to definition->barrels[barrel_index]. The byte stride preserves
+		// the stack layout to match the original's code.
 		byte *barrel = (byte *)definition->barrels + barrel_index * (long)sizeof(s_weapon_barrel_definition);
 		if (((s_weapon_barrel_definition *)barrel)->projectile_mode != _weapon_projectile_local)
 		{
@@ -155,7 +160,7 @@ void simulation_event_send_weapon_fire(
 			}
 			if (control_object_index != NONE)
 			{
-				// A client sends only local shots. The host excludes the firing player's machine.
+				// A client sends only local shots. The host excludes the firing player's machine if it can find it.
 				long excluded_player;
 				bool send = true;
 				if (mode != _simulation_distributed_client)
@@ -189,17 +194,14 @@ void simulation_event_send_weapon_fire(
 					}
 
 					// Carried weapons take their aim target and direction from the gunner, or else the owner.
+					// s_object_aim_target treats the unit's aim flags as an unsigned word.
+					// The PC checks them to decide how to send the target. The flags themselves stay local.
 					if (aim_unit_index != NONE)
 					{
-#if GAME_BUILD
-						s_unit_record *unit = EVENT_UNIT(aim_unit_index);
-						s_object_aim_target *aim = (s_object_aim_target *)&unit->aim_target;
-						if (shot_target_is_sent(unit->controlling_player, barrel, aim))
-							send_shot_target(unit->controlling_player, aim, &shot.aim_target);
-#else
-						simulation_aim_target_to_entity((s_object_aim_target *)&EVENT_UNIT(aim_unit_index)->aim_target,
-							&shot.aim_target);
-#endif
+						PORT_IF(shot_target_is_sent(EVENT_UNIT(aim_unit_index)->controlling_player, barrel,
+							(s_object_aim_target *)&EVENT_UNIT(aim_unit_index)->aim_target))
+						SEND_SHOT_TARGET(EVENT_UNIT(aim_unit_index)->controlling_player,
+							(s_object_aim_target *)&EVENT_UNIT(aim_unit_index)->aim_target, &shot.aim_target);
 						unit_get_aim_direction(aim_unit_index, &shot.direction);
 					}
 
@@ -234,7 +236,8 @@ void simulation_event_send_weapon_fire(
 // Other hits use the world impact event.
 // @retail 0xa85c0
 void simulation_event_send_projectile_impact(long projectile_index, vector3f const *direction,
-	s_collision_test_result const *collision, bool use_attached_effect, real first_effect_scale, real second_effect_scale)
+	s_collision_test_result const *collision, bool use_attached_effect,
+	real effect_scale, real remaining_target_vitality)
 {
 	long mode = g_current_game->simulation_mode;
 	if (mode >= _simulation_distributed_client && mode <= _simulation_distributed_authority && event_mode_sends(mode))
@@ -256,8 +259,8 @@ void simulation_event_send_projectile_impact(long projectile_index, vector3f con
 				packet.target_index = target_index;
 				impact.definition_index = projectile->definition_index;
 				impact.direction = *direction;
-				impact.first_scale = first_effect_scale;
-				impact.second_scale = second_effect_scale;
+				impact.effect_scale = effect_scale;
+				impact.remaining_target_vitality = remaining_target_vitality;
 				impact.normal = collision->plane.n;
 				impact.position = collision->point;
 				impact.material_index = collision->material_type;
@@ -277,8 +280,8 @@ void simulation_event_send_projectile_impact(long projectile_index, vector3f con
 				} packet;
 				s_collision_event_data &impact = packet.impact;
 				impact.definition_index = projectile->definition_index;
-				impact.first_scale = first_effect_scale;
-				impact.second_scale = second_effect_scale;
+				impact.effect_scale = effect_scale;
+				impact.remaining_target_vitality = remaining_target_vitality;
 				impact.direction = *direction;
 				impact.normal = collision->plane.n;
 				impact.position = collision->point;

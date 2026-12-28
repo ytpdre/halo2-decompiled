@@ -54,16 +54,14 @@ def read_session(mem, base):
     flag = read_word(mem, session + SESSION_COUNTDOWN, 1)
     if sstate is None or flag is None:
         return (state, None, None, None, None)
-    if sstate >= 0x80000000:
-        sstate -= 1 << 32
     members = read_word(mem, session + SESSION_MEMBERS)
     players = read_word(mem, session + SESSION_PLAYERS)
-    return (state, sstate, flag, members, players)
+    return (state, signed(sstate), flag, members, players)
 
 
 def read_members(mem, base):
-    """Who is in the session: how many machines and players, and whether this copy hosts and leads it; None with no
-    session."""
+    """Return the machine and player counts and whether this copy hosts and leads the session.
+    Return None if there is no live session or the runner cannot read its state or player records."""
     reading = read_session(mem, base) if base is not None else None
     session = read_word(mem, base + MANAGER_SESSION) if reading and reading[1] is not None else None
     who = read_session_players(mem, session) if session and reading[1] in SESSION_LIVE else None

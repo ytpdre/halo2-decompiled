@@ -1,8 +1,13 @@
-"""What comes out for the numbers the game gives the device: how loud a full mix is, how loud and how even the rooms' echo
-comes back, and each pitch, level, filter and time by itself. All on the test clock, into wave files."""
+"""Check the sound the device produces for the numbers the game gives it.
+Start with full_scale_part for the loudest mix, echo_part for the level and evenness of the rooms' echoes,
+and numbers_part for individual pitches, levels, filters and times. All use the test clock and record wave files.
+"""
 import cmath
 import math
 import operator
+from typing import NamedTuple
+
+from test_speakers import first_nonzero
 
 # loud_test.c: 24 looped voices of one 1 kHz sine, of which 12 are just under full scale together. Every sample must be the
 # voices' sum, cut flat where 16 bits do not hold it, each speaker by itself: the right one is 6 dB under the left.
@@ -20,9 +25,9 @@ def full_scale_part(bench, check):
         for c, side, share in ((0, "left", 1), (1, "right", 10 ** (-600 / 2000))):
             speaker = recording.channel(c)
             wanted = [min(32767, max(-32768, round(sine[i % 48] * count * share))) for i, count in enumerate(voices)]
-            wrong = [i for i, (a, b) in enumerate(zip(speaker, wanted)) if a != b]
+            wrong = sum(a != b for a, b in zip(speaker, wanted))
             if wrong or len(speaker) != len(wanted):
-                problems.append(f"{len(wrong)} of {len(speaker)} frames of the {side} speaker are not the sum")
+                problems.append(f"{wrong} of {len(speaker)} frames of the {side} speaker are not the sum")
             flat.append(sum(value in (32767, -32768) for value in speaker))
         check(f"{name}: {LOUD_FIRST} voices just under full scale, {LOUD_VOICES} at twice that and {LOUD_FIRST} again, every "
               f"sample the voices' sum, cut flat where 16 bits do not hold it ({flat[0]:,} frames on the left, {flat[1]:,} on "
@@ -78,7 +83,7 @@ def echo_part(bench, check):
         recording = echo(6, kind, 1500)
         delay = int(next(line for line in recording.lines if line.startswith("ECHO ")).split()[1 + place])
         speakers = [recording.channel(c) for c in FRONT + REAR]
-        starts = [next((i for i, v in enumerate(heard) if v), len(heard)) for heard in speakers]
+        starts = [first_nonzero(heard) for heard in speakers]
         worst = max(max(v * v for v in heard) / max(1, sum(v * v for v in heard)) for heard in speakers)
         # Each speaker's first return must fall between the programmed delay and 5 ms later.
         problems = [f"the speakers begin at frames {starts}, not at {delay}"] if min(starts) < delay or \
@@ -89,6 +94,13 @@ def echo_part(bench, check):
     check(*late_field_density(speakers, delay))
 
 
+def count_returns(heard, delay):
+    """Count returns above a tenth of this speaker's peak in the first ECHO_FIRST_MS milliseconds."""
+    first = [abs(v) for v in heard[delay:delay + ECHO_FIRST_MS * 48]]
+    threshold = max(first, default=0) / 10
+    return sum(v > threshold for v in first)
+
+
 def late_field_density(speakers, delay):
     """Check that a click's late field is dense from the start and differs between speakers.
     Look for an isolated peak, too few early returns or too much correlation between speakers."""
@@ -96,8 +108,7 @@ def late_field_density(speakers, delay):
     most = max(range(len(loud)), key=loud.__getitem__)
     around = loud[max(0, most - 10):most] + loud[most + 1:most + 11]
     over = level_db(loud[most], sum(around) / len(around))
-    first = [[abs(v) for v in heard[delay:delay + ECHO_FIRST_MS * 48]] for heard in speakers]
-    returns = min(sum(v > max(heard) / 10 for v in heard) for heard in first)
+    returns = min(count_returns(heard, delay) for heard in speakers)
     likeness = max(abs(sum(map(operator.mul, a, b))) / math.sqrt(sum(v * v for v in a) * sum(v * v for v in b))
                    for i, a in enumerate(speakers) for b in speakers[:i])
     return (f"a click's late field is dense from its start: its loudest millisecond is {over:+.1f} dB over those around it, "
@@ -112,6 +123,10 @@ def late_field_density(speakers, delay):
 # games asked for, their ends and some between. A pitch is 4,096 steps an octave from 48,000 frames a second, whatever the
 # sound's own rate; a level is in hundredths of a decibel, silent from -6,400 on; a level for highs holds at 5,000 Hz.
 NUMBER_MS = 400
+RELEASE_STEP_FRAMES = 512
+OSCILLATOR_TURN_UNITS = 65536
+OSCILLATOR_STEP_FRAMES = 32
+PITCH_DEPTH_PER_OCTAVE = 128
 WITHIN_DB, WITHIN_PITCH, WITHIN_MS, WITHIN_DECAY = .1, .0005, .1, .08
 PITCHES = ((22050, -4597), (32000, -2396)) + tuple(
     (44100, pitch) for pitch in (-5176, -3910, -2207, -1180, -501, 0, 523, 1225, 2011))
@@ -122,6 +137,9 @@ HIGHS = (-18, -73, -141, -616, -889, -1200, -2634)
 # Room level, highs, decay (ms), high-frequency decay ratio (thousandths), early level and delay,
 # late level and delay, diffusion, density, reference frequency (Hz).
 ROOM = (-1200, 0, 1490, 590, -10000, 7, 441, 11, 100, 100, 5000)
+# numbers_test.c radio arguments: level (thousandths), then for each equalizer its frequency, gain (dB) and quality
+# (thousandths). The first two are what the levels' radio lines ask for, the third is the effect's own default.
+RADIOS = ((250, 120, -30, 500, 80, -30, 500), (200, 120, -30, 500, 80, -30, 500), (358, 4500, 0, 1000, 4500, 0, 1000))
 IN_PARTS = ("Hz", "s")          # units whose error counts as a part of the value
 
 
@@ -133,13 +151,14 @@ def tone_level(heard, hz, first=9600, count=9600):
     return 2 * total / count
 
 
-def tone_pitch(heard, near, first, count=4800):
-    """The frequency of a tone near NEAR, by how far its phase turns between two stretches of 0.1 s.
-    The calculation assumes COUNT is 4,800 frames.
-    """
-    a, b = (tone_level(heard, near, start, count) for start in (first, first + count))
-    turned = (cmath.phase(b / a) - 2 * math.pi * near / 10 + math.pi) % (2 * math.pi) - math.pi
-    return near + turned / (2 * math.pi) * 10
+def tone_pitch(heard, near, first):
+    """Estimate the frequency near NEAR from the phase change between two 0.1 s intervals."""
+    frames = 4800
+    intervals_per_second = 48000 / frames
+    a, b = (tone_level(heard, near, start, frames) for start in (first, first + frames))
+    expected = 2 * math.pi * near / intervals_per_second
+    turned = (cmath.phase(b / a) - expected + math.pi) % (2 * math.pi) - math.pi
+    return near + turned / (2 * math.pi) * intervals_per_second
 
 
 def decay_time(heard, hz):
@@ -149,8 +168,11 @@ def decay_time(heard, hz):
     turn = [complex(math.cos(2 * math.pi * hz * i / 48000), -math.sin(2 * math.pi * hz * i / 48000)) for i in range(160)]
     parts = [abs(sum(map(operator.mul, heard[i:i + 160], turn))) ** 2 for i in range(4800, len(heard) - 159, 160)]
     steps = [sum(parts[i:i + 15]) for i in range(0, len(parts) - 14, 15)]
-    levels = [10 * math.log10(step) for step in steps[:next((i for i, step in enumerate(steps) if step < steps[0] / 316),
-                                                           len(steps))]]
+    levels = []
+    for step in steps:
+        if step < steps[0] / 316:  # 25 dB below the first measurement
+            break
+        levels.append(10 * math.log10(step))
     middle, mean = (len(levels) - 1) / 2, sum(levels) / len(levels)
     slope = sum((i - middle) * level for i, level in enumerate(levels)) / sum((i - middle) ** 2 for i in range(len(levels)))
     return -60 * .05 / slope if len(levels) > 2 else 0
@@ -163,6 +185,26 @@ def loop_level(word, inverse, hz):
     step, z = 2 ** ((word - 65536 if word & 0x8000 else word) / 4096), complex(math.cos(2 * math.pi * hz / 48000),
                                                                              -math.sin(2 * math.pi * hz / 48000))
     return 20 * math.log10(abs(step * step / (1 - (2 - step * inverse - step * step) * z + (1 - step * inverse) * z * z)))
+
+
+def peak_gain(hz, middle, db, quality):
+    """Return the gain at HZ of the cookbook's peaking filter as a complex number."""
+    turn, height = 2 * math.pi * middle / 48000, 10 ** (db / 40)
+    alpha, z = math.sin(turn) / (2 * quality), cmath.exp(-2j * math.pi * hz / 48000)
+    around = 1 - 2 * math.cos(turn) * z + z * z
+    return (around + alpha * height * (1 - z * z)) / (around + alpha / height * (1 - z * z))
+
+
+def radio_tone(settings, size, hz, harmonic):
+    """The size of a harmonic (1: the tone itself) of a tone of HZ that went through the radio's distortion"""
+    level, before, after = settings[0] / 1000, settings[1:4], settings[4:]
+    size *= abs(peak_gain(hz, before[0], before[1], before[2] / 1000)) / 32768
+    samples_per_cycle = 4800
+    wave = [size * math.sin(2 * math.pi * i / samples_per_cycle) for i in range(samples_per_cycle)]
+    bent = [x / math.sqrt(abs(x) + 1 / 256) for x in wave]
+    part = sum(x * math.sin(2 * math.pi * harmonic * i / samples_per_cycle)
+               for i, x in enumerate(bent)) / (samples_per_cycle / 2)
+    return 32768 * level * part * abs(peak_gain(hz * harmonic, after[0], after[1], after[2] / 1000))
 
 
 def tone_db(level, beside):
@@ -182,7 +224,10 @@ class Numbers:
         return tone_level(self.heard(what, 48000, hz, *numbers, ms=ms), hz, **stretch)
 
     def compare(self, name, unit, most, rows):
-        """ROWS: what was given, what it stands for and what came out"""
+        """Report measurements whose error exceeds MOST and write all measurements to the bench log.
+        Each row gives the input, the expected value and the measured value.
+        For Hz and seconds, measure error as a fraction of the expected value. Use absolute error otherwise.
+        """
         errors = [abs(got - wanted) / (abs(wanted) if unit in IN_PARTS else 1) for _, wanted, got in rows]
         told = f"{100 * max(errors):.2g}%" if unit in IN_PARTS else f"{max(errors):.2g} {unit}"
         self.check(f"{name} ({len(rows)} values, {rows[0][0]} to {rows[-1][0]}): within {told}",
@@ -200,10 +245,11 @@ def numbers_part(bench, check):
     filters(numbers)
     source_highs(numbers)
     room(numbers)
+    radio(numbers)
     rows = []
     for release in (9, 23):
         heard = numbers.heard("envelope", 48000, 1000, 0, release, 100, ms=600)
-        rows.append((release, 100 + release * 512 / 48, (max(i for i, v in enumerate(heard) if v) + 1) / 48))
+        rows.append((release, 100 + release * RELEASE_STEP_FRAMES / 48, (max(i for i, v in enumerate(heard) if v) + 1) / 48))
     numbers.compare("an envelope's release, from the flush at 100 ms to silence", "ms", 1, rows)
 
 
@@ -216,7 +262,8 @@ def pitches(numbers):
     rows = []
     for delta, depth in ((8, 25), (4, 25)):
         # the wave's top, a quarter of a turn in, where the pitch stands still for a while
-        quarter, wanted = 65536 // delta // 4 * 32, 1000 * 2 ** (depth / 128)
+        quarter = OSCILLATOR_TURN_UNITS // delta // 4 * OSCILLATOR_STEP_FRAMES
+        wanted = 1000 * 2 ** (depth / PITCH_DEPTH_PER_OCTAVE)
         heard = numbers.heard("vibrato", 48000, 1000, 0, delta, depth, ms=quarter // 48 + 300)
         rows.append((f"{depth} at {delta}", wanted, tone_pitch(heard, wanted, quarter - 4800)))
     numbers.compare("an oscillator's highest pitch, a quarter of its turn in", "Hz", WITHIN_PITCH, rows)
@@ -249,15 +296,28 @@ def filters(numbers):
         numbers.check(name, [] if a == b else ["it does not"])
 
 
+class SourceLevels(NamedTuple):
+    """Source arguments in numbers_test.c order. Levels are in hundredths of a decibel."""
+    direct: int = 0
+    direct_highs: int = 0
+    room: int = 0
+    room_highs: int = 0
+    obstruction: int = 0
+    occlusion: int = 0
+    occlusion_low_ratio_thousandths: int = 250
+
+
 def source_highs(numbers):
     """A 3D buffer's room settings, by which the game dulls a source behind a wall"""
-    nothing = (0, 0, 0, 0, 0, 0, 250)
-    for name, place, low in (("a blocked source's highs", 4, 0), ("a source's highs through a wall", 5, .25)):
+    plain = SourceLevels()
+    for name, field, low in (("a blocked source's highs", "obstruction", 0),
+                             ("a source's highs through a wall", "occlusion", plain.occlusion_low_ratio_thousandths / 1000)):
         rows = []
         for hz in (5000, 100):
-            whole = numbers.tone("source", hz, *nothing)
+            whole = numbers.tone("source", hz, *plain)
             for level in HIGHS if hz == 5000 else [level for level in HIGHS if level >= -889]:
-                got = tone_db(numbers.tone("source", hz, *nothing[:place], level, *nothing[place + 1:]), whole)
+                settings = plain._replace(**{field: level})
+                got = tone_db(numbers.tone("source", hz, *settings), whole)
                 rows.append((level, level / 100, got) if hz == 5000 else (f"{level} at {hz} Hz", low * level / 100, got))
         numbers.compare(name, "dB", WITHIN_DB, rows)
 
@@ -280,7 +340,7 @@ def room(numbers):
         rows = []
         for ms in (7, 11, 30, 100, 300):
             heard = numbers.heard("room", 48000, 0, 0, 0, 1490, 1000, *sends(ms), 0, 100, 5000, ms=ms + 60)
-            rows.append((ms, ms, next((i for i, v in enumerate(heard) if v), len(heard)) / 48))
+            rows.append((ms, ms, first_nonzero(heard) / 48))
         numbers.compare(name, "ms", WITHIN_MS, rows)
     rows = []
     for decay, ratio in ((1000, 830), (1490, 590), (3000, 690), (4240, 330), (5240, 330)):
@@ -289,3 +349,17 @@ def room(numbers):
         for hz, part in ((0, 1), (reference, ratio / 1000)):
             rows.append((f"{decay} ms, highs {ratio / 1000:g} of it, at {hz} Hz", decay / 1000 * part, decay_time(heard, hz)))
     numbers.compare("a room's decay time", "s", WITHIN_DECAY, rows)
+
+
+def radio(numbers):
+    """Speech by radio: a tone through the distortion, with the overtones it gets there"""
+    rows = []
+    for settings in RADIOS:
+        for hz in (300, 1000):
+            heard = numbers.heard("radio", 48000, hz, *settings)
+            rows += [(f"{settings[0]} at {hz} Hz, harmonic {harmonic}", tone_db(radio_tone(settings, 8000, hz, harmonic), 8000),
+                      tone_db(tone_level(heard, hz * harmonic), 8000)) for harmonic in (1, 3, 5)]
+    numbers.compare("the radio's distortion", "dB", WITHIN_DB, rows)
+    plain, unset = (numbers.heard(what, 48000, 1000, *more) for what, *more in (("volume", 0), ("radio",)))
+    numbers.check("the radio's bin before the game has set its distortion leaves every sample as it is",
+                  [] if plain == unset else ["it does not"])

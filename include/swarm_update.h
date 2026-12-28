@@ -1,5 +1,5 @@
-/* What a swarm does each tick, and what follows when the animation of a creature on a dead biped ends:
-   the biped comes back to life. */
+/* Moves a swarm each tick, passes a pending leap velocity to a creature and revives a dead biped
+   when the animation of the creature riding it ends. */
 
 #ifndef SWARM_UPDATE_H
 #define SWARM_UPDATE_H
@@ -11,8 +11,9 @@ union point3f;
 void __stdcall swarm_update(long actor_index);
 
 /* Revives the dead biped that the creature rides and tries to give the biped an actor in the leader's squad.
-   If the leader belongs to a clump, a group of nearby actors of one team who share what they observe, the new
-   actor joins it and learns the leader's target if known.
+   If the leader belongs to a clump, a group of nearby actors of one team who share what they observe,
+   the new actor joins it. If the leader has a target, the game then tries to pass the leader's
+   observation of that target to the new actor.
    The swarm loses the creature even if actor creation fails. */
 void __stdcall swarm_creature_convert_parent_unit(long object_index);
 

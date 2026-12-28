@@ -1,7 +1,9 @@
-/* The game's thread in long and in short waits for the graphics driver
-   (waits.c), for test_threads.py. The game's routine has a stand-in and the
-   ticks of the device's clock are made here, so nothing depends on the
-   machine's load. Prints CHECK lines, then DONE. */
+/* Tests when the clock thread updates sound during short and long waits
+   for the graphics driver (waits.c), for test_threads.py.
+   A stand-in replaces the game's routine. The test supplies the clock ticks
+   so the simulated waits do not depend on machine load. The last thread
+   check uses a real sleep to let the game return during an update.
+   Prints CHECK lines, then DONE. */
 #define _GNU_SOURCE
 #include "waits.h"
 #include "../runtime/monotonic.h"
@@ -23,7 +25,8 @@ void sound_game_update_waiting(void)
     if (work_call_inside)
         sound_waits_here(); /* the game's routine makes the work call as well */
     if (slow) {
-        const struct timespec moment = {0, 60000000};
+        enum { slow_update_ms = 60, nanoseconds_per_ms = 1000000 };
+        const struct timespec moment = {0, slow_update_ms * nanoseconds_per_ms};
         nanosleep(&moment, NULL);
         together |= __atomic_load_n(&came_back, __ATOMIC_SEQ_CST);
     }
@@ -58,12 +61,17 @@ static void back(void)
     __atomic_store_n(&playing, 1, __ATOMIC_SEQ_CST);
 }
 
-static void *other_thread(void *made)
+/* Advance the clock from its own thread. */
+static void *advance_clock(void *tick_count)
 {
-    if (made) { /* the clock's thread: so many ticks */
-        ticks(*(int *)made);
-        return NULL;
-    }
+    ticks(*(const int *)tick_count);
+    return NULL;
+}
+
+/* Leave a nested wait open on a thread whose waits the clock must ignore. */
+static void *wait_off_game_thread(void *unused)
+{
+    (void)unused;
     sound_game_waits();
     sound_game_waits();
     sound_game_back();
@@ -100,13 +108,13 @@ int main(void)
     int still = ticks(1);
     back();
     check("pairs in one another count as one", still == 1 && ticks(20) == 0);
-    pthread_create(&thread, NULL, other_thread, NULL);
+    pthread_create(&thread, NULL, wait_off_game_thread, NULL);
     pthread_join(thread, NULL);
     check("a wait of another thread's is none of the game's", ticks(20) == 0);
     int ten = 10, one = 1;
     wait_for_driver();
     work_call_inside = 1;
-    pthread_create(&thread, NULL, other_thread, &ten);
+    pthread_create(&thread, NULL, advance_clock, &ten);
     pthread_join(thread, NULL);
     work_call_inside = 0;
     back();
@@ -119,7 +127,7 @@ int main(void)
     wait_for_driver();
     ticks(10);
     slow = 1;
-    pthread_create(&thread, NULL, other_thread, &one);
+    pthread_create(&thread, NULL, advance_clock, &one);
     int64_t late = port_monotonic_ms() + patience_ms;
     int began;
     while (!(began = __atomic_load_n(&inside, __ATOMIC_SEQ_CST)) && port_monotonic_ms() < late)

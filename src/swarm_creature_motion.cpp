@@ -3,6 +3,7 @@
 // Start with swarm_creature_update_steering in swarm_creature_steering.cpp. It calls the functions
 // here that aim leaps, follow script orders and align creatures with the ground.
 // swarm_update then calls swarm_creature_apply_wander.
+// Each swarm creature stores its movement and orders at ai_offset within its object.
 // For the actor, start with swarm_refresh_actor_motion. It averages the creatures' positions
 // for the swarm center and samples the first creature for the actor's position and motion.
 
@@ -174,8 +175,9 @@ CHECK_LAYOUT(offsetof(s_object_ai_data, wander_current) - offsetof(s_object_ai_d
 CHECK_LAYOUT(offsetof(s_object_ai_data, wander_previous) - offsetof(s_object_ai_data, wander_duration) ==
 	offsetof(s_ai_wander_state, previous));
 
-// Adds wandering to the creature's movement. While gathering, the creature turns to follow the
-// wander direction. Other orders add it to the current throttle.
+// Adds wandering to the creature's movement. On the gather order, a nonzero wander direction
+// replaces the facing and sets forward throttle to wander_strength, even when the creature
+// is returning to the gathering point. Other orders add the scaled direction to the current throttle.
 // @retail 0x28f3b0
 void swarm_creature_apply_wander(long actor_index, long object_index)
 {
@@ -272,8 +274,10 @@ PRIVATE __forceinline void swarm_recompute_center(s_swarm *swarm)
 	}
 }
 
-// Recounts the creatures of a swarm and averages their positions. Then clears what the swarm's actor caches
-// about its place and motion and samples it anew from the first creature. Requires a nonempty swarm.
+// Recounts the creatures, averages their positions and takes the actor's motion from the first creature.
+// Clears the actor's cached motion, vehicle information, aim, combat strength, vitality, recent damage
+// and player weight. Only the five fields of the motion sample come from the first creature.
+// Does nothing without an actor. A swarm with an actor must have a first creature to sample.
 // @retail 0x28f8d0
 void swarm_refresh_actor_motion(long swarm_handle)
 {
@@ -283,6 +287,8 @@ void swarm_refresh_actor_motion(long swarm_handle)
 		s_actor_view *actor = actor_get(swarm->actor_index);
 		swarm_recompute_center(swarm);
 		// The previous vehicle and seat survive the refresh.
+		// The sample starts at head_position. Its five fields are the sight point, position,
+		// facing, location and velocity, in that order in s_actor_view.
 		memset(&actor->head_position, 0, k_actor_motion_cache_size);
 		actor->vehicle_index = NONE;
 		actor->weapon_holder_index = NONE;

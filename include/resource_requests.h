@@ -1,5 +1,7 @@
 /* Local cameras blend between commands and predict what the game will need to draw and play.
    Visibility, fog and open doors affect the view. Tags list geometry, lighting, textures and sounds.
+   Also declares geometry part lookup (geometry_part_list_find_index) and structure instance collision
+   shape construction (structure_bsp_build_instance_shapes).
    camera_observer_update_all does the work of a frame. */
 
 #ifndef RESOURCE_REQUESTS_H
@@ -11,10 +13,11 @@
 enum e_predicted_resource_mode
 {
 	_predicted_resources_all = 0,
-	/* Skip ordinary and lightmap bitmaps. Use only the first detail level of each model permutation. */
+	/* Skip ordinary and lightmap bitmaps. Use only the first detail level of each version
+	   of each model region. Each version is called a permutation. */
 	_predicted_resources_without_bitmaps = 1,
-	/* Predict ordinary textures instead of requesting them immediately. Other requests still run. */
-	_predicted_resources_textures_only_predicted = 2,
+	/* Request ordinary textures at full size and raised priority without waiting. Other requests still run. */
+	_predicted_resources_prioritize_textures = 2,
 	/* Skip structure instance geometry but still request its lighting. */
 	_predicted_resources_without_instances = 3,
 };
@@ -52,11 +55,14 @@ void camera_observer_cameras_enter_level_part(void);
 void __fastcall cluster_get_visible_clusters(
 	short start_cluster, s_cluster_visibility_bits_view const *table, dword *output);
 
-/* Tells whether a cluster has the fog of a tag, directly from the palette or through a fog plane. A fog_tag_index of
-   NONE accepts any fog. The override accepts any cluster. A missing scenario, structure or cluster always fails. */
+/* Returns true if the cluster has the requested fog or the global fog override accepts the cluster.
+   The cluster can name the fog directly in the palette or through a fog plane.
+   A fog_tag_index of NONE accepts any fog. The override (g_fog_cluster_flags.all_clusters)
+   accepts any valid cluster. A missing scenario, structure or cluster always fails. */
 bool __fastcall cluster_contains_fog(long cluster_index, long fog_tag_index);
 
-/* Resets one local camera to the default view and waits for its first command. */
+/* Resets one local camera to the default view and marks it as awaiting its first command.
+   Leaves the command pointer and blend derivatives intact. */
 void __stdcall camera_observer_reset(void *observer_memory);
 
 /* Resets every local camera, forgets the saved structure and clusters and marks the next update
@@ -68,9 +74,11 @@ void camera_observer_cameras_reset_all(void);
 void __fastcall geometry_part_list_find_index(
 	long strip_index, s_geometry_part_list const *list, long *zero_out, long *part_index, long *part_offset);
 
-/* Requests the resources that a tag's list predicts and returns true if they are all ready. Ordinary textures do not
-   affect the result. Geometry counts as ready only if already linked to a cache block. For sound, checks the first
-   chunk of each permutation without starting a read. Processes the whole list in any case. */
+/* Requests the resources selected by the mode from a tag's list and returns true if all the geometry,
+   lighting and sound checks pass. Ordinary textures do not count. Lightmap bitmaps do.
+   Geometry counts as ready only if already linked to a cache block. For sound, checks the first
+   chunk of each variation, called a permutation, without starting a read.
+   Processes the whole list in any case. */
 bool __fastcall predicted_resources_request(s_predicted_resource_block const *block, short mode);
 
 /* Requests the cluster's list without instance geometry, or just one instance definition's geometry.
@@ -79,7 +87,7 @@ void __fastcall structure_bsp_request_resources(short bsp_index, long resource_i
 
 /* Requests the geometry of one section of a render model. A tag of NONE does nothing and a section of NONE requests
    all sections. On a change of model, also predicts every shader bitmap and requests the first light transfer block,
-   even for an invalid section. */
+   even for an invalid section. That block holds lighting weights for the model's vertices. */
 void __fastcall render_model_request_resources(long tag_index, long section_index);
 
 /* Requests the texture of every bitmap in each referenced tag, skipping references to NONE. */

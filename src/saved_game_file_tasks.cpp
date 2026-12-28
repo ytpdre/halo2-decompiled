@@ -41,7 +41,7 @@ enum
 };
 
 // The save that a task writes and, for a rename, the state of the copy. It lies in the task's path buffer.
-// A rename keeps the old directory in id when location.name changes to the new one.
+// A rename keeps the old directory in id when location.directory changes to the new one.
 struct s_saved_game_file
 {
 	long file_index;
@@ -80,6 +80,7 @@ struct s_saved_game_file_parameters
 
 // The priority of all tasks here and the answers a task gives the worker, the thread that runs tasks.
 // The worker calls a pending task again even when the previous step did no I/O.
+// Each job receives its parameters as untyped bytes in parameters_view.
 enum
 {
 	k_saved_game_file_priority = 2,
@@ -107,7 +108,8 @@ void saved_game_file_read(s_file_location *file, void *buffer, dword size, bool 
 void saved_game_file_write(s_file_location *file, void *buffer, dword size, bool non_roamable,
 	s_saved_game_file_task *task);
 
-// Copies a string of any length, always ends the copy with a zero and returns it. size counts the zero.
+// Copies the string into destination and returns destination. Truncates the string to fit and always ends
+// the copy with a zero. size counts the zero and must be at least one.
 inline char *string_copy_bounded(char *destination, const char *source, dword size)
 {
 	strncpy(destination, source, size);
@@ -172,7 +174,8 @@ inline bool file_ref_close_and_reset(s_file_location *file)
 	return success;
 }
 
-// Reads the main save of the task's path in one turn and checks its signature. The task holds the outcome.
+// Reads the main save in one turn and checks its signature. The save task in parameters->task
+// supplies the path and receives the result. The worker gets _save_work_finished even on failure.
 // @retail 0x2accd0
 PRIVATE long __stdcall saved_game_file_read_work(s_async_task *task, void *parameters_view, long parameters_size)
 {
@@ -276,7 +279,7 @@ s_saved_game_file *saved_game_file_new(s_saved_game_file *file, long file_index,
 {
 	file->file_index = file_index;
 	s_saved_game_file_location *file_location = &file->location;
-	file_location->name[0] = 0;
+	file_location->directory[0] = 0;
 	file_location->display_name[0] = 0;
 	wchar_t *display_name = file->display_name;
 	*display_name = 0;
@@ -308,10 +311,11 @@ s_saved_game_file *saved_game_file_new_from_id(s_saved_game_file *file, long fil
 	const s_saved_game_file_location *const *location_reference = &location;
 	file->file_index = file_index;
 	s_saved_game_file_location *file_location = &file->location;
-	memset(file_location->name, 0, sizeof(file_location->name[0]));
+	memset(file_location->directory, 0, sizeof(file_location->directory[0]));
 	memset(file_location->display_name, 0, sizeof(file_location->display_name[0]));
 	saved_game_file_copy_display_name(file->display_name, display_name);
-	file->id = *(const s_saved_game_file_id *)*location_reference;
+	// The record assignment copies the whole directory buffer to id.directory. memcpy changes the copy loop.
+	file->id = *(const s_saved_game_file_id *)(*location_reference)->directory;
 	file->lock_free = lock_free;
 	file->temporary = false;
 	file->source = INVALID_HANDLE_VALUE;
@@ -336,8 +340,9 @@ __forceinline bool saved_game_file_create_directory(const s_saved_game_file *fil
 	return XCreateSaveGame(root, name, CREATE_NEW, k_saved_game_no_flags, path, k_saved_game_path_capacity) == ERROR_SUCCESS;
 }
 
-// Returns true if it creates the new directory and reserves space for the main save.
-// On success it records the directory in the file's location before the worker copies the auxiliary file.
+// Returns true if it creates the new directory and reserves space for the main save's data.
+// The reservation excludes the signature. On success it records the directory in the file's location
+// before the worker copies the auxiliary file.
 // @retail 0x2ad020
 bool saved_game_file_copy_create(s_saved_game_file *file)
 {
@@ -365,7 +370,7 @@ bool saved_game_file_copy_create(s_saved_game_file *file)
 		{
 			if (file_ref_truncate(&save_file, saved_game_type_size_bytes(type)))
 			{
-				*(s_saved_game_file_id *)file->location.name = id;
+				memcpy(file->location.directory, id.directory, sizeof(id.directory));
 				result = true;
 			}
 			file_ref_close(&save_file);
@@ -438,7 +443,7 @@ bool file_copy_open(s_saved_game_file *copy, bool *exists)
 		goto done;
 	}
 
-	string_copy_bounded(destination_path, copy->location.name, sizeof(destination_path));
+	string_copy_bounded(destination_path, copy->location.directory, sizeof(destination_path));
 	string_append_suffix(destination_path, "auxilary.bin");
 	copy->destination = CreateFileA(destination_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_SEQUENTIAL_SCAN,
 		NULL);
@@ -635,7 +640,7 @@ void saved_game_file_get_path(const s_saved_game_file *file, char *path)
 	}
 	else
 	{
-		saved_game_file_build_path(path, file->location.name, file->location.type);
+		saved_game_file_build_path(path, file->location.directory, file->location.type);
 	}
 }
 
@@ -719,7 +724,8 @@ PRIVATE long __stdcall signed_file_read_work(s_async_task *task, void *parameter
 			break;
 		}
 
-		// Read straight into the caller's body buffer or verify one scratch buffer at a time.
+		// Read into the caller's body buffer or use the scratch buffer one chunk at a time.
+// Each read contributes to the signature checked after the whole body is read.
 		case _signed_file_read_body:
 			if (parameters->body_offset < parameters->body_size)
 			{
@@ -841,12 +847,13 @@ struct s_signed_file_write_parameters
 	HANDLE signature_handle;
 	s_saved_game_file_task *task;
 	bool non_roamable;
-	bool no_header;  /* only reserves space for a later write */
+	bool reserve_space_only;  /* ignores the supplied body */
 };
 #pragma pack(pop)
 
 // Advances a signed write by one step: zeros for the header, the body, the real header, then the signature.
-// The header stays blank until the body is written, so a write that was cut off cannot pass for a good one.
+// Keep the header blank while writing the body so an interrupted body write leaves no usable header.
+// The real header reaches disk before the new signature.
 // With a null header, the task extends short files with a zero signature and leaves larger files alone.
 // @retail 0x2adb10
 PRIVATE long __stdcall signed_file_write_work(s_async_task *task, void *parameters_view, long parameters_size)
@@ -862,7 +869,7 @@ PRIVATE long __stdcall signed_file_write_work(s_async_task *task, void *paramete
 		parameters->file = CreateFileA(parameters->task->path, GENERIC_WRITE, 0, NULL, OPEN_ALWAYS, 0, NULL);
 		if (parameters->file != INVALID_HANDLE_VALUE)
 		{
-			if (parameters->no_header)
+			if (parameters->reserve_space_only)
 			{
 				dword file_size = GetFileSize(parameters->file, NULL);
 				if (file_size != INVALID_FILE_SIZE)
@@ -891,8 +898,8 @@ PRIVATE long __stdcall signed_file_write_work(s_async_task *task, void *paramete
 				}
 			}
 
-			// Blank the header even if the size or signature check failed. In that case a successful
-			// write leaves the task pending in this same state.
+			// Blank the header even if the worker cannot get the file size or start computing the signature.
+			// In either case a successful write leaves the task pending in this same state.
 			byte *buffer = job_thread_buffer_claim(task);
 			dword buffer_size = job_thread_buffer_size();
 			// job_thread_buffer_claim returned this same scratch buffer for the write.
@@ -914,8 +921,9 @@ PRIVATE long __stdcall signed_file_write_work(s_async_task *task, void *paramete
 		break;
 
 	case _signed_file_write_body:
-		// To reserve space, extend the body with one buffer of zeros at its end.
-		if (parameters->no_header)
+		// To reserve space, write up to one buffer of zeros ending where the signature begins.
+		// If the body is shorter than the buffer, the write can start in the header.
+		if (parameters->reserve_space_only)
 		{
 			byte *buffer = job_thread_buffer_claim(task);
 			dword size = job_thread_buffer_size();
@@ -952,7 +960,7 @@ PRIVATE long __stdcall signed_file_write_work(s_async_task *task, void *paramete
 	case _signed_file_write_header:
 	{
 		dword bytes;
-		if (parameters->no_header ||
+		if (parameters->reserve_space_only ||
 			SetFilePointer(parameters->file, 0, NULL, FILE_BEGIN) == 0 &&
 			WriteFile(parameters->file, parameters->header, parameters->header_size, &bytes, NULL) &&
 				bytes == parameters->header_size)
@@ -969,7 +977,7 @@ PRIVATE long __stdcall signed_file_write_work(s_async_task *task, void *paramete
 		XCALCSIG_SIGNATURE signature;
 		dword bytes;
 		bool success = true;
-		if (parameters->no_header)
+		if (parameters->reserve_space_only)
 		{
 			memset(&signature, 0, sizeof(signature));
 		}
@@ -1030,7 +1038,7 @@ bool signed_file_write_begin(const char *path, void *header, dword header_size, 
 	parameters.signature_handle = INVALID_HANDLE_VALUE;
 	parameters.task = task;
 	parameters.non_roamable = non_roamable;
-	parameters.no_header = header == NULL;
+	parameters.reserve_space_only = header == NULL;
 	return async_task_add_work(signed_file_write_work, sizeof(parameters), &parameters,
 		k_saved_game_file_priority, &task->done) != NONE;
 }

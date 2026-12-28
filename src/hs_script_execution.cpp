@@ -1,7 +1,9 @@
 // @flags /O2 /arch:SSE /Gr
 /* The script interpreter runs scenario scripts and individual expressions. Start at hs_thread_run.
    Each thread saves unfinished calls on its stack so the interpreter can resume after a wait.
-   External globals give scripts access to values in the engine. */
+   External globals give scripts access to values in the engine. The tables at the top bind those
+   globals. The evaluators start at hs_evaluate_wake_named_script. The signatures at the end include
+   calls that ignore their arguments or discard their values. */
 
 #include "game_loop.h"
 #include "object_kinds.h"
@@ -34,6 +36,7 @@
 #include "script_object_list.h"
 #include "object_list_storage.h"
 #include "reference_lists.h"
+#include "port_differences.h"
 
 // Indices into g_hs_functions_table.
 enum
@@ -65,8 +68,9 @@ enum
 enum
 {
 	k_hs_comparison_operands = 2,
+	k_hs_filter_all_objects = -1,
 	k_hs_filter_count = _hs_type_scenery - _hs_type_object + 1,
-	// The unit filter uses mask 1. Mask 0 has no function of its own: 23 is the verbose evaluator.
+	// The unit filter uses table entry 1. Entry 0 has no filter function of its own. Function 23 is the verbose evaluator.
 	k_hs_filter_function_base = _hs_function_unit_filter - 1,
 	k_hs_verbose_buffer_size = 1024,
 	k_hs_default_poll_interval = 30
@@ -1711,6 +1715,8 @@ extern char const g_hs_usage_expressions[] = "<expression(s)>";
 long hs_thread_allocate(long script_index, byte type);
 long hs_cast_primitive_value(long thread_index, short value_type, short type, long value);
 
+// The next two functions find a thread or expression node by its index.
+// They use the pool slot number and ignore the generation number in the upper bits.
 inline s_hs_thread *hs_thread_get(long thread_index)
 {
 	return (s_hs_thread *)(g_hs_threads->data + (thread_index & k_record_pool_index_mask) * sizeof(s_hs_thread));
@@ -1722,6 +1728,7 @@ inline s_hs_expression_node *hs_expression_get(long expression_index)
 		(expression_index & k_record_pool_index_mask) * sizeof(s_hs_expression_node));
 }
 
+// Returns the scenario script at the given index. The index selects an array entry directly.
 inline s_hs_script *hs_script_get(long script_index)
 {
 	return &g_scenario->scripts[script_index];
@@ -1746,8 +1753,8 @@ extern s_hs_builtin_signature const g_hs_wake_script_signature =
 	_hs_type_void, k_hs_signature_with_usage, hs_evaluate_wake_named_script, g_hs_usage_script_name, 0, { 0 }
 };
 
-// Puts the named script to sleep until it is woken. Without a script argument the caller sleeps.
-// The named script goes dormant even if it had finished.
+// Makes the named script dormant. Without a script argument the caller goes dormant.
+// A wake or a timed delay can end the suspension. Even a finished script can go dormant.
 // The script argument must be a constant or global.
 // @retail 0x208750
 void __stdcall hs_evaluate_suspend_script_until_woken(short function_index, long thread_index, bool initialize)
@@ -1877,11 +1884,7 @@ void __stdcall hs_evaluate_numeric_comparison(short function_index, long thread_
 			break;
 		}
 		}
-#if GAME_BUILD
-		/* The original sets only the low byte and leaves three bytes of stack data.
-		   The PC version clears them so every build returns the same 32-bit value. */
-		result.bits = 0;
-#endif
+		PORT_SET(result.bits, 0); // The original writes only the low byte. The port also clears the other three bytes.
 
 		result.byte_value = comparison;
 		hs_thread_return_value(thread_index, result.bits);
@@ -1923,10 +1926,7 @@ void __stdcall hs_evaluate_compare_typed_values(short function_index, long threa
 		bool equal = memcmp(arguments, arguments + 1, g_hs_type_size_table[types[0]]) == 0;
 		if (function_index == _hs_function_not_equal)
 			equal = !equal;
-#if GAME_BUILD
-		/* The PC version clears the three unused bytes for a consistent result across builds. */
-		result.bits = 0;
-#endif
+		PORT_SET(result.bits, 0); // the unused bytes too
 		result.byte_value = equal;
 		hs_thread_return_value(thread_index, result.bits);
 	}
@@ -2003,6 +2003,8 @@ static inline void hs_thread_stack_adjust(long thread_index)
 {
 	s_hs_thread *thread = hs_thread_get(thread_index);
 	s_hs_frame *frame = thread->frame;
+	// frame->data starts two bytes before the end of s_hs_frame, so the child frame
+	// starts two bytes past the caller's last used slot.
 	s_hs_frame *pushed = (s_hs_frame *)((byte *)frame + sizeof(s_hs_frame) + frame->size);
 
 	pushed->next = frame;
@@ -2011,8 +2013,9 @@ static inline void hs_thread_stack_adjust(long thread_index)
 }
 
 // Evaluates a constant or global immediately or pushes a new frame for a call.
-// A call saves the result destination in the caller's frame and marks the thread so hs_thread_run
-// initializes the new frame on its first visit.
+// The result pointer must be nonnull. A call saves it in the caller's frame, so the destination
+// must stay valid until the call returns. The call marks the thread so hs_thread_run initializes
+// the new frame on its first visit.
 // @retail 0x2099f0
 void hs_thread_evaluate_expression(long thread_index, long *result, long expression_index)
 {
@@ -2085,12 +2088,13 @@ long g_hs_running_thread_index;
 bool g_hs_scheduler_active;
 
 /* Reserves one 32-bit slot in the current frame and returns its address.
-   Each visit to an evaluator reserves the same slots in the same order. Resetting the frame
-   size leaves the values in place, so a parent can read a child's result when it resumes. */
+   Evaluators read each slot as the type of the value they store there. Each visit reserves
+   the same slots in the same order. Resetting the frame size leaves the values in place,
+   so a parent can read a child's result when it resumes. */
 static inline long *hs_frame_allocate_value(long thread_index)
 {
 	s_hs_frame *frame = hs_thread_get(thread_index)->frame;
-	long *value = (long *)((byte *)frame + offsetof(s_hs_frame, data) + frame->size);
+	long *value = (long *)(frame->data + frame->size);
 
 	frame->size += sizeof(long);
 	return value;
@@ -2154,7 +2158,7 @@ void __stdcall hs_evaluate_combine_numeric_operands(short function_index, long t
 	// The frame keeps the running result across nested calls.
 	s_hs_frame *const *frame_reference = &hs_thread_get(thread_index)->frame;
 	s_hs_frame *frame = *frame_reference;
-	short *count = (short *)((byte *)frame + offsetof(s_hs_frame, data) + frame->size);
+	short *count = (short *)(frame->data + frame->size);
 	frame->size += sizeof(short);
 	long *next = hs_frame_allocate_value(thread_index);
 	real *result;
@@ -2245,7 +2249,7 @@ void __stdcall hs_evaluate_and_or(short function_index, long thread_index, bool 
 	long *next = hs_frame_allocate_value(thread_index);
 	script_value *value = (script_value *)hs_frame_allocate_value(thread_index);
 	s_hs_frame *frame = hs_thread_get(thread_index)->frame;
-	bool *result = (bool *)((byte *)frame + offsetof(s_hs_frame, data) + frame->size);
+	bool *result = (bool *)(frame->data + frame->size);
 	frame->size++;
 	bool conjunction = function_index == _hs_function_and;
 	if (initialize)
@@ -2271,10 +2275,7 @@ void __stdcall hs_evaluate_and_or(short function_index, long thread_index, bool 
 	else
 	{
 		script_value returned;
-#if GAME_BUILD
-		/* The PC version clears the three unused bytes for a consistent result across builds. */
-		returned.bits = 0;
-#endif
+		PORT_SET(returned.bits, 0); // the unused bytes too
 		returned.byte_value = *result;
 		hs_thread_return_value(thread_index, returned.bits);
 	}
@@ -2298,7 +2299,7 @@ void __stdcall hs_evaluate_delay_script_thread(short function_index, long thread
 	script_value *delay = (script_value *)hs_frame_allocate_value(thread_index);
 	script_value *script = (script_value *)hs_frame_allocate_value(thread_index);
 	s_hs_frame *frame = hs_thread_get(thread_index)->frame;
-	short *state = (short *)((byte *)frame + offsetof(s_hs_frame, data) + frame->size);
+	short *state = (short *)(frame->data + frame->size);
 	frame->size += sizeof(short);
 	long target_thread_index = thread_index;
 	// The first visit starts the delay expression.
@@ -2362,6 +2363,7 @@ extern s_hs_builtin_signature const g_hs_script_delay_signature =
 	_hs_type_void, k_hs_signature_with_usage, hs_evaluate_delay_script_thread, g_hs_usage_short_optional_script, 0, { 0 }
 };
 
+// Converts a script delay in thirtieths of a second to game ticks.
 PRIVATE inline long hs_delay_ticks(long delay)
 {
 	real seconds = (real)delay * k_hs_seconds_per_delay_unit;
@@ -2381,7 +2383,7 @@ void __stdcall hs_evaluate_wait_for_condition(short function_index, long thread_
 	long *timeout = hs_frame_allocate_value(thread_index);
 	long *start = hs_frame_allocate_value(thread_index);
 	s_hs_frame *frame = hs_thread_get(thread_index)->frame;
-	short *state = (short *)((byte *)frame + offsetof(s_hs_frame, data) + frame->size);
+	short *state = (short *)(frame->data + frame->size);
 	frame->size += sizeof(short);
 	s_hs_expression_node *expression = hs_expression_get(thread->frame->expression_node_index);
 	s_hs_expression_node *name = hs_expression_get(expression->value);
@@ -2449,7 +2451,7 @@ void __stdcall hs_evaluate_random_sequence(short function_index, long thread_ind
 	s_hs_frame *const *frame_reference = &hs_thread_get(thread_index)->frame;
 	s_hs_frame *frame = *frame_reference;
 	short size = frame->size;
-	short *count = (short *)((byte *)frame + offsetof(s_hs_frame, data) + size);
+	short *count = (short *)(frame->data + size);
 	frame->size = size + sizeof(short);
 	// The mask has one 32-bit slot. Beyond 32 arguments it overlaps the result slot.
 	dword *used = (dword *)hs_frame_allocate_value(thread_index);
@@ -2465,12 +2467,14 @@ void __stdcall hs_evaluate_random_sequence(short function_index, long thread_ind
 			next = hs_expression_get(next)->next_node_index;
 			(*count)++;
 		}
-		memset(used, 0, ((*count + 31) >> (int)k_hs_word_shift) * sizeof(dword));
+		memset(used, 0, ((*count + (int)k_hs_word_bit_mask) >> (int)k_hs_word_shift) * sizeof(dword));
 	}
 	short choice_count = *count;
 	g_random_seeds->deterministic_seed = g_random_seeds->deterministic_seed * (int)k_random_multiplier +
 		(int)k_random_increment;
-	short first = (short)(((g_random_seeds->deterministic_seed >> (int)k_random_result_shift) * choice_count) >> 16);
+	// The high 16 bits supply the sample. The high half of the product selects an argument.
+	short first = (short)(((g_random_seeds->deterministic_seed >> (int)k_random_result_shift) * choice_count)
+		>> (int)k_random_result_shift);
 	short offset = 0;
 	for (; offset < *count; offset++)
 	{
@@ -2496,7 +2500,8 @@ extern s_hs_builtin_signature const g_hs_random_sequence_signature =
 	_hs_type_passthrough, k_hs_signature_with_usage, hs_evaluate_random_sequence, g_hs_usage_expressions, 0, { 0 }
 };
 
-// Evaluates its arguments in order and returns the last result, or zero without arguments.
+// Evaluates its arguments in order and passes the last result to the calling script.
+// Without arguments it gives the script zero.
 // @retail 0x207c20
 void __stdcall hs_evaluate_sequence(short function_index, long thread_index, bool initialize)
 {
@@ -2525,7 +2530,11 @@ extern s_hs_builtin_signature const g_hs_sequence_signature =
 };
 
 // The masks cover objects, units, vehicles, weapons, devices and scenery in script type order.
-extern short const g_hs_object_filter_mask_table[k_hs_filter_count] = { -1, k_object_unit_mask, k_object_vehicle_flag, k_object_weapon_flag, k_object_device_mask, k_object_scenery_flag };
+extern short const g_hs_object_filter_mask_table[k_hs_filter_count] =
+{
+	k_hs_filter_all_objects, k_object_unit_mask, k_object_vehicle_flag,
+	k_object_weapon_flag, k_object_device_mask, k_object_scenery_flag
+};
 
 // Evaluates a conversion from any object to one kind of object. The object index passes through only if the
 // object's type matches the mask of the function. A mismatch returns NONE.
@@ -2535,7 +2544,7 @@ void __stdcall hs_evaluate_object_filter_by_type(short function_index, long thre
 	s_hs_thread *thread = hs_thread_get(thread_index);
 	s_hs_frame **frame_field = &thread->frame;
 	s_hs_frame *frame = *frame_field;
-	long *value = (long *)((byte *)frame + offsetof(s_hs_frame, data) + frame->size);
+	long *value = (long *)(frame->data + frame->size);
 	frame->size += sizeof(long);
 	if (initialize)
 	{
@@ -2583,10 +2592,13 @@ void hs_evaluate_thread_invoke_script(long thread_index, short script_index, boo
 	}
 }
 
-/* Runs a thread until it sleeps, finishes or the scheduler stops. Only a script or command
-   thread can start with an empty stack. Other threads must already have a call to evaluate.
-   The old sleep state is cleared first. Outside a running game the interpreter ignores future
-   ticks but honors negative sleep states. It releases finished runtime expression threads.
+/* Runs a thread until its root expression finishes, the thread sleeps or the scheduler stops.
+   A continuous script starts its root expression again on its next turn.
+   Only a script or command thread can start with an empty stack. Other threads must already
+   have a call to evaluate. The caller checks whether the thread is due because this function
+   clears sleep_until on entry. Outside a running game the interpreter ignores future ticks
+   but honors negative sleep states. It releases a runtime expression thread when the
+   expression finishes. The caller must then stop using that thread index.
 
    Each pass of the loop visits the evaluator of the top frame. A nested call pushes a frame, which the
    next pass visits first, with initialize set. Returning a value pops the frame and brings the caller
@@ -2598,7 +2610,7 @@ void hs_thread_run(long thread_index)
 	s_hs_thread *thread = hs_thread_get(thread_index);
 	s_hs_script *script = NULL;
 
-	// Only script threads can start a new root call.
+	// Only script and command script threads can start a new root call.
 	g_hs_running_thread_index = thread_index;
 	if (thread->type == _hs_thread_kind_script || thread->type == _hs_thread_kind_command_script)
 	{
@@ -2624,11 +2636,8 @@ void hs_thread_run(long thread_index)
 		{
 			short function_index = expression->function_index;
 
-#if GAME_BUILD /* Function 3 has no code, so the console's code jumps to address 0. Here it gives zero. */
-			if (!g_hs_functions_table[function_index]->evaluate)
-				hs_thread_return_value(thread_index, 0);
-			else
-#endif
+			// Function 3 has no code, so the console jumps to address 0. Here it gives zero.
+			PORT_ONLY(if (!g_hs_functions_table[function_index]->evaluate) hs_thread_return_value(thread_index, 0); else)
 			g_hs_functions_table[function_index]->evaluate(function_index, thread_index, initialize);
 		}
 		else
@@ -2662,11 +2671,13 @@ void hs_thread_run(long thread_index)
 	g_hs_running_thread_index = NONE;
 }
 
-// Evaluates an expression on a temporary thread and releases the thread without waiting for it to wake.
+// Evaluates an expression on a temporary thread and returns its value.
 // Returns NONE if evaluation cannot start or zero if the expression sleeps before returning a value.
+// Releases the thread without waiting for it to wake.
 // @retail 0x209490
 long hs_evaluate_expression_immediately(long expression_index)
 {
+	// The reference keeps the expression index on the stack as in the original.
 	long const *expression_reference = &expression_index;
 	long result = NONE;
 	if (g_hs_scheduler_active && *expression_reference != NONE)
@@ -2718,7 +2729,7 @@ void __stdcall hs_evaluate_set_variable_from_expression(short function_index, lo
 		}
 		long index = variable->value;
 		long slot = HS_GLOBAL_SLOT(index);
-		long *value = (long *)&((s_hs_global_value *)g_hs_global_values->data)[slot].value;
+		long *value = &((s_hs_global_value *)g_hs_global_values->data)[slot].value.long_integer;
 		// The extra reference preserves the original's code.
 		long *const &destination = value;
 		hs_thread_evaluate_expression(thread_index, destination, hs_expression_get(variable_index)->next_node_index);
@@ -2774,7 +2785,7 @@ void hs_scheduler_map_begin(void)
 				&((s_hs_global_value *)g_hs_global_values->data)[value_index & k_record_pool_index_mask];
 			thread->script_index = NONE;
 			thread->frame->size = 0;
-			long *result = (long *)&value->value;
+			long *result = &value->value.long_integer;
 			// The extra reference preserves the original's code.
 			long *const &destination = result;
 			hs_thread_evaluate_expression(thread_index, destination, global->initial_value_node_index);
@@ -2811,9 +2822,15 @@ void hs_scheduler_map_begin(void)
 	}
 }
 
-// Starts a thread to evaluate an expression. A constant or global returns its value immediately.
-// A call returns NONE even if it finishes on its first run. Only verbose expressions format values.
-// If this starts the scheduler, it also stops it before returning.
+// Starts a thread to evaluate an expression and returns the value of a constant or global.
+// A constant or global leaves the thread allocated with an empty stack. This function
+// skips hs_thread_run in that case. If the scheduler later runs the thread, hs_thread_run
+// tries to read a script's root expression through a null pointer. A runtime expression
+// thread must have a pending call when hs_thread_run starts.
+// Returns NONE on failure or for a call, even if the call finishes on its first run.
+// If a call sleeps, an active scheduler can resume it on a later tick.
+// Only verbose expressions format values. If this function starts the scheduler, it also stops
+// it before returning.
 // @retail 0x2093d0
 long __stdcall hs_start_expression_thread(long expression_index, bool verbose)
 {
@@ -2873,11 +2890,13 @@ extern t_script_value_formatter const g_hs_value_formatters_table[k_hs_type_coun
 	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 };
 
-// Evaluates its argument and returns zero, whatever the argument gives. The argument runs even when
-// verbose output is off. A verbose thread formats supported values in a local buffer and discards the text.
+// Evaluates its argument and gives the calling script zero regardless of the argument's value.
+// The argument runs even when verbose output is off. A verbose thread formats supported values
+// in a local buffer and discards the text.
 // @retail 0x208e10
 void __stdcall hs_evaluate_verbose_expression(short function_index, long thread_index, bool initialize)
 {
+	// This call passes the type as a short through a table shared by several formatter signatures.
 	typedef void (__stdcall *t_local_formatter)(short, long, char *, long);
 	char buffer[k_hs_verbose_buffer_size];
 	s_hs_thread *thread = hs_thread_get(thread_index);
@@ -2928,6 +2947,7 @@ void __stdcall hs_on_object_deleted(long object_index)
 			if (!external)
 				index -= k_hs_engine_global_count;
 			short global_index = (index & k_hs_global_index_mask) | (external ? k_hs_external_global_flag : 0);
+			// The scenario branch reads g_scenario->globals[global_index & k_hs_global_index_mask].type.
 			// Byte addressing keeps the scenario type load at two bytes to match the original's code.
 			short type = (global_index & k_hs_external_global_flag) ?
 				g_hs_builtin_global_lookup_table[global_index & k_hs_global_index_mask]->type :
@@ -2954,6 +2974,7 @@ void __stdcall hs_on_object_deleted(long object_index)
 				{
 					if (list_index != NONE)
 					{
+						// The two reads below are list->count and list->first_reference_index on s_script_object_list.
 						// The list address uses byte arithmetic to match the original's code.
 						byte *list = g_object_list_headers->data +
 							(list_index & k_record_pool_index_mask) * (long)sizeof(s_script_object_list);
@@ -3292,7 +3313,7 @@ struct s_hs_three_parameter_function
 	short return_type;
 	word flags;
 	hs_evaluate_proc evaluate;
-	void const *parse;
+	void const *usage_string;
 	short parameter_count;
 	short parameter_types[3];
 };

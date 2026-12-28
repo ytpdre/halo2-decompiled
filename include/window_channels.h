@@ -1,8 +1,9 @@
-/* The window manager sorts screens into channels (e_window_channel), such as menus, submenus and dialogs. A channel
-   has one or more windows, and each c_window_channel is one of them: it holds the screen on show, those entering
-   and leaving, and the widget with focus. Start with c_window_manager, whose members show which channels have a
-   window for each controller beside the shared one. s_ui_globals_definition holds the animations, sounds, dialog
-   text and drawing settings that the screens share. */
+/* The window manager sorts screens into channels (e_window_channel), such as menus, submenus and dialogs.
+   Each channel has one or more windows. Each c_window_channel holds the current screen, the screens entering
+   and leaving, and the widget with focus. Start with c_window_manager to see which channels have a window
+   for each controller as well as a shared window. The manager also keeps the selected online player,
+   profile and variant edits, and menu music settings across screens. s_ui_globals_definition holds the
+   animations, sounds, dialog text and drawing settings that the screens share. */
 
 #ifndef WINDOW_CHANNELS_H
 #define WINDOW_CHANNELS_H
@@ -14,6 +15,7 @@
 #include "online_message_entries.h"
 #include "ui_drawing_and_resources.h"
 #include "layout_checks.h"
+#include "port_differences.h"
 #include <xtl.h>
 #include <xonline.h>
 
@@ -23,6 +25,12 @@ enum { k_screen_reload_type = 0x7fff };
 enum { k_removed_screen_limit = 0x23 };
 /* Sets of a title font and label bounds in the interface globals. */
 enum { k_screen_title_set_count = 4 };
+/* Titles and buttons default to the same font as subtitles and typed text. */
+enum { k_ui_default_label_font = 1 };
+
+/* Menu tints and sprite colors pack alpha above the red, green and blue bytes. */
+enum { k_ui_color_channel_bits = 8, k_ui_alpha_shift = 24 };
+#define k_ui_color_channel_scale 255.f
 
 /* Notification types follow the order of e_online_message_type but start at zero. The last three are named after
    the service's numbers, 5 through 7, because their meaning is unknown. */
@@ -71,11 +79,11 @@ struct s_screen_request : s_screen_parameters
 		unused0c = 0;
 	}
 
-	/* Sets the destination, controller mask and loader. A non-null id receives the request's existing
-	   focus. A null id clears the saved focus to NONE. */
-	void build(word type, dword *id, short user_flags, long channel, long window_slot, long load)
+	/* Sets the destination, controller mask and loader. When supplied, saved_focus_out receives
+	   the request's existing focus. Without it the request's saved focus is cleared to NONE. */
+	void build(word open_flags, dword *saved_focus_out, short user_flags, long channel, long window_slot, long load)
 	{
-		screen_parameters_initialize((s_screen_parameters *)this, type, id, user_flags,
+		screen_parameters_initialize(this, open_flags, saved_focus_out, user_flags,
 			channel, window_slot, load);
 	}
 };
@@ -117,7 +125,9 @@ public:
 	/* Returns true if the focused widget accepts input from this controller.
 	   A mask of NONE accepts everyone. */
 	bool window_channel_has_user(long controller_index);
-	/* True if the widget names this controller explicitly. A mask of NONE requires no controller. */
+	/* Returns true if the focused widget requires this controller.
+	   A mask of NONE requires no controller. The window manager's 0xff mask requires all four.
+	   Both masks accept input from everyone. */
 	bool window_channel_is_controller_required(long controller);
 
 	/* A personal slot (0 through 3) or k_window_channel_shared_window. */
@@ -130,10 +140,11 @@ public:
 	c_ui_widget *focus;
 };
 
-/* a keyframe of a widget animation: the opacity (scale) and the offset from the widget's own place */
+/* Each key gives the widget's opacity (scale) and offset from its usual position.
+   Interpolation uses only these two fields. The first word is unused in both fade keys too. */
 struct s_widget_animation_key
 {
-	long unknown00;
+	long unused_key_word;
 	real scale;
 	point3f offset;
 };
@@ -145,19 +156,17 @@ class c_menu_background_channel : public c_window_channel
 public:
 	c_menu_background_channel();
 
-	/* Clear and dispose also reset the fade and its two keyframes. */
+	/* Forgets the screens without freeing them and resets the fade state and both keyframes.
+	   dispose frees the screens and resets the same state and keyframes. */
 	virtual void clear();
 	/* Loads the background immediately on the main menu map. */
 	virtual void prepare_for_map();
 	virtual void dispose();
 	/* Picks the fade for the focused screen and restarts the animation when the state changes. */
 	virtual void update();
-#if GAME_BUILD
-	/* Frees the background screens without saving a reload request, as in the original.
-	   Without this override the PC version would run c_window_channel::unload_screens,
-	   which also keeps a request to load the current screen again. */
-	virtual void unload_screens() { dispose(); }
-#endif
+	/* Frees the background screens without saving a reload request, as in the original. The base class would keep a
+	   request to load the current screen again. */
+	PORT_ONLY(virtual void unload_screens() { dispose(); })
 	/* Recreates the background for this map without a saved request. */
 	virtual void reload_screen();
 
@@ -171,10 +180,10 @@ public:
 		s_widget_animation_key transition_keys[2];
 		struct
 		{
-			long unknown38;
+			long unused_start_key_word;
 			real start_scale;
 			point3f start_offset;
-			long unknown4c;
+			long unused_end_key_word;
 			real end_scale;
 			point3f end_offset;
 		};
@@ -205,18 +214,19 @@ class c_screen_history_channel : public c_window_channel
 public:
 	c_screen_history_channel();
 
-	/* Drops the history without freeing it. */
+	/* Forgets the history, screens, request and focus without freeing anything. */
 	virtual void clear();
 	/* Frees the screens. Only an unload preserves the history. */
 	virtual void dispose();
-	/* Saves the current screen and focus unless the new request skips or clears history. */
+	/* Queues the next screen. Unless the new request skips or clears history, saves a request
+	   to reopen the current screen with its focus restored. */
 	virtual void set_next(c_ui_screen *screen, s_screen_parameters *new_request);
 	/* Goes back one screen. */
 	virtual void go_back();
 	/* Keeps the history across a reload. */
 	virtual void unload_screens();
 	/* Goes back count steps, treating counts below one as one. If there are too few entries,
-	   closes the current screen only when closes_when_history_empty is set. */
+	   discards them all and closes the current screen only when closes_when_history_empty is set. */
 	virtual void go_back_by(short count);
 	/* Goes back to the nearest match and returns the step count. Returns zero if there is no match. */
 	virtual short go_back_to_screen(long screen_id);
@@ -240,11 +250,12 @@ class c_priority_dialog_channel : public c_window_channel
 public:
 	c_priority_dialog_channel();
 
+	/* Updates the dialog's screens after checking the unused state. */
 	virtual void update();
 
-	/* update clears both if the first is nonzero. No writer sets it to a nonzero value. */
-	long unknown38;
-	long unknown3c;
+	/* A nonzero state would clear both words. No writer sets the state to a nonzero value. */
+	long unused_dialog_state;
+	long unused_dialog_data;
 };
 
 /* The notification channel gets the icon type and message ID from the service, then looks up
@@ -267,7 +278,7 @@ struct s_channel_slot
 {
 	/* Five-second deadline in UI milliseconds, or zero while inactive. The shared notice
 	   stays visible until every controller's deadline has passed. */
-	dword time;
+	dword display_deadline_ms;
 	byte unknown04[4];
 	s_channel_message message;
 	/* An incoming message sets this flag. The first poll with no new message and no running
@@ -328,7 +339,7 @@ struct s_target_player_selection
 		XUID xuid;
 	};
 	/* A direct join sets this so the service hears about it even if the friend is playing another title. */
-	bool join_pending;
+	bool report_direct_join;
 	byte unknown75[3];
 };
 #pragma pack(pop)
@@ -336,7 +347,7 @@ CHECK_SIZE(s_target_player_selection, 0x78);
 CHECK_OFFSET(s_target_player_selection, xuid, 4);
 CHECK_OFFSET(s_target_player_selection, user.szGamertag, 0x10);
 CHECK_OFFSET(s_target_player_selection, friend_record.szGamertag, 0x10);
-CHECK_OFFSET(s_target_player_selection, join_pending, 0x74);
+CHECK_OFFSET(s_target_player_selection, report_direct_join, 0x74);
 
 /* The window manager caches the first clan returned for the selected player. */
 struct s_target_clan_words
@@ -370,7 +381,7 @@ struct s_window_manager_music
 	}
 
 	long applied_request; /* Last request applied, even if starting the loop failed. */
-	long wanted; /* The attract timer can override the screen preference. */
+	long wanted; /* The idle timer requests silence before the attract movie without changing enabled. */
 	long enabled; /* Whether the focused screen requests music. */
 	long last_change_time_ms; /* UI time when the last request was applied. Zero allows an immediate change. */
 	long sound_index; /* Loop index, cleared to NONE as soon as a stop is requested. */
@@ -386,7 +397,8 @@ public:
 
 	/* The window slot that is drawn, which window_manager_render writes as a long. NONE means no slot. */
 	byte render_window_index[sizeof(long)];
-	bool active; /* Set on opening the initial menu and cleared when the last screen goes away. */
+	bool active; /* Opening the initial menu sets this flag. Removing a screen clears it if no window has
+	   a current or queued screen. A previous screen can still be visible. */
 	/* Indexed by e_debug_display. */
 	byte debug_display_flags[k_debug_display_count];
 	/* The variant list omits Juggernaut and Territories while online play is required. */
@@ -435,7 +447,7 @@ public:
 	};
 	/* The settings screens edit a working copy of the player profile here. */
 	s_profile_edit profile_edit;
-	/* The session menus keep their hopper and campaign selections in the window manager. */
+	/* A hopper is a matchmaking playlist. The session menus remember it and the campaign selection. */
 	bool has_selected_hopper;
 	byte unknown1221[3];
 	/* The lobby uses this playlist only while has_selected_hopper is set. */
@@ -457,7 +469,12 @@ public:
 	dword last_menu_focus_time;
 };
 
+CHECK_OFFSET(c_window_manager, requires_online_play, 0x8);
 CHECK_OFFSET(c_window_manager, last_input_time, 0x24);
+CHECK_OFFSET(c_window_manager, profile_edit, 0x1038);
+CHECK_OFFSET(c_window_manager, is_campaign_resume_requested, 0x1234);
+CHECK_OFFSET(c_window_manager, was_campaign_chosen, 0x1235);
+CHECK_OFFSET(c_window_manager, music_and_content_status, 0x125c);
 CHECK_OFFSET(c_window_manager, last_menu_focus_time, 0x1264);
 CHECK_SIZE(c_window_manager, 0x1268);
 
@@ -599,7 +616,8 @@ struct s_ui_globals_definition
 	} title_bounds[k_screen_title_set_count];
 	/* Looping sound for the main menu. */
 	s_tag_reference_8 main_menu_music;
-	/* Milliseconds of silence before the attract movie or campaign can start. */
+	/* Milliseconds of silence before the attract movie or campaign can start.
+	   The attract movie plays when the player leaves Press Start or the main menu idle. */
 	long main_menu_music_silence_time;
 };
 CHECK_OFFSET(s_ui_globals_definition, typing_delay, 0x48);
@@ -623,30 +641,16 @@ public:
 
 extern c_window_manager g_window_manager;
 
-/* Some fields of the window manager are also used under global names, such as g_window_manager_time_ms. In
-   the PC version globals.h maps those names to the fields, so that there is one copy of each. The matching
-   build keeps them as separate globals, because the original's code needs it so. */
-#if GAME_BUILD
-/* Check the addresses used by globals.h against the class layout. */
-#include "globals.h"
-CHECK_LAYOUT(offsetof(c_window_manager, requires_online_play) == 0x54d5a0 - 0x54d598 &&
-	offsetof(c_window_manager, shell_mode) == 0x54d5a8 - 0x54d598 &&
-	offsetof(c_window_manager, depth_range) == 0x54d5ac - 0x54d598 &&
-	offsetof(c_window_manager, time_milliseconds) == 0x54d5b8 - 0x54d598 &&
-	offsetof(c_window_manager, profile_edit) == 0x54e5d0 - 0x54d598 &&
-	offsetof(c_window_manager, is_campaign_resume_requested) == 0x54e7cc - 0x54d598 &&
-	offsetof(c_window_manager, was_campaign_chosen) == 0x54e7cd - 0x54d598 &&
-	offsetof(c_window_manager, music_and_content_status) == 0x54e7f4 - 0x54d598);
-#endif
-
-/* True if the window has a current or queued screen. One whose previous screen is still closing counts as empty. */
+/* Returns true if the window has a current or queued screen. A window with only a previous screen
+   still closing counts as empty. */
 bool window_channel_has_screen(c_window_channel *window);
 
-/* Passes an event to the focused widget or its nearest ancestor that takes the user's input, and tells
-   whether it was handled. While the window cannot accept input, every event counts as handled. */
+/* Returns true if the window cannot accept input or a widget handles the event.
+   When the window accepts input, it sends the event to the focused widget or the nearest ancestor
+   that accepts this user's input. If neither accepts it, the function returns false. */
 bool __fastcall window_channel_dispatch_event(c_window_channel *channel, s_widget_event *event);
 
-/* Checks that the focus is in the current screen and that this screen is neither opening nor closing. */
+/* Returns true if the focus is in the current screen and that screen is neither opening nor closing. */
 bool __fastcall window_channel_can_accept_input(c_window_channel *channel);
 
 /* Frees the previous screen without waiting for its closing animation. */

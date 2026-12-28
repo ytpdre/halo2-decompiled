@@ -42,7 +42,7 @@ int main()
 		D3DDevice_GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &back);
 		D3DDevice_SetRenderTarget(back, depth);
 		D3DDevice_SetViewport(&whole);
-		D3DDevice_Clear(0, NULL, 0xf3, 0xff000000, 1.0f, 0);
+		D3DDevice_Clear(0, NULL, CLEAR_ALL, 0xff000000, 1.0f, 0);
 		if (report_frame)
 			printf("shown %d", frame);
 		for (int band = 0; band < 4; band++)
@@ -50,7 +50,7 @@ int main()
 			D3DVIEWPORT8 const part = { band * 160, 0, 160, HEIGHT, 0.0f, 1.0f };
 			DWORD const c = colors[band];
 			D3DDevice_SetViewport(&part);
-			D3DDevice_Clear(0, NULL, 0xf0, c, 1.0f, 0);
+			D3DDevice_Clear(0, NULL, CLEAR_COLOR, c, 1.0f, 0);
 			if (report_frame)
 				printf(" %06lx", frame == 1 ? (unsigned long)c & 0xffffff :
 					(unsigned long)ramp.red[c >> 16 & 255] << 16 |

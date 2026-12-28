@@ -10,7 +10,7 @@
 /* A button's presses, as the game is to see them (port_input_look,
    port_input_taken). The eight analog buttons come first, then the sixteen
    bits of the others */
-#define PORT_INPUT_BUTTONS (8 + 16)
+#define PORT_INPUT_BUTTONS (PORT_ANALOG_COUNT + 16)
 struct port_input_button
 {
 	BYTE down; /* as the last look had it */
@@ -45,6 +45,9 @@ static uint64_t port_input_picture = PORT_INPUT_PICTURE_60;
    the full range and treats readings up to this value out of 255 as zero. */
 #define PORT_INPUT_TRIGGER_REST 30
 
+#define PORT_INPUT_RELEASE_MARGIN 0x20
+#define PORT_INPUT_PRESS_MARGIN 0x40
+
 /* Tells whether an analog button is down at its new pressure. The threshold
    follows the pressure with the game's release and press margins, so a
    player can release a trigger partway and pull it again. */
@@ -53,11 +56,11 @@ static int port_input_analog_down(struct port_input_button *button, BYTE value)
 	const int down = value > button->threshold;
 	if (down)
 	{
-		if (value > 0x20 && value - 0x20 > button->threshold)
-			button->threshold = (BYTE)(value - 0x20);
+		if (value - PORT_INPUT_RELEASE_MARGIN > button->threshold)
+			button->threshold = (BYTE)(value - PORT_INPUT_RELEASE_MARGIN);
 	}
-	else if (value + 0x40 < button->threshold)
-		button->threshold = (BYTE)(value + 0x40);
+	else if (value + PORT_INPUT_PRESS_MARGIN < button->threshold)
+		button->threshold = (BYTE)(value + PORT_INPUT_PRESS_MARGIN);
 	return down;
 }
 
@@ -70,13 +73,14 @@ static void port_input_look(struct port_input_presses *presses, const struct por
 	for (i = 0; i < PORT_INPUT_BUTTONS; i++)
 	{
 		struct port_input_button *button = &presses->button[i];
-		const int down = i < 8 ? port_input_analog_down(button, pad->bAnalogButtons[i]) : pad->wButtons >> (i - 8) & 1;
+		const int down = i < PORT_ANALOG_COUNT ? port_input_analog_down(button, pad->bAnalogButtons[i]) :
+			pad->wButtons >> (i - PORT_ANALOG_COUNT) & 1;
 		if (down && !button->down && button->waiting < (button->given ? 1 : 2))
 			button->waiting++;
 		if (!down)
 			button->held_over = 0;
 		button->down = (BYTE)down;
-		if (i < 8 && down && pad->bAnalogButtons[i] > button->highest)
+		if (i < PORT_ANALOG_COUNT && down && pad->bAnalogButtons[i] > button->highest)
 			button->highest = pad->bAnalogButtons[i];
 	}
 }
@@ -96,24 +100,33 @@ static void port_input_console_looks(struct port_input_presses *presses,
 /* Replaces the source's state. For a real gamepad it samples the old state
    up to the time of the change (when, in monotonic nanoseconds).
    For keys, scripts and other sources it samples every new state. */
-static void port_input_change(struct port_input_presses *presses, int device, uint64_t when,
+static void port_input_change(struct port_input_presses *presses, int is_real_gamepad, uint64_t when,
 	struct port_input_gamepad *pad,
-	WORD buttons, const BYTE analog[8], short left_x, short left_y, short right_x, short right_y)
+	WORD buttons, const BYTE analog[PORT_ANALOG_COUNT], short left_x, short left_y, short right_x, short right_y)
 {
 	int i;
-	if (device)
+	if (is_real_gamepad)
 		port_input_console_looks(presses, pad, when);
 	pad->wButtons = buttons;
 	memcpy(pad->bAnalogButtons, analog, sizeof(pad->bAnalogButtons));
-	for (i = 6; i < 8; i++)
+	for (i = PORT_ANALOG_LEFT_TRIGGER; i <= PORT_ANALOG_RIGHT_TRIGGER; i++)
 		if (analog[i] <= PORT_INPUT_TRIGGER_REST)
 			pad->bAnalogButtons[i] = 0;
 	pad->sThumbLX = left_x;
 	pad->sThumbLY = left_y;
 	pad->sThumbRX = right_x;
 	pad->sThumbRY = right_y;
-	if (!device)
+	if (!is_real_gamepad)
 		port_input_look(presses, pad);
+}
+
+/* Report one button as released, counting the eight analog buttons first. */
+static void port_input_release_button(struct port_input_gamepad *pad, int index)
+{
+	if (index < PORT_ANALOG_COUNT)
+		pad->bAnalogButtons[index] = 0;
+	else
+		pad->wButtons &= (WORD)~(1u << (index - PORT_ANALOG_COUNT));
 }
 
 /* Returns the source's state for this read, including queued presses.
@@ -124,18 +137,21 @@ static void port_input_change(struct port_input_presses *presses, int device, ui
    After more than a second without a read, the function drops queued presses from real gamepads.
    It keeps up to one per button from other sources because scripted frames can take seconds. */
 static struct port_input_gamepad port_input_taken(struct port_input_presses *presses,
-	int device, const struct port_input_gamepad *pad)
+	int is_real_gamepad, const struct port_input_gamepad *pad)
 {
 	struct port_input_gamepad taken = *pad;
 	const uint64_t now = port_monotonic_ns();
 	const int away = presses->read && now - presses->read > PORT_INPUT_AWAY;
 	int i;
-	if (device && !away)
+	if (is_real_gamepad && !away)
 		port_input_console_looks(presses, pad, now);
 	if (away)
+	{
+		const BYTE keep = is_real_gamepad ? 0 : 1;
 		for (i = 0; i < PORT_INPUT_BUTTONS; i++)
-			if (presses->button[i].waiting > (device ? 0 : 1))
-				presses->button[i].waiting = device ? 0 : 1;
+			if (presses->button[i].waiting > keep)
+				presses->button[i].waiting = keep;
+	}
 	port_input_look(presses, pad); /* this read's own */
 	for (i = 0; i < PORT_INPUT_BUTTONS; i++)
 	{
@@ -145,21 +161,18 @@ static struct port_input_gamepad port_input_taken(struct port_input_presses *pre
 		else if (button->given)
 		{
 			button->given = 0;
-			if (i < 8)
-				taken.bAnalogButtons[i] = 0;
-			else
-				taken.wButtons &= (WORD)~(1u << (i - 8));
+			port_input_release_button(&taken, i);
 		}
 		else
 		{
 			button->given = 1;
 			button->waiting--;
-			if (i >= 8)
-				taken.wButtons |= (WORD)(1u << (i - 8));
+			if (i >= PORT_ANALOG_COUNT)
+				taken.wButtons |= (WORD)(1u << (i - PORT_ANALOG_COUNT));
 			else if (!button->down)
 				taken.bAnalogButtons[i] = button->highest;
 		}
-		if (i < 8 && !button->waiting)
+		if (i < PORT_ANALOG_COUNT && !button->waiting)
 			button->highest = button->down ? pad->bAnalogButtons[i] : 0;
 	}
 	presses->read = now;
@@ -179,10 +192,7 @@ static void port_input_leave_out(struct port_input_presses *presses, struct port
 		if (away || presses->button[i].held_over)
 		{
 			presses->button[i].given = 0;
-			if (i < 8)
-				taken->bAnalogButtons[i] = 0;
-			else
-				taken->wButtons &= (WORD)~(1u << (i - 8));
+			port_input_release_button(taken, i);
 		}
 }
 

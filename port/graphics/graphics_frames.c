@@ -7,10 +7,10 @@
    HALO2_PORT_FRAME_NUMBER. Only drawn frames go to the window and frame file.
 
    Drawn frames must be an odd number of presents apart. Each present swaps
-   the front and back buffers' memory (port_flip). The game's
-   texture_stage_bind_render_target uses the frame count to find the
-   previous picture as a texture. An odd gap puts the
-   last drawn picture in the buffer the game expects. Round an even N up
+   the front and back buffers' memory (port_flip), and the game's
+   texture_stage_bind_render_target tells the two apart by the frame count.
+   Its front buffer (_render_target_front_buffer) stands for the previous
+   picture. After an odd gap it holds the last drawn one. Round an even N up
    and apply the same rule to timed and numbered frames.
 
    A skipped frame still runs vertex programs that write constants for
@@ -44,7 +44,9 @@ static struct timespec port_frames_last_time;     /* start of the interval for t
 static int port_frames_visibility_wait = -1;      /* HALO2_PORT_VISIBILITY_WAIT: -1 not set, 0, 1 */
 static struct port_frames_counts port_frames_count = {1, 0, 0, 0, 0};
 
-/* the setting's words; anything else is every frame, said once */
+/* Sets the drawing interval from HALO2_PORT_DRAW_FRAMES. An absent
+   or empty setting draws every frame. An invalid setting also draws
+   every frame and produces a warning when the setting is read. */
 static void port_frames_read(char const *value)
 {
 	char *end;
@@ -74,18 +76,27 @@ static void port_frames_read(char const *value)
 	port_frames_fewer = port_frames_mode != 0;
 }
 
+/* Read the present number requested for capture, or zero for no specific frame. */
+unsigned long port_frame_requested_number(void)
+{
+	char const *number = getenv("HALO2_PORT_FRAME_NUMBER");
+	return number ? strtoul(number, NULL, 10) : 0;
+}
+
 static void port_frames_ask(void)
 {
-	char const *number = getenv("HALO2_PORT_FRAME_NUMBER"), *wait = getenv("HALO2_PORT_VISIBILITY_WAIT");
-	port_frames_wanted = number ? strtoul(number, NULL, 10) : 0;
+	char const *wait;
+	port_frames_wanted = port_frame_requested_number();
+	wait = getenv("HALO2_PORT_VISIBILITY_WAIT");
 	if (wait && (!strcmp(wait, "0") || !strcmp(wait, "1")))
 		port_frames_visibility_wait = wait[0] == '1';
 	port_frames_read(getenv("HALO2_PORT_DRAW_FRAMES"));
 	clock_gettime(CLOCK_MONOTONIC, &port_frames_last_time);
 }
 
-/* D3DDevice_Swap, once the frame is presented and counted: whether the
-   next one is drawn */
+/* Decides whether to draw the next frame, updates the counts and sets
+   port_frame_left_out. D3DDevice_Swap calls this after it presents
+   and counts the current frame. */
 void port_frames_next(void)
 {
 	unsigned long const next = port_graphics.swaps + 1;
@@ -134,11 +145,11 @@ int port_frames_visibility_waits(void)
 	return port_frames_visibility_wait >= 0 ? port_frames_visibility_wait : !port_frames_mode;
 }
 
-void port_frames_passed(int what)
+void port_frames_count_operation(enum port_frame_operation operation)
 {
-	if (what == 0)
+	if (operation == PORT_FRAME_SKIPPED_DRAW)
 		port_frames_count.draws++;
-	else if (what == 1)
+	else if (operation == PORT_FRAME_SKIPPED_CLEAR)
 		port_frames_count.clears++;
 	else
 		port_frames_count.kept++;

@@ -9,7 +9,7 @@
 #include "havok_memory_pools.h"
 #include "game_havok_memory.h"
 #include "physical_memory.h"
-#include "timing_counters_and_fixups.h"
+#include "timing_counters.h"
 #include "texture_cache_bitmaps.h"
 #include "xbox_texture_cache_update.h"
 #include "havok_bsp_lifecycle.h"
@@ -40,6 +40,7 @@ enum
 	k_havok_memory_block_size = 0x105470,
 	k_eviction_attempt_count = 3,
 	k_eviction_pass_count = 3,
+	k_last_eviction_retry = 50,
 	_eviction_pass_active_islands = 2,
 	k_rebuild_cooldown_ticks = 10,
 	k_physical_pool_initial_size = 0x800000,
@@ -57,8 +58,15 @@ enum
 #define k_evictions_per_rebuild 8
 #define k_runtime_pool_page_limit 118.0f
 
+// Pages count as soon as the allocator takes them. Block usage counts only bytes in live blocks.
+#define k_runtime_pool_critical_page_fraction 0.8f
+#define k_runtime_pool_critical_block_fraction 0.85f
+#define k_runtime_pool_high_block_fraction 0.75f
+#define k_runtime_pool_low_block_fraction 0.65f
+
 /* Destroy the allocator and clear its pointer. The allocator shares its storage with the other pools,
-   so only its destructor runs here. */
+   so only its destructor runs here. The fixed pools pass their pointer slots through the common
+   allocator interface so disposal also clears the original pointers. */
 static inline void havok_allocator_dispose(c_havok_abstract_allocator **allocator)
 {
 	(*allocator)->~c_havok_abstract_allocator();
@@ -172,8 +180,7 @@ void havok_scratch_pool_initialize(void)
 // Each attempt allows more kinds of object: first those on the garbage list, then crates too, then also
 // bipeds and vehicles with no controlling player.
 // Each attempt searches fixed and inactive islands before active ones. An island is a group of bodies that
-// are simulated together. The call to havok_evict_object passes the active flag, which selects the active
-// islands, as its second argument. Client copies become fixed instead of being removed.
+// are simulated together. Client copies become fixed instead of being removed.
 // @retail 0x146bf0
 void havok_memory_relieve_pressure(void)
 {
@@ -198,9 +205,9 @@ void havok_memory_relieve_pressure(void)
 			level = havok_memory_get_pressure();
 			for (pass = 0; pass < k_eviction_pass_count && level >= _havok_memory_pressure_high; pass++)
 			{
-				bool active = pass == _eviction_pass_active_islands;
+				bool search_active_islands = pass == _eviction_pass_active_islands;
 				// The final pass also admits objects whose header active flag is clear.
-				bool any_object = pass > 1;
+				bool include_inactive_objects = pass > 1;
 				long tries = 0;
 
 				do
@@ -208,7 +215,7 @@ void havok_memory_relieve_pressure(void)
 					bool rebuilt_recently = last_rebuild_tick != NONE && g_game_time_globals->game_time - last_rebuild_tick < k_rebuild_cooldown_ticks;
 
 					// During the cooldown, client copies are eligible for eviction too.
-					if (!havok_evict_object(attempt, active, any_object, rebuilt_recently, NONE))
+					if (!havok_evict_object(attempt, search_active_islands, include_inactive_objects, rebuilt_recently, NONE))
 					{
 						if (!attempt && !rebuilt_recently)
 						{
@@ -241,7 +248,7 @@ void havok_memory_relieve_pressure(void)
 					}
 				}
 				// The inclusive test allows up to 51 evictions per pass.
-				while (tries <= 50);
+				while (tries <= k_last_eviction_retry);
 			}
 		}
 		g_havok_cleanup_in_progress = false;
@@ -294,7 +301,7 @@ c_havok_abstract_allocator *havok_physical_pool_get(void)
 
 		do
 		{
-			block = (byte *)texture_cache_borrow_with_timeout(size, 0, 0, 0, k_texture_cache_borrow_attempts,
+			block = (byte *)texture_cache_borrow_with_timeout(size, 0, 0, 0, k_texture_cache_borrow_maximum_updates,
 				k_texture_cache_borrow_timeout_seconds);
 			g_havok_borrowed_texture_block = (long)block;
 		}
@@ -330,20 +337,21 @@ long havok_memory_get_pressure(void)
 	if (g_havok_runtime_pool)
 	{
 		long level;
+		// Only the runtime allocator has pages and size classes.
 		c_havok_page_pool_allocator *pool = (c_havok_page_pool_allocator *)g_havok_runtime_pool;
 
 		level = _havok_memory_pressure_critical;
-		if ((real)pool->page_count * (1.0f / k_runtime_pool_page_limit) < 0.8f)
+		if ((real)pool->page_count * (1.0f / k_runtime_pool_page_limit) < k_runtime_pool_critical_page_fraction)
 		{
 			real used = pool->get_used_fraction();
 
-			if (used < 0.85f)
+			if (used < k_runtime_pool_critical_block_fraction)
 			{
 				level = _havok_memory_pressure_high;
-				if (used < 0.75f)
+				if (used < k_runtime_pool_high_block_fraction)
 				{
 					level = _havok_memory_pressure_low;
-					if (used < 0.65f)
+					if (used < k_runtime_pool_low_block_fraction)
 					{
 						level = _havok_memory_pressure_none;
 					}
@@ -359,6 +367,7 @@ long havok_memory_get_pressure(void)
 	return MAX(scratch_level, MAX(pool_level, physical_level));
 }
 
+// Returns the allocator that releases Havok blocks.
 // @retail 0x46220
 c_havok_block_release_view *havok_get_memory_allocator(void)
 {

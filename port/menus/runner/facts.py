@@ -1,4 +1,6 @@
-"""Reads game variants, team assignments, game options and the finish countdown for the watch and the run table."""
+"""Read game variants, team assignments, game options and the finish countdown for the watch and the run table.
+Start with read_facts for the running game or read_builtins for the variants in the saved game cache.
+facts_words and builtins_words format the readings. finish_lines reports each countdown."""
 import json
 
 from runner.memory import read_word, signed
@@ -18,7 +20,7 @@ TIME_ACTIVE, TIME_TICK = 0x0, 0x8
 SESSION_VARIANT = 0x4db0
 VARIANT_ENGINE, VARIANT_FLAGS = 0x44, 0x48
 VARIANT_BITS = ((0, "teams"), (5, "no-team entry"), (6, "team changes"))
-VARIANT_BIT_MASK = 0x61
+VARIANT_BIT_MASK = sum(1 << bit for bit, _ in VARIANT_BITS)
 # The editing screens work on c_window_manager::edited_variant, a copy of the chosen variant or a new one's defaults.
 # The lobby's game options use the session variant instead (variant_settings_get_variant).
 EDITED_VARIANT = 0xf08
@@ -30,7 +32,7 @@ SLOT_TEAM, SLOT_HANDICAP = 0x1fc, 0x200                 # in a player slot: its 
 # (game_engine_check_round_survivors)
 GAME_OPTIONS = "g_current_game"
 FINISH_FLAG, FINISH_TICKS = 0x1128, 0x112c
-# The lobby (0xde) and variant category (0xdd) screens list one row per setting.
+# The lobby's game options (0xde) and the variant category screen (0xdd) list one row per setting.
 # Each row refers to a tag by index. The first long in the tag's data gives the setting number
 # (c_variant_category_options_list::attach_items).
 OPTION_SCREENS = (0xdd, 0xde)
@@ -70,8 +72,9 @@ def bits_words(bits):
 
 
 def read_option_rows(mem, screen, tags):
-    """Return (category, setting indices) in screen order, or None if the list is unavailable.
-    A row with a missing or unreadable descriptor has None for its setting index."""
+    """Return (category, setting indices) in screen order.
+    Return None for the whole list if it is unavailable or a row's tag index cannot be read.
+    Keep the row with None for its setting if the index is 0xffffffff or the tag data cannot be read."""
     category = read_word(mem, screen + OPTION_CATEGORY)
     refs_list = read_word(mem, screen + OPTION_LIST)
     if category is None or not refs_list or tags is None:
@@ -96,8 +99,9 @@ def read_option_rows(mem, screen, tags):
 
 
 def read_facts(mem, addrs):
-    """What the game holds about a game's teams, by the names below; None for what is not there. ADDRS maps the globals'
-    names to their addresses (None when the image lacks one)."""
+    """Return a dictionary of variants, players, game options, the level tick and the finish countdown.
+    Missing readings have the value None. ADDRS maps each global's name to its address,
+    or to None when the image lacks that global."""
     variant, session_players = session_facts(mem, addrs.get(SESSION_MANAGER))
     options, edited = screen_facts(mem, addrs)
     game = addrs.get(GAME_OPTIONS) and read_word(mem, addrs[GAME_OPTIONS])
@@ -179,12 +183,11 @@ def read_builtins(mem, addrs):
     for i in range(count):
         entry = cache + BUILTIN_FILES + i * BUILTIN_SIZE
         kind = read_word(mem, entry)
-        engine = read_word(mem, entry + BUILTIN_DATA + VARIANT_ENGINE)
-        flags = read_word(mem, entry + BUILTIN_DATA + VARIANT_FLAGS)
-        if kind is None or engine is None or flags is None:
+        variant = read_variant(mem, entry + BUILTIN_DATA)
+        if kind is None or variant is None:
             return None
         if kind:
-            out.append([signed(kind), signed(engine), variant_bits(flags)])
+            out.append([signed(kind), *variant])
     return out
 
 
@@ -211,23 +214,24 @@ def finish_lines(facts):
     """Report when each finish countdown starts and whether it reaches zero,
     switches off early or is still running at the last reading."""
     out, on = [], None
+    reported_zero = False
     for at, f in facts:
         finish = f.get("finish")
         if finish is None:
             continue
         if finish[0] and on is None:
             on = (at, f.get("tick"), finish[1])
-        elif finish[0] and finish[1] == 0 and on is not None and len(on) == 3:
+            reported_zero = False
+        elif finish[0] and finish[1] == 0 and not reported_zero:
             out.append("finish countdown: on at %.1f s (tick %s, %d ticks left), ran out at %.1f s (tick %s): "
                        "%.1f s" % (on[0], on[1], on[2], at, f.get("tick"), at - on[0]))
-            # A fourth field marks a countdown already reported at zero.
-            on = on + (at,)
+            reported_zero = True
         elif not finish[0]:
-            if on is not None and len(on) == 3:
+            if on is not None and not reported_zero:
                 out.append("finish countdown: on at %.1f s (tick %s, %d ticks left), off again at %.1f s" % (
                     on[0], on[1], on[2], at))
             on = None
-    if on is not None and len(on) == 3:
+    if on is not None and not reported_zero:
         out.append("finish countdown: on at %.1f s (tick %s, %d ticks left), still on at the last reading" % on)
     return out
 

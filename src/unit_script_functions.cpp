@@ -3,7 +3,9 @@
 // vehicles) and other objects. Start with object_set_health_and_shield for health,
 // unit_is_in_vehicle_seat for riders and unit_start_scripted_animation for playback.
 // Scripts also check weapons and change camouflage, movement, aiming, hit reactions and the rules
-// for damage and dropped items.
+// for damage and dropped items. They can open and close a unit and check for a squad spawn request.
+// local_player_force_melee requests a strike from the first active local player's unit.
+// An animation graph lists the clips a unit can play. The base channel plays the whole-body pose.
 
 #include "unit_script_functions.h"
 #include "layout_checks.h"
@@ -19,6 +21,7 @@
 #include "animation_graph_lookups.h"
 #include "object_kinds.h"
 #include "unit_request_dispatch.h"
+#include "unit_request_ticks.h"
 #include "string_handles.h"
 #include "base_definitions.h"
 #include "weapon_definition.h"
@@ -47,7 +50,8 @@
 #include "object_regions.h"
 #include <string.h>
 
-/* The counter that blends a unit's aim between the raised and the lowered weapon pose. */
+/* The counter that blends a unit's aim between the raised and the lowered weapon pose.
+   The blend functions read the slot ticks and curve as signed bytes. */
 #define WEAPON_LOWERING_COUNTER(unit) ((s_blend_counter *)&((s_unit_animation_control *) \
 	((byte *)(unit) + (unit)->animation_control_offset))->slots[_fade_weapon_lowering])
 
@@ -62,17 +66,7 @@ enum
 	k_script_root_node = 0
 };
 
-#define k_script_frame_seconds (1.0f / 30.0f)
-#define k_script_blend_seconds 0.267f
-
-// The start of a unit's s_unit_actions, with the squad spawn request as a bit field in the second word of active requests.
-struct s_unit_squad_spawn_view
-{
-	byte unknown0[8];
-	dword : (_unit_request_squad_spawn - k_unit_requests_per_word);
-	dword is_spawning_squad : 1;
-	dword : 13;
-};
+#define k_script_frame_seconds (1.0f / k_animation_frames_per_second)
 
 /* Sets the health and shield limits and resets both meters. A positive limit fills its meter and any
    other limit empties it. An object whose body is depleted, one that is dead or destroyed, keeps its old
@@ -254,11 +248,12 @@ void unit_set_alive_value_exported(long unit_index, bool exported)
 	if (unit_index != NONE)
 	{
 		dword *flags = &UNIT_RECORD_AT(unit_index)->state_flags;
-		SET_FLAG(*flags, _unit_suppress_function_bit, !exported);
+		SET_FLAG(*flags, _unit_suppress_living_function_bit, !exported);
 	}
 }
 
-// Fades the unit's active camouflage in or out over the given seconds, with a minimum of one tick.
+// Fades the unit's active camouflage in or out. The given seconds set the time for a full
+// change in strength, with a minimum of one tick. A partial change takes less time.
 // @retail 0x11a830
 void unit_set_camouflage_over_time(long unit_index, bool enabled, real seconds)
 {
@@ -315,12 +310,14 @@ bool unit_is_spawning_squad(long unit_index)
 	{
 		s_unit_record *unit = UNIT_RECORD_AT(unit_index);
 		if (!TEST_FIELD_BIT(unit->body_depleted))
-			result = ((s_unit_squad_spawn_view *)((byte *)unit + unit->actions_offset))->is_spawning_squad;
+			result = (UNIT_ACTIONS_GET(unit)->active[_unit_request_squad_spawn >> k_unit_request_word_shift] &
+				k_unit_request_squad_spawn_flag) != 0;
 	}
 	return result;
 }
 
 // Blends the unit's aim toward the raised weapon pose, in which the actor can fire.
+// Both weapon poses take their duration in script ticks of 1/30 second.
 // @retail 0x11aac0
 void unit_aim_raise_weapon(long unit_index, short ticks)
 {
@@ -343,6 +340,7 @@ void unit_aim_lower_weapon(long unit_index, short ticks)
 	}
 }
 
+// Returns the unit tag that lists the seats and their labels.
 inline s_unit_definition *scripted_unit_get_definition(s_unit_record *unit)
 {
 	return (s_unit_definition *)g_tag_instances[unit->definition_index & k_tag_index_mask].bytes;
@@ -355,19 +353,23 @@ struct s_scripted_unit_iterator
 	s_object_table_cursor iterator;
 };
 
+// Starts a walk over all bipeds and vehicles.
 inline void unit_iterator_new(s_scripted_unit_iterator *iterator)
 {
 	object_iterator_new(&iterator->iterator, k_object_unit_mask, 0);
 }
 
+// Advance to the next unit and return true if the iterator now holds its pointer and object index.
+// Return false at the end.
 inline bool unit_iterator_next(s_scripted_unit_iterator *iterator)
 {
 	iterator->unit = (s_unit_record *)object_advance_walk(&iterator->iterator);
 	return iterator->unit != NULL;
 }
 
-/* Lists the seats of a living unit and of its variant children, the units that its model variant attaches
-   to it, and returns their number. */
+/* List up to maximum_count seats and return the number listed. Search the unit first, then the
+   children that its model variant attaches to it. A dead unit contributes no seats of its own,
+   but the search still visits its children. */
 inline long object_get_seats(long object_index, s_object_seat *seats, short maximum_count)
 {
 	short count = 0;
@@ -544,8 +546,9 @@ void unit_leave_seat_by_mode(long unit_index, short mode)
 	}
 }
 
-/* Tries compatible free seats on the vehicle and its variant children until entry succeeds for each
-   unit. A unit with a parent requests immediate exit before each attempt. Returns the number accepted.
+/* Returns the number of units whose entry requests succeed. Each unit tries compatible free seats
+   on the vehicle and its variant children until one accepts it. A unit with a parent requests
+   immediate exit before each attempt.
    The pragmas prevent inlining of script_list_head_object to match the original's code. */
 // @retail 0x11b0c0
 short vehicle_load_units_from_list(long vehicle_index, long filter_range, long list_index)
@@ -601,8 +604,8 @@ short vehicle_load_units_from_list(long vehicle_index, long filter_range, long l
 	return (short)result;
 }
 
-/* Requests normal exits from filtered seats on the vehicle and its variant children.
-   Returns the number of successful requests. */
+/* Requests normal exits from filtered seats on the vehicle and its variant children and returns
+   the number of successful requests. */
 // @retail 0x11b2b0
 short vehicle_unload_riders(long vehicle_index, long filter_range)
 {
@@ -636,7 +639,7 @@ short vehicle_unload_riders(long vehicle_index, long filter_range)
 // @retail 0x11b350
 void local_player_force_melee(void)
 {
-	long local_player_index = players_first_active_local_player();
+	long local_player_index = first_user_with_a_player();
 	if (local_player_is_active(local_player_index))
 	{
 		long player_index = player_get_index(local_player_index);
@@ -686,39 +689,29 @@ void unit_set_only_hurt_by_player_team(long unit_index, bool only_player_team)
 	}
 }
 
-// Scripted playback uses only the flags and attachment in s_unit_animation_control (unit_animation_access.h).
-// Starting playback sets flags together as a word. Ending it tests the release bit in the second byte.
-struct s_unit_scripted_animation
+// The first word of s_unit_animation_control includes the scripted playback bit.
+// Starting a clip sets several flags in one word. Ending it clears the active bit separately.
+struct s_unit_scripted_playback_flags
 {
-	union
-	{
-		word flags;
-		struct
-		{
-			word : _script_playback_bit;
-			word active : 1;
-			word : 3;
-			word releases_on_end : 1;
-			word : 7;
-		};
-	};
-	byte unknown02[0x28 - 2];
-	long attached_object_index;
+	word : _script_playback_bit;
+	word active : 1;
+	word : 11;
 };
+CHECK_SIZE(s_unit_scripted_playback_flags, sizeof(word));
 
 // The object flags with the always-active bit as a bit field, for unit_end_scripted_animation.
 // An always active object stays active wherever the players are.
 struct s_unit_object_flags_view
 {
-	byte unknown000[4];
+	byte unknown000[offsetof(s_object_common_datum, object_flags)];
 	dword : _object_always_active_bit;
 	dword is_always_active : 1;
 	dword : 30;
 };
 
-// Starts a scripted animation, keeps the unit active throughout playback and returns whether it started.
-// With an attached object, the unit leaves its parent and starts at the origin so that
-// unit_adjust_root_matrix can place it in the attached object's frame.
+// Start a scripted animation and return true if playback starts. Keep the unit active throughout playback.
+// With an attached object, the unit leaves its parent and starts at the origin.
+// unit_adjust_root_matrix then places and turns the unit relative to the attached object.
 // A failed start can still end the previous scripted animation.
 // @retail 0x11b520
 bool unit_start_scripted_animation(long unit_index, long animation_graph_index, long animation_name, bool interpolate,
@@ -734,8 +727,8 @@ bool unit_start_scripted_animation(long unit_index, long animation_graph_index, 
 		{
 			// The object flags are read again after changing graphs.
 			s_unit_record *object = UNIT_RECORD_AT(unit_index);
-			s_unit_scripted_animation *animation =
-				(s_unit_scripted_animation *)((byte *)unit + unit->animation_control_offset);
+			s_unit_animation_control *animation =
+				(s_unit_animation_control *)((byte *)unit + unit->animation_control_offset);
 			/* Written this way to match the original's code. */
 			if (!(bool)((*(dword volatile *)&object->object_flags >> _object_always_active_bit) & 1))
 			{
@@ -746,31 +739,25 @@ bool unit_start_scripted_animation(long unit_index, long animation_graph_index, 
 
 			// The script decides whether to blend out of the previous pose.
 			if (interpolate)
-				object_blend_node_orientations(unit_index, k_script_blend_seconds);
+				object_blend_node_orientations(unit_index, k_action_blend_seconds);
 			else
 				object_cancel_pose_blend(unit_index);
-			animation->flags |= (long)k_scripted_playback_flags;
+			*(word *)animation |= (long)k_scripted_playback_flags;
 			animation->attached_object_index = attached_object_index;
 			if (attached_object_index != NONE)
 			{
 				// Relative motion starts without the old parent or physics transform.
 				object_detach_by_type(unit_index);
-				// The test for _unit_physics_active_bit uses a bit field to match the original's code.
-				struct s_physics_world_flags
-				{
-					byte unknown000[offsetof(s_object_common_datum, rigid_body_flags)];
-					word low_flags : 6;
-					word is_in_physics_world : 1;
-					word high_flags : 9;
-				};
-				if (TEST_FIELD_BIT(((s_physics_world_flags *)unit)->is_in_physics_world))
+				// The bit field reads _unit_physics_active_bit in the rigid body flags to match the original's code.
+				if (TEST_FIELD_BIT(unit->physics_active))
 					object_physics_remove_from_world(unit_index);
 				object_set_position_and_axes(unit_index, g_real_math_origin3d, g_real_math_forward3d,
 					g_real_math_up3d, NULL, false);
 				object_change_velocities_and_wake(unit_index, g_real_math_zero_vector3d, g_real_math_zero_vector3d);
 				object_wake_with_parents(unit_index);
 
-				// The detached unit becomes visible again.
+				// Clear the hidden placement flag and add the unit to the map's clusters if needed.
+				// The separate visibility flag stays unchanged.
 				s_object_default_placement_view *placed = object_default_placement_get(unit_index);
 				placed->is_placement_hidden = false;
 				if (!TEST_FIELD_BIT(placed->is_in_clusters) && g_object_globals && g_object_globals->structure_loaded)
@@ -839,16 +826,18 @@ struct s_unit_placement_flags_view
 	word skips_physics_on_detach : 1;
 };
 
-/* Finds a unit's record by its object index, as UNIT_RECORD_AT does. */
+/* Look up an object by index through the same unit record view as UNIT_RECORD_AT.
+   The weapon lookups below use only definition_index, which all objects share. */
 inline s_unit_record *scripted_unit_get(long object_index)
 {
 	return ((s_unit_header *)g_object_headers->data)[object_index & k_object_pool_index_mask].unit;
 }
 
-// Ends a script's control of the unit's animation. The unit returns to its model's animation graph and to
-// the idle pose for the weapons in both hands. If the release bit is set, a unit that played in the frame of an
-// attached object and has no parent goes back into the physics world. The always-active flag is cleared even if
-// it predates playback.
+// End the script's control of the unit's animation. Restore the model's animation graph and request
+// the idle pose for the primary weapon. Then restore the other hand's weapon animation if it has one.
+// A base animation sets the release bit unless the script asks to hold the final pose.
+// With that bit set, a unit that played relative to an attached object and has no parent
+// goes back into the physics world. Clear the always-active flag even if it predates playback.
 // @retail 0x11b710
 void unit_end_scripted_animation(long unit_index, long mode_name)
 {
@@ -857,14 +846,14 @@ void unit_end_scripted_animation(long unit_index, long mode_name)
 		s_unit_record *unit = scripted_unit_get(unit_index);
 		// A separate unit lookup supplies the physics flag cleared on release to match the original's code.
 		s_unit_placement_flags_view *object = (s_unit_placement_flags_view *)scripted_unit_get(unit_index);
-		s_unit_scripted_animation *animation =
-			(s_unit_scripted_animation *)((byte *)unit + unit->animation_control_offset);
-		if (TEST_FIELD_BIT(animation->active))
+		s_unit_animation_control *animation =
+			(s_unit_animation_control *)((byte *)unit + unit->animation_control_offset);
+		if (TEST_FIELD_BIT(((s_unit_scripted_playback_flags *)animation)->active))
 		{
 			// Save the attachment before releasing the script's control of this unit.
 			long attached_object_index = animation->attached_object_index;
 			bool releases_on_end = TEST_FIELD_BIT(animation->releases_on_end);
-			animation->active = false;
+			((s_unit_scripted_playback_flags *)animation)->active = false;
 			animation->releases_on_end = false;
 			animation->attached_object_index = NONE;
 
@@ -892,6 +881,7 @@ void unit_end_scripted_animation(long unit_index, long mode_name)
 				}
 			}
 			s_animation_state *animation_state = UNIT_ANIMATION_STATE(unit);
+			// Only the low byte changes when the unit resumes normal playback.
 			*(byte *)&animation_state->flags &= ~(long)k_animation_state_is_frozen_flag;
 			unit_animation_base_change(unit_index, mode_name, weapon_class, weapon_type, _animation_idle, 0.0f, true,
 				k_animation_set_tries_default_set_flag);
@@ -909,7 +899,8 @@ void unit_end_scripted_animation(long unit_index, long mode_name)
 				}
 			}
 
-			// Undo the root's bind pose to recover the unit's world transform.
+			// Remove the root node's original position and orientation in the model from its
+			// current position and orientation in the world. This gives the unit's world transform.
 			if (releases_on_end && attached_object_index != NONE)
 			{
 				transform4x3f matrix;

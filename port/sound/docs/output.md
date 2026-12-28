@@ -16,14 +16,14 @@ queue between the two: the mixer copies its frames in, and one thread hands them
 to the system in pieces of 10 ms. Windows holds ten writes, however short each
 one is, so ten full writes give it 100 ms of sound.
 
-`HALO2_PORT_SOUND_QUEUE_MS` sets the queue's capacity, 200 ms by default. At the
-start and after the card runs dry, the thread waits until the oldest sound is
-half that long past due. On overflow, as while a sound server stands still, it
-keeps the newest half of the queue. Once the card plays again, or another one
-has opened, all that is more than the usual lead goes too, so later sounds are
-as near their pictures as before. The system's library is asked to hold 100 ms
-of sound itself, since nothing in the queue can help while the thread that feeds
-it is held up.
+`HALO2_PORT_SOUND_QUEUE_MS` sets the queue's capacity, 200 ms by default. At the start
+and after the card runs dry, the thread waits until the oldest sound is half that long
+past due. A shorter queue is heard sooner, down to about 50 ms behind the mixer, and
+bridges less of a hold-up. On overflow, as while a sound server stands still, the thread
+keeps the newest half of the queue. Once the card plays again, or another one has
+opened, all that is more than the usual lead goes too, so later sounds are as near their
+pictures as before. The system's library is asked to hold 100 ms of sound itself, since
+nothing in the queue can help while the thread that feeds it is held up.
 
 At the end of a run one line gives the dry spells and the
 frames that gave way, if any (`sound: NAME output: N underruns, M frames dropped`).
@@ -50,8 +50,9 @@ queue's thread, so none can hold the game up for long:
 - With no sound card, with one that another program has to itself, or after a write
   that fails (a headset pulled out, a server started again), the queue looks for one
   every second. The mixer goes on, so the sound comes back where the game is by then.
-- If no suitable library is installed, the game starts in silence. With `auto`
-  the log says `sound: auto output: silence`.
+- If no suitable library is installed, or ALSA lacks the 32-bit part that its
+  default device needs, the game starts in silence. With `auto` the log says
+  `sound: auto output: silence`.
 - The end waits for the queued sound and three seconds more. A thread that is
   still in the library then is left behind.
 
@@ -116,7 +117,9 @@ wave files default to two. Set `HALO2_PORT_SOUND_CHANNELS=2` or
 a change. It asks for the speaker count only once.
 
 ALSA can report six channels even when only two speakers are plugged in.
-Use `HALO2_PORT_SOUND_CHANNELS=2` in that case.
+Use `HALO2_PORT_SOUND_CHANNELS=2` in that case. Where ALSA's default device
+hands the sound to a sound server, it cannot say how many speakers there are,
+and the port plays two channels. Use `HALO2_PORT_SOUND_CHANNELS=6` for six.
 
 If a device refuses six channels, ALSA, Windows and Android try two. If that
 works, the log says `the device takes no six channels, playing them as two`.

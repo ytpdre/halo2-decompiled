@@ -14,25 +14,26 @@ Needs clang with a 32-bit host C library; no game data."""
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 import game_tests
 
 WRITER = "?zlib_pack_buffer@@YGJPAEPAJPBEJJP6GPAXPAXJJ@ZP6GX33@Z3@Z"
 STAND_IN = r"""
-/* The replacement returns 42. The game's writer calls first to initialize
-   the stream. Both stubs return -77, so it never reaches second. */
+/* The replacement returns 42. Both compression stubs return -77.
+   The game's writer stops when initialize_stream fails, before it calls compress_stream. */
 long __attribute__((stdcall)) writer(unsigned char *, long *, unsigned char const *, long, long, void *, void *, void *)
 	__asm__("%s");
 long __attribute__((stdcall)) writer(unsigned char *d, long *n, unsigned char const *s,
 	long z, long l, void *a, void *r, void *o) { return 42; }
-long __attribute__((stdcall)) first(void *s, long a, long b, long c, long d, long e, char const *v, long z)
+long __attribute__((stdcall)) initialize_stream(void *s, long a, long b, long c, long d, long e, char const *v, long z)
 	__asm__("?zlib_deflate_stream_initialize@@YGJPAUs_deflate_stream@@JJJJJPBDJ@Z");
-long __attribute__((stdcall)) first(void *s, long a, long b, long c, long d, long e, char const *v, long z)
+long __attribute__((stdcall)) initialize_stream(void *s, long a, long b, long c, long d, long e, char const *v, long z)
 	{ return -77; }
 
-long __attribute__((stdcall)) second(void *s, long f)
+long __attribute__((stdcall)) compress_stream(void *s, long f)
 	__asm__("?zlib_deflate_stream_compress@@YGJPAUs_deflate_stream@@J@Z");
-long __attribute__((stdcall)) second(void *s, long f) { return -77; }
+long __attribute__((stdcall)) compress_stream(void *s, long f) { return -77; }
 int main(void)
 {
 	long size = 0;
@@ -46,13 +47,14 @@ def main():
     failed = 0
     with tempfile.TemporaryDirectory() as folder:
         game, stand, image = folder + "/game.o", folder + "/stand.o", folder + "/image"
-        open(folder + "/stand.c", "w").write(STAND_IN)
+        stand_source = Path(folder, "stand.c")
+        stand_source.write_text(STAND_IN)
         steps = (compiler.command("src/zlib_deflate_block.cpp", folder) + ["-O2", "-c", "-o", game],
-                 ["clang", "--target=i686-linux-gnu", "-w", "-c", folder + "/stand.c", "-o", stand],
+                 ["clang", "--target=i686-linux-gnu", "-w", "-c", stand_source, "-o", stand],
                  ["clang", "--target=i686-linux-gnu", "-no-pie", "-Wl,--allow-multiple-definition",
                   "-Wl,--unresolved-symbols=ignore-all", game, stand, "-o", image])
         for step in steps:
-            p = subprocess.run(step, capture_output=True, text=True, errors="replace")
+            p = game_tests.run(step)
             if p.returncode:
                 print("FAIL: a step of the build: %s" % (p.stdout + p.stderr)[-600:])
                 return 1

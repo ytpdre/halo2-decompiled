@@ -40,9 +40,8 @@ A linker joins two files by a name alone. Two disagreements pass it without a wo
   caller may then leave too little room for a result, or look for it in another place. `signatures.tsv` lists them,
   with `--reach`.
 
-`names_known.tsv` holds the 8 that are known (7 functions with two bodies, one that is called with more room than
-it needs), with why none is a fault. A new one is named by the summary: read both files, then correct the source or
-add the row.
+`names_known.tsv` holds the ones that are known, each with why it is no fault. The summary names a new one: read both
+files, then correct the source or add the row. It also names a row that no longer finds anything: delete it.
 
 The link stops and names both port files if they give the same symbol strong definitions or would
 produce the same object file, as `x.c` and `x.cpp` in one folder would.
@@ -83,14 +82,14 @@ could not be read or the program does not match the save.
 `game_state_header_fits_build` checks the game version, the state's base address and the checksum
 of the allocation sizes in order. It also checks the stored path and session options.
 Changing an allocation size can make an earlier checkpoint unusable. If no checkpoint fits,
-the game asks to restart the level.
+the level starts from its beginning, and the game does not say why.
 
 ## A change that must change nothing
 
 The game's source is held to the console's program function by function. The port may change it only where the program
-would not run or would answer differently, and then under `GAME_BUILD`. The **matching build**
-leaves `GAME_BUILD` undefined. The **game build** defines it. A change inside the guard must leave
-the matching build unchanged. To check a change meant to leave both builds unchanged, add `--game-too`.
+would not run or would answer differently, and then by a name of `include/port_differences.h` or under
+`GAME_BUILD`. The **matching build** leaves `GAME_BUILD` undefined. The **game build** defines it. Such a change must
+leave the matching build unchanged. To check a change meant to leave both builds unchanged, add `--game-too`.
 
 Run `same_objects_test.py` from the repository's root:
 

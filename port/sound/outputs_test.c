@@ -1,7 +1,11 @@
 /* The driver of test.py's host outputs part: it opens the output the
    environment selects as the mixer does, writes a stream through it in the
    mixer's blocks of at most 256 frames, closes it, and prints what it saw.
-   Built for Linux, Windows and macOS. Its modes:
+   Built for Linux, Windows and macOS. Start at main to see how it selects
+   a mode. steps runs a list of commands. All modes send their frames
+   through put, which times each write.
+
+   Its modes:
      replay FILE [paced]  the frames of a stereo wave file (the mixer's own
                           output), all at once or at the rate they play
      burst FRAMES         numbered frames, all at once
@@ -17,8 +21,9 @@
                           and both rear channels hold 32000.
      steps STEP...        Exercise a host that fails or recovers.
        open, close        Open or close the output and print the time taken (ms).
-       write:MS           Write 480 numbered frames every 10 ms for MS ms.
-                          Numbering continues across steps and devices.
+       write:MS           Round MS up to a multiple of 10 ms. Try to write
+                          480 numbered frames every 10 ms. Numbering continues
+                          across steps and devices even if the output stops.
        behind             Print the delay in frames.
        sleep:MS           Wait MS ms. Both open and sleep print the channel count.
      Linux also accepts:
@@ -31,7 +36,9 @@
    Options before the mode:
      pieces N       Write up to N numbered frames at a time, as the mixer
                     does during modulation (modulation.c).
-     silent         Write zeros for stereo output only.
+     silent         Replace the samples with zeros. Use only with stereo
+                    output. The zero buffer holds two samples per frame,
+                    so do not combine this option with six.
      wait MS        Stay alive after close so a library thread can keep running.
                     Applies to modes other than steps.
      limit SECONDS  Exit with status 5 after this long. The timer thread
@@ -45,7 +52,7 @@
 #include <string.h>
 #include <time.h>
 
-enum { block = 256, long_write_us = 20000 };
+enum { block = 256, long_write_us = 20000, frames_per_ms = sound_output_rate / 1000 };
 
 /* The writes, the longest in microseconds, and those over 20 ms. */
 static unsigned long writes, longest_us, long_writes;
@@ -61,6 +68,12 @@ int __real___clock_gettime64(clockid_t which, struct timespec *now);
 #define real_gettime clock_gettime
 #endif
 
+/* Converts a clock reading or interval to whole microseconds. */
+static uint64_t timespec_us(struct timespec time)
+{
+    return (uint64_t)time.tv_sec * 1000000u + (unsigned long)(time.tv_nsec / 1000);
+}
+
 #ifdef _WIN32
 /* The Windows program's nanosleeps pass through this wrapper. A nonzero SOUND_TEST_TICK_US
    rounds the requested duration up to a whole number of ticks. The test
@@ -73,7 +86,7 @@ int __wrap_port_host_nanosleep(const struct timespec *wait, struct timespec *lef
     unsigned long us = tick ? strtoul(tick, NULL, 10) : 0;
     if (!us)
         return __real_port_host_nanosleep(wait, left);
-    uint64_t ticks = ((uint64_t)wait->tv_sec * 1000000u + (unsigned long)(wait->tv_nsec / 1000) + us - 1) / us;
+    uint64_t ticks = (timespec_us(*wait) + us - 1) / us;
     struct timespec whole = {(time_t)(ticks * us / 1000000), (long)(ticks * us % 1000000) * 1000};
     return __real_port_host_nanosleep(&whole, left);
 }
@@ -83,13 +96,21 @@ static uint64_t now_us(void)
 {
     struct timespec now;
     real_gettime(CLOCK_MONOTONIC, &now);
-    return (uint64_t)now.tv_sec * 1000000u + (unsigned long)(now.tv_nsec / 1000);
+    return timespec_us(now);
 }
 
 static void sleep_us(unsigned long us)
 {
     struct timespec pause = {(time_t)(us / 1000000), (long)(us % 1000000) * 1000};
     nanosleep(&pause, NULL);
+}
+
+/* Sleep once for the time left before DEADLINE on the steady clock. */
+static void sleep_until_us(uint64_t deadline)
+{
+    uint64_t now = now_us();
+    if (deadline > now)
+        sleep_us((unsigned long)(deadline - now));
 }
 
 /* The time limit's thread: running (said under the lock), then asleep. */
@@ -110,7 +131,8 @@ static void *limit(void *seconds)
     return NULL;
 }
 
-/* 0 once the thread runs. */
+/* Starts the time limit thread and waits for it to signal that it runs.
+   Returns 0 after the signal or -1 if the thread cannot be created. */
 static int start_limit(unsigned long seconds)
 {
     pthread_t thread;
@@ -138,7 +160,7 @@ int __wrap___clock_gettime64(clockid_t which, struct timespec *now)
     if (!answer && which == CLOCK_REALTIME)
         now->tv_sec += wall_ahead;
     if (!answer && which == CLOCK_MONOTONIC) {
-        uint64_t real = (uint64_t)now->tv_sec * 1000000u + (unsigned long)(now->tv_nsec / 1000);
+        uint64_t real = timespec_us(*now);
         for (unsigned i = __atomic_load_n(&naps, __ATOMIC_ACQUIRE); i--;)
             now->tv_sec += real >= nap_at[i] ? nap_s : 0;
     }
@@ -166,10 +188,16 @@ static void put(const int16_t *samples, unsigned frames)
         stopped = 1;
 }
 
-/* Frames first to first + count, numbered, in blocks. */
-static void numbered(unsigned long first, unsigned long count)
+/* Writes COUNT numbered frames starting at FIRST. A zero spread sends
+   every piece at once. Otherwise time each piece from the same start
+   so that one long sleep does not delay every subsequent piece. */
+static void numbered(unsigned long first, unsigned long count, unsigned long spread_us)
 {
     int16_t stereo[2 * block];
+    uint64_t start = spread_us ? now_us() : 0;
+    unsigned long blocks = (count + piece - 1) / piece;
+    unsigned long share_us = blocks ? spread_us / blocks : 0;
+    unsigned long done = 0;
     while (count) {
         unsigned frames = count < piece ? (unsigned)count : piece;
         for (unsigned i = 0; i < frames; ++i) {
@@ -179,6 +207,9 @@ static void numbered(unsigned long first, unsigned long count)
         put(stereo, frames);
         first += frames;
         count -= frames;
+        ++done;
+        if (count && share_us)
+            sleep_until_us(start + (uint64_t)share_us * done);
     }
 }
 
@@ -202,7 +233,8 @@ static void six(unsigned long count)
 }
 
 /* Plays a stereo wave file in test.py's capture format, all at once or at
-   playback speed. */
+   playback speed. Returns 0 if the file fails to open or the header is
+   incomplete. Otherwise it returns 1 even if the output stops. */
 static int replay(const char *path, int paced)
 {
     FILE *file = fopen(path, "rb");
@@ -218,12 +250,8 @@ static int replay(const char *path, int paced)
     uint64_t start = now_us();
     size_t frames;
     while ((frames = fread(stereo, 4, block, file)) > 0) {
-        if (paced) {
-            uint64_t due = start + (uint64_t)(sent / 48) * 1000;
-            uint64_t now = now_us();
-            if (due > now)
-                sleep_us((unsigned long)(due - now));
-        }
+        if (paced)
+            sleep_until_us(start + (uint64_t)(sent / frames_per_ms) * 1000);
         put(stereo, (unsigned)frames);
         sent += frames;
     }
@@ -232,26 +260,11 @@ static int replay(const char *path, int paced)
     return 1;
 }
 
-/* Spreads numbered frames over SPREAD_US microseconds, starting at once.
-   Times each block from the start so that a long sleep, as under Wine,
-   does not delay every subsequent block. */
-static void spread_numbered(unsigned long first, unsigned long count, unsigned long spread_us)
+/* Count complete frames, splitting off whole milliseconds so even a
+   64-bit microsecond count fits when multiplied by the rate. */
+static unsigned long frames_for_elapsed_us(unsigned long elapsed)
 {
-    uint64_t start = now_us();
-    unsigned long blocks = (count + piece - 1) / piece, done = 0;
-    unsigned long share_us = blocks ? spread_us / blocks : 0;
-    while (count) {
-        unsigned frames = count < piece ? (unsigned)count : piece;
-        numbered(first, frames);
-        first += frames;
-        count -= frames;
-        ++done;
-        if (count && share_us) {
-            uint64_t due = start + (uint64_t)share_us * done, now = now_us();
-            if (due > now)
-                sleep_us((unsigned long)(due - now));
-        }
-    }
+    return elapsed / 1000 * frames_per_ms + elapsed % 1000 * frames_per_ms / 1000;
 }
 
 /* Each pass renders the time since the last one with numbered frames,
@@ -267,17 +280,15 @@ static void passes(unsigned long total, const char *lengths, unsigned long sprea
         unsigned long ms = strtoul(next, &end, 10);
         next = *end == ',' ? end + 1 : lengths;
         due += (uint64_t)(ms ? ms : 1) * 1000;
+        sleep_until_us(due);
         uint64_t now = now_us();
-        if (due > now)
-            sleep_us((unsigned long)(due - now));
-        now = now_us();
         if (now > due && now - due > late_us)
             late_us = (unsigned long)(now - due);
         unsigned long elapsed = (unsigned long)(now - start);
-        unsigned long frames = elapsed / 1000 * (48000 / 1000) + elapsed % 1000 * (48000 / 1000) / 1000;
+        unsigned long frames = frames_for_elapsed_us(elapsed);
         if (frames > total)
             frames = total;
-        spread_numbered(sent, frames - sent, spread_ms * 1000);
+        numbered(sent, frames - sent, spread_ms * 1000);
         sent = frames;
         ++count;
     }
@@ -331,11 +342,9 @@ static int steps(int count, char **step)
         } else if (!strncmp(step[i], "write:", 6)) {
             unsigned long first = sent;
             for (unsigned long ms = 0; ms < number; ms += 10) {
-                uint64_t due = start + (uint64_t)ms * 1000, now = now_us();
-                if (due > now)
-                    sleep_us((unsigned long)(due - now));
-                numbered(sent, 480);
-                sent += 480;
+                sleep_until_us(start + (uint64_t)ms * 1000);
+                numbered(sent, sound_host_period, 0);
+                sent += sound_host_period;
             }
             printf("WROTE %lu %lu %lu %d\n", device, first, sent, sound_output_active());
         } else if (!strcmp(step[i], "behind")) {
@@ -361,6 +370,12 @@ static int steps(int count, char **step)
         fflush(stdout);
     }
     return 1;
+}
+
+/* Reports the number of writes, the longest time taken and the count over 20 ms. */
+static void report_writes(void)
+{
+    printf("WRITES %lu %lu %lu\n", writes, longest_us, long_writes);
 }
 
 int main(int argc, char **argv)
@@ -398,7 +413,8 @@ int main(int argc, char **argv)
     }
     if (!strcmp(argv[1], "steps")) {
         int ok = steps(argc - 2, argv + 2);
-        printf("WRITES %lu %lu %lu\nDONE\n", writes, longest_us, long_writes);
+        report_writes();
+        printf("DONE\n");
         return ok ? 0 : 2;
     }
     sound_output_open();
@@ -407,18 +423,18 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "replay") && argc > 2)
         ok = replay(argv[2], argc > 3 && !strcmp(argv[3], "paced"));
     else if (!strcmp(argv[1], "burst") && argc > 2)
-        numbered(0, strtoul(argv[2], NULL, 10));
+        numbered(0, strtoul(argv[2], NULL, 10), 0);
     else if (!strcmp(argv[1], "passes") && argc > 3)
         passes(strtoul(argv[2], NULL, 10), argv[3], argc > 4 ? strtoul(argv[4], NULL, 10) : 0);
     else if (!strcmp(argv[1], "six") && argc > 2 && sound_output_channels() == 6)
         six(strtoul(argv[2], NULL, 10));
     else if (!strcmp(argv[1], "gap")) {
-        numbered(0, 4800);
+        numbered(0, 4800, 0);
         sleep_us(300000);
-        numbered(4800, 4800);
+        numbered(4800, 4800, 0);
     } else
         ok = 0;
-    printf("WRITES %lu %lu %lu\n", writes, longest_us, long_writes);
+    report_writes();
     if (stopped)
         printf("STOPPED\n");
     sound_output_close();

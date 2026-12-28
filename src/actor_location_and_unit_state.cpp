@@ -1,6 +1,6 @@
 // @flags /O2 /arch:SSE /Gr
-/* When the loaded section of the level (BSP) changes, actors relocate themselves and their
-   props, the objects and swarms they know about.
+/* Update location records for actors and their props when the loaded section of the level
+   (BSP) changes. Props represent the objects and swarms an actor knows about.
    The script commands in ai_script_commands.cpp also use this file to test for combat,
    request an actor's death and control camouflage. */
 
@@ -55,7 +55,7 @@ bool actor_update_bsp_locations(long actor_index)
 		if (state->location_record_index != NONE)
 			dynamic_firing_points_detach_actor(*index_reference);
 		state->location_record_owner_index = NONE;
-		state->location_record_update_count = 0;
+		state->location_record_failed_update_ticks = 0;
 	}
 
 	bool result = actor_can_activate(*index_reference);
@@ -87,6 +87,7 @@ bool actor_update_bsp_locations(long actor_index)
 		s_prop_node_view *prop;
 		while ((prop = s_prop_step::next(&prop_ref_index)) != NULL)
 		{
+			// The observation lookup takes the full reference behind the list node.
 			s_actor_object_observation *known_prop = prop_state_get_from_ref((s_prop_datum *)prop);
 			s_prop_tracking_view *view = NULL;
 			if (prop->tracking_index != NONE)
@@ -105,6 +106,7 @@ bool actor_update_bsp_locations(long actor_index)
 			}
 			else
 			{
+				// Start at node zero, the root of the BSP tree.
 				long leaf = bsp3d_find_leaf(g_structure_bsp3d, 0, &point);
 				known_prop->location.leaf_index = leaf;
 				known_prop->location.cluster_index = leaf != NONE ? g_loaded_level_section->leaves[leaf].cluster_index : NONE;
@@ -130,6 +132,7 @@ bool actor_update_bsp_locations(long actor_index)
 	return *result_reference;
 }
 
+// Returns the unit record for the object index, including its death request flags.
 inline s_unit_record *actor_unit_get(long object_index)
 {
 	return (s_unit_record *)OBJECT_DATUM_AT(object_index);

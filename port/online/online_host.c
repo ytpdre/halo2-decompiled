@@ -3,6 +3,12 @@
    addresses and which ports the game uses, the machine's name, where a
    broadcast goes, and what the port says of all this on the standard error.
 
+   Start with port_net_title. On the first call or after port_net_reload,
+   port_net_know_settings reads the settings and chooses the ports and
+   address. On later calls port_net_look checks whether an automatically
+   chosen address still fits. port_net_broadcast builds the list of
+   destinations from the address, the cards and the settings.
+
    What differs between the hosts, their sockets above all, is in
    online_host_posix.c and online_host_windows.c, behind online_host_system.h.
    The list of the PC's network cards is kept by online_host_cards.c.
@@ -38,8 +44,8 @@ static unsigned int port_net_base = PORT_NET_PORT_BASE_DEFAULT;
 static int port_net_base_error;           /* not 0: the port chooses its base, and none was free */
 static int port_net_base_own_choice;      /* PORT_ONLINE_PORT_BASE was absent or invalid */
 static unsigned int port_net_looked;      /* the number of the last look at the cards (port_net_look) */
-static int port_net_address_missed;       /* no interface held it at the last look */
-static time_t port_net_address_missed_time;   /* and at none since this one */
+static int port_net_address_missed;       /* The wait before giving up the address is in progress. */
+static time_t port_net_address_missed_time;   /* The first check that starts this wait, in seconds. */
 static int port_net_address_kept;         /* port_net_keep's */
 static int port_net_named_count;          /* the addresses of PORT_ONLINE_BROADCAST */
 static unsigned char port_net_named[PORT_NET_NAMED_MAX][4];
@@ -76,7 +82,7 @@ static struct
 {
 	int said;
 	unsigned int port;                    /* the host's port that was named */
-	unsigned int set;                     /* and the base it belongs to */
+	unsigned int base;
 	int detail;
 } port_net_refused;
 
@@ -90,11 +96,11 @@ void PORT_NET_CALL port_net_report_bind(unsigned game_port, const struct port_ne
 	int reason = port_net_host_last_reason(), detail = port_net_host_last_detail();
 	unsigned host_port = address ? port_read_be16(address->port) : 0;
 	char text[96];
-	if (port_net_refused.said && port_net_refused.set == port_net_base && port_net_refused.detail == detail)
+	if (port_net_refused.said && port_net_refused.base == port_net_base && port_net_refused.detail == detail)
 		return;
 	port_net_refused.said = 1;
 	port_net_refused.port = host_port;
-	port_net_refused.set = port_net_base;
+	port_net_refused.base = port_net_base;
 	port_net_refused.detail = detail;
 	__atomic_fetch_add(&port_net_bind_report_count, 1, __ATOMIC_RELAXED);
 	port_net_host_error_text(detail, text, (int)sizeof(text));
@@ -162,6 +168,8 @@ int PORT_NET_CALL port_net_wait(int count, const int *sockets, const unsigned ch
 
 /* ---- the settings for broadcasts ---- */
 
+#define PORT_NET_IPV4_MAX_CHARS 15  /* four groups of three digits and three dots */
+
 void port_net_report_unread(int *said, const char *setting, int parts, const char *wanted)
 {
 	if (*said || !parts)
@@ -184,9 +192,8 @@ static void port_net_read_broadcast_settings(void)
 	port_net_named_count = 0;
 	while (names && *names && port_net_named_count < PORT_NET_NAMED_MAX)
 	{
-		/* one entry; its blanks go, and one too long to be an address
-		   does not read */
-		char text[17];
+		/* Allow one excess character to detect overlong entries, then the terminating zero. */
+		char text[PORT_NET_IPV4_MAX_CHARS + 1 + 1];
 		size_t length = 0;
 		for (; *names && *names != ','; names++)
 		{
@@ -194,7 +201,7 @@ static void port_net_read_broadcast_settings(void)
 				text[length++] = *names;
 		}
 		text[length] = 0;
-		if (length && length < sizeof(text) - 1 && port_net_host_ipv4(text, port_net_named[port_net_named_count]))
+		if (length && length <= PORT_NET_IPV4_MAX_CHARS && port_net_host_ipv4(text, port_net_named[port_net_named_count]))
 			port_net_named_count++;
 		else if (length)
 			unread++;
@@ -224,29 +231,6 @@ static void port_net_read_broadcast_settings(void)
 static unsigned char port_net_name[PORT_NET_NAME];
 static unsigned char port_net_others[PORT_NET_OTHERS * 4];
 
-/* the PC's own part of the name, the same for the whole run: the sum of
-   a hash of each card's hardware address, so that their order does not
-   count */
-static unsigned long long port_net_hardware_sum(void)
-{
-	static unsigned long long sum;
-	unsigned char addresses[PORT_NET_CARDS_MAX * 6];
-	int i, k, count;
-	if (sum)
-		return sum;
-	count = port_net_host_hardware(addresses, PORT_NET_CARDS_MAX);
-	for (i = 0; i < count; i++)
-	{
-		unsigned long long hash = 0xcbf29ce484222325ull;
-		for (k = 0; k < 6; k++)
-			hash = (hash ^ addresses[i * 6 + k]) * 0x100000001b3ull;
-		sum += hash;
-	}
-	if (!sum && port_net_random(&sum, sizeof(sum)))
-		sum = (unsigned long long)port_net_host_process() << 32 | port_net_milliseconds();
-	return sum ? sum : (sum = 1);
-}
-
 /* the addresses of the other cards, at most PORT_NET_OTHERS; those that
    cannot broadcast come last: a private network's tunnel */
 static void port_net_other_addresses(const struct port_net_card_list *list, unsigned char *others)
@@ -264,8 +248,10 @@ static void port_net_other_addresses(const struct port_net_card_list *list, unsi
 	}
 }
 
-/* whether a card has come with an address that the machine's does not name:
-   a VPN that was started after the game. One that went is no matter */
+/* Returns 1 if an address in the current list of up to PORT_NET_OTHERS
+   alternatives is missing from the list this machine gives its peers.
+   A VPN that starts after the game can add one. An address that disappears
+   does not by itself count as a change. */
 static int port_net_card_came(const struct port_net_card_list *list)
 {
 	unsigned char now[PORT_NET_OTHERS * 4];
@@ -281,7 +267,8 @@ static int port_net_card_came(const struct port_net_card_list *list)
 	return 0;
 }
 
-/* an address was taken: the name and the others that go with it */
+/* Builds the machine's name and list of other addresses for the chosen
+   address. Clears both when the machine has no address. */
 static void port_net_take_address(void)
 {
 	int i;
@@ -296,11 +283,13 @@ static void port_net_take_address(void)
 		return;
 	}
 	{
-		unsigned long long hash = (port_net_hardware_sum() ^ port_net_base) * 0x100000001b3ull;
+		const unsigned long long fnv_prime = 0x100000001b3ull;
+		unsigned long long hash = (port_net_hardware_sum() ^ port_net_base) * fnv_prime;
 		hash ^= hash >> 32;
 		for (i = 0; i < PORT_NET_NAME; i++)
 			port_net_name[i] = (unsigned char)(hash >> (8 * i));
-		/* as a hardware address that was made up says of itself */
+		/* Mark the generated hardware address as locally administered
+		   by setting bit 1 and as an individual address by clearing bit 0. */
 		port_net_name[0] = (unsigned char)((port_net_name[0] & 0xfc) | 2);
 	}
 	port_net_other_addresses(port_net_newest_cards(), port_net_others);
@@ -324,11 +313,14 @@ int PORT_NET_CALL port_net_bind(int s, const struct port_net_address *address)
 	return 0;
 }
 
-/* Claims a base: the socket that holds its port 1003, or -1 when somebody has
-   one of its ports. Neither the game nor the probes use 1003, so a copy that
-   holds it has the whole set. It is taken first, before any port that another
-   copy may be about to bind is tried, and given up last. The system closes it
-   when the copy ends. */
+/* Claims a port base and returns the socket that holds port 1003 plus
+   that base. Returns -1 if any socket cannot be opened or bound.
+
+   Neither the game nor the probes use port 1003. Copies that choose
+   their own bases reserve it first so they cannot test the same set
+   at the same time. The port tests each remaining socket and closes it
+   immediately. It releases the reservation last if a test fails.
+   The system closes the reservation socket when the copy ends. */
 static int port_net_claim_base(unsigned int base)
 {
 	static const unsigned int ports[] = { 1003, 1000, 1001, 1002, 1004, 1005, 1006 };
@@ -366,7 +358,10 @@ static void port_net_give_up_claim(void)
 	port_net_claim = -1;
 }
 
-/* takes the base the setting names: 0, or -1 without one that can be taken */
+/* Sets the port base from PORT_ONLINE_PORT_BASE and returns 0 if the
+   setting is valid. It releases any previous claim and does not test
+   whether the new ports are free. Returns -1 for a missing or invalid
+   setting and leaves the claim alone. */
 static int port_net_take_given_base(void)
 {
 	static int said;
@@ -490,14 +485,22 @@ static void port_net_take_given(const char *text)
 	said = 1;
 }
 
+/* Choose the best available card and update the machine's name and other addresses. */
+static void port_net_choose_address(const struct port_net_card_list *list)
+{
+	port_net_address_found = port_net_best_address(list, port_net_address_bytes) == 0;
+	port_net_address_missed = 0;
+	port_net_take_address();
+}
+
 /* reads the settings at the first call, and at the first one after each
    start of the network (port_net_reload) */
 void port_net_know_settings(void)
 {
-	const char *text = port_net_address_setting();
-	int reason = port_net_host_last_reason(), detail = port_net_host_last_detail();
 	if (port_net_settings_read)
 		return;
+	const char *text = port_net_address_setting();
+	int reason = port_net_host_last_reason(), detail = port_net_host_last_detail();
 	/* a copy with the network turned off chooses no ports */
 	if (!text || strcmp(text, "off"))
 		port_net_choose_base();
@@ -506,17 +509,18 @@ void port_net_know_settings(void)
 	port_net_lag_read_settings();
 	port_voice_read_settings();
 	port_net_address_given = text != NULL;
-	port_net_address_found = 0;
 	if (port_net_address_given)
+	{
+		port_net_address_found = 0;
 		port_net_take_given(text);
+		port_net_take_address();
+	}
 	else
 	{
 		const struct port_net_card_list *list = port_net_newest_cards();
-		port_net_address_found = port_net_best_address(list, port_net_address_bytes) == 0;
 		port_net_looked = list->look;
-		port_net_address_missed = 0;
+		port_net_choose_address(list);
 	}
-	port_net_take_address();
 	port_net_settings_read = 1;
 }
 
@@ -528,10 +532,10 @@ void port_net_know_settings(void)
      misses it, since a game that loads a map does not look for many seconds.
    - With no session on it is given up for a better one, or when a card came
      that the others are to know of.
-   An address that is given up leaves the port without one until the next look.
-   So the game sees the link go down, and stops its transport and starts it
-   again: only then does it ask for its own address
-   (transport_title_address_update 0x7a9b0). */
+   An address that is given up leaves the port without one. So the game sees
+   the link go down, and stops its transport and starts it again: only then does
+   it ask for its own address (transport_title_address_update 0x7a9b0). Its stop
+   has the port look at once (XNetCleanup). */
 static void port_net_look(void)
 {
 	const struct port_net_card_list *list = port_net_newest_cards();
@@ -543,9 +547,7 @@ static void port_net_look(void)
 	clock_gettime(CLOCK_MONOTONIC, &now);
 	if (!port_net_address_found)
 	{
-		port_net_address_found = port_net_best_address(list, port_net_address_bytes) == 0;
-		port_net_address_missed = 0;
-		port_net_take_address();
+		port_net_choose_address(list);
 		return;
 	}
 	if (port_net_card_of(list, port_net_address_bytes) || (port_net_address_kept && list->count > 0))
@@ -583,14 +585,13 @@ int PORT_NET_CALL port_net_title(unsigned char *address, unsigned int *base)
 	if (base)
 		*base = port_net_base;
 	if (address)
-		memcpy(address, port_net_address_bytes, 4);
-	if (!port_net_address_found)
 	{
-		if (address)
+		if (port_net_address_found)
+			memcpy(address, port_net_address_bytes, 4);
+		else
 			memset(address, 0, 4);
-		return -1;
 	}
-	return 0;
+	return port_net_address_found ? 0 : -1;
 }
 
 void PORT_NET_CALL port_net_reload(void)
@@ -645,8 +646,9 @@ int PORT_NET_CALL port_net_place(const unsigned char *address)
 	return port_net_has_own_way(list, address) ? PORT_NET_PLACE_NEAR : PORT_NET_PLACE_FAR;
 }
 
-/* the lines of one kind that are still to be written */
+/* Limit the log to the first copies heard and the first distinct addresses with another version. */
 #define PORT_NET_REPORTS 16
+#define PORT_NET_OTHER_VERSION_REPORTS 4
 
 void PORT_NET_CALL port_net_report_heard(const unsigned char *address, unsigned int base)
 {
@@ -661,7 +663,7 @@ void PORT_NET_CALL port_net_report_heard(const unsigned char *address, unsigned 
 
 void PORT_NET_CALL port_net_report_other_version(const unsigned char *address)
 {
-	static unsigned char told[4][4];
+	static unsigned char told[PORT_NET_OTHER_VERSION_REPORTS][4];
 	static int count;
 	int i;
 	for (i = 0; i < count; i++)
@@ -669,7 +671,7 @@ void PORT_NET_CALL port_net_report_other_version(const unsigned char *address)
 		if (!memcmp(told[i], address, 4))
 			return;
 	}
-	if (count == 4)
+	if (count == PORT_NET_OTHER_VERSION_REPORTS)
 		return;
 	memcpy(told[count++], address, 4);
 	fprintf(stderr, "port online: ERROR: the copy of the game at %u.%u.%u.%u was built from another state of the port: the two "
@@ -677,8 +679,11 @@ void PORT_NET_CALL port_net_report_other_version(const unsigned char *address)
 	fflush(stderr);
 }
 
-/* PORT_ONLINE_ACCOUNTS (online_host.h): the index-th gamertag that reads
-   whole, among the first PORT_ONLINE_ACCOUNTS_MAX */
+/* Returns 1 if index selects one of the first PORT_ONLINE_ACCOUNTS_MAX
+   valid gamertags in PORT_ONLINE_ACCOUNTS, or 0 otherwise. The first
+   valid name has index 0. On success, if name is not NULL, it receives
+   the gamertag and its final zero. It needs PORT_ONLINE_GAMERTAG_ROOM
+   bytes. See online_host.h for the rules for a valid name. */
 int PORT_NET_CALL port_online_account(int index, char *name)
 {
 	const char *text = port_setting("PORT_ONLINE_ACCOUNTS");
@@ -716,7 +721,8 @@ int PORT_NET_CALL port_online_account(int index, char *name)
 	return 0;
 }
 
-/* one more address for port_net_broadcast, with each base */
+/* Adds one destination for each base that fits in ways and returns the
+   updated count. If the address is already present, returns count unchanged. */
 static int port_net_add_ways(struct port_net_way *ways, int count, int room, const unsigned char *address,
 	const unsigned int *bases, int base_count)
 {
@@ -734,9 +740,21 @@ static int port_net_add_ways(struct port_net_way *ways, int count, int room, con
 	return count;
 }
 
+/* where a call to every console goes that is to stay on this computer */
+static const unsigned char *port_net_loopback_destination(void)
+{
+#ifdef __APPLE__
+	/* the Mac's loopback has no broadcast address: what is sent to 127.255.255.255 arrives nowhere */
+	static const unsigned char this_computer[4] = { 127, 0, 0, 1 };
+#else
+	static const unsigned char this_computer[4] = { 127, 255, 255, 255 };
+#endif
+	return this_computer;
+}
+
 int PORT_NET_CALL port_net_broadcast(struct port_net_way *ways, int room)
 {
-	static const unsigned char everywhere[4] = { 255, 255, 255, 255 }, this_pc[4] = { 127, 255, 255, 255 };
+	static const unsigned char everywhere[4] = { 255, 255, 255, 255 };
 	const struct port_net_card_list *list;
 	unsigned char host[4];
 	unsigned int bases[PORT_NET_LINK_BASES_MAX + 2], base;
@@ -760,7 +778,7 @@ int PORT_NET_CALL port_net_broadcast(struct port_net_way *ways, int room)
 		return count;
 	}
 	if (host[0] == 127)
-		return port_net_add_ways(ways, 0, room, this_pc, bases, base_count);
+		return port_net_add_ways(ways, 0, room, port_net_loopback_destination(), bases, base_count);
 	list = port_net_newest_cards();
 	for (i = 0; i < list->count; i++)
 	{

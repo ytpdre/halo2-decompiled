@@ -5,17 +5,25 @@
 
 #include "state.h"
 
-/* The device's bins that have a use of their own. The game's names for all
-   of them are in include/sound_mixbins.h. 0 to 9 are the speakers. A bin
-   from 11 on is the input of the buffers that were made with it, except the
-   impulse's, and 31, which is the one buffer that a stream was given. */
-enum { bin_centre = 2, bin_low = 3, bin_last_speaker = 9, bin_rooms = 10, bin_first_input = 11, bin_impulse = 14,
-       bin_own_buffer = 31, bins = 32 };
+/* These bins have special uses in the sound device. The game names
+   many of them in include/sound_mixbins.h. Bins 0 through 9 feed the
+   speakers and bin 10 feeds the rooms. Bins 11 through 30 feed the
+   buffers that listen to them, except for the impulse bin. The game
+   sends its speech by radio to bin 13. Bin 31 feeds the one buffer
+   assigned to a stream. */
+enum {
+    bin_direct_front_left = 0, bin_direct_front_right = 1, bin_centre = 2, bin_low = 3,
+    bin_direct_rear_left = 4, bin_direct_rear_right = 5,
+    bin_front_left = 6, bin_front_right = 7, bin_rear_left = 8, bin_rear_right = 9,
+    bin_last_speaker = bin_rear_right, bin_rooms = 10, bin_first_input = 11, bin_radio = 13, bin_impulse = 14,
+    bin_own_buffer = 31, bins = 32
+};
 
 /* What a headroom setting leaves of a bin: half of it at each step. */
+enum { max_headroom_bits = 7 };
 static inline double bin_headroom(DWORD bits)
 {
-    return 1.0 / (1u << (bits < 7 ? bits : 7));
+    return 1.0 / (1u << (bits < max_headroom_bits ? bits : max_headroom_bits));
 }
 
 /* Whether BIN feeds the input buffers that listen to it. */
@@ -60,8 +68,10 @@ struct route_source {
     int own_samples;                /* a buffer's own: its glides begin with its first level that is heard */
 };
 
-/* Skipping a side with zero gain leaves the sum bit for bit unchanged with
-   SSE2 double arithmetic. Wider x87 registers can change the last bits. */
+/* Adds FRAMES from IN to DEST after applying GAIN to each side.
+   CH selects which input channel each side takes. Skipping a side with
+   zero gain leaves the sum bit for bit unchanged with SSE2 double
+   arithmetic. Wider x87 registers can change the last bits. */
 void sound_accumulate(struct sound_pair *dest, const struct sound_pair *in, unsigned frames,
                       struct sound_pair gain, enum output_side ch);
 void sound_add_bus(LPDIRECTSOUNDBUFFER b, const struct sound_pair *direct, const struct sound_pair *room,

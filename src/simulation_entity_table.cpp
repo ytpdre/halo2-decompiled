@@ -1,6 +1,7 @@
 // @flags /O2 /arch:SSE /Gr
 // The simulation entity table (c_simulation_entity_database) keeps creation data and current state for each entity
-// in a distributed game. The host makes an entity in entity_table_new_entity, fills it in capture_from_game and
+// in a distributed game. An entity represents something the machines share, such as a weapon or the score.
+// The host makes an entity in entity_table_new_entity, fills it in capture_from_game and
 // marks its changes for sending in entry_table_flush_updates. The replication channels, one for each other
 // machine, ask the table to rate, write, read and apply creations and updates.
 // The simulation world starts at simulation_world_initialize, at the end, and
@@ -28,6 +29,7 @@
 #include "simulation_world_and_updates.h"
 #include "game_loop.h"
 #include "object_script_values.h"
+#include "port_differences.h"
 
 enum
 {
@@ -40,8 +42,8 @@ enum
 #define k_entity_deletion_priority 0.85f
 #define ENTRY_INDEX(identifier) ((identifier) & k_entity_index_mask)
 
-// Empties the replicated state of the world before its game starts again: the entities, the events that
-// wait to be sent, the actors and, on a synchronous client, the queue of tick updates.
+// Clears the world's replicated state before the game restarts. Distributed games clear entities,
+// pending events and actors. A synchronous client clears its queue of tick updates.
 // @retail 0x68dc0
 void simulation_world_reset_replication(c_simulation_world_state *world)
 {
@@ -50,6 +52,7 @@ void simulation_world_reset_replication(c_simulation_world_state *world)
 	world->save_sync_pending = false;
 	if (world->state == _world_distributed_authority || world->state == _world_distributed_client)
 	{
+		// The distribution holds the entity table and event queue in fixed byte arrays.
 		replication_table_reset((s_replication_entity_table *)world->distribution->entities);
 		replication_table_clear_senders((s_replication_event_queue *)world->distribution->event_queue);
 		world->distribution->replicated_entries.reset_entries();
@@ -87,7 +90,7 @@ void entry_table_flush_updates(c_simulation_entity_database *table)
 // Always answers no when the network observer asks whether it may try a connection again. The simulation's watcher,
 // which follows who is in the session, leaves that permission to the other owners of the channel.
 // @retail 0x843e0
-bool c_lifecycle_watcher::channel_may_retry_connection(long channel_index, long force)
+bool c_lifecycle_watcher::channel_may_retry_connection(long channel_index, long was_connected)
 {
 	return false;
 }
@@ -100,7 +103,7 @@ bool c_simulation_entity_database::is_entity_valid(dword identifier)
 	c_simulation_entity_definition *handler = handlers->handlers[entry->handler_index];
 	bool result = false;
 	// The check can change the game state. The new host queues an invalid entity or its whole chain for deletion.
-	if (handler->is_valid(entry))
+	if (handler->accept_on_host_change(entry))
 	{
 		result = true;
 	}
@@ -140,6 +143,7 @@ dword c_simulation_entity_database::get_initial_update_mask(dword identifier)
 	handler->initialize_state(entry->creation_data_size, (long)entry->creation_data, size, buffer);
 	long bits = handler->get_update_field_count();
 	result = (1 << bits) - 1;
+	// The definition takes the field mask as a signed long.
 	if (!handler->collect_state_changes(entry, (long *)&result, size, buffer))
 	{
 		result = 0;
@@ -330,9 +334,9 @@ struct s_own_client_view
 	bool read_by_all_clients;
 };
 
-// Writes one bit into the packet: whether all clients of the connection take part in it. The clients are the parts
-// of the game that put data into its packets. All take part once the connection's simulation view is established.
-// Always returns false, so this bit alone does not count as data.
+// Writes one bit to say whether all clients of the connection take part in the packet and always returns false.
+// False means this client has no data to defer to a later packet. The clients are the parts of the game
+// that put data into its packets. All take part once the connection's simulation view is established.
 // @retail 0x89340
 bool c_link_connection_own_client::write_packet(long sequence, s_bitstream *stream, long client_bits, long reserved_bits)
 {
@@ -395,6 +399,8 @@ PRIVATE __forceinline void entity_received_block_free(s_allocator_globals *sourc
 }
 
 // Reads an entity's creation from the packet and builds its full state, including any initial update.
+// Returns _replication_read_ok with both blocks, _replication_read_failed if allocation fails
+// or _replication_read_bad_data for an unknown type or invalid data.
 // The caller must leave room for both blocks, even when the creation data is empty.
 // Reusing result for the mask matches the original's code.
 // @retail 0x8a6f0
@@ -446,6 +452,8 @@ long c_simulation_entity_database::read_creation(long identifier, long *handler_
 			}
 			result = _replication_read_bad_data;
 		}
+
+		// Only a successful read gives the blocks to the caller.
 		if (creation_data)
 			entity_received_block_free(g_network_heap.allocator, creation_data);
 		if (state)
@@ -495,6 +503,7 @@ void c_simulation_entity_database::creation_relevance(dword identifier, dword fl
 		real priority;
 		real priority_range;
 		// A positive weight overrides distance for this entity type.
+		// Otherwise the distance and aim score from 0 to 1 selects a priority between the two bounds.
 		if (weight->weight > 0.0f)
 		{
 			priority = weight->weight;
@@ -616,17 +625,15 @@ long c_simulation_entity_database::read_update(dword identifier, long *updated_f
 	return result;
 }
 
-// Carries out a received update. The table keeps the whole received state, but the definition applies only
-// the fields that came in the update to the game.
+// Copies the full received state into the table and asks the definition to update the game.
+// The definition gets the full state and a mask of the fields that came in the update.
+// The surface group definition uses the whole mask of broken surfaces regardless of the field flags.
 // @retail 0x8ac40
 void c_simulation_entity_database::apply_update(dword identifier, long update_flags, long block_count, s_update_block const *blocks)
 {
 	s_simulation_entity *entry = &entries[ENTRY_INDEX(identifier)];
-#if GAME_BUILD
 	// The update was read for this entity, but an earlier message of the same packet can have removed or replaced it.
-	if (entry->identifier != identifier || entry->state_size != blocks->size)
-		return;
-#endif
+	PORT_LEAVE_IF(entry->identifier != identifier || entry->state_size != blocks->size);
 	c_simulation_entity_definition *handler = handlers->handlers[entry->handler_index];
 	memcpy(entry->state, blocks->block, entry->state_size);
 	handler->apply_update(entry, update_flags, entry->state_size, entry->state);
@@ -855,7 +862,7 @@ inline void entry_table_initialize(c_simulation_entity_database *table, c_simula
 	table->world = (long)world;
 	table->distribution = (long)distribution;
 	table->handlers = (c_simulation_entity_database::s_entity_handlers *)definitions;
-	((s_replication_entity_table *)distribution->entities)->owner = (c_replication_entity_owner *)table;
+	table->slot_table->owner = (c_replication_entity_owner *)table;
 	table->reset_entries();
 	table->initialized = true;
 }
@@ -872,7 +879,7 @@ inline void distribution_events_initialize(s_event_distribution *events, c_simul
 	events->initialized = true;
 }
 
-// Sets up the simulation world for the game's mode before connecting to other machines.
+// Sets up the world for the selected simulation mode before connecting to other machines.
 // Only a distributed game needs the entity table and the event queue.
 // @retail 0x68c00
 void simulation_world_initialize(s_simulation_world_owner *owner, void *definitions,
@@ -916,6 +923,7 @@ void simulation_world_initialize(s_simulation_world_owner *owner, void *definiti
 	// Distributed games link the sender queue and entity database to their dispatchers.
 	if (simulation_world_distributes(world))
 	{
+		// The distribution starts with the slot table and event queue, stored as byte arrays.
 		world->distribution = distribution;
 		replication_table_initialize((s_replication_entity_table *)distribution->entities);
 		event_queue_initialize((s_replication_event_queue *)world->distribution->event_queue,

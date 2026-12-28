@@ -33,7 +33,8 @@ struct s_havok_tree_shape_description;
 class c_havok_counted_tree;
 
 /* The cast returns the hit flag by value in a separate object to match the original's code.
-   The closest hit and key go in the output record. */
+   The output holds the last reported hit and its key. This is the closest hit only if
+   each leaf rejects hits beyond the current limit. */
 struct s_havok_tree_cast_answer
 {
 	s_havok_tree_cast_answer() {}
@@ -69,14 +70,14 @@ struct s_havok_filtered_ray
 	}
 };
 
-/* Each cast copies the incoming ray and its filter. The closest hit or the callback
+/* Each cast copies the incoming ray and its filter. Each reported hit or the callback
    sets the cutoff for the remaining cells. */
 struct c_havok_tree_ray_cast
 {
-	char unknown0[0x10];
+	char bytes_before_tree[0x10];
 	s_havok_raycast_tree const *tree;
 	float inverse_scale;
-	char unknown18[8];
+	char bytes_before_ray[8];
 	s_havok_filtered_ray ray;
 	bool hit;
 	// The union copies the cutoff bits without converting the fraction, as in the original.
@@ -85,16 +86,20 @@ struct c_havok_tree_ray_cast
 		long cutoff_fraction;
 		float fraction;
 	};
-	s_havok_closest_ray_hit *closest;
+	s_havok_closest_ray_hit *hit_output;
 	c_query_callback *callback;
 	s_havok_ray_body *body;
-	c_havok_raycast_collection const *shape;
+	c_havok_raycast_collection const *collection;
 
 	c_havok_tree_ray_cast();
-	s_havok_tree_cast_answer havok_tree_cast_ray(void const *shape, void const *tree, void const *ray, void *output);
-	void havok_tree_collect_ray_hits(void const *shape, void const *tree, s_havok_shape_ray const *ray,
+	/* Casts the ray through the tree and returns a true hit flag if any leaf reports a hit.
+	   Each successful leaf test replaces the output and sets the next cutoff. */
+	s_havok_tree_cast_answer havok_tree_cast_ray(void const *collection, void const *tree, void const *ray, void *output);
+	/* Reports hits to the callback as the walk finds them. */
+	void havok_tree_collect_ray_hits(void const *collection, void const *tree, s_havok_shape_ray const *ray,
 		s_havok_ray_body *body, c_query_callback *callback);
-	void havok_tree_walk_ray_cells(s_havok_ray_walk_state *pending, void const *root, s_havok_grid_ray *const ray);
+	/* Clips the grid segment as it visits cells. Leaf tests use the original ray. */
+	void havok_tree_walk_ray_cells(s_havok_ray_walk_state *state, void const *branch_commands, s_havok_grid_ray *const segment);
 };
 
 CHECK_OFFSET(c_havok_tree_ray_cast, ray, 0x20);
@@ -146,7 +151,10 @@ struct c_shape_reference : c_shape_reference_base
 	   The direction need not have unit length. */
 	virtual float reach(__m128 const &direction) const;
 
-	/* A ray cast keeps the closest hit. The callback form reports hits as the tree visits them. */
+	/* Casts the ray against the children and returns a true hit flag if any child reports a hit.
+	   The caller sets the initial hit fraction in output. Each hit replaces the previous hit and key.
+	   The result is the closest hit only if each child rejects hits beyond the current limit.
+	   The callback form reports hits as the tree visits them. */
 	virtual s_havok_tree_cast_answer cast_ray(void const *ray, void *output) = 0;
 	virtual void collect_hits(s_havok_shape_ray const *ray, s_havok_ray_body *body, c_query_callback *callback) = 0;
 
@@ -161,6 +169,8 @@ struct c_shape_reference : c_shape_reference_base
 	/* Appends keys for the supplied axis-aligned box in tree coordinates. */
 	virtual void query_bounds(const s_query_bounds *bounds, s_surface_key_array *keys) = 0;
 
+	/* Both delete operators release the shape's memory.
+	   They read the allocation size from the shape's common object header. */
 	void operator delete(void *block)
 	{
 		g_havok_memory_allocator->release_block((long)block,
@@ -211,12 +221,14 @@ struct c_havok_tree_shape : c_shape_reference
 		void const *tree;
 	};
 
-	/* Casts the ray against the children and returns a true hit flag if a child supplies a closer hit.
+	/* Casts the ray against the children and returns a true hit flag if any child reports a hit.
 	   The caller sets the fraction in output to the current hit limit before the cast.
-	   The cast writes the closest hit and its key to output. */
+	   The cast keeps the last reported hit and its key. This is the closest hit only if
+	   each child rejects hits beyond the current limit. */
 	s_havok_tree_cast_answer havok_tree_shape_cast_ray(void const *ray, void *output);
 
-	/* The callback receives each hit as the walk visits leaves and may shorten the search. */
+	/* Casts the ray against the tree's children and reports each hit to the callback.
+	   The callback receives hits as the walk visits leaves and may shorten the search. */
 	void havok_tree_shape_collect_hits(s_havok_shape_ray const *ray, s_havok_ray_body *body,
 		c_query_callback *callback);
 

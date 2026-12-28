@@ -1,4 +1,5 @@
-/* Xbox Live tasks for finding games, listing a host and updating the places available in a session. */
+/* Starts Xbox Live tasks to find games, list a host and update the available slots in a session.
+   Also names the playlist files and provides two checks for the progress of online tasks. */
 
 #ifndef ONLINE_MATCHMAKING_H
 #define ONLINE_MATCHMAKING_H
@@ -27,8 +28,9 @@ long __fastcall online_match_search(const s_range_input *input);
    online_match_session_get_info reads the key and id that the service gives it. */
 long __fastcall online_match_session_create(const s_online_match_session_info *session);
 
-/* Returns false only while the task is unfinished. On completion writes the session ID, key and local
-   address or clears info on failure. A missing task returns true and leaves info unchanged. */
+/* Returns true when the caller can stop waiting for the session listing. Returns false while the task
+   is unfinished. On success writes the session ID, key and local address. On failure clears info.
+   A missing task returns true and leaves info unchanged. */
 bool __fastcall online_match_session_get_info(long task_index, s_online_match_session_info *info);
 
 /* Sends slot counts and properties to the service. Returns the task index or NONE on failure or a zero ID. */
@@ -38,7 +40,8 @@ long __fastcall online_match_session_update(const s_online_match_session_info *s
    gone, or a lost logon, counts as ended without success. */
 bool __fastcall online_task_get_finished(long task_index, bool *succeeded);
 
-/* Advances the task and reports a failure unless the service simply did not know the session. */
+/* Advances the task and returns true if it fails with any error except k_online_error_unknown_session.
+   That error returns false because the session may already be gone. */
 bool __fastcall online_task_continue_failed(long task_index);
 
 #endif

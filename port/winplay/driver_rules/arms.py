@@ -1,19 +1,22 @@
-"""port/winplay/driver_rules/arms.py: the weapons that lie about on the later levels.
+"""Choose and fetch weapons on later levels and adjust how the unit fights with the ammunition it has.
 
-With its weapons dry or nearly so the driver looks at every weapon in the game's own list of objects that nobody carries,
-how far it is and what is left in it. It goes to one near enough with more in it than the unit has left, and a fight that
-would be fought with nothing waits while the unit fetches one close by.
+Start with Arms.later_sample for the search, take for a direct pickup and later_walk for a planned route.
+rounds_now corrects the ammunition readings. fight decides when a pickup takes priority and how far to fire.
 
-Where a level holds the unit still, as on a ship, it fires farther than elsewhere."""
+When ammunition runs low, the driver checks the distance and ammunition of every weapon nobody carries.
+It goes to a nearby weapon with more ammunition than the unit has left. An empty unit can put off a fight
+to fetch one close by. Where a level holds the unit still, as on a ship, it fires farther than elsewhere."""
 
 import collections
 import math
 import struct
 
-from winplay.driver_rules import Rule, goal_now, step_at
+from winplay.driver_rules import Rule, goal_now, no_way_back, step_at
 
 # An object of the game
 WEAPON_KIND = 2                 # a weapon's kind in the list of objects
+HANDLE_INDEX_MASK = 0xffff      # the low half of an object handle
+NO_PARENT_INDEX = 0xffff        # the object lies free
 PARENT_AT = 0x14                # who carries it
 PLACE_AT = 0x64                 # where it is
 ROUNDS_AT = 0x22a               # a weapon's rounds, the last of its record that is read
@@ -41,7 +44,7 @@ NO_NEARER = 90                  # so many ticks on a straight walk without comin
 NEARER_BY = 0.25                # this: it lies behind a rim, and is given up,
 AT_WEAPON = 1.0                 # but not from so near, where the unit reaches for it
 FIRST_NEAR = 4.0                # one so near is fetched before the fight goes on,
-FIRST_TICKS = 150               # for so long at most, twice as long with nothing in hand
+FIRST_TICKS = 150               # ticks a pickup already underway takes priority over a fight, twice as many with nothing in hand
 
 # Where the level keeps the unit
 STILL_STEPS = ("hold", "aboard")    # these steps of a level's list keep it where it is, or on what carries it,
@@ -61,7 +64,7 @@ def loose(driver, reads, sort, size):
     got = []
     for handle, listed, kind, at in driver.pool(reads):
         raw = driver.memory(at, size) if listed and kind == sort and at else None
-        if raw is not None and struct.unpack_from("<I", raw, PARENT_AT)[0] & 0xffff == 0xffff:
+        if raw is not None and struct.unpack_from("<I", raw, PARENT_AT)[0] & HANDLE_INDEX_MASK == NO_PARENT_INDEX:
             place = struct.unpack_from("<3f", raw, PLACE_AT)
             if all(math.isfinite(v) and abs(v) < 1e5 for v in place):
                 got.append((handle, place, raw))
@@ -69,10 +72,12 @@ def loose(driver, reads, sort, size):
 
 
 def lying(driver, reads):
-    """The weapons that lie about, but for blades, each a Weapon."""
+    """Return a list of loose weapons as Weapon records. Skip blades and weapons whose definitions cannot be read."""
     table = reads.get(driver.parts.watches.DEFINITIONS)
-    got = [Weapon(handle, place, driver.left_in(raw, table)) for handle, place, raw in loose(driver, reads, WEAPON_KIND, ROUNDS_AT + 4)] \
-        if isinstance(table, int) else []
+    if not isinstance(table, int):
+        return []
+    weapons = loose(driver, reads, WEAPON_KIND, ROUNDS_AT + struct.calcsize("<2h"))
+    got = [Weapon(handle, place, driver.left_in(raw, table)) for handle, place, raw in weapons]
     return [w for w in got if w.left is not None]
 
 
@@ -124,6 +129,12 @@ def step_of(driver, goal):
     return "stand" if what == "hold" and goal in FIRM_FLOOR else what
 
 
+def forget_trail(driver):
+    """Discard old positions and the shield readings that go with them when the unit is carried away."""
+    for key in ("trail", "trail_healed"):
+        driver.s.pop(key, None)
+
+
 def held_still(driver):
     """Whether the level keeps the unit where it is."""
     return bool(driver.s.get("later")) and step_of(driver, goal_now(driver)) in STILL_STEPS
@@ -163,7 +174,7 @@ class Arms(Rule):
     USES = ("calm", "dry", "enemy", "fight", "later_go", "later_level", "later_safe", "later_sample", "later_walk", "left_in",
             "log", "make_of", "memory", "middle_of_actor", "pool", "push", "restored", "rounds_now", "send", "shield", "take",
             "trigger", "where")
-    NEEDS = ("watches.DEFINITIONS", "watches.magazine_specs", "watches.weapon_specs")
+    NEEDS = ("set_backs.STAND_MORE", "watches.DEFINITIONS", "watches.magazine_specs", "watches.weapon_specs")
 
     # ---- the looks
 
@@ -205,7 +216,8 @@ class Arms(Rule):
     # ---- the weapon in hand
 
     def rounds_now(self, reads, blade=None):
-        # (without the numbers that mean nothing: the rounds of a weapon that fires from a charge, and a blade's charge)
+        # Give the driver corrected readings so it can count the ammunition left.
+        # A weapon that fires from a charge has no rounds. A blade has neither usable rounds nor a usable charge.
         watches, nothing = self.parts.watches, {}
         table = reads.get(watches.DEFINITIONS)
         for i in range(4):
@@ -226,7 +238,9 @@ class Arms(Rule):
         return super().trigger(f, tick, fire)
 
     def dry(self):
-        # (the driver takes one it has just picked up for loaded until ten bursts did nothing; what is left in it is read)
+        # On later levels, return True if the weapon in hand reads empty and the other has no known rounds.
+        # Use the driver's rule on earlier levels or if the reading for the weapon in hand is missing.
+        # The driver treats a newly picked up weapon as loaded until ten bursts do no damage.
         now, other = self.s.get("rounds") or (None, None)
         if not self.s.get("later") or now is None:
             return super().dry()
@@ -258,8 +272,9 @@ class Arms(Rule):
         return got
 
     def later_walk(self, seconds, tick, reads, pos, fw, goal):
-        # (over a planned way to one that is not in reach of a straight walk, but not while the level wants the unit to stand
-        # still, to use something or to board what is in reach: boarding.py's car_since)
+        # Plan a route to the chosen weapon if the unit cannot walk straight to it. take handles direct pickups.
+        # Keep the usual walk when the level requires the unit to stand still, use something or board a car
+        # within reach. boarding.py records the start of a boarding attempt in car_since.
         s, step = self.s, step_of(self, goal)
         w = s.get("loose")
         if w and (step in WALK_STEPS or step == "board" and not s.get("car_since")) and (self.dry() or scant(self, tick, pos)):
@@ -299,18 +314,19 @@ class Arms(Rule):
 
     def shield(self, seconds, tick, pos, fw):
         if held_still(self):
-            for k in ("retreat", "return", "trail", "trail_healed"):  # (on a ship the places it has walked are behind it)
-                self.s.pop(k, None)
-            return False
+            # On a ship the places the unit has walked are behind it.
+            forget_trail(self)
+            return no_way_back(self)
         return super().shield(seconds, tick, pos, fw)
 
     def restored(self, seconds, tick, pos):
         # (the driver stands long at a checkpoint it is set back to for the second time; with so few rounds only for its shield,
         # for what lies near is taken away meanwhile)
-        usual = self.o
+        table = self.parts.set_backs
+        usual = table.STAND_MORE
         if few(self):
-            self.o = dict(usual, restore_stand=0)
+            table.STAND_MORE = 0
         try:
             return super().restored(seconds, tick, pos)
         finally:
-            self.o = usual
+            table.STAND_MORE = usual

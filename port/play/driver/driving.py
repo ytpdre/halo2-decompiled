@@ -1,26 +1,43 @@
-"""At a vehicle's wheel: along the level's road, round what stands in the way, its gun at whoever is before it."""
+"""Drive along the road, steer around obstacles and fire at enemies.
+Start at ride, which handles one sample at the wheel. way_on chooses the heading.
+On level four the vehicle turns with the view. On level five gun_target can turn
+the view toward an enemy beside or behind the vehicle while it follows the road.
+wheel controls forward and reverse motion. tips and gets_out decide when to release the stick or leave the vehicle."""
 import math
 
-from driver.boarding import ON_FOOT, WALKED
+from driver.boarding import ON_FOOT, WALKED, nearest_road_point, nearest_segment, point_on_segment
 from driver.geometry import bearing, box, flat, half_turn, heading, inside, off_line, road_ahead
 from driver.levels import level4, level5
-from driver.look import LET_GO
+from driver.look import LET_GO, move_stick
 
-# the vehicle tips over: its upward axis under TIP and falling, or under TIP_LOST, from where one in two went on to
-# the ground; some 10 ticks later. The stick is let go for TIP_LONG ticks at most, for a slope of the road can
-# hold the axis there all the way
+# Release the stick when the vehicle starts to tip. Watch the vertical component of its upward axis.
+# Below 0.8, watch for a fall below TIP, a reading below TIP_LOST or a fall that reaches TIP_LOST
+# within six ticks at the current rate. About half the vehicles below TIP_LOST hit the ground
+# some 10 ticks later. Release the stick for at most TIP_LONG ticks because a slope can keep the axis low.
 TIP, TIP_LOST, TIP_LONG = 0.7, 0.4, 45
 # a way a tick under which it stands, and for so long that something holds it
 STANDS, STANDS_FOR = 0.02, 45
+ROADS = {4: level4.ROAD, 5: level5.ROAD}    # the levels whose road a vehicle is driven along
+BACK_TICKS = (30, 40, 50, 60)  # Reverse for 40 ticks on the first hold, cycling through these durations.
 HELD_MOST = 7               # so often held in one place it is left
 SIGHT, SHOT = 25.0, 22.0    # how near an enemy the view goes up or down to, and how near one is fired at
+MAX_STEER = 60.0           # degrees of yaw or pitch to correct in one sample before scaling by the gain
 SHOT_EVERY = 40             # ticks from shot to shot of the fifth level's vehicle, whose gun fires once a pull
+SHOT_NEAR = 5.5             # and no nearer than this: the burst reaches back to the unit
+SHOT_LEAD = 6               # ticks from a look to the shot that it leads to
+MAX_LEAD_SAMPLE_TICKS = 30  # two looks at a target farther apart than this do not tell where it goes
+MAX_TARGET_HEIGHT_DIFFERENCE = 4.0
+# how far beside its target a gun may point as it is fired: in degrees, or as a distance at the target where that is more.
+# First a gun that fires on, then that vehicle's
+AIMED, AIMED_SHOT = (6.0, 0.8), (2.5, 0.35)
 
 
 def round_bumps(at, aim, bumps, clear=2.2):
-    """The place to drive at from at, for one ahead at aim: beside the first of the bumps (places where the vehicle was
-    held, or where another one stands, each with the side to pass it by, 1 left or -1 right, and some with how far) that
-    lies less than clear off the line there. By a big one it goes on level with it until it is behind."""
+    """Return a point to steer toward from at, or aim itself if the path is clear.
+    A bump marks a place where the vehicle got stuck or another vehicle stands.
+    Its side is 1 for left or -1 for right. Its optional clear value overrides the default clearance.
+    Steer around the first bump within that distance of the path.
+    Keep steering alongside a wide bump until the vehicle passes it."""
     long = flat(at, aim)
     if long < 0.1:
         return aim
@@ -43,13 +60,15 @@ def round_bumps(at, aim, bumps, clear=2.2):
 class Driving:
     """The unit in a driver's seat, in s["ride"]: "i" the end of the stretch of road it is on, "went" the way
     driven, "slow" and "idle" how long it has stood, "held" how often something held it, "back" the tick until which
-    it goes backward, "bumps" what held it. Where it drives the move stick only goes ahead or back: the vehicle
-    turns the way the view does."""
+    it goes backward, "bumps" what held it. In the fourth level the move stick only goes ahead or back: the vehicle
+    turns the way the view does. The fifth level's goes where the stick points, counted from the view
+    (vehicle_update_direct_steering in src/vehicles.cpp), so its gun can point elsewhere: "aimed" is what at,
+    as (record, tick, place)."""
 
     def ride(self, seconds, tick, reads, pos):
-        """One sample at the wheel. True while the unit drives."""
+        """One sample at the wheel, on a level with a road. True while the unit drives."""
         s, seat = self.s, self.s.get("seat")
-        if not seat or seat["seat"] != 0:
+        if not seat or seat["seat"] != 0 or self.level not in ROADS:
             self.ride_over(seconds, tick, pos)
             return False
         r = self.ride_so_far(seconds, tick, pos, seat)
@@ -62,18 +81,19 @@ class Driving:
         if not ticks:
             return True                     # (the game stands: the last lines let go by themselves)
         r.update(went=r["went"] + moved, last=pos, tick=tick)
-        road, at = level5.ROAD if self.level == 5 else level4.ROAD, self.frame(pos)
+        road, at = ROADS[self.level], self.frame(pos)
         off, along = self.on_the_road(r, at, road)
         if along >= 1.0 and r["i"] >= len(road) - 1:
             if tick - r.get("left", -1000) > 60:
                 r["left"] = tick
                 self.log("t%d the road's end at %s" % (tick, self.where(pos)))
-                self.press_out()
+                self.press_seat_action()
             return True
         speed = math.hypot(*seat["speed"][:2])
         yaw, pitch = s.get("view") or self.view(s["facing"])
-        want = self.way_on(tick, reads, r, at, road, along, speed)
-        err, turn = half_turn(want - yaw), half_turn(want - bearing((0.0, 0.0), seat["forward"]))
+        want, foe = self.way_on(tick, reads, r, at, road, along, speed), self.gun_target(tick, r, pos)
+        err = half_turn((bearing(pos, foe.place) if foe else want) - yaw)
+        turn = half_turn(want - bearing((0.0, 0.0), seat["forward"]))
         self.learn_gain(r, yaw)
         stick = self.wheel(tick, reads, pos, r, seat, road, at, turn, off, along, ticks, moved)
         if self.tips(r, tick, seat["up"][2], stick, speed):
@@ -81,11 +101,14 @@ class Driving:
         stick = self.gets_out(tick, pos, r, seat, at, stick, ticks, moved)
         if stick is None:
             return True
-        up, fire = self.gun(pos, yaw, pitch)
-        r["push"] = yaw, max(-60.0, min(60.0, err))
-        lines = [(0, "stick left 0 %.3f" % stick), (50, "stick left 0 0")]
-        lines += self.steer_view(*(max(-60.0, min(60.0, e)) * r["gain"] for e in (err, up)), ticks,
-                                 3.0) + self.gun_lines(tick, r, fire)
+        up, fire = self.gun(pos, yaw, pitch, foe)
+        yaw_push, pitch_push = (max(-MAX_STEER, min(MAX_STEER, e)) for e in (err, up))
+        r["push"] = yaw, yaw_push
+        aside = math.radians(half_turn(want - yaw)) if self.level == 5 else 0.0
+        lines = [(0, "stick left %.3f %.3f" % move_stick(-stick * math.sin(aside), stick * math.cos(aside))),
+                 (50, "stick left 0 0")]
+        lines += self.steer_view(yaw_push * r["gain"], pitch_push * r["gain"], ticks, 3.0)
+        lines += self.gun_lines(tick, r, fire)
         self.send_timed(lines, self.running_pace(), {})
         if tick - r.get("said", -1000) >= 100:
             r["said"] = tick
@@ -139,10 +162,12 @@ class Driving:
 
     @staticmethod
     def on_the_road(r, at, road):
-        """Where on the road the vehicle is: the stretch, in r["i"], and as (how far beside it, how far along the
-        stretch, 0 to 1 and past 1)."""
+        """Find the vehicle's road segment and store the index of its second endpoint in r["i"].
+        Return the horizontal distance to the segment and the fraction traveled along it.
+        The fraction can exceed 1 when the vehicle passes the endpoint."""
         if r["i"] is None:
-            r["i"] = max(1, min(range(len(road)), key=lambda k: flat(road[k], at) + 4.0 * abs(road[k][2] - at[2])))
+            r["i"] = max(1, nearest_road_point(road, at))
+        # Account for height here so the vehicle follows the right stretch where the road crosses itself.
         line, r["i"] = min(((off_line(road[k - 1], road[k], at), k)
                             for k in range(max(1, r["i"] - 1), min(len(road), r["i"] + 4))),
                            key=lambda found: found[0].beside + max(0.0, abs(found[0].height - at[2]) - 1.5))
@@ -165,9 +190,9 @@ class Driving:
             if v.handle == r["handle"] or flat(q, at) > 16.0 or abs(q[2] - at[2]) > 4.0:
                 continue
             clear = 1.1 + 0.55 * self.rides(True)[v.kind]               # (no wider, or it is a pillar that is hit)
-            a, b = min(((road[k - 1], road[k]) for k in range(max(1, r["i"] - 1), min(len(road), r["i"] + 5))),
-                       key=lambda line: off_line(*line, q).beside)
-            if v.speed < 0.05 and off_line(a, b, q).beside >= clear - 0.2:
+            ends = range(max(1, r["i"] - 1), min(len(road), r["i"] + 5))
+            a, b, line = nearest_segment(road, q, ends)
+            if v.speed < 0.05 and line.beside >= clear - 0.2:
                 continue                    # (it stands beside the road)
             # (how far left of it the road is)
             left = ((b[0] - a[0]) * (a[1] - q[1]) - (b[1] - a[1]) * (a[0] - q[0])) / max(1e-6, flat(a, b))
@@ -200,7 +225,10 @@ class Driving:
         stands = moved < STANDS * ticks
         stick = 1.0 if abs(turn) < 50.0 else 0.6 if abs(turn) < 100.0 else 0.0
         # (one on wheels does not turn while it stands)
-        r["idle"] = 0 if stick else r["idle"] if r["idle"] >= STANDS_FOR else r["idle"] + ticks if stands else 0
+        if stick:
+            r["idle"] = 0
+        elif r["idle"] < STANDS_FOR:
+            r["idle"] = r["idle"] + ticks if stands else 0
         if r["idle"] >= STANDS_FOR:
             stick = 0.6
         if r["back"] > tick:
@@ -211,7 +239,7 @@ class Driving:
             r["slow"] = r["slow"] + ticks if stands and stick else 0
             if r["slow"] >= STANDS_FOR:
                 r.update(slow=0, held=r["held"] + 1, held_at=max(r.get("held_at", 0.0), gone))
-                r["back"], stick = tick + 30 + 10 * (r["held"] % 4), -1.0
+                r["back"], stick = tick + BACK_TICKS[r["held"] % len(BACK_TICKS)], -1.0
                 self.bump(r, at, heading((0.0, 0.0), seat["forward"]) - self.s["start_facing"], road)
                 self.log("t%d the vehicle stands at %s, %.1f off the road, %+.0f degrees to turn: back (%d); round "
                          "it: %s" % (
@@ -233,10 +261,10 @@ class Driving:
             if old["n"] % 2:
                 old["side"] = -old["side"]
             return
-        a, b = min(((road[k - 1], road[k]) for k in range(max(1, r["i"] - 1), min(len(road), r["i"] + 2))),
-                   key=lambda line: off_line(*line, q).beside)
-        k = max(0.0, min(1.0, off_line(a, b, q).along))
-        to = a[0] + k * (b[0] - a[0]) - q[0], a[1] + k * (b[1] - a[1]) - q[1]
+        ends = range(max(1, r["i"] - 1), min(len(road), r["i"] + 2))
+        a, b, line = nearest_segment(road, q, ends)
+        nearest = point_on_segment(a, b, line.along)
+        to = nearest[0] - q[0], nearest[1] - q[1]
         r["bumps"].append({"at": q, "n": 1, "side": 1 if to[1] * math.cos(way) - to[0] * math.sin(way) >= 0.0 else -1})
 
     def tips(self, r, tick, up, stick, speed):
@@ -269,9 +297,10 @@ class Driving:
         return not tip["over"]
 
     def gets_out(self, tick, pos, r, seat, at, stick, ticks, moved):
-        """Out of a vehicle that was held too often, or lies on its side (it is turned back up then, and entered
-        again), and before the gap at the last tunnel's end, through which none goes: the move stick, or None
-        while the unit gets out."""
+        """Return the move stick setting, or None while the unit gets out of the vehicle.
+        Leave a vehicle that gets stuck too often or stays on its side. The unit can turn a tipped
+        vehicle upright and get back in. Leave before the gap at the last tunnel's end because
+        no vehicle fits through it. Reverse first if the vehicle could roll into the gap and block it."""
         gap = self.goal == 1065 and at[1] > level4.LAST_GAP
         if gap and 0 <= tick - r.get("gap_at", -1000) < 75:
             return None
@@ -287,22 +316,39 @@ class Driving:
             r["gap_at"] = tick
         if gap or stuck:
             self.s.setdefault("board_bad", {})[r["handle"]] = tick
-        self.press_out()
+        self.press_seat_action()
         r.update(held=0, over=0)
         return None
 
     # ---- the gun
 
-    def gun(self, pos, yaw, pitch):
-        """How many degrees the view goes up, a little down along the road or to the nearest enemy if ahead,
-        and whether to fire at that one."""
-        foe = min(self.foes(pos, SIGHT), key=lambda a: math.dist(a.place, pos), default=None)
+    def gun_target(self, tick, r, pos):
+        """The enemy that the fifth level's vehicle turns its gun to as it drives on, in the place where the shot will find
+        it: the nearest that sees the unit, or None. Those it has passed go on shooting at the unit from beside and
+        behind. In other levels the gun turns with the vehicle and has no target of its own."""
+        if self.level != 5:
+            r["aimed"] = None
+            return None
+        near = [a for a in self.foes(pos, SHOT, MAX_TARGET_HEIGHT_DIFFERENCE)
+                if self.sees(a) and flat(a.place, pos) >= SHOT_NEAR]
+        foe = min(near, key=lambda a: flat(a.place, pos), default=None)
+        record, then, was = r.get("aimed") or (None, tick, None)
+        r["aimed"] = foe and (foe.record, tick, foe.place)
+        if foe is None or foe.record != record or not 0 < tick - then <= MAX_LEAD_SAMPLE_TICKS:
+            return foe
+        lead_fraction = SHOT_LEAD / (tick - then)       # (of the way that it went between the two looks)
+        return foe._replace(place=tuple(b + lead_fraction * (b - a) for a, b in zip(was, foe.place)))
+
+    def gun(self, pos, yaw, pitch, foe=None):
+        """How many degrees the view goes up, a little down along the road or to foe, else to the nearest enemy if
+        ahead, and whether to fire at that one."""
+        foe = foe or min(self.foes(pos, SIGHT), key=lambda a: math.dist(a.place, pos), default=None)
         if foe is None:
             return -4.0 - pitch, False
         far, aside = flat(foe.place, pos), abs(half_turn(bearing(pos, foe.place) - yaw))
         up = math.degrees(math.atan2(foe.place[2] - pos[2] - 0.2, max(0.5, far))) if aside <= 25.0 else -4.0
-        near = 3.5 if self.level == 5 else 0.0              # (that one's shot bursts)
-        return up - pitch, aside <= max(6.0, math.degrees(math.atan2(0.8, max(0.5, far)))) and near <= far <= SHOT
+        near, (degrees, way) = (SHOT_NEAR, AIMED_SHOT) if self.level == 5 else (0.0, AIMED)
+        return up - pitch, aside <= max(degrees, math.degrees(math.atan2(way, max(0.5, far)))) and near <= far <= SHOT
 
     def gun_lines(self, tick, r, fire):
         """The trigger held while the gun is to fire, told again at each sample, or its lines would let it go; pulled

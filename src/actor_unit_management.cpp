@@ -1,7 +1,10 @@
 // @flags /O2 /Gr
 /* How the AI gives an actor control of a unit or swarm, assigns its squad and team and checks its weapons.
+   It also samples motion, predicts where shots start and resets controls when AI is disabled.
    Actors in a group (clump) share records of known objects (props).
    These functions also detach actors and clear references to props, objects and places that are gone.
+   A structure BSP is one loadable section of the level.
+   ai_object_get gives a partial view. The casts to s_unit_record expose the offhand slot, actor and team.
    Start at actor_initialize_unit_controller and actor_create_with_swarm_support, at the end. */
 
 #include "object_kinds.h"
@@ -54,7 +57,6 @@
 
 enum
 {
-	k_team_unspecified = 0,
 	k_neutral_aiming_mode = 1,
 	k_character_variant_capacity = 64
 };
@@ -104,8 +106,8 @@ long actor_unit_offhand_weapon(long actor_index)
 	return result;
 }
 
-// Checks whether the actor can fire its active weapon. Melee weapons never qualify.
-// Only the actor's own unit can impose a firing restriction, even when a gunner uses another unit's weapon.
+// Returns true if the actor has an active non-melee weapon and its own unit, if any, permits firing.
+// Only the actor's own unit can impose this restriction, even when a gunner uses another unit's weapon.
 // @retail 0x1e2030
 bool actor_can_fire(long actor_index)
 {
@@ -165,8 +167,8 @@ void actor_take_control(long actor_index, long unit_index)
 	// The unit index stays on the stack to match the original's code.
 	long const *unit_reference = &unit_index;
 	s_actor_view *actor = actor_get(actor_index);
-	s_ai_object *unit = ai_object_get(*unit_reference);
-	long old_actor = ((s_unit_record *)unit)->actor_index;
+	s_unit_record *unit = (s_unit_record *)ai_object_get(*unit_reference);
+	long old_actor = unit->actor_index;
 	if (old_actor != actor_index)
 	{
 		if (old_actor != NONE)
@@ -174,7 +176,7 @@ void actor_take_control(long actor_index, long unit_index)
 		if (actor->unit_index != NONE)
 			actor_unlink_from_unit(actor_index);
 		actor->unit_index = *unit_reference;
-		((s_unit_record *)unit)->actor_index = actor_index;
+		unit->actor_index = actor_index;
 		unit_set_active(*unit_reference, true);
 	}
 }
@@ -196,6 +198,7 @@ void actor_neutralize_unit_controls(long unit_index)
 	unit_set_active(unit_index, false);
 }
 
+// Returns the common object fields, including the parent link used to find the root.
 PRIVATE inline s_object_common_datum *actor_query_object(long index)
 {
 	return (s_object_common_datum *)ai_object_get(index);
@@ -232,14 +235,15 @@ void actor_sample_object_motion(long object_index, s_actor_perception_origin *sa
 		memcpy(point_output, &marker.matrix.position, sizeof(point3f));
 	}
 	else
-		memcpy(point_output, &point_output[1], sizeof(point3f)); /* The position follows the sight point. */
+		memcpy(point_output, &point_output[1], sizeof(point3f)); /* Copy sample->position, which follows the sight point. */
 	object_root_read_velocities(object_index, &(*sample_reference)->velocity, NULL);
 	s_object_common_datum *root = actor_query_object(actor_query_root(object_index));
 	(*sample_reference)->location = root->location;
 }
 
-// Chooses the variant for a new unit of a character: the one that the fewest of its actors have now, at
-// random among equals. Returns the model variant override, or 0 when the character has no usable variant.
+// Return the model variant override for a new unit of this character, or 0 if none is available.
+// If the character lists one variant, return its override directly. Otherwise, count how many
+// of the character's units use each eligible variant. Choose at random among the least used.
 // @retail 0x1e06b0
 long actor_choose_character_variant(long tag_index)
 {
@@ -315,8 +319,8 @@ void actor_assign_allegiance(long actor_index, short team)
 		((s_unit_record *)ai_object_get(actor->unit_index))->team = team;
 }
 
-// Stops all active actors when AI is switched off: units get neutral controls, and the creatures of
-// swarms have their orientation reset. The actors are marked for reactivation.
+// Give awake actors' units neutral controls and reset swarm creatures' orientation when AI is switched off.
+// Mark the actors for reactivation. They stay awake.
 // @retail 0x1e3240
 void actor_on_ai_disabled(void)
 {
@@ -333,9 +337,9 @@ void actor_on_ai_disabled(void)
 	}
 }
 
-// Gives up the actor's firing position, a movement goal that is a firing position (types 4 to 6) and the
-// four positions in its history, and tells the behaviors. With dynamic_only set, goal and history lose only dynamic
-// firing points.
+// Gives up the actor's firing position, clears firing position goals (types 4 to 6) and the four
+// positions in its history, and notifies the behaviors. With dynamic_only set, the goal and history
+// lose only positions created around an object while the game runs.
 // @retail 0x1e22d0
 void actor_release_position_claims(long actor_index, bool dynamic_only)
 {
@@ -371,8 +375,9 @@ void actor_release_position_claims(long actor_index, bool dynamic_only)
 	}
 }
 
-// Clears a removed prop reference from the actor's targets, threats, hazards, goals,
-// direction override, idle aim and idle gaze, then notifies the swarm and active behaviors.
+// Makes the actor forget a removed prop reference and notifies the swarm and active behaviors.
+// Clear matching targets, threats, hazards, direction override, idle aim and idle gaze.
+// Cancel a matching prop goal without erasing the stored goal_prop_ref_index.
 // @retail 0x1e2150
 void actor_on_prop_removed(long actor_index, long prop_ref_index)
 {
@@ -419,7 +424,8 @@ void actor_on_prop_removed(long actor_index, long prop_ref_index)
 	}
 }
 
-/* Keeps the loaded section of the level (BSP) but clears the leaf and cluster within it. */
+/* Clears the location within the loaded section of the level (BSP). The leaf identifies a
+   region of space and the cluster groups leaves for visibility tests. The BSP index stays current. */
 PRIVATE inline void location_make_empty(s_location *location)
 {
 	location->leaf_index = NONE;
@@ -439,7 +445,7 @@ void actor_clear_bsp_locations(long actor_index)
 	actor_reset_state(actor_index);
 	if (actor->goal_type == _goal_point)
 		actor->goal_sector_index = NONE;
-	actor->destination_node = NONE;
+	actor->destination_sector_index = NONE;
 	if (actor->is_swarm && actor->swarm_index != NONE)
 		swarm_creatures_clear_bsp_locations(actor->swarm_index);
 	for (short i = 0; i <= actor->current; ++i)
@@ -450,16 +456,19 @@ void actor_clear_bsp_locations(long actor_index)
 	}
 	s_iterator iterator;
 	actor_prop_iterator_begin(actor_index, &iterator);
-	s_prop_node_view *prop;
-	while ((prop = (s_prop_node_view *)actor_advance_contact_walk(&iterator)) != NULL)
+	s_prop_datum *prop_ref;
+	while ((prop_ref = actor_advance_contact_walk(&iterator)) != NULL)
 	{
+		// The observation can belong to the shared prop or to this actor's tracking record.
 		/* The pragma keeps the next call from being inlined, to match the original's code. */
 #pragma inline_depth(0)
-		s_actor_object_observation *prop_block = prop_state_get_from_ref((s_prop_datum *)prop);
+		s_actor_object_observation *observation = prop_state_get_from_ref(prop_ref);
 #pragma inline_depth()
-		s_prop_tracking_view *view = (s_prop_tracking_view *)prop_node_view(prop);
-		location_make_empty(&prop_block->location);
-		prop_block->sector_index = NONE;
+		// prop_node_view calls prop_view_get_from_node through the behavior's partial view.
+		// The wrapper preserves the original inlining. The full tracking view has the search fields.
+		s_prop_tracking_view *view = (s_prop_tracking_view *)prop_node_view((s_prop_node_view *)prop_ref);
+		location_make_empty(&observation->location);
+		observation->sector_index = NONE;
 		if (view && view->search_mode == _search_investigation_point)
 		{
 			view->is_joint_search_complete = false;
@@ -550,8 +559,10 @@ void actor_on_object_deleted(long actor_index, long object_index)
 /* Free the actor after detaching its unit or swarm and notifying the other actors.
    Stop its behaviors, withdraw from shared behaviors, leave the squad and clump,
    and release its prop references and firing positions.
-   For a casualty, squad_remove_actor keeps the squad count and the assault records
-   a casualty for eligible characters.
+   For a casualty, squad_remove_actor keeps the squad count.
+   The game tracks casualties among characters with the assault flag to decide when
+   actors call out an assault. Removing one of these actors reduces the number still
+   present and cancels its pending call. A casualty also adds to the casualty count.
    The __stdcall declaration matches the original's code. */
 // @retail 0x1e1a00 standard
 void __stdcall actor_release_and_unlink(long actor_index, bool count_casualty)
@@ -684,7 +695,8 @@ extern short const g_actor_default_team_table[k_character_default_team_count];
 // Creates a unit controller and returns its actor index, or NONE on failure.
 // If creation fails, the unit keeps its controller. Taking control frees the old actor before
 // placement, so failed placement leaves the unit without a controller.
-// The squad's team takes precedence over the unit's team, then the class default.
+// Prefer the team in the scenario's squad placement, then the unit's current team,
+// then the class default. Joining the squad can already have changed the unit's team.
 // start_inactive suppresses behavior ticks until activity resumes.
 // @retail 0x1e0160
 long __stdcall actor_initialize_unit_controller(long character_index, long squad_index, long unit_index, bool start_inactive)
@@ -709,33 +721,35 @@ long __stdcall actor_initialize_unit_controller(long character_index, long squad
 				actor_add_to_unassigned_list(actor_index);
 			else
 			{
-			// If the index contains only the slot number, fill its high bits with the squad's identifier.
-			if (!(squad_index & k_squad_identifier_mask))
-				resolved_squad = (squad->salt << k_record_pool_salt_shift) |
+				// If the index contains only the slot number, fill its high bits with the squad's identifier.
+				if (!(squad_index & k_squad_identifier_mask))
+					resolved_squad = (squad->salt << k_record_pool_salt_shift) |
 						(squad_index & k_record_pool_index_mask);
 				squad_add_actor(actor_index, (short)resolved_squad, false);
 			}
 			s_unit_record *unit = (s_unit_record *)ai_object_get(*unit_reference);
 
 			// Prefer the placed squad team, then the unit team, then the character default.
-			short entry_team = k_team_unspecified;
+			short entry_team = k_actor_team_unspecified;
 			if (resolved_squad != NONE)
 			{
+				// squad_data supplies the bytes of g_scenario->squads.
+				// Byte addressing of the squad placement preserves the code around the null test.
 				s_squad_placement_definition *entry = (s_squad_placement_definition *)(g_scenario->squad_data +
 					(resolved_squad & k_record_pool_index_mask) * (long)sizeof(s_squad_placement_definition));
 				if (entry)
 					entry_team = entry->team;
 			}
-			// The unit's team is read as a 16-bit value to match the original's code.
+			// Byte addressing keeps the original 16-bit read of unit->team.
 			short unit_team;
-			if (entry_team != k_team_unspecified)
+			if (entry_team != k_actor_team_unspecified)
 				actor_assign_allegiance(actor_index, entry_team);
 			else if (unit && (unit_team = *(short *)((byte *)unit + (long)offsetof(s_unit_record, team))) != NONE &&
-				unit_team != k_team_unspecified)
+				unit_team != k_actor_team_unspecified)
 				actor_assign_allegiance(actor_index, unit_team);
 			else
 				actor_assign_allegiance(actor_index, g_actor_default_team_table[actor->behavior_class]);
-			if (squad && !squad->team_byte && actor->team != k_team_unspecified)
+			if (squad && !squad->team_byte && actor->team != k_actor_team_unspecified)
 				squad->team_byte = (byte)actor->team;
 			actor->activity_mode = *inactive_reference ? _activity_inactive : _activity_intermediate;
 
@@ -781,33 +795,35 @@ long __stdcall actor_create_with_swarm_support(long character_index, long squad_
 				actor_add_to_unassigned_list(actor_index);
 			else
 			{
-			// If the index contains only the slot number, fill its high bits with the squad's identifier.
-			if (!(squad_index & k_squad_identifier_mask))
-				squad_index = (squad->salt << k_record_pool_salt_shift) |
+				// If the index contains only the slot number, fill its high bits with the squad's identifier.
+				if (!(squad_index & k_squad_identifier_mask))
+					squad_index = (squad->salt << k_record_pool_salt_shift) |
 						(squad_index & k_record_pool_index_mask);
 				squad_add_actor(actor_index, (short)squad_index, false);
 			}
 			s_unit_record *unit = *unit_reference != NONE ? (s_unit_record *)ai_object_get(*unit_reference) : NULL;
 
 			// Prefer the placed squad team, then the unit team, then the character default.
-			short entry_team = k_team_unspecified;
+			short entry_team = k_actor_team_unspecified;
 			if (squad_index != NONE)
 			{
+				// squad_data supplies the bytes of g_scenario->squads.
+				// Byte addressing of the squad placement preserves the code around the null test.
 				s_squad_placement_definition *entry = (s_squad_placement_definition *)(g_scenario->squad_data +
 					((squad_index & k_record_pool_index_mask)) * (long)sizeof(s_squad_placement_definition));
 				if (entry)
 					entry_team = entry->team;
 			}
-			// The unit's team is read as a 16-bit value to match the original's code.
+			// Byte addressing keeps the original 16-bit read of unit->team.
 			short unit_team;
-			if (entry_team != k_team_unspecified)
+			if (entry_team != k_actor_team_unspecified)
 				actor_assign_allegiance(actor_index, entry_team);
 			else if (unit && (unit_team = *(short *)((byte *)unit + (long)offsetof(s_unit_record, team))) != NONE &&
-				unit_team != k_team_unspecified)
+				unit_team != k_actor_team_unspecified)
 				actor_assign_allegiance(actor_index, unit_team);
 			else
 				actor_assign_allegiance(actor_index, g_actor_default_team_table[actor->behavior_class]);
-			if (squad && !squad->team_byte && actor->team != k_team_unspecified)
+			if (squad && !squad->team_byte && actor->team != k_actor_team_unspecified)
 				squad->team_byte = (byte)actor->team;
 			actor->activity_mode = *inactive_reference ? _activity_inactive : _activity_intermediate;
 

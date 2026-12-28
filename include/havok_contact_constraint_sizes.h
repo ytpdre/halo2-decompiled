@@ -1,5 +1,7 @@
-/* A contact constraint keeps a stable ID for each point even when its slot changes. The owning island
-   adjusts the space reserved for solver rows as the pair gains and loses points. */
+/* A contact constraint keeps a stable ID for each point even when its slot changes.
+   An island is a group of bodies that the solver handles together. The island adjusts
+   the space reserved for solver rows as the pair gains and loses points.
+   Each row handles one direction of force or torque. */
 
 #ifndef HAVOK_CONTACT_CONSTRAINT_SIZES_H
 #define HAVOK_CONTACT_CONSTRAINT_SIZES_H
@@ -67,7 +69,8 @@ struct s_havok_solver_contact_point
 	__m128 normal;
 };
 
-/* The constraint keeps one property record per point in the same order. */
+/* The constraint keeps one property record per point. Removal shifts the properties
+   immediately. The next refresh puts the geometry in the same order. */
 struct s_havok_contact_property
 {
 	float impulse;

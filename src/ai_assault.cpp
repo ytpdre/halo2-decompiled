@@ -3,6 +3,7 @@
 
 #include "ai_assault.h"
 #include "character_tag_accessors.h"
+#include "tag_links.h"
 #include "props.h"
 #include "base_definitions.h"
 #include "ai_globals_definition.h"
@@ -19,6 +20,7 @@ enum
 {
 	k_assault_tick_limit = 5000,
 	k_assault_casualty_threshold = 3,
+	k_unassigned_speaker_byte = 0xff,
 	k_assault_dialogue_priority = 0xe,
 	_dialogue_assault_waiting = 0x10,
 	_dialogue_assault_active = 0x11,
@@ -57,8 +59,10 @@ void ai_assault_schedule_dialogue(bool ending_assault);
 
 #define ASSAULT_STATE ((s_ai_assault_state *)g_ai_assault_state)
 
-// Starts and ends the group assault and requests its callouts. A run of casualties starts the assault.
-// The AI globals tag limits its duration and how long its members can lose sight of their targets.
+// Starts and ends the group assault and requests its callouts.
+// Three counted casualties start the assault. Only actors with the character's assault bit set count.
+// A gap of more than ten seconds since the last casualty clears the count.
+// The AI globals tag limits the assault's duration and how long its members can lose sight of their targets.
 // Reads the shared state at each use so the compiler reloads it across dialogue calls.
 // @retail 0x2959c0
 void ai_assault_update()
@@ -158,8 +162,9 @@ struct s_ai_assault_flags
 	dword other4 : 28;
 };
 
-// Returns the character flags that determine whether this actor can join the assault, or NULL
-// if neither the character nor its parents supply general settings.
+// Returns the character flags that determine whether this actor can speak an assault line
+// and count as an assault casualty. Returns NULL if neither the character nor its parents
+// supply general settings.
 // As in actor_create, stop at the first character with general settings, even if its assault bit is clear.
 // Keep the parent walk inline here so the speaker loop reads the eligibility bit directly.
 __forceinline s_ai_assault_flags *ai_assault_get_character_flags(long actor_index)
@@ -167,7 +172,7 @@ __forceinline s_ai_assault_flags *ai_assault_get_character_flags(long actor_inde
 	long index = actor_get(actor_index)->character_index;
 	while (index != NONE)
 	{
-		s_character_definition *definition = (s_character_definition *)g_tag_instances[index & 0xffff].bytes;
+		s_character_definition *definition = (s_character_definition *)g_tag_instances[index & k_tag_index_mask].bytes;
 		if (definition->general_settings.count > 0)
 			return (s_ai_assault_flags *)definition->general_settings.address;
 		index = definition->parent_index;
@@ -175,6 +180,7 @@ __forceinline s_ai_assault_flags *ai_assault_get_character_flags(long actor_inde
 	return NULL;
 }
 
+// Returns the first speaker slot tied at the cutoff, or NONE if no score matches.
 __forceinline short ai_assault_find_score(real const *scores, real cutoff)
 {
 	for (short speaker = 0; speaker < k_assault_speaker_count; speaker++)
@@ -188,6 +194,7 @@ __forceinline short ai_assault_find_score(real const *scores, real cutoff)
 // Picks eligible actors to announce the start or end of the assault and staggers their calls.
 // Favors nearby targets. At the end of the assault, targets within range that are outside the
 // perceived and just-lost states earn a bonus.
+// Filling the actor indices with 0xff gives every unassigned speaker slot the index NONE.
 // @retail 0x295bd0
 void ai_assault_schedule_dialogue(bool ending_assault)
 {
@@ -196,7 +203,7 @@ void ai_assault_schedule_dialogue(bool ending_assault)
 	real scores[k_assault_speaker_count];
 	memset(scores, 0, sizeof(scores));
 	long actor_indices[k_assault_speaker_count];
-	memset(actor_indices, 0xff, sizeof(actor_indices));
+	memset(actor_indices, k_unassigned_speaker_byte, sizeof(actor_indices));
 
 	// Only active actors with an eligible character and a unit can speak.
 	s_actor_iterator iterator;
@@ -216,6 +223,7 @@ void ai_assault_schedule_dialogue(bool ending_assault)
 			long prop_ref_index = actor->prop_ref_index;
 			if (prop_ref_index != NONE)
 			{
+				// The prop reference holds this actor's distance to the target and its current awareness of it.
 				s_prop_node_view *prop = prop_node_get(prop_ref_index);
 				if (prop->distance < k_assault_callout_range)
 				{

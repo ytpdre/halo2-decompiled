@@ -37,8 +37,8 @@ def load_probe():
     return load_file(ROOT / "port" / "probe.py", "port_probe")
 
 
-def probe_settings(args, probe):
-    """What port/probe.py's command() reads, with the C++ standard and the calling convention its own options default to."""
+def link_options_for_probe(args):
+    """Translate link options into probe arguments, supplying the probe's defaults for C++ and calling convention."""
     clang = args.compiler == "clang"
     return argparse.Namespace(**dict(vars(args), std="gnu++11" if clang else None, cc="fastcall" if clang else "cdecl",
                                      compat="port/compat", strip_asm=False, objects=False, host_dirs=[]))
@@ -46,7 +46,7 @@ def probe_settings(args, probe):
 
 def base_command(args, probe):
     """The probe's syntax-only command for this compiler, without the file, and in words where its flags come from."""
-    settings, marker = probe_settings(args, probe), "@FILE@"
+    settings, marker = link_options_for_probe(args), "@FILE@"
     command = [word for word in probe.command(settings, marker, ROOT / "build" / "port") if word != marker]
     if "-fsyntax-only" not in command:
         command.insert(1, "-fsyntax-only")
@@ -72,11 +72,12 @@ def game_command(args, probe):
         added = ["-O" + args.game_opt] + GAME_OPT_FLAGS[args.compiler]
         command += added
         source += ", optimised (--game-opt %s: %s)" % (args.game_opt, " ".join(added))
-    command += ["-D" + define for define in args.define] + list(args.flag)
+    defines = ["-D" + define for define in args.define]
+    command += defines + list(args.flag)
     if args.flag:
         source += ", with " + " ".join(args.flag)
-    if args.define:
-        source += ", with " + " ".join("-D" + define for define in args.define)
+    if defines:
+        source += ", with " + " ".join(defines)
     return command, source
 
 
@@ -215,7 +216,8 @@ HOST_MEMBER_CALL_DEFINE = "-D__thiscall=__attribute__((cdecl))"
 
 
 def linux_name_defines(args, src):
-    """The macros a port file gets in a link with Linux names; none in the port's own compiler's."""
+    """Return the extra macros a port file needs when the game objects use Linux names.
+    Return an empty list when the objects use Microsoft names."""
     if microsoft_names(args):
         return []
     return ([HOST_MEMBER_CALL_DEFINE] if src.endswith(".c") else []) + \

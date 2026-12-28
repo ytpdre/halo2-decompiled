@@ -3,14 +3,15 @@
 #include "network_memory_initialize.cpp"
 
 /* Construct the holder in storage and its page heap in arena.
-   page_counter points to the holder's count of pages in use, separate from its count of live blocks. */
+   Return null if the holder does not fit. On success, set *page_counter to point
+   to the holder's count of pages in use. It counts live blocks separately. */
 extern "C" s_allocator_globals *__cdecl test_holder(void *storage, unsigned bytes, void *arena, long size,
 	long **page_counter)
 {
 	if (bytes < sizeof(s_allocator_holder))
 		return 0;
 	s_allocator_holder *holder = new (storage) s_allocator_holder(arena, size);
-	*page_counter = &holder->blocks;
+	*page_counter = &holder->pages_in_use;
 	return (s_allocator_globals *)holder;
 }
 

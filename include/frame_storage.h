@@ -20,7 +20,8 @@ enum e_view_mode
 {
 	_view_mode_screen = 0,
 	_view_mode_screen_copy = 1,  /* into _render_target_screen_copy, without interface */
-	_view_mode_small = 2,  /* k_small_view_size pixels square, in one pass without interface or effects */
+	_view_mode_small = 2,  /* k_small_view_size pixels square, in one pass without the interface,
+	                         lens flares, bloom or depth blur. Scenario screen effects have their own checks. */
 	k_small_view_size = 128,
 };
 
@@ -30,8 +31,8 @@ enum e_screen_flash_blend
 	_screen_flash_off = 0,
 	_screen_flash_alpha = 1,
 	_screen_flash_subtract = 2,
-	_screen_flash_maximum = 3,  /* the brighter of the picture and the color */
-	_screen_flash_minimum = 4,  /* the darker of the two */
+	_screen_flash_maximum = 3,  /* Takes the larger value in each color channel. */
+	_screen_flash_minimum = 4,  /* Takes the smaller value in each color channel. */
 	_screen_flash_invert = 5,
 	_screen_flash_tint = 6,
 };
@@ -45,14 +46,14 @@ struct s_frame_camera
 	vector3f forward;
 	vector3f up;
 	bool unused24;
-	byte unknown25[3];
+	byte padding_after_unused24[3];
 	real angle; /* Vertical field of view in radians. */
 	byte scale[4]; /* The camera's field of view ratio, stored as a real. */
 	short top;
 	short left;
 	short bottom;
 	short right;
-	byte safe_area[8]; /* Pixel rectangle spanned by the field of view. */
+	byte safe_area[8]; /* Pixel rectangle that sets the center and vertical span of the field of view. */
 	real near_distance; /* Clip distances are in world units. Zero selects the camera's near clip plane. */
 	real far_distance;
 	byte near_clip_plane_and_crop[0x74 - 0x48]; /* Also holds the optional pixel offset. */
@@ -61,8 +62,10 @@ struct s_frame_camera
 CHECK_SIZE(s_frame_camera, 0x74);
 
 /* view_stack_activate_frame copies an s_saved_frame_view here. The camera rectangle also has
-   an unsigned view. The projection starts with the world-to-camera matrix. The field named
-   transform takes points back to world space. */
+   an unsigned view. The projection starts with the world-to-camera matrix. Its inverse,
+   camera_to_world, takes points back to world space. The four view edges follow.
+   The remaining 18 values hold a 4 by 4 projection matrix and the horizontal and vertical
+   screen scales (projection_storage.h). */
 struct s_frame_storage
 {
 	union
@@ -70,9 +73,10 @@ struct s_frame_storage
 		byte data[k_frame_storage_bytes];
 		struct
 		{
-			short index; /* Player view 0 to 3, or NONE for the shared overlay and menu scenes. */
+			short index; /* Player view 0 to 3, or NONE for the shared overlay and menu scenes.
+			   Whole frames drawn by a callback or for the interface alone leave this at zero. */
 			short mode; /* e_view_mode */
-			word unknown04; /* Copied from the saved view and never read. */
+			word unused_view_word; /* Copied from the saved view and never read. */
 			byte unused_view_flag;  /* Every view leaves this flag clear. */
 			byte scaled; /* Enables viewport scaling. */
 			byte target_clear_settings[0x10]; /* clears_target through clear_color in s_saved_frame_view. */
@@ -81,7 +85,7 @@ struct s_frame_storage
 				s_frame_camera camera;
 				struct
 				{
-					byte unknown18[0x30]; /* Start of camera through scale. */
+					byte camera_before_rectangle[0x30]; /* Start of camera through scale. */
 					word top;
 					word left;
 					word bottom;
@@ -96,7 +100,7 @@ struct s_frame_storage
 					transform4x3f world_to_camera;
 					union
 					{
-						transform4x3f transform;
+						transform4x3f camera_to_world;
 						struct
 						{
 							byte camera_to_world_scale[4];
@@ -108,6 +112,8 @@ struct s_frame_storage
 					real view_right_edge;
 					real view_bottom_edge;
 					real view_top_edge;
+					real projection_matrix[4][4]; /* Rows in the order written by view_compute_projection_matrices. */
+					point2f screen_scale; /* Pixels per world unit at a depth of one. */
 				};
 			};
 
@@ -117,7 +123,7 @@ struct s_frame_storage
 			byte background_color[0xc];
 			byte is_sky_visible;
 			byte covers_sky;
-			byte unknown15e[0xa]; /* Includes the far clip distance and its enable flag. */
+			byte far_clip_settings[0xa]; /* Includes the far clip distance and its enable flag. */
 			vector3f first_layer_color;
 			real first_layer_amount;
 			real first_layer_start;
@@ -152,20 +158,20 @@ struct s_frame_storage
 			real plane_viewer_depth;
 			byte plane_start_distance[4];
 			byte draws_layers_with_plane;
-			byte unknown261[3];
+			byte padding_after_draws_layers_with_plane[3];
 			real layers_fraction;
 			real first_layer_priority;
 
 			bool sets_fog;
-			byte unknown26d[3];
+			byte padding_after_sets_fog[3];
 			/* The flash has a blend mode (e_screen_flash_blend), strength and color. */
 			long flash_blend_mode;
 			real flash_amount;
 			color4f flash_color;
-			byte unknown288[8];
+			byte unknown288[8]; /* The first four bytes are cleared and never read. */
 			/* The view can have no exposure state, in which case this pointer is NULL. */
 			s_exposure_state *exposure;
-			byte unknown294[4]; /* The first byte holds unused_effect_flag. */
+			byte unused_effect_flag_and_padding[4]; /* The first byte holds unused_effect_flag. */
 		};
 	};
 };
@@ -175,9 +181,11 @@ CHECK_LAYOUT(offsetof(s_frame_storage, camera) == 0x18 &&
 	offsetof(s_frame_storage, camera.angle) == 0x40 &&
 	offsetof(s_frame_storage, top) == 0x48 &&
 	offsetof(s_frame_storage, projection) == 0x8c &&
-	offsetof(s_frame_storage, transform) == 0xc0 &&
+	offsetof(s_frame_storage, camera_to_world) == 0xc0 &&
 	offsetof(s_frame_storage, rotation) == 0xc4 &&
 	offsetof(s_frame_storage, view_left_edge) == 0xf4 &&
+	offsetof(s_frame_storage, projection_matrix) == 0x104 &&
+	offsetof(s_frame_storage, screen_scale) == 0x144 &&
 	offsetof(s_frame_storage, fog_mode) == 0x14c &&
 	offsetof(s_frame_storage, sheets_tag_index) == 0x1b8 &&
 	offsetof(s_frame_storage, sheet_distances) == 0x1dc &&

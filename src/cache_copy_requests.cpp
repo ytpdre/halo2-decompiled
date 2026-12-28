@@ -16,7 +16,9 @@
 #include <stddef.h>
 #include "cache_file_record.h"
 
-/* the path of the map that the cache file of a slot holds, empty if it holds none */
+/* Gets the map file path from a cache slot's header. The path is empty for an unused slot.
+   The loader stores the header as bytes. The copy worker needs its own typed layout to match
+   the original code. */
 #define cache_file_map_path(index) (((s_copy_header_view const *)g_cache_file_table.files[index].header)->map_file_path)
 
 // Stops the active copy by sending it to cleanup.
@@ -55,9 +57,10 @@ void map_name_from_path(char const *path, char *name)
 	}
 }
 
-// Writes the path of the file that a map name stands for, in lower case and with .map at its end. Only a name that
-// starts with t:\ or w:\ in lower case keeps its folders. Any other loses all up to its last backslash and stands for
-// a file in the disc's maps folder.
+// Writes the lowercase path of the map file into a buffer of k_cache_map_path_capacity bytes.
+// Adds .map, but truncates the result if necessary, even within the extension.
+// Only a name that starts with t:\ or w:\ in lower case keeps its folders. Any other loses all
+// up to its last backslash and stands for a file in the disc's maps folder.
 // @retail 0x214db0
 void s_map_name::map_file_path_get(char *path) const
 {
@@ -131,7 +134,7 @@ s_cache_copy *cache_copy_find(char const *map_name)
 	return result;
 }
 
-// Clears the count of failed copies of a map, once it has been copied.
+// Clears the map's entire failure record after a successful copy so another map can use it.
 // @retail 0x2141b0
 void cache_copy_forget(char const *map_name)
 {

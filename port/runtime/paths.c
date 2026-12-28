@@ -2,7 +2,7 @@
 
    The game names files by console paths: a drive letter, a colon and
    backslashes ("d:\maps\%s.map" in cache_copy_requests.cpp, "z:\preferences.dat"
-   in saved_preferences.cpp, "t:\" for downloaded content in online_feedback.cpp,
+   in saved_preferences.cpp, "t:\" for downloaded content in online_content.cpp,
    "n:\sgf" in saved_game_storage.cpp). The port puts each drive in its own
    folder under one host folder, chosen at run time:
 
@@ -16,7 +16,9 @@
      program is in where Windows names none;
    - drive X: is <root>/x (the letter in lower case), or the folder
      $HALO2_PORT_DRIVE_X names (upper-case letter), so the game's disc
-     (d:) can stay where it is;
+     (d:) can stay where it is. d: can also be the image of the disc: then
+     the path goes on behind the image's name, "/games/disc.iso/maps/x.map",
+     and disc_files.c finds the place in it;
    - a path without a drive is on d:, the title's own drive; an empty
      path names nothing, and fails as a path not found;
    - backslashes become slashes; "." is dropped and ".." goes up, never
@@ -28,8 +30,9 @@
      want of a descriptor or memory, or the disk fails, the mapping fails
      with that error, since a name not found then would tell the game a
      file is missing that is there;
-   - a drive's folder is made on first use, except for a named d: or
-     a start that only looks;
+   - the port tries to create a drive's folder on first use. It skips
+     this for a d: named by HALO2_PORT_DRIVE_D and during the data check.
+     The path can still be mapped if the folder cannot be created;
    - a map pack's files on t: are where the player has put them (map_packs.c).
 
    port_host_path is also the port's C call for this mapping
@@ -54,6 +57,7 @@
 #endif
 
 #include "runtime.h"
+#include "disc_files.h"
 #include "host_settings.h"
 #include "monotonic.h"
 
@@ -68,6 +72,20 @@ char port_path_drive(const char *path)
 }
 
 #ifndef _WIN32
+int port_host_program_folder(char *folder, size_t size)
+{
+	char *slash;
+	const ssize_t length = readlink("/proc/self/exe", folder, size);
+	if (length <= 0 || (size_t)length >= size)
+		return -1; /* (or cut off) */
+	folder[length] = 0;
+	slash = strrchr(folder, '/');
+	if (!slash || slash == folder)
+		return -1;
+	*slash = 0;
+	return 0;
+}
+
 /* the player's home: $HOME, else what the system's list of users says (a
    program started by the system itself has no HOME), else the folder the
    program is in, which stays the same wherever it is started from. Asked
@@ -79,20 +97,12 @@ static void port_home_ask(void)
 {
 	char words[1024];
 	struct passwd user, *found = NULL;
-	ssize_t length;
 	if (getpwuid_r(getuid(), &user, words, sizeof(words), &found) == 0 && found && found->pw_dir && found->pw_dir[0] == '/')
 	{
 		snprintf(port_home, sizeof(port_home), "%s", found->pw_dir);
 		return;
 	}
-	length = readlink("/proc/self/exe", port_home, sizeof(port_home) - 1);
-	if (length == (ssize_t)sizeof(port_home) - 1)
-		length = 0; /* cut off */
-	while (length > 0 && port_home[length - 1] != '/')
-		length--;
-	if (length > 1)
-		port_home[length - 1] = 0; /* the folder the program is in */
-	else
+	if (port_host_program_folder(port_home, sizeof(port_home)) != 0)
 		strcpy(port_home, ".");
 	fprintf(stderr, "port runtime: this user has no home folder: the saved games and the settings are in "
 		"%s/.local/share/halo2-port (HALO2_PORT_ROOT names another folder)\n", port_home);
@@ -169,8 +179,9 @@ static void port_folder_slashes(char *folder)
 #endif
 }
 
-/* Keep the slash of a root. On Windows E: alone means the current folder
-   on that drive. */
+/* Returns 1 if SLASH is the first character of FOLDER or the slash
+   after a Windows drive letter and colon. Keep that slash because
+   E: alone means the current folder on that drive. */
 static int port_root_slash(const char *folder, const char *slash)
 {
 #ifdef _WIN32
@@ -238,10 +249,12 @@ static int port_match_case(char *path, char *name)
 	return 0; /* Windows finds a name in any case itself */
 }
 #else
-/* The two folders that were listed last. At each start the game deletes the
-   copies of maps that another version of it may have left: 28 missing names in
-   a row, on z: and n: in turn. To list the folder anew for each takes four
-   calls to the disk every time, which is long where that is on another PC.
+/* Keep two folder listings for up to a second each. Replace them in turn
+   when a folder needs a fresh listing. At each start the game deletes the
+   copies of maps that another version may have left. It looks for 28 missing
+   names in a row, alternating between z: and n:. Listing the folder for
+   each name takes four disk calls each time. That is slow when the disk
+   is on another PC.
 
    A name that was missing joins the list, since the caller may make that file
    next. A file that another program puts there is found at once by its own
@@ -316,6 +329,8 @@ static int port_match_case(char *path, char *name)
 	struct port_listed_folder *listed;
 	struct stat status;
 	int result = 0;
+	if (port_disc_in_image(path)) /* (disc_files.c takes a name in any case) */
+		return 0;
 	if (lstat(path, &status) == 0)
 		return 0;
 	name[-1] = 0; /* the folder alone */
@@ -452,10 +467,10 @@ int port_folder_above(char *folder)
 int port_parent_exists(const char *host_path)
 {
 	char folder[1024];
-	struct stat status;
+	struct port_disc_status status;
 	if (snprintf(folder, sizeof(folder), "%s", host_path) >= (int)sizeof(folder))
 		return 0;
 	if (!port_folder_above(folder))
 		return 1;
-	return stat(folder, &status) == 0 && S_ISDIR(status.st_mode);
+	return port_disc_look(folder, &status) == 0 && status.is_folder;
 }

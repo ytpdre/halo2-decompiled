@@ -13,8 +13,9 @@
 #include "tag_links.h"
 #include "trigger_volumes.h"
 
-/* A live flock in g_ai_flock_pool. The bits of active_spawn_mask mark the sources in active clusters, in the
-   definition's order. The bits of nearby_player_mask follow iteration order, including players without units. */
+/* A live flock in g_ai_flock_pool. A cluster is a region of the level that the game can activate as a unit.
+   The bits of active_spawn_mask mark spawn points in active clusters, in the order of the definition's
+   sources. The bits of nearby_player_mask follow iteration order, including players without units. */
 struct s_flock
 {
 	short salt;
@@ -51,7 +52,8 @@ struct s_flock_spawn_point
 
 CHECK_SIZE(s_flock_spawn_point, 0x1c);
 
-/* A place that members head for until they come within arrival_radius of it. */
+/* A place that members head for. A member is marked for deletion when its distance from the
+   destination is positive and less than arrival_radius. A nonpositive radius defaults to one world unit. */
 struct s_flock_destination
 {
 	point3f position;
@@ -97,7 +99,7 @@ struct s_scenario_flock
 	real wander_magnitude;
 	real minimum_wander_time;
 	real maximum_wander_time;
-	long name;
+	long name_id; /* String ID used by the flock script commands. */
 };
 
 CHECK_SIZE(s_scenario_flock, 0x84);
@@ -108,7 +110,7 @@ CHECK_OFFSET(s_scenario_flock, creature.tag_index, 0x2c);
 CHECK_OFFSET(s_scenario_flock, maximum_member_count, 0x32);
 CHECK_OFFSET(s_scenario_flock, minimum_speed, 0x54);
 CHECK_OFFSET(s_scenario_flock, proximity_radius, 0x6c);
-CHECK_OFFSET(s_scenario_flock, name, 0x80);
+CHECK_OFFSET(s_scenario_flock, name_id, 0x80);
 
 enum { k_flock_volume_axis_count = 3 };
 
@@ -225,7 +227,8 @@ PRIVATE __forceinline real vector3d_dot_product_zyx(vector3f const *left, vector
 	return product;
 }
 
-/* Adds an object at the head of the flock's list. Returns false if it has no flock controller. */
+/* Returns true if it adds the object at the head of the flock's list.
+   Returns false if the object has no flock controller. */
 bool __fastcall flock_add_member(long flock_index, long object_index);
 
 /* Removes a dead member. If no disturbance is active, the flock avoids its position for three seconds. */
@@ -237,8 +240,8 @@ void __fastcall flock_on_object_deleted(long object_index);
 /* Deletes a flock and requests deletion of its members, whose links to the flock are cleared first. */
 void __fastcall flock_destroy_with_members(long flock_index);
 
-/* Creates a flock from a scenario definition. Returns false for a bad index, a missing creature tag or a full
-   flock pool.
+/* Returns true if it creates a flock from a scenario definition.
+   Returns false for a bad index, a missing creature tag or a full flock pool.
    A definition that disables spawning still creates a flock. */
 bool __fastcall flock_create_from_definition(long definition_index);
 
@@ -253,18 +256,20 @@ void __fastcall flock_compute_boundary_steering(
 	bool horizontal_only, bool *moved);
 
 /* Finds a flock definition in the scenario by name and returns its index, or NONE. */
-short __fastcall flock_definition_find(long name);
+short __fastcall flock_definition_find(long name_id);
 
 /* Makes nearby active flocks avoid an event such as an explosion for three seconds.
-   The event replaces any previous disturbance if it lies inside the flock volume or within the proximity
-   radius plus one world unit. A nonpositive radius defaults to three world units.
+   The event replaces any previous disturbance if it lies inside the box formed by extending each
+   face of the flock volume outward by the proximity radius plus one world unit.
+   A nonpositive radius defaults to three world units.
    Ignores inactive flocks and does nothing while AI is inactive. */
 void __fastcall flock_on_nearby_event(point3f const *point);
 
-/* Advances a random wander by one tick and writes its blended direction. Each new component ranges from -magnitude to
-   magnitude, with zero vertical motion for planar wander. The two time limits are in seconds. */
+/* Advances a random wander by one tick and writes its blended direction. Each new component ranges
+   from -component_limit to component_limit, with zero vertical motion for planar wander.
+   The two time limits are in seconds. */
 void __fastcall ai_update_wander_direction(
-	s_ai_wander_state *state, bool planar, real magnitude, real minimum_time, real maximum_time,
+	s_ai_wander_state *state, bool planar, real component_limit, real minimum_time, real maximum_time,
 	vector3f *result);
 
 #endif

@@ -5,35 +5,29 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
-#include <string.h>
 #include <unistd.h>
-/* calls itself until the stack is used up */
-static int port_test_library_deep(int n)
-{
-	volatile char frame[1024];
-	memset((char *)frame, n, sizeof(frame));
-	if (n > 1000000)
-		return 0;
-	return port_test_library_deep(n + 1) + frame[n & 1023];
-}
+#include "threadstack_test.h"
+
 static void *port_test_library_main(void *unused)
 {
 	(void)unused;
 	write(2, "port test: library thread ready\n", 32);
 	usleep(500000);
-	port_test_library_deep(1);
+	port_test_consume_stack(1);
 	return 0;
 }
-/* blocks all four fault signals, so that a thread started next begins so: the graphics
-   drivers start theirs with three of the four fault signals blocked */
+/* Block all signals that the thread can block and save its old mask in before.
+   The next thread inherits this mask, including all four fault signals.
+   The graphics drivers start their threads with three of the four blocked. */
 static void port_test_library_block(sigset_t *before)
 {
 	sigset_t all;
 	sigfillset(&all);
 	pthread_sigmask(SIG_SETMASK, &all, before);
 }
-/* the thread that uses its stack up; with PORT_TEST_LIBRARY_BLOCKED set it inherits
-   all four fault signals blocked */
+/* Start a thread that uses up its stack and wait for it to finish.
+   If PORT_TEST_LIBRARY_BLOCKED is set, the thread inherits a mask
+   that blocks all four fault signals. */
 void port_test_library_start(void)
 {
 	pthread_t thread;
@@ -58,7 +52,8 @@ static void *port_test_library_wait(void *unused)
 		pause();
 	return 0;
 }
-/* the thread that waits, started with all four fault signals blocked */
+/* Start a thread that waits for the census and return without joining it.
+   The thread inherits a mask that blocks all four fault signals. */
 void port_test_library_idle(void)
 {
 	pthread_t thread;

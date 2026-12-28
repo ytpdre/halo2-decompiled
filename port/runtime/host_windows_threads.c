@@ -1,7 +1,12 @@
-/* port/runtime/host_windows_threads.c: the host layer's clocks, sleeps and
-   threads, on Windows: mutexes and conditions on slim locks and condition
-   variables, a thread's processor time, and per-thread values. Built only
-   for Windows. */
+/* port/runtime/host_windows_threads.c implements the host layer's clocks,
+   sleeps and threads on Windows. It also provides per-thread values and
+   builds mutexes and condition waits on Windows slim locks and condition
+   variables. Built only for Windows.
+
+   Start at port_host_clock_gettime for the clocks, including a thread's
+   processor time. For locking, start at port_mutex_take. The comment on
+   port_thread_record explains who keeps and frees each thread's record
+   and handle. */
 
 #ifdef _WIN32
 
@@ -44,6 +49,12 @@ int64_t __cdecl _mkgmtime64(struct tm *parts);
 
 /* ---- time ---- */
 
+/* A thread clock uses the low two bits of its aligned record address.
+   The tag differs from all three fixed clock IDs in host_windows.h. */
+#define PORT_CLOCK_TAG_MASK 3
+#define PORT_THREAD_CLOCK_TAG 2
+#define PORT_MAX_SLEEP_MS 0x7FFFFFFFul
+
 static int port_thread_clock_time(void *thread, struct timespec *now);
 static int port_thread_clock_of(clockid_t clock, struct timespec *now);
 
@@ -75,7 +86,7 @@ int port_host_clock_gettime(clockid_t clock, struct timespec *now)
 {
 	if (clock == CLOCK_THREAD_CPUTIME_ID)
 		return port_thread_clock_time(GetCurrentThread(), now);
-	if ((clock & 3) == 2)
+	if ((clock & PORT_CLOCK_TAG_MASK) == PORT_THREAD_CLOCK_TAG)
 		return port_thread_clock_of(clock, now);
 	if (clock == CLOCK_MONOTONIC)
 	{
@@ -122,8 +133,10 @@ time_t port_host_time(time_t *now)
 	return _time64(now);
 }
 
-/* Round the remaining fraction up. Division already rounds a negative
-   fraction toward zero when the deadline crosses a second. */
+/* Returns the time from now to the deadline in milliseconds, rounded up.
+   A past deadline gives zero or a negative value. When the deadline
+   crosses a second boundary, the difference between the nanosecond
+   fields can be negative. Division already rounds that part toward zero. */
 static int64_t port_time_left_ms(const struct timespec *until, const struct timespec *now)
 {
 	long part = until->tv_nsec - now->tv_nsec;
@@ -144,7 +157,7 @@ int port_host_clock_nanosleep(int clock, int flags, const struct timespec *until
 		milliseconds = port_time_left_ms(until, &now);
 		if (milliseconds <= 0)
 			return 0;
-		SleepEx(milliseconds > 0x7FFFFFFF ? 0x7FFFFFFFu : (unsigned long)milliseconds, 0);
+		SleepEx(milliseconds > PORT_MAX_SLEEP_MS ? PORT_MAX_SLEEP_MS : (unsigned long)milliseconds, 0);
 	}
 }
 
@@ -332,10 +345,11 @@ int pthread_cond_destroy(pthread_cond_t *condition)
 	return 0;
 }
 
-/* gives the mutex up and sleeps on the condition in one step (the slim
-   lock is held from the give-up until the sleep releases it, so a signal
-   sent once the mutex is free cannot be missed), then takes the mutex
-   back with its count */
+/* Releases the mutex and waits on the condition in one step, then takes
+   the mutex back with its original count. The waiting thread holds the
+   slim lock until the sleep releases it. A thread that takes the same
+   mutex before signaling therefore cannot signal in the gap between
+   release and sleep. */
 static int port_condition_wait(pthread_cond_t *condition, pthread_mutex_t *mutex, int clock,
 	const struct timespec *deadline)
 {
@@ -536,20 +550,8 @@ int pthread_create(pthread_t *thread, const pthread_attr_t *attributes, void *(*
 	ReleaseSRWLockExclusive(&port_threads_lock);
 	/* set before the thread can end: a detached thread frees its record */
 	*thread = detached ? 0 : (pthread_t)(uintptr_t)record;
-	if (detached)
-	{
-		/* (_beginthread would close it itself, but takes no flag) */
-		handle = _beginthreadex(NULL, stack_size, port_thread_entry, record, PORT_THREAD_STACK_KEPT, NULL);
-		if (handle)
-			NtClose((void *)handle);
-	}
-	else
-	{
-		/* the record holds the handle before pthread_create returns
-		   to the caller, who may then join */
-		handle = _beginthreadex(NULL, stack_size, port_thread_entry, record, PORT_THREAD_STACK_KEPT, NULL);
-		record->handle = (void *)handle;
-	}
+	/* _beginthread would close the handle itself but takes no stack reservation flag. */
+	handle = _beginthreadex(NULL, stack_size, port_thread_entry, record, PORT_THREAD_STACK_KEPT, NULL);
 	if (!handle)
 	{
 		AcquireSRWLockExclusive(&port_threads_lock);
@@ -558,6 +560,10 @@ int pthread_create(pthread_t *thread, const pthread_attr_t *attributes, void *(*
 		*thread = 0;
 		return EAGAIN;
 	}
+	if (detached)
+		NtClose((void *)handle); /* the thread may already have freed its record */
+	else
+		record->handle = (void *)handle;
 	return 0;
 }
 
@@ -592,8 +598,10 @@ int pthread_detach(pthread_t thread)
 	if (!record)
 		return 0; /* detached from its start */
 	AcquireSRWLockExclusive(&port_threads_lock);
-	/* a thread that has ended: its record and handle go now; one that
-	   runs keeps both, and closes them at its end (port_thread_run) */
+	/* If the thread has recorded its routine's result, free the record
+	   and close the handle here. The thread itself may still be running.
+	   Otherwise port_thread_run frees the record and closes the handle
+	   when the routine returns. */
 	handle = NULL;
 	if (record->finished)
 	{
@@ -614,25 +622,24 @@ int sched_yield(void)
 	return 0;
 }
 
-/* a thread's processor-time clock: its record's address with 2 in its two
-   low bits (a record, from calloc, is aligned to 8 at least), which no
-   other clock's number has (0, 1 and 3 are the header's clocks); the
-   record's handle is read when the clock is, until the record is freed.
-   A clock kept past that fails (EINVAL) unless another thread's record
-   takes the same address */
+/* Give the caller a processor-time clock for this thread. The low bits
+   of the record address are free for the tag because calloc aligns it
+   to at least 8 bytes. Reading the clock looks up the handle each time.
+   After the record is freed this fails with EINVAL unless another
+   thread's record takes the same address. */
 int pthread_getcpuclockid(pthread_t thread, clockid_t *clock)
 {
 	uintptr_t record = (uintptr_t)thread;
-	if (!record || (record & 3))
+	if (!record || (record & PORT_CLOCK_TAG_MASK))
 		return ESRCH;
-	*clock = (clockid_t)(record | 2);
+	*clock = (clockid_t)(record | PORT_THREAD_CLOCK_TAG);
 	return 0;
 }
 
 static int port_thread_clock_of(clockid_t clock, struct timespec *now)
 {
 	const struct port_thread_record *wanted =
-		(const struct port_thread_record *)((uintptr_t)(unsigned int)clock & ~(uintptr_t)3);
+		(const struct port_thread_record *)((uintptr_t)(unsigned int)clock & ~(uintptr_t)PORT_CLOCK_TAG_MASK);
 	const struct port_thread_record *record;
 	int result;
 	/* the lock is held for the question too: the record is taken out of

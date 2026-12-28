@@ -1,5 +1,9 @@
-/* port/runtime/windows/start_test.c: the test of the port's Windows start-up (start.c, with start_msvcrt.c or
-   start_ucrtbase.c). Only for Windows.
+/* port/runtime/windows/start_test.c tests the port's Windows start-up (start.c with start_msvcrt.c or
+   start_ucrtbase.c). It also stands in for the game in tests of launch_windows.c, play.cmd and
+   windows/run_program.py. It builds only for Windows.
+
+   Start with main at the end of the file. It looks up the requested mode in port_modes.
+   If no mode matches, port_plain_checks tests what start-up provides for main and registers the exit functions.
 
    A plain C program, linked with the start-up for each Windows C library and started under Wine in several modes
    (HALO2_PORT_TEST_MODE). The ordinary runs have the arguments "first" and "two words" and HALO2_PORT_TEST_VALUE=start
@@ -62,7 +66,8 @@ int __cdecl _write(int file, const void *bytes, unsigned int size);
 __declspec(dllimport) void *__stdcall LoadLibraryA(const char *name);
 __declspec(dllimport) void *__stdcall GetProcAddress(void *library, const char *name);
 void *__cdecl memset(void *data, int value, unsigned int size);
-/* the start-up's own (start_exit.h; port/runtime/host_faults.h) */
+/* the start-up's own (start_exit.h and start_watch.h; port/runtime/host_faults.h) */
+void __cdecl port_windows_threads_places(void);
 void __cdecl port_host_interrupt(void);
 
 static int port_failures;
@@ -146,6 +151,9 @@ static unsigned long port_thread(void)
 	__asm__ volatile("movl %%fs:0x24, %0" : "=r"(id));
 	return id;
 }
+
+#define PORT_STATUS_CONSOLE_EVENT 0xc000013aul
+enum { CTRL_BREAK_EVENT = 1, CTRL_CLOSE_EVENT = 2 };
 
 static unsigned long port_main_thread, port_event_thread;
 
@@ -263,8 +271,7 @@ static void port_library_checks(void)
 	port_check(abort_behavior != 0, "ucrtbase.dll has _set_abort_behavior");
 	if (!abort_behavior)
 		return;
-	/* The program imports ucrtbase.dll, so LoadLibraryA returns the DLL that start-up configures.
-	   A zero mask reads its abort setting without changing it. */
+
 	setting = abort_behavior(0, 0);
 	port_check((setting & 2) == 0, "ucrtbase.dll's abort reports no fault to the system");
 	port_check((setting & 1) != 0, "ucrtbase.dll's abort still writes its message");
@@ -299,11 +306,8 @@ static void __cdecl port_local_thread(void *argument)
 	port_local_zero = 9;
 	port_local_address = &port_local;
 	port_local_done = 1;
-	/* and waits for the program's end: main exits soon after this, and
-	   under Wine a process that exits while one of its threads is still
-	   ending can lose its exit status (20 of 2,400 of these
-	   runs ended with 0 in place of main's 7 while this thread returned
-	   here) */
+	/* Wait for main to exit. Under Wine a thread returning at the same
+	   time can leave the process with status 0 instead of main's 7. */
 	for (;;)
 		SleepEx(1000, 0);
 }
@@ -388,10 +392,24 @@ static volatile unsigned char port_no_code[16] = {0xc3, 0xc3, 0xc3, 0xc3};
 
 /* ---- a crash deep in calls with large frames ---- */
 
-/* each level keeps 20 KB of zeroed variables below its caller's return
-   address, and uses its callee's result (no tail call). Asking for the frame's
-   address gives it a frame pointer, as every function of the game has */
 static void *volatile port_deep_frame;
+
+/* Simulates a crash in a graphics driver that uses the frame pointer register for another purpose.
+   It saves the frame address, puts 16 in the frame pointer register and calls FILL.
+   FILL is the C library's memset. It writes to an invalid address. */
+__attribute__((noinline)) static void port_call_driver(void *(__cdecl *fill)(void *, int, unsigned int))
+{
+	port_deep_frame = __builtin_frame_address(0);
+	__asm__ volatile("pushl $64\n\tpushl $1\n\tpushl $16\n\tmovl $16, %%ebp\n\tcall *%0" : : "a"(fill) : "memory");
+}
+
+/* Builds a chain of calls that crashes at level zero. If port_deep_fill is set,
+   port_call_driver causes the crash in the C library's memset. Otherwise
+   port_deep writes to an invalid address itself.
+   Each call keeps 20 KB of zeroed variables below its caller's return address.
+   It uses the next call's result to prevent a tail call. Asking for the frame's
+   address gives it a frame pointer, as every function of the game has. */
+static void *(__cdecl *port_deep_fill)(void *, int, unsigned int);
 __attribute__((noinline)) static int port_deep(int level)
 {
 	volatile char room[20000];
@@ -399,6 +417,8 @@ __attribute__((noinline)) static int port_deep(int level)
 	memset((void *)room, 0, sizeof(room));
 	if (level == 0)
 	{
+		if (port_deep_fill)
+			port_call_driver(port_deep_fill);
 		*(volatile int *)16 = 1;
 		return room[0];
 	}
@@ -559,17 +579,21 @@ static int mode_timed_crash(void)
 	return 1;
 }
 
-/* in the C library DLL's own memset, not one of the compiler's */
-static int mode_crash_library(void)
+/* the C library DLL's own memset, not one of the compiler's */
+static void *(__cdecl *port_library_memset(void))(void *, int, unsigned int)
 {
 	char name[40] = "";
 	const char *library = getenv("HALO2_PORT_TEST_LIBRARY");
-	void *(__cdecl *volatile fill)(void *, int, unsigned int);
 	int i;
 	for (i = 0; library && library[i] && i < 30; i++)
 		name[i] = library[i];
 	memcpy(name + i, ".dll", 5);
-	fill = (void *(__cdecl *)(void *, int, unsigned int))GetProcAddress(LoadLibraryA(name), "memset");
+	return (void *(__cdecl *)(void *, int, unsigned int))GetProcAddress(LoadLibraryA(name), "memset");
+}
+
+static int mode_crash_library(void)
+{
+	void *(__cdecl *volatile fill)(void *, int, unsigned int) = port_library_memset();
 	_flushall();
 	fill((void *)16, 1, 64);
 	return 1;
@@ -599,6 +623,13 @@ static int mode_crash_deep(void)
 	_flushall();
 	/* the result used here, so this call is no tail call */
 	return port_deep(3) + 1;
+}
+
+static int mode_crash_driver(void)
+{
+	port_deep_fill = port_library_memset();
+	printf("called in 0x%08lx\n", (unsigned long)port_call_driver);
+	return mode_crash_deep();
 }
 
 static int mode_overflow(void)
@@ -635,8 +666,32 @@ static int mode_request(void)
 	return 0;
 }
 
+/* the places of the program's threads, asked for twice by a thread of their own as in the game */
+static volatile int port_places_asked;
+
+static void __cdecl port_asks_for_places(void *unused)
+{
+	(void)unused;
+	port_windows_threads_places();
+	port_windows_threads_places();
+	port_places_asked = 1;
+}
+
+/* the main thread and the marked one say where they are, and both go on */
+static int mode_standstill(void)
+{
+	int waited;
+	port_begin_marked_thread();
+	_flushall();
+	_beginthread(port_asks_for_places, 0, 0);
+	for (waited = 0; waited < 2000 && !port_places_asked; waited++)
+		SleepEx(10, 0);
+	port_check(port_places_asked, "the program goes on after its threads' places");
+	_flushall();
+	return 0;
+}
+
 /* settings.c's: these programs have no settings file */
-void __cdecl port_settings_load(void);
 void __cdecl port_settings_load(void) {}
 
 /* Writes the simulated game's messages to standard error for the launch_windows.c and play.cmd tests.
@@ -685,28 +740,44 @@ static int mode_play_line(void)
 	return 0;
 }
 
+/* what the environment says that the game ends with (windows_start_tests.py's PLAY_RUNS) */
+static unsigned int port_play_status(void)
+{
+	const char *status = getenv("HALO2_PORT_TEST_STATUS");
+	return status ? (unsigned int)atoi(status) : 0;
+}
+
+/* the system ends the program */
+static int mode_play_status(void)
+{
+	if (!getenv("HALO2_PORT_DATA_CHECK"))
+		TerminateProcess((void *)-1, port_play_status());
+	return 0;
+}
+
+/* one whose pictures had stopped once, came again and stopped once more, and that the player then ended */
+static int mode_play_standstill(void)
+{
+	static const char lines[] = "port link: no new picture for 10 s\n"
+		"port link: a new picture again, after 12 s\n"
+		"port link: no new picture for 10 s\n";
+	port_play_lines(lines, sizeof(lines) - 1);
+	return mode_play_status();
+}
+
 /* one that was running out of memory addresses and closed itself, by the way of its window's close */
 static int mode_play_addresses(void)
 {
 	static const char line[] = "port window: room: The game was running out of memory addresses, says a stand-in, and has closed.\n";
 	port_play_lines(line, sizeof(line) - 1);
 	if (!getenv("HALO2_PORT_DATA_CHECK"))
-		TerminateProcess((void *)-1, 0xc000013aul);
+		TerminateProcess((void *)-1, PORT_STATUS_CONSOLE_EVENT);
 	return 0;
 }
 
 static int mode_play_crash(void)
 {
 	return getenv("HALO2_PORT_DATA_CHECK") ? 0 : port_crash();
-}
-
-/* the system ends the program */
-static int mode_play_status(void)
-{
-	const char *status = getenv("HALO2_PORT_TEST_STATUS");
-	if (!getenv("HALO2_PORT_DATA_CHECK") && status)
-		TerminateProcess((void *)-1, (unsigned int)atoi(status));
-	return 0;
 }
 
 static int mode_play_refused(void)
@@ -751,10 +822,9 @@ static int mode_exit_hang(void)
 	exit(15);
 }
 
-/* the same after the window's close */
-static int mode_window_hang(void)
+/* Request the interrupt used on window close and fail if the program stays open. */
+static int port_interrupt_and_wait(void)
 {
-	atexit(port_hangs);
 	_flushall();
 	port_host_interrupt();
 	SleepEx(60000, 0);
@@ -762,8 +832,16 @@ static int mode_window_hang(void)
 	return 1;
 }
 
-/* A library whose last call says that it runs, as a graphics or sound driver's may that then waits for ever. However the
-   program ends, that call must not be made. */
+/* A hanging exit function after the window closes. */
+static int mode_window_hang(void)
+{
+	atexit(port_hangs);
+	return port_interrupt_and_wait();
+}
+
+/* Loads a test library that prints a message if Windows calls it as the process ends.
+   A graphics or sound driver can wait forever in that call. The program must prevent
+   the call however it ends. */
 static void port_load_library(void)
 {
 	port_check(LoadLibraryA("port_start_library.dll") != 0, "the library is loaded");
@@ -791,15 +869,14 @@ static int mode_library_end(void)
 static int mode_library_window(void)
 {
 	port_load_library();
-	_flushall();
-	port_host_interrupt();
-	SleepEx(60000, 0);
-	printf("no end came\n");
-	return 1;
+	return port_interrupt_and_wait();
 }
 
-/* A window whose close button ends the program as the game's does. Then one that does not answer it, and one with an
-   exit-time function that does not finish either: for windows/run_program.py. */
+/* These four modes test how windows/run_program.py closes a window.
+   window-open and window-short handle a close request as the game does.
+   They wait up to 60 and 15 seconds, respectively.
+   window-deaf and window-stuck ignore the request. In window-stuck,
+   an exit-time function also fails to finish in time. */
 static int mode_window_open(void)
 {
 	return port_window_run(0, 60) ? 21 : 1;
@@ -926,12 +1003,12 @@ static int port_wait_for_event(int event)
 
 static int mode_break(void)
 {
-	return port_wait_for_event(1);
+	return port_wait_for_event(CTRL_BREAK_EVENT);
 }
 
 static int mode_close(void)
 {
-	return port_wait_for_event(2);
+	return port_wait_for_event(CTRL_CLOSE_EVENT);
 }
 
 static int mode_return(void)
@@ -944,10 +1021,9 @@ static int mode_return(void)
 static int mode_new_threads(void)
 {
 	volatile unsigned long word = 1;
-	unsigned long main_id, thread;
+	unsigned long thread;
 	unsigned int id = 0;
-	__asm__ volatile("movl %%fs:0x24, %0" : "=r"(main_id));
-	printf("main thread 0x%08lx word 0x%08lx\n", main_id, (unsigned long)&word);
+	printf("main thread 0x%08lx word 0x%08lx\n", port_thread(), (unsigned long)&word);
 	thread = _beginthreadex(0, 0, port_new_thread, 0, 0, &id);
 	port_check(thread != 0, "a thread of the test's begins");
 	if (thread)
@@ -996,15 +1072,18 @@ static const struct { const char *name; int (*run)(void); } port_modes[] = {
 	{"crash-timed", mode_crash_locked},
 	{"timed-crash", mode_timed_crash},
 	{"crash-library", mode_crash_library},
+	{"crash-driver", mode_crash_driver},
 	{"crash-divide", mode_crash_divide},
 	{"crash-data", mode_crash_data},
 	{"crash-deep", mode_crash_deep},
 	{"overflow", mode_overflow},
 	{"abort", mode_abort},
 	{"request", mode_request},
+	{"standstill", mode_standstill},
 	{"play-fine", mode_play_fine},
 	{"play-advice", mode_play_advice},
 	{"play-line", mode_play_line},
+	{"play-standstill", mode_play_standstill},
 	{"play-addresses", mode_play_addresses},
 	{"play-crash", mode_play_crash},
 	{"play-status", mode_play_status},

@@ -20,9 +20,19 @@ object there.
 | may not use SSE in a file (its line of flags has no `/arch:SSE`) | every step of float arithmetic is on the float unit, over branches and loops |
 | may use SSE | x87 takes square roots, sines and the like, unrounded float returns and conversions from double or unsigned integer to float. It also takes arithmetic that starts from one of these in the same basic block, or serves only one of these operations or a return |
 | has a variable that nothing but the float unit reads where it is made (`real m = a * b; ... sin(x) * m ... cos(x) * m`) | it is on the float unit too, unless it starts from what SSE has worked out. Numbers in memory do not count as that: the float unit reads them from there |
-| reads such a value with SSE, in a loop, or behind a call of another function | it is stored, so rounded, where it is made; a step right behind the store that begins with it still has it unrounded, and a sum of squares (`sqrt(x * x + y * y)`) begins with the square of the value made last |
+| stores a result, or sets a variable with it in an arm of a branch, and a value of the float unit is in it (`x *= limit / sqrt(s)`) | it is worked out on the float unit from the unrounded value, unless SSE has another part of it at hand |
+| puts a result through a field of a record (`scaled.i = v.i * k; w.i += scaled.i`) | the field is a variable, though clang takes the record apart |
+| copies a record as a whole after its fields were set | the fields are read from memory, so rounded; so is, behind a branch, a field that was stored at once |
+| compares with a result of the float unit, or compares doubles (`a - b > 0.0`) | both sides are worked out on the float unit |
+| works a value out in double (`(real)(1.0 / x)`) | that is on the float unit, though clang does it in float |
+| works a value out ahead of a branch, for one arm (`real d = a - b; if (c) e = sqrt(d * d)`) | it is worked out there. clang's optimiser would move it into the arm, so that is switched off until the roundings are settled |
+| multiplies by a sign that a branch chose (`sign = c ? 1.0f : -1.0f; ... x * sign`) | it does that multiplication. clang chooses between `x` and `-x` instead, which the step turns back |
+| calls `fmod`, `pow`, `acos` or `asin` | that is a function, called at its place. A number that it gets from ahead of a branch is stored, so rounded. A root or a sine is an instruction and is worked out where its only reader stands |
+| has a loop with a few turns of a step or two each (`for (i = 0; i < 3; i++) d[i] = a[i] - b[i]`) | the loop is written out, so what follows it can find the last turn's value unrounded. A longer loop stays one |
+| reads such a value with SSE, in a loop, or behind a call of another function | it is stored, so rounded, where it is made; a step right behind the store that begins with it still has it unrounded, though a comparison reads the stored one, and a sum of squares (`sqrt(x * x + y * y)`) begins with the square of the value made last |
+| adds up in a loop that calls a function (`total += part->mass`), in a file without SSE | the total is stored in each turn, and what follows the loop reads the rounded one |
 | takes the root of a vector (`_mm_sqrt_ss`) while such a value waits | it goes on waiting, but for one that has to last over a branch as well |
-| comes to a choice between two floats, to a step in one arm of a branch (`if (c) t *= x`), or to the truth of a comparison that is kept or is one part of a condition | that is a branch, though clang folds it: a basic block ends there |
+| comes to a choice between two floats, to a step in one arm of a branch (`if (c) t *= x`, also for several variables with one factor), or to the truth of a comparison that is kept or is one part of a condition | that is a branch, though clang folds it: a basic block ends there |
 | has a variable that the arms of a branch set, in a file with SSE | it is in memory where they meet, each arm rounds what it sets |
 | reads a field behind a branch that the function itself has stored ahead of it | the float unit reads it from memory, so the arithmetic with it is the unit's; a variable would be SSE's |
 | makes a value of what a call returned, and calls another function before the value is used | it is stored, so rounded, ahead of the second call |
@@ -34,7 +44,7 @@ object there.
 | needs a value beyond two branches, each with an arm that does without the value | the value is stored |
 | takes the root, the sine or the like of one number twice | it is worked out once; so is a sum that a root and another line of the same basic block need. The number counts as a variable |
 | adds a number to a field through another pointer (`x += *step`) and reads the field again | the next step still has the sum, the later ones the rounded field; a field that a loop adds up is rounded in each turn, a variable is not |
-| divides by a constant, or divides several numbers by the same divisor | multiplies by the reciprocal. A shared reciprocal is computed once, even under a square root. In a product the computed factors come first, then the reciprocal, then parameters and constants. A division of two whole numbers stays separate. So does `(b - c) / (a * 2)` when other divisions repeat `a * 2` without giving it a name |
+| divides by a constant, or divides several numbers by the same divisor | multiplies by the reciprocal. A shared reciprocal is computed once, even under a square root. In a product the computed factors come first, then the reciprocal, then parameters and constants. A division of two whole numbers stays separate. So does `(b - c) / (a * 2)`, or `-1 / (a * 2)`, when other divisions repeat `a * 2` without giving it a name |
 
 **The order of adding.** In a file with SSE the console's compiler often adds three products
 as `(second + third) + first`. This can change the last bit of the sum.
@@ -43,21 +53,27 @@ as `(second + third) + first`. This can change the last bit of the sum.
 A field farther from the start of its structure ranks higher. Of two variables, the one
 first assigned later ranks higher. The third product must rank above the first to move it.
 
-- For three squares, the script waits until after optimisation. It keeps the source order
-  if all three numbers still come from memory.
+- For squares, the script waits until after optimisation. It keeps the source order if all
+  the numbers still come from memory, or if the source reads them through a pointer.
 - For other products, it changes the order before optimisation. It leaves the sum alone
   if the second product ranks above the third, if the first two products' first factors
   come through one pointer in descending order of offset, or if the first product reads
   at offset zero through a pointer variable assigned more than once.
+- A longer sum, such as the four squares of a quaternion, is turned round completely
+  (`((third + fourth) + second) + first`), but only if each product ranks above the one before it.
 
 **To keep the source order**, write the sum in two statements. The script looks only for
-three products in one expression. Its rules do not reproduce every choice of the console's
+products in one expression. Its rules do not reproduce every choice of the console's
 compiler. In particular the port leaves common factors in place.
 
-Three cases need help from the source under `GAME_BUILD`. Where the console stored a value
-earlier than these rules predict, `PORT_ROUNDED(x)` forces the rounding of a float store.
-Where it kept a value that they round, the variable is a `double`, which holds on ARM too.
-The source also accounts for values that assembly blocks read from memory.
+Some places need help from the source, in what moves bodies, vehicles and players. The names are in
+`include/float_rounding.h`, and in the console's build each is the plain expression. Where the console
+stored a value earlier than these rules predict, `PORT_ROUNDED(x)` forces the rounding of a float
+store, and `PORT_ROUND(variable)` that of a variable. Where it kept a value that they round,
+`PORT_UNROUNDED(x)` and the type `unrounded_real` are doubles, which holds on ARM too.
+The source also accounts for values that assembly blocks read from memory. The other functions whose
+last digits differ have no such help. [`known.txt`](../console_code/known.txt) lists those that the
+comparison found, with the cause where somebody has looked for it.
 
 - **To see the rounding rules at work**, take the clang++ command from the file's
   [probe log](compiler.md#running-the-probe), starting at `clang++`. Use an optimised PC
@@ -65,7 +81,8 @@ The source also accounts for values that assembly blocks read from memory.
   `-S -emit-llvm -fno-discard-value-names -fno-builtin-fabs -o FILE.ll`.
   Run `python3 port/compat/float_unit.py --list FILE.ll`. Add `--whole` if the source's
   `@flags` line lacks `/arch:SSE`. The command prints the rewritten LLVM text and a count
-  of results. It does not run the separate step that orders sums.
+  of results. What is done ahead of the optimiser is missing there: the order of sums, and the names that
+  tell a field and a comparison in double.
 - **To leave out both steps**, add `--plain-floats` to a clang probe or
   `--flag=-DPORT_PLAIN_FLOATS` to `python3 port/link.py`. Both steps are skipped at
   `-O0` and with clang's `-fsanitize=` checks.

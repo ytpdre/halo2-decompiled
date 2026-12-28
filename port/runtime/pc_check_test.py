@@ -6,14 +6,23 @@
 
 builds them for each Windows C library and runs them with no display from
 folders made here, whose names and files hold words that must not come back.
-The check's cases are in pc_check_cases.py. Of each run of the check it checks the exit status,
-the lines the case must give and must not give, that the other lines of GOOD come
-as in the run without a fault, that the text file is plain, short and holds no
-user's or computer's name, no address, no folder and no word of the made
-files, that the screen said the same, that nothing of the check is left in the
-folder and that no process of it still runs. No sound device of the host is
-opened (a stand-in library answers, port/sound/outputs_test_wave.c) and no
-graphics driver of the host is loaded (pc_check_stand_ins.c).
+Start at main for the build and case selection. Suite.run schedules the tests.
+
+CaseRun runs the check for each case in pc_check_cases.py. It checks the exit
+status, the required and forbidden lines and the remaining lines of GOOD from
+a run without a fault. The text file must be plain and short. It must contain
+no user or computer name, address, folder path or word from the test files.
+The screen must show the same report. The check must leave no other files
+or processes behind.
+
+ReportRun runs make-report.cmd. It checks where the report goes, what it
+includes from the build, settings, logs and PC check, and which private
+details it leaves out. It also checks what happens when the check is missing
+or cannot start.
+
+No sound device of the host is opened (a stand-in library answers,
+port/sound/outputs_test_wave.c) and no graphics driver of the host is loaded
+(pc_check_stand_ins.c).
 
 It needs what pc_check.py needs, and Wine. No other Wine program should run
 beside it. Output: build/port/pc-check/.
@@ -36,6 +45,7 @@ sys.dont_write_bytecode = True
 sys.path[:0] = [str(pathlib.Path(__file__).resolve().parent), str(pathlib.Path(__file__).resolve().parents[1])]
 import pc_check
 import report_cases
+import test_discs
 import test_settings
 from pc_check import FLAGS, LIBRARIES, MAKE_REPORT, OUT, PROGRAM, REPORT, REPORT_WHOLE, ROOT, SOURCES
 from pc_check_cases import CASES, DECODER, GOOD, HOST_LINES, ONLY_WHEN_ASKED, PAD_LIBRARY
@@ -65,6 +75,9 @@ CASE_SECONDS = 400
 
 # the first of the seven ports the game uses, and how far it lies above the setting that moves them
 FIRST_PORT, PORT_STEP = 31000, 1000
+# Leave three unused ports between the seven-port ranges of concurrent cases.
+PORTS_PER_CASE = 7
+FIRST_ALTERNATE_PORT, PORT_RANGE_SPACING = 20000, 10
 # how long the cases that need the game's own ports wait for another program that has them
 PORTS_SECONDS = 600
 
@@ -126,6 +139,13 @@ class MadeFolders:
     def map(self, letter):
         return self.data / "maps" / (FILE_WORD + letter + ".map")
 
+    def image(self):
+        """the player's files as the image of a disc, in place of their folder. A folder is on a disc by the files in it"""
+        image = self.folder / (FILE_WORD + ".iso")
+        files = {path.relative_to(self.data).as_posix(): path.read_bytes() for path in self.data.rglob("*") if path.is_file()}
+        test_discs.make_image(image, dict(files, **{"maps/fonts/font_table.txt": b"\r\n"}), test_discs.WHOLE_DISC)
+        return image
+
     def make(self, images, changes):
         """Makes the folders and files for one run, removing the old run's folder first.
         Returns the path given to the check for the player's files, or None."""
@@ -151,11 +171,12 @@ class MadeFolders:
         if change == "read only":
             self.shut(0o555)
         return {"whole": self.data, "gone": self.folder / (FOLDER_WORD + " gone"), "maps itself": self.data / "maps",
-                "a file": self.map("a"), "default.xbe": self.data / "default.xbe", "one further out": self.folder,
-                None: None}[changes.get("data", "whole")]
+                "a file": self.map("a"), "an image": self.image() if changes.get("data") == "an image" else None,
+                "default.xbe": self.data / "default.xbe", "one further out": self.folder, None: None}[changes.get("data", "whole")]
 
     def shut(self, rights):
-        """what may be done in the folder with the game, and with the saves in it"""
+        """Set permissions on the game folder and its drives folder if present.
+        Use rights as the permission bits for both folders."""
         for folder in (self.own / "drives", self.own):
             if folder.is_dir():
                 folder.chmod(rights)
@@ -164,10 +185,13 @@ class MadeFolders:
         if not self.among_users or "last copy" in changes:
             (self.saves / "u").mkdir(parents=True)
             (self.saves / "u" / "kept.bin").write_bytes(BYTES_WORD)
-            (self.saves / "u" / "port~saves.room").write_bytes(BYTES_WORD)       # (room the game keeps for a save: saves.c)
-        # (the game's copies of its maps, long and with nothing written in them)
+            (self.saves / "u" / "port~saves.room").write_bytes(BYTES_WORD)       # (room the game keeps for a save: save_full_disk.c)
+        # Make empty files with the sizes of the game's map copies.
+        # The byte counts and drives follow port_map_copies in map_copies.c.
+        # The first two copies go on z and the other four on n.
         for i, size in enumerate((0xb400000, 0x20800000, 0x5000000, 0x5000000, 0x11800000, 0x11800000)[:changes.get("copies", 0)]):
-            copy = self.saves / "zn"[i > 1] / ("cache%03d.map" % i)
+            drive = "z" if i < 2 else "n"
+            copy = self.saves / drive / ("cache%03d.map" % i)
             copy.parent.mkdir(exist_ok=True)
             copy.touch()
             os.truncate(copy, size)
@@ -189,8 +213,12 @@ class MadeFolders:
             (self.folder / changes["sits"].replace("@USER@", getpass.getuser()).rstrip("*+")).write_bytes(BYTES_WORD * 100)
         with open(self.program, "ab") as f:
             if name:
-                # (across the end of a block of the reader's, after a name that is none and right after a word like its beginning)
-                f.write(b"port build: ?\0" + bytes(-(f.tell() + 24) % 65536) + b"port port build: %s\n" % name.encode())
+                # Split the real marker just after "port " at a block boundary in port_build_named.
+                block_bytes = 65536
+                invalid = b"port build: ?\0"
+                before_split = b"port port "  # a false start, then the beginning of the marker
+                padding = -(f.tell() + len(invalid) + len(before_split)) % block_bytes
+                f.write(invalid + bytes(padding) + before_split + b"build: %s\n" % name.encode())
             f.write(BYTES_WORD)
 
     def put_copy(self):
@@ -257,8 +285,10 @@ def run_environment(folder, card, first_port):
 
 
 def results(text):
-    """the report's results in order: (label, words), its lines joined; the items of the list for a person that it leaves out,
-    with "spared" """
+    """Return the report's results in order as (label, words) pairs.
+    Join lines that belong to the same result. The last pair has the label
+    "spared" and the list of by-hand.txt item numbers the reader can skip.
+    Its second value is an empty string if the report gives no list."""
     found = []
     for line in text.splitlines():
         m = re.match(r"^  (passed|DID NOT PASS|to know|not checked) +(\S.*)$", line)
@@ -270,6 +300,13 @@ def results(text):
             found[-1][1] += " " + line.strip()
     m = re.search(r"^Of the list for you, by-hand\.txt, these have nothing to show on this PC now: ([\d, ]+)\.$", text, re.M)
     return [tuple(r) for r in found] + [("spared", m.group(1) if m else "")]
+
+
+def write_batch(path, settings, command):
+    """Write a Windows batch file that sets the environment and returns the command's exit status."""
+    lines = ['@set "%s=%s"' % pair for pair in settings]
+    lines.extend(["@" + command, "@exit /b %errorlevel%"])
+    path.write_bytes(("\r\n".join(lines) + "\r\n").encode())
 
 
 class CaseRun:
@@ -285,8 +322,9 @@ class CaseRun:
         self.report = (self.temporary if self.changes.get("temp") == "own" else self.made.own) / REPORT
 
     def run(self, images, wine, before_start):
-        """before_start: the host's address randomisation off, without which Wine's own host side sits in the graphics memory's
-        place in some starts"""
+        """Sets up one case, runs the check and records failures in self.problems.
+        before_start turns off address randomization on the host. Otherwise Wine
+        sometimes occupies the address range reserved for graphics memory."""
         data = self.made.make(images, self.changes)
         before = listing(self.made.own) + listing(self.made.local)
         env, command = self.environment(), self.command(wine, data)
@@ -310,7 +348,7 @@ class CaseRun:
             (folder / "settings.txt").write_text(rows + "\n", encoding="utf-8")
             env["PORT_PC_CHECK_REGISTRY"] = windows_path(folder / "settings.txt")
         for key, value in changes.items():
-            if key.isupper() or key.startswith("HALO2"):
+            if key.isupper():
                 env[key] = value.replace("@USER@", user).replace("@COMPUTER@", socket.gethostname()).replace(
                     "@FOLDER@", windows_path(folder))
         if "sits" in changes:
@@ -339,9 +377,10 @@ class CaseRun:
         if by_batch(self.changes):
             self.temporary.mkdir(exist_ok=True)
             # (a batch file of Wine's reads plain letters alone, and hands on what a variable of the host's has)
-            places = [("TEMP", windows_path(self.temporary))] * bool(self.changes.get("temp")) + [("LOCALAPPDATA", "%PORT_PC_CHECK_LOCAL%")]
-            start.write_bytes(("%s@\"%s\"%s\r\n@exit /b %%errorlevel%%\r\n" % (
-                "".join("@set \"%s=%s\"\r\n" % place for place in places), program, given)).encode())
+            places = [("LOCALAPPDATA", "%PORT_PC_CHECK_LOCAL%")]
+            if self.changes.get("temp"):
+                places.insert(0, ("TEMP", windows_path(self.temporary)))
+            write_batch(start, places, '"%s"%s' % (program, given))
             return [wine, "cmd", "/c", windows_path(start)]
         return [wine, str(self.made.own / PROGRAM)] + ([windows_path(data)] if data else [])
 
@@ -413,8 +452,9 @@ class CaseRun:
         """the case's own lines, those of a run without a fault, the counts and the exit status"""
         found = results(self.text)
         failed = [w for label, w in found if label == "DID NOT PASS"]
-        # item 17 is about more than one display, and how many there are is the host's affair: it is left out where the report
-        # lists a single one
+        # Item 17 asks about using more than one display. The number of displays
+        # depends on the host. If the report lists just one, it adds item 17
+        # to the list of checks the player can skip.
         single = sum(1 for label, w in found if label == "to know" and re.match(r"Display \d+:", w)) == 1
         for want in self.wanted:
             m = re.match(r"^(to know|not checked|passed|spared):(.*)$", want)
@@ -425,7 +465,7 @@ class CaseRun:
                 self.problems.append("no line \"%s: %s\"" % (label, words))
         for key, words in GOOD.items():
             if key == "free":
-                words %= (self.first_port, self.first_port + 6)
+                words %= (self.first_port, self.first_port + PORTS_PER_CASE - 1)
             there = any(words in w and label == "passed" for label, w in found)
             slow = key == "files" and any("200 small files were written, but" in w for _, w in found)
             if there == (key in self.unwanted) and not slow:
@@ -444,7 +484,9 @@ class CaseRun:
             self.problems.append("exit status %s with %d failed" % (status, len(failed)))
 
     def check_folder(self, before):
-        """what it leaves"""
+        """Checks that the program and local data folders keep the same entries
+        and file sizes apart from the report. Also checks for processes whose
+        command lines still name the case folder."""
         after = [f for f in listing(self.made.own) if f[0] != REPORT] + listing(self.made.local)
         if after != before:
             self.problems.append("the folder is not as it was: %s" % sorted(set(after) ^ set(before)))
@@ -531,8 +573,7 @@ class ReportRun:
         pairs = (("TEMP", windows_path(self.temporary)), ("USERNAME", report_cases.USER), ("USERPROFILE", self.home),
                  ("USERDOMAIN", report_cases.PC), ("COMPUTERNAME", report_cases.PC))
         start = self.folder / "start.cmd"
-        start.write_bytes(("".join("@set \"%s=%s\"\r\n" % pair for pair in pairs) +
-                           "@call \"%s\"\r\n@exit /b %%errorlevel%%\r\n" % windows_path(self.made.own / MAKE_REPORT)).encode())
+        write_batch(start, pairs, 'call "%s"' % windows_path(self.made.own / MAKE_REPORT))
         return start
 
     def check(self, status, screen, of_the_game):
@@ -615,7 +656,7 @@ def text_problems():
 def ports_free(first):
     """whether no program of this host holds one of the seven ports a run takes, from first on"""
     try:
-        for port in range(first, first + 7):
+        for port in range(first, first + PORTS_PER_CASE):
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as one:
                 one.bind(("0.0.0.0", port))
     except OSError:
@@ -624,8 +665,10 @@ def ports_free(first):
 
 
 def claim_ports(first):
-    """keeps the seven ports from first on from other copies of this test on the PC, until this one ends: a name of the
-    system's, which one program has at a time. Its socket, or None where another copy has them"""
+    """Returns a socket that marks seven ports starting at first as claimed by this test.
+    Copies that choose alternate ports use the same Unix socket name for the same
+    range. Keep the socket open until the test ends. Return None if the name
+    cannot be claimed. The UDP ports themselves still need a separate check."""
     claim = socket.socket(socket.AF_UNIX)
     try:
         claim.bind("\0port-pc-check-test-%d" % first)
@@ -640,7 +683,7 @@ def wait_for_ports(end):
     not of its case. Whether they are free before the time END"""
     if not ports_free(FIRST_PORT) and time.time() < end:
         print("waiting, %.0f seconds at most: another program on this PC has the game's own ports, %d to %d" % (
-            end - time.time(), FIRST_PORT, FIRST_PORT + 6), flush=True)
+            end - time.time(), FIRST_PORT, FIRST_PORT + PORTS_PER_CASE - 1), flush=True)
     while not ports_free(FIRST_PORT):
         if time.time() > end:
             return False
@@ -681,7 +724,8 @@ class Suite:
 
     def __init__(self, built, wine, jobs):
         self.built, self.wine, self.jobs = built, wine, jobs
-        self.free, self.taking, self.claims = iter(range(20000, 31000, 10)), threading.Lock(), []
+        self.free = iter(range(FIRST_ALTERNATE_PORT, FIRST_PORT, PORT_RANGE_SPACING))
+        self.taking, self.claims = threading.Lock(), []
         self.began, self.unchecked = time.time(), []
 
     def own_ports(self):
@@ -695,8 +739,10 @@ class Suite:
         raise RuntimeError("no seven free ports on this PC")
 
     def one(self, kind, library, case, first_port):
-        """a run of a case. On a very busy PC Wine takes longer to start a program than the check gives it: a run that tells of a
-        limit that the case does not ask for is made again. A program that does not come back is told of in every run"""
+        """Runs a case up to four times and returns the last attempt.
+        On a busy PC Wine can take longer to start a program than the check allows.
+        Retry when a recorded problem contains "did not come back". A program
+        that consistently fails to return still fails on the last attempt."""
         builder, images = self.built[library]
         for _ in range(4):
             run = kind(case, OUT / library, first_port)
@@ -710,8 +756,14 @@ class Suite:
         return self.one(kind, library, case, self.own_ports())
 
     def one_with_the_games_ports(self, library, case):
-        """a case that needs the ports of the game itself. A game that somebody starts on this PC meanwhile takes them too: such a
-        run says nothing, and the case is run again"""
+        """Run a case on the game's own ports and return the result.
+        A game that starts during the test can take the same ports.
+        Allow up to four attempts to resolve a port conflict. Within each
+        attempt, one() can run the case up to four times if a program
+        fails to return.
+        If no run settles the question and we see the ports in use, record
+        the case in self.unchecked and return None. Otherwise keep the
+        last failure as a failure of the check itself."""
         run, taken = None, False
         for _ in range(4):
             taken = taken or not ports_free(FIRST_PORT)
@@ -770,7 +822,7 @@ def main():
             print("    " + problem)
     for name in suite.unchecked:
         print("%s: NOT CHECKED: another program on this PC, a game most likely, has the game's own ports, %d to %d. End it, and "
-              "start this case again (--case)" % (name, FIRST_PORT, FIRST_PORT + 6))
+              "start this case again (--case)" % (name, FIRST_PORT, FIRST_PORT + PORTS_PER_CASE - 1))
     good, total = sum(1 for run in ran if not run.problems), len(ran) + len(suite.unchecked)
     print("%d of %d runs pass, %d not checked, %d cases with %s (load %.0f)" % (
         good, total, len(suite.unchecked), total // len(libraries), " and ".join(libraries), os.getloadavg()[0]))

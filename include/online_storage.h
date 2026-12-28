@@ -12,9 +12,10 @@
 
 /* For a transfer request, _online_storage_done means the task started. The completion callback
    reports the final status separately. The service's error codes fall into numbered groups, and what
-   each group means is unknown. The message queue gives the request the e_pending_message_result of the
-   same number. A download that ends with group 5 also sets _pending_request_service_error_5_flag on the
-   request until its owner accepts a successful transfer. */
+   each group means is unknown. The message queue translates each group to the e_pending_message_result
+   with the same group name. The two enums have different numeric values. A download that ends with
+   group 5 also sets _pending_request_service_error_5_flag on the request until its owner accepts
+   a successful transfer. */
 enum e_online_storage_status
 {
 	_online_storage_done,
@@ -36,8 +37,8 @@ enum e_online_storage_owner
 
 struct _XUID;
 
-/* Reserves 40 KB through the shared memory stage, 1 KB for either online campaign stage and nothing
-   for either offline campaign stage. */
+/* Allocates the buffer for uploading game results. Its capacity is 40 KB through the shared memory
+   stage and 1 KB for either online campaign stage. Neither offline campaign stage gets a buffer. */
 void __stdcall online_result_upload_memory_initialize(long stage);
 
 /* Closes the connection and discards the upload buffer and pending data if a buffer exists. */

@@ -137,13 +137,16 @@ public:
 class c_lifecycle_watcher
 {
 public:
-	/* The host and trust checks always pass. In the original they share their code with
-	   message_of_the_day_skip_retry, another function that only returns true. */
-	virtual bool channel_is_host_or_local(long channel_index) { return true; }
+	/* Return true for every channel the watcher owns. accepts_channel keeps an idle
+	   connection open. channel_is_trusted lets the observer set a target packet rate
+	   and send extra traffic during a bandwidth probe. In the original these functions share
+	   their code with message_of_the_day_skip_retry, another function that only returns true. */
+	virtual bool accepts_channel(long channel_index) { return true; }
 	virtual bool channel_is_trusted(long channel_index) { return true; }
 
-	/* The watcher always leaves retries to the other owners. The observer sets force when reconnecting. */
-	virtual bool channel_may_retry_connection(long channel_index, long force);
+	/* Always return false. Another owner must allow the retry.
+	   The observer sets was_connected when reconnecting. */
+	virtual bool channel_may_retry_connection(long channel_index, long was_connected);
 
 	/* Ignore connection changes and closures. The watcher supplies no member index. */
 	virtual void channel_connection_changed(long channel_index, long local_sequence, long connected) {}

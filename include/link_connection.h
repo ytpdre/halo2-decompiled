@@ -116,7 +116,9 @@ public:
 	   the observer marks that channel as limited by its budget. */
 	virtual void packet_sent(long connection_index, long size, bool client_deferred_data) {}
 
-	/* Reports the arrival of an in-band packet to the observer, even if the clients reject it. */
+	/* Reports the arrival of an in-band packet to the observer, even if the clients reject it.
+	   In-band packets travel through a connection. Out-of-band packets go through the
+	   message gateway without a connection. */
 	virtual void packet_arrived(long connection_index, long size) {}
 
 	/* Reports that the other machine has acknowledged a packet of this size.
@@ -128,8 +130,10 @@ public:
 	virtual void unused_slot(long connection_index) {}
 
 	/* Decides whether to send a packet for the clients and returns true to send it now.
-	   False defers transmission. On success, choose reliability and padding, write up to
-	   voice_capacity bytes of voice and report the voice size and space left for the stream. */
+	   False defers transmission. The reliable argument says whether a client requests a
+	   sequence number to track delivery. On success, set send_reliable to say whether
+	   the packet gets one. Choose whether to pad the packet, write up to voice_capacity
+	   bytes of voice and report the voice size and space left for the stream. */
 	virtual bool build_packet(long connection_index, bool ordinary, bool priority, bool reliable,
 		bool *send_reliable, bool *pad, long *capacity, long *voice_size, long voice_capacity, void *voice_data)
 	{
@@ -260,9 +264,10 @@ bool link_remove_entry(c_packet_link *link, long connection_index);
    A full window or an allocation that still fails after compaction sets the stream error.
    Fragments already queued stay in the window. */
 void __stdcall message_stream_queue_message(
-	void *header, long message_type, long message_size, void const *message_data);
+	void *message_stream, long message_type, long message_size, void const *message_data);
 
-/* Reset the first free stream and record its owner. Both return NONE if networking is off
+/* Both functions allocate the first free stream and return its pool index.
+   They reset the stream and record its owner. Both return NONE if networking is off
    or the pool is full. The message stream also takes the shared message type table. */
 long network_acknowledgement_stream_allocate(long owner);
 long network_message_stream_allocate(long owner);
@@ -339,14 +344,17 @@ void __fastcall link_connection_establish(s_link_connection *connection, long re
 bool __fastcall link_connection_read_packet(
 	s_link_connection *connection, s_bitstream *stream, long packet_size, bool out_of_band);
 
-/* Starts a handshake with address: installs a route and resets the streams. Only the initiator sends requests. At
-   the same address and receiving endpoint, a different local sequence replaces the old connection. An equal
-   sequence on another connection or a full route table closes this one with the no-route reason. */
+/* Starts a handshake with the machine at address. Installs a route and resets the streams.
+   Only the initiator sends requests. At the same address and receiving endpoint, a different
+   local sequence replaces the old connection. An equal sequence on another connection closes
+   this one with the no-route reason. So does a full route table when a new slot is needed.
+   A route already assigned to this connection needs no new slot. */
 void __fastcall link_connection_connect(
 	s_network_address_and_port const *address, s_link_connection *connection, bool initiator);
 
-/* Try the first free slot and acquire the streams requested by flags. Return its index, or NONE
-   if networking is off, no slot is free or setup fails. The formatted connection name is unused. */
+/* Allocates a connection with the streams requested by flags and returns its pool index.
+   Only the first free slot is tried. Returns NONE if networking is off, no slot is free
+   or setup fails. The formatted connection name is unused. */
 long __fastcall link_connection_allocate(long unused_connection_name, dword flags);
 
 /* Check handshake deadlines and client requests to close. While establishing or established,

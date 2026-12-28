@@ -37,11 +37,15 @@ bool __fastcall player_hint_is_complete(long local_index, long hint_index);
 /* Returns the local player's progress for a hint, from 0 to 3. Returns 0 if local_index is NONE. */
 long __fastcall player_hint_get_progress(long local_index, long hint_index);
 
-/* Saves the last two actions and tracks interaction attempts. Outside a seat, each action requesting a
-   different main hand slot counts as a switch. Two seconds without another request reset the count. */
+/* Saves the last two actions and tracks interaction attempts and weapon switches.
+   Outside a seat, a request for a primary slot other than the unit's desired primary slot
+   counts as a switch, even during a switch. Two seconds without another such request
+   reset the count. */
 void __fastcall player_hint_record_action(long player_index, s_player_action *source);
 
-/* Tells whether a unit sits in the driver's seat of a vehicle in the given hint group.
+/* Returns true if the unit can steer its vehicle and the vehicle belongs to the requested
+   hint group. The vehicle definition selects a group of control prompts with its hint_type
+   field. See e_vehicle_hint_type in vehicle_tag_definition.h.
    With any_nonzero, any nonzero group also qualifies. */
 bool __fastcall player_drives_vehicle_for_hint(long unit_index, long hint_type, bool any_nonzero);
 

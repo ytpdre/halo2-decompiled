@@ -1,7 +1,8 @@
-/* The builders of joints and contacts describe each constraint to the physics solver by rows. A row is one direction
-   in which two bodies act on each other. It tells how fast they move along it, how an impulse along it changes them,
-   and how far they are from where they should be. Beside the rows the builders write a stream of operations, which
-   tell the solver how to use them.
+/* The joint and contact builders describe each constraint to the physics solver as a set of rows.
+   Each row describes one direction in which two bodies act on each other. The solver uses the row
+   and the bodies' velocities to find how fast they move relative to each other along that direction.
+   The row also describes how an impulse changes their motion and how far they are from where they
+   should be. The builders write a stream of operations that tells the solver how to use the rows.
    Start with s_havok_angular_jacobian_row and s_havok_linear_jacobian_row for the two row layouts.
    The operation codes and records follow them. The declarations at the end show which rows each joint
    builder writes. */
@@ -24,7 +25,7 @@ struct s_havok_jacobian_body_input
 	unsigned char kind;
 	unsigned char metadata[11];
 	unsigned char axes_already_local; /* Set when an axis can be used without turning it by the axes. */
-	unsigned char unknown0d[3];
+	unsigned char padding_before_velocities[3];
 	__m128 linear_velocity;
 	__m128 angular_velocity;
 	__m128 inverse_inertia; /* The fourth component is the inverse mass. */
@@ -58,9 +59,11 @@ struct s_havok_solver_output_cursors
 #define k_havok_row_mass_lane 3 /* of a in both */
 #define k_havok_row_own_factor_lane 3 /* of b in a linear row that is solved together with another */
 
-/* A row that only turns the bodies. a and b are its axis in the coordinates of body A and, reversed, of body B.
+/* A row that only turns the bodies. a holds the axis for body A and b holds the reversed axis for body B.
+   Each uses the same coordinates as that body's angular velocity. When axes_already_local is set,
+   the builder keeps the axis in world coordinates.
    The fourth component of a usually holds the row's mass, the impulse that changes the velocity along the
-   row by one. Angular limits use half that mass. Turning friction divides it by the contact radius.
+   row by one. Angular limits use half that mass. Friction against spin at a contact divides it by the contact radius.
    The fourth component of b holds the error as the velocity that would make up for it in one iteration. */
 struct s_havok_angular_jacobian_row
 {
@@ -68,9 +71,10 @@ struct s_havok_angular_jacobian_row
 	__m128 b;
 };
 
-/* A row along an axis of the world, which linear holds. a and b tell how an impulse along it turns body A and body B,
-   each in the body's own coordinates. The fourth component of linear is the row's error and that of a its mass, both
-   as above. That of b is one divided by the mass.
+/* A row along a world axis stored in linear. a and b tell how an impulse along it turns body A and body B.
+   Each uses the same coordinates as that body's angular velocity, as in an angular row.
+   The fourth component of linear is the row's error and that of a its mass, both as above.
+   The fourth component of b is one divided by the mass.
    When the solver takes two rows together, an impulse on one also changes the velocity along the other, so each
    impulse depends on both errors. The fourth component of b is then the factor of the row's own error, and the
    operation holds the factor of the other row's error. The impulse is the sum of the two products. */
@@ -101,7 +105,7 @@ struct s_havok_linear_jacobian_row
 #define _havok_operation_linear_limits 11 /* keeps a distance between two limits */
 #define _havok_operation_angular_correction 12 /* brings an angle to its place, in both directions */
 #define _havok_operation_linear_correction 13 /* brings a distance to its place, in both directions */
-#define _havok_operation_callback 14 /* calls a function between two rows */
+#define _havok_operation_callback 14 /* calls a function when the solver reaches this operation */
 #define _havok_operation_set_scales 15 /* other scales for the operations that follow */
 #define _havok_operation_restore_scales 16 /* the scales from before that */
 
@@ -149,8 +153,11 @@ struct s_havok_friction_limit_operation
 	float value;
 };
 
-/* minimum and maximum are the errors that the row has at the two ends of the range. An error falls as the angle grows,
-   so minimum is the greater number. softness stands in for the step's error_scale. */
+/* minimum and maximum are the errors at the two ends of the range. The builder multiplies both limits
+   and the current value by the negative reciprocal of the iteration time. This reverses their order,
+   so minimum is the greater number. The reciprocal comes from s_havok_constraint_row_input::error_scale.
+   softness replaces the fraction of the error that the solver corrects in one iteration
+   (s_havok_solver_step::error_scale in havok_solver_dispatch.h). */
 struct s_havok_angular_limit_operation
 {
 	unsigned long opcode;
@@ -219,7 +226,9 @@ struct s_havok_angular_alignment_input
 	__m128 axis;
 };
 
-/* The bodies may turn around axis from minimum to maximum. error is where they are now. */
+/* The row limits rotation around axis. error holds the current value in the same measure as minimum
+   and maximum. A hinge uses the angle in radians. A ragdoll uses a cosine for its cone limit,
+   a sine for its plane limits and an angle in radians for its twist limits. */
 struct s_havok_angular_limit_input
 {
 	__m128 axis;
@@ -300,19 +309,20 @@ void __cdecl havok_solver_add_angular_friction(s_havok_angular_friction_input co
 void __cdecl havok_solver_add_linear_friction(s_havok_linear_friction_input const *input,
 	s_havok_constraint_row_input const *pair, s_havok_solver_output_cursors *output);
 
-/* Closes the distance between the two points along the axis. */
+/* Write one row that closes the distance between the two points along the axis. */
 void __cdecl havok_solver_add_linear_correction(s_havok_linear_axis_input const *input,
 	s_havok_constraint_row_input const *pair, s_havok_solver_output_cursors *output);
 
-/* Keeps the distance between the two points along the axis within the limits. */
+/* Write one row that keeps the distance between the two points along the axis within the limits. */
 void __cdecl havok_solver_add_linear_limits(s_havok_linear_limit_input const *input,
 	s_havok_constraint_row_input const *pair, s_havok_solver_output_cursors *output);
 
-/* Keeps the angle around the axis within the limits. */
+/* Write one row that keeps the angle around the axis within the limits. */
 void __cdecl havok_solver_add_angular_limits(s_havok_angular_limit_input const *input,
 	s_havok_constraint_row_input const *pair, s_havok_solver_output_cursors *output);
 
-/* Three rows along the world's axes hold two pivots together. Each pivot is given in its own body's coordinates. */
+/* Write three rows along the world axes to hold two pivots together.
+   Each pivot is given in its own body's coordinates. */
 void __cdecl havok_solver_constrain_local_pivots(s_havok_joint_body_transform const *transform_a,
 	s_havok_joint_body_transform const *transform_b, __m128 const *pivot_a, __m128 const *pivot_b,
 	s_havok_constraint_row_input const *pair, s_havok_solver_output_cursors *output);

@@ -23,11 +23,14 @@ struct s_sound_driver_reverb;
 extern real g_sound_driver_reverb_gain;	/* linear, for all reverbs */
 extern const s_sound_driver_reverb g_sound_driver_default_reverb;	/* silent, for a listener without an environment */
 
-/* Dispose of the previous sends and initialize effects with the current mix and room settings.
-   Passing the current effects resets them. */
+/* Replace the driver's effect sends and apply the current mix and room settings.
+   A mix bin collects sound for a speaker or for further processing. A send routes a copy of the
+   sound to a mix bin at a chosen level. The driver has left, right and reverb sends. It disposes
+   of the previous sends first. Passing the current effects resets them. */
 void __fastcall sound_driver_set_effects(c_sound_driver_effects *effects);
 
-/* Create a two-packet stream of the given channel type. Return false if creation fails. */
+/* Create a stream of the given channel type and return true if the device creates it.
+   The stream holds up to two packets. Return false if creation fails. */
 bool __fastcall sound_driver_create_channel(long channel_index, long type);
 
 /* Pauses both impulse buffers. */
@@ -40,38 +43,46 @@ void __fastcall sound_driver_resume_impulses(void);
    31 are ignored. */
 void __fastcall sound_driver_set_mixbin_headroom(long mixbin, long headroom);
 
-/* Starts the active streams of one controller at the same moment. */
+/* Starts the active streams of one looping sound controller at the same moment.
+   A controller groups sounds that must start together. */
 void __stdcall sound_driver_synchronize_controller_streams(long controller_index);
 
-/* Return playback speed relative to the recording, with 1 for normal speed. Sample rates
-   other than 22050 and 44100 Hz use the pitch adjustment for 32000 Hz. */
+/* Return playback speed relative to the recording, with 1 for normal speed.
+   Pass an e_sound_sample_rate index in sample_rate_index. The driver uses the 32000 Hz
+   pitch adjustment for every index except _sound_sample_rate_22050 and _sound_sample_rate_44100. */
 real __fastcall sound_driver_channel_playback_rate(long channel_index, long sample_rate_index);
 
-/* Fill in the inclusive channel ranges by type and the channel masks by stream state.
-   Read the free voice mask only up to standard_voice_count. The last word can have spare bits set. */
+/* Fill in the inclusive channel ranges by type, the channel masks by stream state and the mask of
+   standard voices that no active stream uses. Playback checks its own reservations separately.
+   Read only the first SOUND_DRIVER_GLOBALS->standard_voice_count bits of the free voice mask.
+   The last word can have spare bits set. */
 void __stdcall sound_driver_get_channel_usage(s_sound_driver_channel_usage *usage);
 
 /* Stops the channel and saves a nonnegative byte offset for the next ADPCM chunk. WMA ignores it. A
    channel with a controller stays paused until sound_driver_synchronize_controller_streams starts it. */
 void __fastcall sound_driver_reset_channel(long channel_index, long offset);
 
-/* Takes over the levels and settings of a sound mix for the effect sends and initializes the sends again. The
-   front and rear levels for direct and split sends are in decibels stored as real bits. settings supplies
-   k_sound_effect_settings_bytes. */
+/* Applies a sound mix and initializes the effect sends again. Split sends go straight to the speakers
+   and reverb. Direct sends can also go through the left, right and reverb buffers.
+   Each set of sends has front and rear levels in decibels stored as real bits.
+   settings supplies k_sound_effect_settings_bytes. */
 void __stdcall sound_driver_apply_mix(dword const *direct_levels, dword const *split_levels, void const *settings);
 
-/* Plays a curve in one of the impulse buffers. The buffer's loop starts again at full volume, always on
-   _mixbin_impulse. A changed identifier resamples the curve at intervals of 0.001 from 0 through 0.999.
+/* Rewinds one impulse buffer and sets it to full volume on _mixbin_impulse. A changed identifier
+   makes the driver pause the buffer, sample the curve at intervals of 0.001 from 0 through 0.999
+   and resume playback. With the same identifier, a paused buffer stays paused.
    Invalid mix bins and buffer indices are ignored. */
 void __stdcall sound_driver_trigger_impulse(s_looping_impulse_parameters const *impulse);
 
 /* Shuts down the driver: releases streams, voices, the sound device and the WMA decoder. */
 void __fastcall sound_driver_dispose(void);
 
-/* Sends blocks of settings to the sound processor and marks their effects as used this frame, even if the
-   settings are unchanged. At frame end sound_effects_restore_unused restores the speaker effects that fell
-   out of use. size counts bytes including the first dword, which counts components. One component can supply
-   four speaker blocks, so size determines where the blocks end. Blocks marked to be skipped are passed over.
+/* Applies the enabled blocks of settings to the sound processor and marks their effects as used this frame.
+   The driver always sends a whole effect description. It sends partial settings only if they fit in the
+   effect's memory and differ from its current settings. Unchanged settings still count as use.
+   At frame end sound_effects_restore_unused restores the speaker effects that fell out of use.
+   size counts bytes including the first dword, which counts components. One component can supply four
+   speaker blocks, so size determines where the blocks end. Blocks marked to be skipped are passed over.
    A NULL buffer or zero size does nothing. */
 void __fastcall sound_driver_apply_effect_blocks(dword size, dword const *buffer);
 

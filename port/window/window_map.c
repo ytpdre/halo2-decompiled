@@ -16,7 +16,11 @@
    The lines are read one after the other, each into the map as it is by then.
    A part of a line that cannot be read is left out, and a line of the log says
    which one and what would be right. The start programs look for those lines by
-   their first words (port/runtime/launch_windows.c, port/runtime/linux/play.sh). */
+   their first words (port/runtime/launch_windows.c, port/runtime/linux/play.sh).
+
+   Start with port_window_map_read. It reads the default map, the player's
+   file and then the map setting. port_window_map_line reads one line and
+   port_window_map_change applies its bindings. */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -199,6 +203,18 @@ static int port_window_field(struct port_window_piece *line, struct port_window_
 	return 1;
 }
 
+/* Split a field at its first colon and trim both sides. Return 0 if there is no colon. */
+static int port_window_split_field(struct port_window_piece field, struct port_window_piece *left,
+	struct port_window_piece *right)
+{
+	const size_t colon = port_window_until(field, ':');
+	if (colon == field.length)
+		return 0;
+	*left = port_window_trimmed(field.at, colon);
+	*right = port_window_trimmed(field.at + colon + 1, field.length - colon - 1);
+	return 1;
+}
+
 /* a line can be for one system alone: platform:Windows, platform:Linux, platform:Mac */
 #ifdef _WIN32
 #define PORT_WINDOW_SYSTEM "windows"
@@ -210,12 +226,9 @@ static int port_window_field(struct port_window_piece *line, struct port_window_
 /* Recognizes a platform field and sets *here to say whether it names this system. */
 static int port_window_is_platform(struct port_window_piece field, int *here)
 {
-	const size_t colon = port_window_until(field, ':');
-	const struct port_window_piece word = port_window_trimmed(field.at, colon);
-	struct port_window_piece system;
-	if (colon == field.length || !port_window_named(word.at, word.length, "platform"))
+	struct port_window_piece word, system;
+	if (!port_window_split_field(field, &word, &system) || !port_window_named(word.at, word.length, "platform"))
 		return 0;
-	system = port_window_trimmed(field.at + colon + 1, field.length - colon - 1);
 	*here = port_window_named(system.at, system.length, PORT_WINDOW_SYSTEM);
 	return 1;
 }
@@ -254,8 +267,9 @@ static int port_window_is_for_keys(struct port_window_piece line)
 
 /* ---- the pairs of a line, button:key ---- */
 
-/* a pair's input where its key is the word none: the button is to have no key.
-   Only the pairs of a line hold it, never a map */
+/* Marks a pair whose input is the word none. It removes the button's old
+   bindings. The marker stays in the temporary map of changes and never
+   enters the player's map. */
 #define PORT_WINDOW_NO_KEY 255
 
 static int port_window_element_named(struct port_window_piece name)
@@ -292,7 +306,7 @@ static void port_window_no_button(char *why, size_t room, struct port_window_pie
 	snprintf(why, room, "the part before the colon is no button of the gamepad. The buttons are %s", names);
 }
 
-/* and in the key's */
+/* Writes an explanation of an unknown key name and a list of valid names into why. */
 static void port_window_no_key(char *why, size_t room)
 {
 	char names[700] = "";
@@ -308,17 +322,14 @@ static void port_window_no_key(char *why, size_t room)
 static int port_window_pair(struct port_window_piece pair, unsigned own_key, struct port_window_binding *binding, char *why,
 	size_t room)
 {
-	const size_t colon = port_window_until(pair, ':');
 	struct port_window_piece button, key;
 	int element, by_mouse;
-	if (colon == pair.length)
+	if (!port_window_split_field(pair, &button, &key))
 	{
 		snprintf(why, room, "it has no colon. Write button:key, as in a:space; a whole map begins with the word keyboard "
 			"and a comma");
 		return 0;
 	}
-	button = port_window_trimmed(pair.at, colon);
-	key = port_window_trimmed(pair.at + colon + 1, pair.length - colon - 1);
 	element = port_window_element_named(button);
 	by_mouse = element >= PORT_WINDOW_AXES && element < PORT_WINDOW_WALK;
 	why[0] = 0;
@@ -347,7 +358,10 @@ static int port_window_same_input(const struct port_window_binding *a, const str
 	return a->input.kind == b->input.kind && a->input.code == b->input.code;
 }
 
-/* one more binding, once; 0 when the map is full */
+/* Adds a binding and returns 1 if it fits or is already present.
+   Returns 0 only if a new binding needs space in a full map.
+   For the same gamepad element, input kind and code, the first binding
+   wins even if the next one reverses the mouse motion. */
 static int port_window_map_add(struct port_window_map *map, const struct port_window_binding *binding)
 {
 	int i;
@@ -384,7 +398,8 @@ static void port_window_map_pairs(struct port_window_map *map, struct port_windo
 
 /* ---- the map ---- */
 
-static int port_window_drives(const struct port_window_map *map, int element)
+/* Return 1 when the map names this element, even if a change binds it to none. */
+static int port_window_map_has_element(const struct port_window_map *map, int element)
 {
 	int i;
 	for (i = 0; i < map->count; i++)
@@ -393,7 +408,8 @@ static int port_window_drives(const struct port_window_map *map, int element)
 	return 0;
 }
 
-static int port_window_gives(const struct port_window_map *map, const struct port_window_binding *binding)
+/* Return 1 when any element uses this input, regardless of the direction of mouse motion. */
+static int port_window_map_has_input(const struct port_window_map *map, const struct port_window_binding *binding)
 {
 	int i;
 	for (i = 0; i < map->count; i++)
@@ -407,8 +423,9 @@ static int port_window_gives(const struct port_window_map *map, const struct por
 static int port_window_is_bare(const struct port_window_map *map, int element)
 {
 	const int side = element - PORT_WINDOW_HALVES;
-	return !port_window_drives(map, element) &&
-		!(side >= 0 && side < 8 && port_window_drives(map, PORT_WINDOW_AXES + side / 2));
+	return !port_window_map_has_element(map, element) &&
+		!(element >= PORT_WINDOW_HALVES && element < PORT_WINDOW_AXES &&
+			port_window_map_has_element(map, PORT_WINDOW_AXES + side / 2));
 }
 
 /* a line's changes made: the buttons they name lose the keys they had, and
@@ -421,7 +438,8 @@ static void port_window_map_change(struct port_window_map *map, const struct por
 	int i;
 	map->count = 0;
 	for (i = 0; i < before.count; i++)
-		if (!port_window_drives(changes, before.bindings[i].element) && !port_window_gives(changes, &before.bindings[i]))
+		if (!port_window_map_has_element(changes, before.bindings[i].element) &&
+			!port_window_map_has_input(changes, &before.bindings[i]))
 			map->bindings[map->count++] = before.bindings[i];
 	for (i = 0; i < changes->count; i++)
 		if (changes->bindings[i].input.kind != PORT_WINDOW_NO_KEY && !port_window_map_add(map, &changes->bindings[i]))
@@ -432,7 +450,7 @@ static void port_window_map_change(struct port_window_map *map, const struct por
 		}
 	/* a player who gives a key away may not think of what it did before */
 	for (i = 0; i < PORT_WINDOW_ELEMENTS; i++)
-		if (port_window_is_bare(map, i) && !port_window_is_bare(&before, i) && !port_window_drives(changes, i))
+		if (port_window_is_bare(map, i) && !port_window_is_bare(&before, i) && !port_window_map_has_element(changes, i))
 			port_window_name_add(bare, sizeof(bare), port_window_elements[i].plain);
 	if (bare[0])
 	{
@@ -441,21 +459,23 @@ static void port_window_map_change(struct port_window_map *map, const struct por
 	}
 }
 
-/* one line read into the map; 0 when it is none for the keyboard of this system */
+/* Applies one line to the map. Returns 1 if the line is for this system's
+   keyboard, even if no pair is usable. Returns 0 for other lines.
+   A whole map clears the previous map before the pairs are checked. */
 static int port_window_map_line(struct port_window_map *map, const char *text, size_t length, unsigned own_key)
 {
-	struct port_window_piece line = port_window_trimmed(text, length), first, name;
+	struct port_window_piece line = port_window_trimmed(text, length), rest = line, first, name;
 	struct port_window_map changes = {.count = 0};
 	int whole;
 	if (!port_window_is_for_keys(line))
 		return 0;
-	first = port_window_trimmed(line.at, port_window_until(line, ','));
+	port_window_field(&rest, &first);
 	whole = port_window_named(first.at, first.length, "keyboard");
 	if (whole)
 	{
 		map->count = 0;
 		map->name[0] = 0;
-		port_window_field(&line, &first);
+		line = rest;
 		/* (with room for the words that a change puts behind it) */
 		if (port_window_field(&line, &name))
 			snprintf(map->name, sizeof(map->name), "%.*s", name.length < 50 ? (int)name.length : 50, name.at);
@@ -475,9 +495,10 @@ static int port_window_map_lines(struct port_window_map *map, const char *text, 
 	while (rest.length)
 	{
 		const size_t line = port_window_until(rest, '\n');
+		const size_t consumed = line + (line < rest.length);
 		found |= port_window_map_line(map, rest.at, line, own_key);
-		rest.at += line + (line < rest.length);
-		rest.length -= line + (line < rest.length);
+		rest.at += consumed;
+		rest.length -= consumed;
 	}
 	return found;
 }

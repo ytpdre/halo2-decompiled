@@ -2,7 +2,9 @@
    The network observer connects those machines, tracks packet delivery and divides the available
    bandwidth between game traffic and voice.
    Start with s_network_observer_channel for one machine's connection and send limits.
-   s_network_observer holds the shared limits. network_observer_update runs both once per frame. */
+   s_network_observer holds the shared limits. network_observer_update runs both once per frame.
+   The declarations after s_network_observer also give access to the network clock and the session
+   list used to find clock offsets. */
 
 #ifndef SESSION_CHANNEL_OBSERVER_H
 #define SESSION_CHANNEL_OBSERVER_H
@@ -129,15 +131,17 @@ struct s_network_observer_channel
 	long budget;
 	long burst;
 	real rate;
-	bool rate_limited;              /* Packet rate is below its target. */
+	bool rate_limited;              /* The packet rate fell below its target when the limits were last set. */
 	bool budget_limited;            /* Some voice or client data did not fit. */
 	bool burst_limited;             /* Pending packets reduced the room for this one. */
 	byte unknown4a3;
 
-	/* The current measurement cycle. */
+	/* Byte counts for the current measurement cycle. */
 	long sent_bytes;
 	long received_bytes;            /* Sent bytes acknowledged in this cycle. */
-	long stream_delay;              /* Round trip from the acknowledgement stream, or zero. */
+
+	/* Delay measurements and loss history carry over between cycles. */
+	long stream_delay;              /* Round trip from the acknowledgment stream, or zero. */
 	long smoothed_delay;            /* Average packet round trip. */
 	long smoothed_interval;         /* Average time between acknowledgements. */
 	long loss_count;
@@ -270,13 +274,16 @@ struct s_network_observer : public c_connection_owner
 	/* Count outgoing bytes. On an active channel, deferred client data means the budget was too small. */
 	void packet_sent(long connection_index, long size, bool client_deferred_data);
 
-	/* Incoming packets leave the delivery statistics unchanged. */
+	/* Looks up the channel for an incoming packet and discards the result.
+	   Only acknowledgments contribute to the delivery statistics. */
 	void packet_arrived(long connection_index, long size);
 
-	/* Count the bytes delivered to the peer and sample the round trip in milliseconds on active channels. */
+	/* Count acknowledged bytes for every channel. On an active channel, also add them to the current
+	   cycle and sample the round trip in milliseconds. */
 	void packet_acknowledged(long connection_index, long size, long delay);
 
-	/* Lost packets count toward backoff. Late replies also count toward congestion. */
+	/* Records whether the peer received the packet and whether the reply was late.
+	   Loss can temporarily lower the send limits. Both loss and late replies count toward congestion. */
 	void packet_retired(long connection_index, bool delivered, bool late);
 
 	/* Returns true when the connection can send a packet now, or false if it must wait.
@@ -293,9 +300,10 @@ CHECK_SIZE(s_network_observer, 0x4f48);
 /* The session clock uses the startup list to find each session's clock offset. */
 extern s_network_session_list *g_session_channel_session_list;
 
-/* The network's clock and the time elapsed since a reading of it, in milliseconds. The clock stands still during
-   an update, so that everything in the update shares one timestamp. */
+/* Returns network time in milliseconds. The clock stands still during an update so that
+   everything in the update shares one timestamp. */
 long network_clock_now(void);
+/* Returns the milliseconds since start_time on the same clock. */
 long network_clock_elapsed(long start_time);
 
 /* Stores an owner's session key and address mode. A key index of NONE disables lookup but keeps the saved key
@@ -325,18 +333,22 @@ bool network_observer_channel_must_wait(
 void network_observer_mark_message(
 	s_network_observer *observer, long owner, long channel_index, long message_type);
 
-/* Tells whether the machine at the other end still answers. False means that the connection is not established
-   or that the last reliable send is recent and the acknowledgement timer has expired. It lets a peer accept a
-   new host. */
+/* Returns true if the connection is established and either the last reliable send is no longer recent
+   or the acknowledgment timer has not expired. A false result lets a peer accept a new host. */
 bool network_observer_channel_is_responsive(s_network_observer *observer, long owner, long channel_index);
 
-/* True when the connection has an active simulation callback on the authority. */
+/* Returns true if the connection has an active simulation callback.
+   The machine that runs the authoritative simulation sets the callback's active flag. */
 bool __fastcall link_connection_has_active_callback(s_link_connection *connection);
 
-/* Gives the measured bandwidth: the peak and smoothed rates in bits per second and the fraction of completed
-   measurement periods that were unconstrained. In an unconstrained period, more than the configured share of
-   active channels met their packet rate targets without the budget holding them back, or with it but at the
-   configured delivery rate. Returns false and writes nothing until both rates and a period exist. */
+/* Returns true and writes the bandwidth measurements when both rates and at least one completed period exist.
+   Otherwise it returns false and writes nothing. The measurements are the peak and smoothed rates in bits
+   per second and the fraction of completed periods that were unconstrained.
+   An active channel qualifies if it meets its packet rate target and either its budget holds
+   no data back or it delivers at least the configured number of bits per second.
+   A period is unconstrained when the fraction of qualifying channels exceeds the configured threshold.
+   The observer counts a period only when the fraction stays on the same side of that threshold
+   for the configured time. */
 bool __fastcall network_observer_get_bandwidth(
 	s_network_observer *observer, long *peak_bandwidth, real *unconstrained_fraction, long *smoothed_bandwidth);
 
@@ -346,13 +358,14 @@ long __fastcall network_observer_channel_connect_status(s_network_observer *obse
 /* Releases connections and outstanding quality probes, then clears the registered owners. */
 void __fastcall network_observer_dispose_channels(s_network_observer *observer);
 
-/* Tells whether the channel has voice to carry. With target set, the caller only asks whether voice routes to
-   the member at the other end. Otherwise a successful lookup also reports how many bytes the queued voice
-   needs. */
+/* Returns true if the remote member is a voice route target when target is set, or if this machine
+   has voice waiting to send to that member otherwise. The route test leaves voice_bytes_needed
+   untouched. A successful queue test writes the number of bytes needed. */
 bool __fastcall network_observer_channel_has_voice(long channel_index, bool target, long *voice_bytes_needed);
 
-/* True when a link to or from a host is due for a reliable packet after a gap in reliable sends.
-   Any owner can identify the link once the connection reaches the establishing state. */
+/* Returns true when a gap in reliable sends calls for a packet to keep the connection open.
+   The connection must have reached the establishing state and at least one owner must accept the channel.
+   A live session accepts links to or from its host. The simulation watcher accepts every channel it owns. */
 bool __fastcall network_observer_channel_needs_host_keepalive(s_network_observer *observer, long channel_index);
 
 /* Adds the owner to the channel matching the full remote address and returns its index.
@@ -370,8 +383,10 @@ bool __fastcall network_observer_initialize(
    the configured floor. Channels get fresh limits on the next bandwidth update. */
 void __fastcall network_observer_reset_bandwidth(s_network_observer *observer);
 
-/* Reports smoothed round trip in milliseconds, packet rate limit per second, delivery in bits per second
-   and loss as an integer percent. An invalid or inactive channel returns false without writing outputs. */
+/* Returns true and writes the quality measurements for an active channel.
+   These are the smoothed round-trip delay in milliseconds, the rate limit in packets per second,
+   delivery in bits per second and loss as an integer percent.
+   An invalid or inactive channel returns false without writing outputs. */
 bool __fastcall network_observer_channel_get_quality(
 	long channel_index, s_network_observer *observer, long *delay, real *rate, long *received_rate,
 	long *loss_percent);

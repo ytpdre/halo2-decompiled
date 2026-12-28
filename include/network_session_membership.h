@@ -1,6 +1,7 @@
 /* The host assigns players to machines, reserves open places and sends changes to the roster.
    During a host election the peers compare which machines each candidate can reach.
-   For matchmaking, a summary of the roster lists the parties and the levels and ratings of their players. */
+   For matchmaking, the host lists parties and their players' levels and ratings in a separate summary.
+   The summary can include players still joining the session. */
 
 #ifndef NETWORK_SESSION_MEMBERSHIP_H
 #define NETWORK_SESSION_MEMBERSHIP_H
@@ -29,8 +30,8 @@ void __fastcall network_session_remove_player_and_update(c_network_game_session 
 /* Expire active reservations older than their timeout in milliseconds. NONE keeps a place indefinitely. */
 void __fastcall network_session_expire_reservations(c_network_game_session *session);
 
-/* Returns how many more players can join. Joined players already count against the limit, so only unfilled
-   reservations cost extra slots. */
+/* Returns the number of places open to players without reservations.
+   Joined players already count against the limit, so only unfilled reservations cost extra slots. */
 long __fastcall network_session_get_open_slot_count(c_network_game_session *session);
 
 /* Prepares the session for a new host. Keeps the roster but discards reservations and pending acknowledgements.
@@ -55,12 +56,14 @@ void __fastcall network_session_remove_host_candidate(c_network_game_session *se
 /* Forgets the host's refusals of local players and lets the next clock request go out at once. */
 void __fastcall network_session_reset_refusals_and_clock(c_network_game_session *session);
 
-/* Makes this machine the host. A peer taking over starts with fresh limits and waits for every
-   member with a channel to confirm the current mode. */
+/* Makes this machine the host. A peer that enters hosting directly starts with fresh limits
+   and waits for every member with a channel to confirm the current mode.
+   A host finishing a transition skips both steps here. */
 void __fastcall network_session_enter_state_hosting(c_network_game_session *session);
 
-/* Starts an election by proposing this machine as host. Initially only this machine is pending and only the
-   former host has failed. These masks use session member indices. The proposal's masks use its own machine order. */
+/* Starts an election by proposing this machine as host. The pending mask starts with this machine
+   and gains peers as their valid proposals arrive. The failed mask starts with the former host alone.
+   These masks use session member indices. The proposal's masks use its own machine order. */
 void __fastcall network_session_enter_state_election(c_network_game_session *session);
 
 /* Propose this machine as host, put it in slot zero of the map and return its session member index.
@@ -75,8 +78,9 @@ long __fastcall session_peer_map_find_machine(s_session_peer_map *map, const s_s
 bool __fastcall session_peer_map_update_reachable(
 	s_session_member_identity *first, s_session_peer_map *map, s_session_member_identity *second);
 
-/* Records whether a machine agrees on the proposed host. Returns true when its vote changes, so that the
-   election can restart its stability timer. A new vote in favor counts as a change even when the machine
+/* Records whether a machine agrees on the proposed host and returns true when its vote changes.
+   After a peer drops out, the remaining machines must agree on a host for a time before it takes over.
+   A changed vote restarts that wait. A new vote in favor counts as a change even when the machine
    list is full and cannot record it. */
 bool __fastcall session_peer_map_set_agreement(
 	s_session_peer_map *map, const s_session_member_identity *member, bool agrees);
@@ -88,14 +92,15 @@ long __stdcall session_summary_find_party(s_session_summary *summary, const s_se
 /* Returns true if any of these players is already in the summary. */
 bool __fastcall session_summary_has_any_player(s_session_summary *summary, const XUID *users, long user_count);
 
-/* Return the first party with this clan ID, or NONE. */
+/* Return the index of the first party in the summary with this clan ID, or NONE. */
 long __fastcall session_summary_find_party_by_clan(s_session_summary *summary, const XUID *group_id);
 
 /* Return the highest playlist level in this party, or NONE if no player has one. */
 long __fastcall session_summary_get_party_highest_level(s_session_summary *summary, long party_index);
 
-/* Returns the level at which a player is matched, or NONE if the level is unknown. For any playlist but the
-   first, the player's level can rise to the lowest level that can match the highest level in the same party. */
+/* Returns the level at which a player is matched, or NONE if the level is unknown.
+   A hopper is a matchmaking playlist. For every playlist except the first, the player's level can
+   rise to the lowest level that can match the highest level in the same party. */
 long __fastcall session_summary_get_adjusted_level(
 	s_session_summary *summary, long player_index, long hopper_index);
 
@@ -104,7 +109,8 @@ long __fastcall session_summary_get_adjusted_level(
    represents with a clear presence bit. */
 bool __fastcall session_summary_valid(const s_session_summary *summary);
 
-/* Return true if the summary adds the party and all its players and records the time of arrival.
+/* Return true if the summary adds the party and all its players. Record the network time
+   when the host adds the party to the summary.
    Return false and leave the summary unchanged if it lacks room or already lists the party or
    any of these players. */
 bool __fastcall session_summary_add_party(

@@ -19,6 +19,9 @@ struct s_havok_hull_vertex_layout;
 struct s_havok_first_shape_vertex;
 struct s_havok_hull_coordinate_rows;
 
+/* Reads vertex zero from the first coordinate block of c_shape_array_members.
+   source occupies the same place as blocks.data. get clears the fourth component,
+   while gather puts the encoded vertex index there. For vertex zero that gives the bits of 0.5. */
 class c_havok_hull_first_vertex
 {
 public:
@@ -86,8 +89,8 @@ struct c_shape_array_members : c_model_shape
 	virtual void get_bounds(__m128 const *matrix, float tolerance, __m128 *output) const;
 	/* Returns the maximum vertex projection plus the radius. */
 	virtual float reach(__m128 const *direction) const;
-	/* Tests entry up to the incoming hit fraction. A ray starting strictly inside misses. A hit writes
-	   the entry plane normal, fraction and key NONE. */
+	/* Returns a true hit flag if the ray enters the hull at or before the incoming hit fraction.
+	   A ray starting strictly inside misses. A hit writes the entry plane normal, fraction and key NONE. */
 	virtual c_havok_hull_ray_result cast_ray(s_havok_hull_ray const *ray, s_havok_collection_ray_hit *hit) const;
 
 	/* Casts the ray up to the collector's current fraction. On a hit, reports the body's

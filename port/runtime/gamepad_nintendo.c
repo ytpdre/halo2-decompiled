@@ -4,6 +4,11 @@
    reads it and gives it its port. Built only for Windows; on Linux the kernel
    does this work (gamepad_evdev.c).
 
+   Start with port_switch_kind and port_joy_con_kind at the end of this
+   file. They list the functions gamepad_reports.c calls for each pad.
+   port_switch_begin builds the next command. port_switch_read handles
+   incoming reports and passes replies to port_switch_answer.
+
    Start-up. A wired pad waits for a greeting. A wireless pad starts with
    a short report on each change. Full reports let us use the pad's stick
    calibration. The backend sends the following commands in order, skipping
@@ -27,7 +32,7 @@
    The Joy-Con are a gamepad in two halves. Each half is a device of its own
    that sends the same reports with its own side filled in: the left one has
    the direction pad, minus, L, ZL and the left stick, the right one the rest.
-   gamepad_reports.c makes one gamepad of the two. A half's short reports are
+   gamepad_reports_halves.c makes one gamepad of the two. A half's short reports are
    made for one that is held on its side and played alone, so they are not
    used. Its two small buttons, SL and SR (the fifth and sixth bit of its byte
    of keys), do nothing, since the console's pad has none like them. In the
@@ -62,11 +67,7 @@
 
    At the program's end a pad without a cable that began with the short
    reports is told to go back to them, since other programs may know only
-   those.
-
-   The forms are the ones the open drivers for this pad use, and the numbers
-   were held against the driver of a Linux PC. No real pad was tried on
-   Windows. */
+   those. */
 
 #ifdef _WIN32
 
@@ -91,6 +92,20 @@ enum
 #define PORT_SWITCH_TRIES 3       /* attempts before skipping a step or slowing down */
 #define PORT_SWITCH_SILENT_MS 1000 /* retry interval for a required step after those attempts */
 
+/* Each reply identifies the command it answers. Cable commands include
+   the 0x80 report byte to distinguish them from ordinary commands. */
+static const unsigned short port_switch_commands[PORT_SWITCH_OVER] = {
+	[PORT_SWITCH_GREET] = 0x8002,
+	[PORT_SWITCH_LINE] = 0x8003,
+	[PORT_SWITCH_GREET_AGAIN] = 0x8002,
+	[PORT_SWITCH_STAY] = 0x8004,
+	[PORT_SWITCH_WHICH] = 0x02,
+	[PORT_SWITCH_MAKERS] = 0x10,
+	[PORT_SWITCH_PLAYERS] = 0x10,
+	[PORT_SWITCH_MOTORS] = 0x48,
+	[PORT_SWITCH_FULL] = 0x03,
+};
+
 /* where the sticks' measures are in the pad, and how long each is */
 static const struct { unsigned short at; unsigned char size; } port_switch_measures[2] = {{0x603d, 18}, {0x8010, 22}};
 
@@ -107,14 +122,16 @@ static enum port_report_half port_joy_con_half(const struct port_report_pad *pad
 	return sits == 1 ? PORT_REPORT_LEFT_HALF : sits == 2 ? PORT_REPORT_RIGHT_HALF : PORT_REPORT_WHOLE;
 }
 
-/* whether a pad cannot play before this step is answered: a silent one, the
-   grip's, whose half is not known, and a half without its full reports */
+/* Return 1 if startup must wait for an answer to this step.
+   The initial greeting and the charging grip's request to identify
+   its half require answers. A Joy-Con also needs full reports to play. */
 static int port_switch_needs(const struct port_report_pad *pad, int step)
 {
 	return step == PORT_SWITCH_GREET || step == PORT_SWITCH_WHICH || (step == PORT_SWITCH_FULL && pad->kind->half);
 }
 
-/* the step behind one that is over; only the grip is asked which half it has */
+/* Return the next startup step. Skip the request to identify the
+   attached half unless the device is a charging grip. */
 static int port_switch_next(const struct port_report_pad *pad, int step)
 {
 	return step + 1 == PORT_SWITCH_WHICH && pad->model != PORT_HOST_JOY_CON_GRIP ? PORT_SWITCH_MAKERS : step + 1;
@@ -149,34 +166,30 @@ static void port_switch_front(struct port_report_pad *pad, unsigned char number,
 	port_switch_side(speeds & 0xff, report + 6);
 }
 
-/* the report of a step */
+/* Write the command and arguments for one startup step into a zeroed report. */
 static void port_switch_step(struct port_report_pad *pad, int step, unsigned char *report)
 {
+	const unsigned short command = port_switch_commands[step];
 	if (step < PORT_SWITCH_WHICH)
 	{
-		report[0] = 0x80;
-		report[1] = step == PORT_SWITCH_LINE ? 0x03 : step == PORT_SWITCH_STAY ? 0x04 : 0x02;
+		report[0] = (unsigned char)(command >> 8);
+		report[1] = (unsigned char)command;
 		return;
 	}
 	port_switch_front(pad, 0x01, 0, report);
+	report[10] = (unsigned char)command;
 	switch (step)
 	{
-	case PORT_SWITCH_WHICH:
-		report[10] = 0x02;
-		break;
 	case PORT_SWITCH_MAKERS:
 	case PORT_SWITCH_PLAYERS:
-		report[10] = 0x10;
 		report[11] = (unsigned char)port_switch_measures[step - PORT_SWITCH_MAKERS].at;
 		report[12] = (unsigned char)(port_switch_measures[step - PORT_SWITCH_MAKERS].at >> 8);
 		report[15] = port_switch_measures[step - PORT_SWITCH_MAKERS].size;
 		break;
 	case PORT_SWITCH_MOTORS:
-		report[10] = 0x48;
 		report[11] = 1;
 		break;
-	default:
-		report[10] = 0x03;
+	case PORT_SWITCH_FULL:
 		report[11] = 0x30;
 		break;
 	}
@@ -216,8 +229,11 @@ static void port_switch_tell_silent(const struct port_report_pad *pad)
 			model, port_switch_cable(pad) ? "Pull its cable out and put it in again." : "Switch it off and on again.");
 }
 
-/* the next step's report. A step is over once it is answered or was sent
-   often enough; one that the pad needs goes on until the answer */
+/* Builds the next startup or lamp report and returns its length in bytes.
+   Returns 0 to wait or -1 to let the caller send a motor report.
+   A reply completes a startup step. An optional step also ends after
+   enough attempts. A required step keeps trying until the pad answers.
+   Once startup ends, later calls handle the lamps. */
 static long port_switch_begin(struct port_report_pad *pad, int port, long long now, unsigned char *report)
 {
 	struct port_switch_pad *begun = &pad->begun;
@@ -263,26 +279,32 @@ static long port_switch_begin(struct port_report_pad *pad, int port, long long n
 	return (long)pad->out_length;
 }
 
-/* on the pad's own thread: it has answered WHAT (an order's number, or
-   0x8000 and a word for the cable) */
+/* Records the pad's reply to the current startup command on the pad's
+   reader thread. WHAT is the command number, with 0x8000 added for a
+   cable command. Ignore replies to other startup commands.
+
+   Save the side in the grip or the requested stick calibration before
+   marking the step complete. Ignore a short answer to either request.
+   For calibration, check that the low two bytes of the address and
+   the data length match the request. After startup, a reply to 0x30
+   confirms the lamp setting. */
 static void port_switch_answer(struct port_report_pad *pad, unsigned what, const unsigned char *more, unsigned long size)
 {
-	static const unsigned short wanted[PORT_SWITCH_OVER] = {0x8002, 0x8003, 0x8002, 0x8004, 0x02, 0x10, 0x10, 0x48, 0x03};
 	struct port_switch_pad *begun = &pad->begun;
 	const int step = __atomic_load_n(&begun->step, __ATOMIC_ACQUIRE);
 	int i;
 	if (step >= PORT_SWITCH_OVER && what == 0x30)
 		__atomic_store_n(&begun->lamps_shown, __atomic_load_n(&begun->lamps, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
-	if (step >= PORT_SWITCH_OVER || wanted[step] != what)
+	if (step >= PORT_SWITCH_OVER || port_switch_commands[step] != what)
 		return;
-	if (what == 0x02)
+	if (step == PORT_SWITCH_WHICH)
 	{
 		/* (two bytes with its program's version, and what it is) */
 		if (size < 3)
 			return;
 		begun->sits = more[2];
 	}
-	if (what == 0x10)
+	if (step == PORT_SWITCH_MAKERS || step == PORT_SWITCH_PLAYERS)
 	{
 		/* (the pad says again what was asked for: where and how much) */
 		i = step - PORT_SWITCH_MAKERS;
@@ -310,13 +332,14 @@ static void port_switch_pair(const unsigned char *from, int pair[2])
    The right stores center, negative travel and positive travel. */
 static void port_switch_measure(struct port_switch_pad *begun)
 {
+	static const int defaults[] = {500, 2000, 3500};
 	int stick, axis;
 	for (stick = 0; stick < 2; stick++)
 	{
 		const unsigned char *own = begun->measures[1] + 11 * stick; /* at the mark of two bytes */
 		const unsigned char *from = begun->measured[1] && own[0] == 0xb2 && own[1] == 0xa1 ? own + 2 :
 			begun->measured[0] ? begun->measures[0] + 9 * stick : NULL;
-		int most[2] = {1500, 1500}, middle[2] = {2000, 2000}, least[2] = {1500, 1500};
+		int most[2], middle[2], least[2];
 		if (from)
 		{
 			port_switch_pair(from + (stick ? 6 : 0), most);
@@ -326,16 +349,14 @@ static void port_switch_measure(struct port_switch_pad *begun)
 		for (axis = 0; axis < 2; axis++)
 		{
 			int *ends = begun->ends[2 * stick + axis];
-			ends[0] = middle[axis] - least[axis];
-			ends[1] = middle[axis];
-			ends[2] = middle[axis] + most[axis];
-			/* (never measured, or lost: a common pad's) */
-			if (ends[0] >= ends[1] || ends[1] >= ends[2] || ends[1] <= 0 || ends[1] == 0xfff)
+			if (from && least[axis] && most[axis] && middle[axis] > 0 && middle[axis] < 0xfff)
 			{
-				ends[0] = 500;
-				ends[1] = 2000;
-				ends[2] = 3500;
+				ends[0] = middle[axis] - least[axis];
+				ends[1] = middle[axis];
+				ends[2] = middle[axis] + most[axis];
 			}
+			else
+				memcpy(ends, defaults, sizeof(defaults));
 		}
 	}
 }
@@ -373,8 +394,11 @@ static int port_switch_read_short(const struct port_report_pad *pad, const unsig
 	return PORT_REPORT_READ;
 }
 
-/* a full report has come, or an answer with the front of one: what that says of
-   the start-up */
+/* Updates startup from a full report or a command reply. Pass successful
+   replies in report 0x21 to port_switch_answer. A full report shows that
+   the pad is sending controls on its own. If it arrives before we ask
+   for full reports, remember that for shutdown. If it arrives while we
+   are asking, count it as the answer. */
 static void port_switch_hear(struct port_report_pad *pad, const unsigned char *report, unsigned long got)
 {
 	struct port_switch_pad *begun = &pad->begun;
@@ -479,35 +503,30 @@ static unsigned long port_switch_leave(struct port_report_pad *pad, unsigned cha
 	if (port_switch_cable(pad) || pad->begun.full || pad->begun.step < PORT_SWITCH_FULL || pad->out_length < PORT_SWITCH_ORDER)
 		return 0;
 	port_switch_front(pad, 0x01, 0, report);
-	report[10] = 0x03;
+	report[10] = (unsigned char)port_switch_commands[PORT_SWITCH_FULL];
 	report[11] = 0x3f;
 	return pad->out_length;
 }
 
+#define PORT_SWITCH_COMMON \
+	.read = port_switch_read, \
+	.motors = port_switch_motors, \
+	.held_ms = 50, \
+	.stops = 5, \
+	.begin = port_switch_begin, \
+	.leave = port_switch_leave, \
+	.steady = {0x30, 0x31}, \
+	.short_report = 0x3f, \
+	.restart = port_switch_restart
+
 const struct port_report_kind port_switch_kind = {
 	.name = "Switch Pro Controller",
-	.read = port_switch_read,
-	.motors = port_switch_motors,
-	.held_ms = 50,
-	.stops = 5,
-	.begin = port_switch_begin,
-	.leave = port_switch_leave,
-	.steady = {0x30, 0x31},
-	.short_report = 0x3f,
-	.restart = port_switch_restart,
+	PORT_SWITCH_COMMON,
 };
 
 const struct port_report_kind port_joy_con_kind = {
 	.name = "Joy-Con",
-	.read = port_switch_read,
-	.motors = port_switch_motors,
-	.held_ms = 50,
-	.stops = 5,
-	.begin = port_switch_begin,
-	.leave = port_switch_leave,
-	.steady = {0x30, 0x31},
-	.short_report = 0x3f,
-	.restart = port_switch_restart,
+	PORT_SWITCH_COMMON,
 	.half = port_joy_con_half,
 };
 

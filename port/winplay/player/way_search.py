@@ -14,8 +14,10 @@ SEARCH_REACH = 48               # the grid reaches so many cells each way from t
 SEARCH_DOUBT = 2.0              # extra cost per distinct failed approach on the wide grid
 SEARCH_SIDES = 3                # failed approaches needed to mark an unvisited place solid on the wide grid
 SEARCH_MARGIN = 0.5             # inset for goal cell centres, capped at a quarter of each box dimension
+GOAL_HEIGHT_MARGIN = 0.1        # vertical inset from the bottom and top of the box
 FLOOR_HIGH = 1.0                # default distance between floors
 SEARCH_FLOORS = 12              # floors to check above and below the origin for the goal
+DIAGONAL_COST = 1.4142          # distance across a cell in units of a straight step
 SEARCH_CLIMB = 1.0              # extra cost for a possible change of floor on an unexplored step
 FINE_SETTLE = 0.5               # discount for a straight approach to a disputed place on the fine grid
 STEPS = ((1, 0), (0, 1), (-1, 0), (0, -1), (1, 1), (-1, 1), (-1, -1), (1, -1))
@@ -95,10 +97,12 @@ class WaySearch:
         if abs(up[2]) < 0.5:
             return [0]
         at = volume_local([self.middle[0], self.middle[1], self.height], position, forward, up)[2]
+        bottom = GOAL_HEIGHT_MARGIN
+        top = max(bottom, extents[2] - GOAL_HEIGHT_MARGIN)
         got = []
         for k in range(-SEARCH_FLOORS, SEARCH_FLOORS + 1):
             low, high = sorted(at + (k + half) * self.floor * up[2] for half in (-0.5, 0.5))
-            if low < max(0.1, extents[2] - 0.1) and high > 0.1:
+            if low < top and high > bottom:
                 got.append(k)
         return got
 
@@ -108,7 +112,7 @@ class WaySearch:
     # ---- what the steps have shown
 
     def stood_in(self, cell, floor):
-        """The floors by FLOOR that the unit has stood on in CELL."""
+        """Return the floors visited in CELL that are at most one floor above or below FLOOR, including FLOOR itself."""
         return [k for k in self.cols.get(cell, ()) if abs(k - floor) <= 1]
 
     def stand(self, point):
@@ -177,11 +181,14 @@ class WaySearch:
                 ends = [(c + (min(stood, key=lambda k: abs(k - floor)),), 0.0)]
             else:
                 ends = [(c + (k,), more) for k, more in fresh]
+            distance = DIAGONAL_COST if across else 1.0
             for place, more in ends:
-                if place not in fails:  # (nearly every place: none is solid or in doubt before a step into it has failed)
-                    got.append((place, (1.4142 if across else 1.0) + more))
-                elif not self.solid(place):
-                    got.append((place, (1.4142 if across else 1.0) + more + self.doubt(place, not across)))
+                cost = distance + more
+                if place in fails:
+                    if self.solid(place):
+                        continue
+                    cost += self.doubt(place, not across)
+                got.append((place, cost))
         return got
 
     def plan(self, start):

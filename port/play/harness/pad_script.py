@@ -31,8 +31,8 @@ def read_amount(word):
 
 
 def read_when(word):
-    """Parse a step's time as (value, clock, relative). Raise ValueError on invalid input.
-    relative is False for an absolute time or levelN, True for +amount or the next level.
+    """Parse a step's time as (value, clock, timing_mode). Raise ValueError on invalid input.
+    timing_mode is False for an absolute time or levelN, True for +amount or the next level.
     "now" counts from when the runtime reads the line. "wait" gives a screen ID or player count."""
     if ":" in word:
         m = WAIT_RE.match(word)
@@ -49,22 +49,27 @@ def read_when(word):
         if not word[5:].isdigit() or int(word[5:]) < 1:
             raise ValueError(word)
         return int(word[5:]), "levels", False
-    relative = word.startswith("+")
-    return read_amount(word[1:] if relative else word) + (relative,)
+    timing_mode = word.startswith("+")
+    return read_amount(word[1:] if timing_mode else word) + (timing_mode,)
 
 
 def wrong_words(action, words, clock, pad):
-    """What is wrong with an action's words, or None."""
+    """Return the problem with an action's arguments or timing, or None if valid.
+    Reads count polls of pad 1, so plugging that pad back in needs another clock, such as ticks or seconds."""
     if action in ("press", "down"):
         if not words or words[0] not in BUTTONS or len(words) > 2:
             return "a button the game does not name"
         if len(words) == 2:
             try:
-                # A press specifies how long to hold the button. Down specifies how far to push it.
-                amount = read_amount(words[1])[0] if action == "press" else float(words[1])
+                if action == "press":
+                    duration, _ = read_amount(words[1])
+                    out_of_range = duration <= 0
+                else:
+                    pressure = float(words[1])
+                    out_of_range = not 0 <= pressure <= 1
             except ValueError:
                 return "an amount that is not a number"
-            if amount <= 0 if action == "press" else not 0 <= amount <= 1:
+            if out_of_range:
                 return "a hold time or amount out of its range"
     elif action in ("up", "tap"):
         if len(words) != 1 or words[0] not in BUTTONS:
@@ -88,7 +93,7 @@ def wrong_words(action, words, clock, pad):
 
 
 def read_script(path):
-    """script_steps' answer for a file."""
+    """Read a script file and return its steps and its list of (line number, message) problems."""
     with open(path) as f:
         return script_steps(f)
 
@@ -105,13 +110,13 @@ def script_steps(lines):
         if not words:
             continue
         try:
-            value, clock, relative = read_when(words[0])
+            value, clock, timing_mode = read_when(words[0])
         except ValueError:
             problems.append((number, NO_TIME % words[0]))
             continue
-        if relative in ("now", "wait"):
+        if timing_mode in ("now", "wait"):
             at = None
-        elif not relative or not steps:     # (the script's start is 0 on every clock)
+        elif timing_mode is False or not steps:     # (the script's start is 0 on every clock)
             at = value
         else:
             at = previous + value if previous_clock == clock and previous is not None else None
@@ -134,7 +139,7 @@ def script_steps(lines):
             continue
         previous, previous_clock = at, clock
         steps.append({"line": number, "time": at, "clock": clock, "pad": pad, "action": rest[0], "words": rest[1:],
-                      "note": note.strip(), "wait": when if relative == "wait" else None})
+                      "note": note.strip(), "wait": when if timing_mode == "wait" else None})
     return steps, problems
 
 

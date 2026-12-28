@@ -51,8 +51,8 @@ struct s_bitstream
 	void bitstream_pop_saved_position(bool discard);
 };
 
-/* Reads one bit, like stream_read_bit below, which says what happens at the end of the data. Check for
-   overflow afterwards. */
+/* Reads one bit and returns true if it is set. See stream_read_bit below for what happens at the
+   end of the data. Check for overflow afterward. */
 bool bitstream_read_flag(s_bitstream *stream);
 
 /* Writes bits from source, as many as fit. This and bitstream_read_buffer advance by the full request, even on
@@ -63,18 +63,23 @@ void bitstream_write_buffer(s_bitstream *stream, void const *source, long bits);
    leaves later bytes alone. Check for overflow before using the result. */
 void bitstream_read_buffer(s_bitstream *stream, void *destination, long bits);
 
-/* Reads one bit (bitstream_read_flag) and moves on by one. Bits past the end of the data are false, except
-   for the first one on the console: its test lets that one through and takes it from the next byte. With
-   GAME_BUILD it is false like the others. */
+/* Returns true if the reader takes a bit from the buffer at this position. end is the number of
+   bits in the data. The console also accepts the first bit past the end and reads it from the
+   next byte. The PC version rejects it. */
+#if GAME_BUILD
+#define STREAM_HOLDS_BIT(position, end) ((position) < (end))
+#else
+#define STREAM_HOLDS_BIT(position, end) ((position) <= (end))
+#endif
+
+/* Reads one bit, advances by one and returns true if the bit is set, like bitstream_read_flag.
+   The console reads the first bit past the end from the next byte. All later bits are false.
+   On the PC every bit past the end is false. Check for overflow afterward. */
 inline bool stream_read_bit(s_bitstream *stream)
 {
 	long position = stream->bit_position;
 	bool bit = false;
-#if GAME_BUILD /* The first bit after the end of the data is not read here and stays false. */
-	if (position < (stream->size_in_bytes << k_bits_per_byte_shift))
-#else
-	if (position <= (stream->size_in_bytes << k_bits_per_byte_shift))
-#endif
+	if (STREAM_HOLDS_BIT(position, stream->size_in_bytes << k_bits_per_byte_shift))
 		bit = (stream->data[position / k_stream_bits_per_byte] &
 			(1 << (position % k_stream_bits_per_byte))) != 0;
 	stream->bit_position = position + 1;
@@ -109,8 +114,9 @@ inline void stream_save_position(s_bitstream *stream)
 	stream->checkpoints[stream->checkpoint_count++] = stream->bit_position;
 }
 
-/* Writes a value that should fit in the given number of bits (bitstream_write_number_checked). The message
-   about one that does not fit is made but goes nowhere. */
+/* Writes the low bits of a value in the given number of bits (bitstream_write_number_checked).
+   If the value does not fit, the function formats and discards a warning. It still writes the
+   low bits. */
 inline void stream_write_checked(s_bitstream *stream, dword value, long bits)
 {
 	if (bits < k_stream_dword_bits && value >= (dword)(1 << bits))
@@ -133,8 +139,9 @@ __forceinline bool stream_overflowed(s_bitstream *stream)
 }
 
 /* Reads a string of 16-bit characters into buffer, up to count words including the terminator.
-   Like bitstream_read_wide_string, it truncates the string and fails the stream if the terminator
-   is missing. Supply count words and use count > 0. */
+   Like bitstream_read_wide_string, it replaces the last word with zero and sets the stream's
+   error flag if it reads count nonzero words. A read past the end can supply a zero, so check
+   for overflow afterward. Supply count words and use count > 0. */
 inline void read_word_string(s_bitstream *stream, word *buffer, long count)
 {
 	long i;
@@ -151,7 +158,9 @@ inline void read_word_string(s_bitstream *stream, word *buffer, long count)
 	}
 }
 
-/* Reads up to count bytes including the terminator. Truncates and flags an unterminated string. Use count > 0. */
+/* Reads a string into buffer, up to count bytes including the terminator. If it reads count
+   nonzero bytes, it replaces the last byte with zero and sets the stream's error flag.
+   A read past the end can supply a zero, so check for overflow afterward. Use count > 0. */
 inline void read_byte_string(s_bitstream *stream, byte *buffer, long count)
 {
 	long i;

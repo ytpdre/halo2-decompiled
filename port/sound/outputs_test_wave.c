@@ -1,8 +1,14 @@
-/* The wave calls and the component library's calls that output_windows.c
-   makes, for test.py (outputs_test_host.h). test_windows.py exports them
-   from a Windows DLL under the system's names. */
+/* Simulates Windows sound playback and the default device's speaker
+   query for test.py. test_windows.py exports the calls that
+   output_windows.c makes from a Windows DLL under the system's names.
+   See outputs_test_host.h for the settings.
+
+   For playback, start at stand_in_open. The play thread returns blocks
+   when their sound finishes. For the speaker query, start at stand_in_setup,
+   which builds the tables of calls for the three objects below. */
 #include "outputs_test_host.h"
 #include "bytes.h"
+#include "com_windows.h"
 
 /* The block and sample description as output_windows.c gives them. */
 struct stand_in_block {
@@ -18,6 +24,9 @@ struct stand_in_shape {
     uint32_t rate, bytes_per_second;
     uint16_t frame_bytes, bits, trailing;
 };
+/* The extension starts immediately after the plain format, before any structure padding. */
+enum { plain_bytes = 18, extension_bytes = 22, mix_format_bytes = plain_bytes + extension_bytes,
+       extended_tag = 0xfffe, pcm_tag = 1 };
 /* The state bits: done, prepared, held by the device; the answers: a bad
    argument, still playing, not prepared. */
 enum { block_done = 1, block_prepared = 2, block_held = 0x10 };
@@ -25,8 +34,9 @@ enum { answer_bad = 11, answer_playing = 33, answer_unprepared = 34 };
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t queued = PTHREAD_COND_INITIALIZER; /* a block written, or the pause ended */
-static struct stand_in_block *held[64];
-static uint64_t due[64];
+enum { max_blocks = 64 };
+static struct stand_in_block *held[max_blocks];
+static uint64_t due[max_blocks];
 static unsigned held_count;
 static int running;
 static pthread_t player;
@@ -34,13 +44,14 @@ static int player_started;
 static int token;
 
 /* the wave calls' answers, and the blocks a stuck device kept */
-enum { answer_no_device = 2, answer_allocated = 4, answer_no_driver = 6, answer_bad_format = 32 };
-static struct stand_in_block *kept[64], kept_as[64];
+enum { answer_error = 1, answer_no_device = 2, answer_allocated = 4, answer_no_driver = 6, answer_bad_format = 32 };
+static struct stand_in_block *kept[max_blocks], kept_as[max_blocks];
 static unsigned kept_count;
 static uint64_t kept_until;
 
-/* A wait on the device's lock until a time on the monotonic clock, in
-   steps of about 10 ms at most; a write cuts it short. */
+/* Waits once on the device's lock for up to about 10 ms or until the
+   monotonic deadline, whichever comes first. A write can end the wait
+   early. The play loop checks the time again after each wait. */
 static void wait_until(uint64_t when)
 {
     uint64_t now = port_monotonic_us();
@@ -54,6 +65,12 @@ static void wait_until(uint64_t when)
         ++deadline.tv_sec;
     }
     pthread_cond_timedwait(&queued, &lock, &deadline);
+}
+
+/* Returns a block to the caller while preserving its preparation and other flags. */
+static void mark_done(struct stand_in_block *block)
+{
+    block->state = (block->state & ~(uint32_t)block_held) | block_done;
 }
 
 /* The device's own thread marks each block done when its time has come,
@@ -73,7 +90,7 @@ static void *play(void *unused)
                 if (memcmp(kept[i], &kept_as[i], sizeof(kept_as[i])))
                     note("kept block changed");
                 memset(kept[i]->samples, 0x5a, kept[i]->size);
-                kept[i]->state = (kept[i]->state & ~(uint32_t)block_held) | block_done;
+                mark_done(kept[i]);
             }
             kept_count = 0;
         }
@@ -83,7 +100,7 @@ static void *play(void *unused)
                 snprintf(line, sizeof(line), "late %lu %lu", (unsigned long)(now - due[0]), taken);
                 note(line);
             }
-            held[0]->state = (held[0]->state & ~(uint32_t)block_held) | block_done;
+            mark_done(held[0]);
             memmove(held, held + 1, (held_count - 1) * sizeof(held[0]));
             memmove(due, due + 1, (held_count - 1) * sizeof(due[0]));
             --held_count;
@@ -103,10 +120,10 @@ unsigned __stdcall stand_in_open(void **device, unsigned which, const struct sta
              (unsigned)notice, (unsigned)word, flags);
     note(line);
     frame_bytes = shape->frame_bytes ? shape->frame_bytes : 4;
-    if (shape->kind == 0xfffe && shape->trailing >= 22) {
+    if (shape->kind == extended_tag && shape->trailing >= extension_bytes) {
         /* the extended format's 22 bytes, read where the system reads
            them: after the plain format's 18 */
-        const unsigned char *more = (const unsigned char *)shape + 18;
+        const unsigned char *more = (const unsigned char *)shape + plain_bytes;
         snprintf(line, sizeof(line), "extended %u %lu %02x%02x%02x%02x-%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x",
                  (unsigned)sound_le16(more), (unsigned long)sound_le32(more + 2), more[6], more[7], more[8], more[9], more[10], more[11], more[12],
                  more[13], more[14], more[15], more[16], more[17], more[18], more[19], more[20], more[21]);
@@ -115,26 +132,23 @@ unsigned __stdcall stand_in_open(void **device, unsigned which, const struct sta
     stall("open");
     if (refused("wave")) {
         finish("refused");
-        return 1;
+        return answer_error;
     }
     if (refused("six") && shape->channels > 2) {
         finish("refused");
         return answer_bad_format;
     }
     lose_setting();
-    if (gone && !lose_halfway) {
-        if (still_gone()) {
-            finish("refused");
-            return lose_taken ? answer_allocated : answer_no_device;
-        }
-        gone = stuck = 0;
+    if (gone && !lose_halfway && still_gone()) {
+        finish("refused");
+        return lose_taken ? answer_allocated : answer_no_device;
     }
     if (!player_started && !pthread_create(&player, NULL, play, NULL)) {
         pthread_detach(player);
         player_started = 1;
     }
     if (!player_started)
-        return 1;
+        return answer_error;
     pthread_mutex_lock(&lock);
     held_count = 0;
     paused = 0;
@@ -169,28 +183,27 @@ unsigned __stdcall stand_in_unprepare(void *device, struct stand_in_block *block
 unsigned __stdcall stand_in_write(void *device, struct stand_in_block *block, unsigned size)
 {
     (void)device;
-    if (size != sizeof(*block) || held_count == 64)
+    if (size != sizeof(*block) || held_count == max_blocks)
         return answer_bad;
     if (!(block->state & block_prepared))
         return answer_unprepared;
     held_up();
     if (failing())
-        return 1;
+        return answer_error;
     if (lost_now() && !stuck)
         return answer_no_driver;
     pthread_mutex_lock(&lock);
     for (unsigned i = 0; i < kept_count; ++i)
         if (block == kept[i])
             note("kept block given again");
+    block->state = (block->state & ~(uint32_t)block_done) | block_held;
     if (stuck) {
         /* taken, and never played */
-        block->state = (block->state & ~(uint32_t)block_done) | block_held;
         held[held_count++] = block;
         pthread_mutex_unlock(&lock);
         return 0;
     }
     ran_dry("dry");
-    block->state = (block->state & ~(uint32_t)block_done) | block_held;
     take(NULL, block->size / frame_bytes, 0);
     held[held_count] = block;
     due[held_count++] = play_end;
@@ -203,16 +216,21 @@ unsigned __stdcall stand_in_write(void *device, struct stand_in_block *block, un
     return 0;
 }
 
-/* This device gives blocks back before the sound reaches the headset.
-   The position counts only the frames already heard. */
-unsigned __stdcall stand_in_position(void *device, uint32_t *time, unsigned size)
+struct stand_in_position { uint32_t kind, samples, unused; };
+enum { position_in_samples = 2 };
+
+/* Reports how many frames the listener has heard with a headset delay.
+   The device gives blocks back before their sound reaches the headset.
+   Returns answer_bad if the delay is zero, the device or record size is
+   wrong, or the caller asks for a position in units other than samples. */
+unsigned __stdcall stand_in_position(void *device, struct stand_in_position *time, unsigned size)
 {
     unsigned long later = headset_ms();
-    if (!later || device != &token || size != 12 || time[0] != 2)
+    if (!later || device != &token || size != sizeof(*time) || time->kind != position_in_samples)
         return answer_bad;
     pthread_mutex_lock(&lock);
     unsigned long pending = ahead() + later * (rate / 1000);
-    time[1] = taken > pending ? taken - pending : 0;
+    time->samples = taken > pending ? taken - pending : 0;
     pthread_mutex_unlock(&lock);
     return 0;
 }
@@ -226,7 +244,7 @@ unsigned __stdcall stand_in_reset(void *device)
     }
     pthread_mutex_lock(&lock);
     for (unsigned i = 0; i < held_count; ++i)
-        held[i]->state = (held[i]->state & ~(uint32_t)block_held) | block_done;
+        mark_done(held[i]);
     held_count = 0;
     play_end = port_monotonic_us();
     paused = 0;
@@ -235,7 +253,10 @@ unsigned __stdcall stand_in_reset(void *device)
     return 0;
 }
 
-/* A device paused after it played all it had was dry until then. */
+/* Pauses playback and saves the time of the first pause for restart.
+   Returns 0 on success. In the "halfway" test the device refuses to
+   pause until its return time and reports answer_no_driver.
+   If the device runs out of sound before the pause, log that gap first. */
 unsigned __stdcall stand_in_pause(void *device)
 {
     (void)device;
@@ -302,14 +323,22 @@ unsigned __stdcall stand_in_close(void *device)
     return 0;
 }
 
-/* The component library's four calls the speaker question makes, and its
-   three objects: the device list, its default device, and that device's
-   audio client, whose mix format is given in memory the caller frees
-   with the library's call. Each object's first word points to its table
-   of standard calls, each taking the object first; the first three are
-   the interface question (refused), a reference more and a reference
-   less. The let-go lists what the question left behind:
-   objects with references and formats not freed. */
+/* Simulates the four component library calls and three objects used to
+   find the default device's speakers. The caller gets the device list,
+   asks for its default device and opens that device's audio client.
+   The client allocates the mix format. The caller must free it with
+   the library's stand_in_free call.
+
+   Each object's first word points to its table of calls. Each call takes
+   the object as its first argument. The first three calls request another
+   interface, add a reference and release a reference. This library
+   refuses requests for another interface. At shutdown, stand_in_let_go
+   reports how many objects still have references and how many formats
+   the caller has yet to free. */
+#define not_implemented ((long)0x80004001)
+#define allocation_failed ((long)0x8007000e)
+#define device_missing ((long)0x80070490)
+
 struct stand_in_id { uint32_t first; uint16_t second, third; uint8_t rest[8]; };
 struct stand_in_object { void **calls; long references; const char *what; };
 static long objects_alive, formats_out;
@@ -326,7 +355,7 @@ static long __stdcall object_question(struct stand_in_object *self, const struct
     (void)self;
     (void)id;
     *out = NULL;
-    return (long)0x80004002;
+    return com_no_interface;
 }
 
 static unsigned long __stdcall object_more(struct stand_in_object *self)
@@ -348,7 +377,7 @@ static unsigned long __stdcall object_less(struct stand_in_object *self)
 static long __stdcall not_asked(struct stand_in_object *self)
 {
     (void)self;
-    return (long)0x80004001;
+    return not_implemented;
 }
 
 static void *client_calls[15], *device_calls[7], *list_calls[8];
@@ -362,8 +391,10 @@ static void *given(struct stand_in_object *object)
     return object;
 }
 
-/* The mix format: "CHANNELS:MASK" gives the extended format with that
-   speaker mask (and a plain one with no mask); unset, the stereo pair. */
+/* Returns the device's mix format in memory the caller must free.
+   In "CHANNELS:MASK", a nonzero hexadecimal speaker mask selects the
+   extended format. A zero or missing mask selects the plain format.
+   With no setting, the device reports the stereo pair with mask 3. */
 static long __stdcall client_mix_format(struct stand_in_object *self, void **format)
 {
     const char *setting = speakers_setting();
@@ -375,20 +406,21 @@ static long __stdcall client_mix_format(struct stand_in_object *self, void **for
         channels = (unsigned)strtoul(setting, &end, 10);
         mask = *end == ':' ? strtoul(end + 1, NULL, 16) : 0;
     }
-    unsigned char *bytes = calloc(1, 40);
+    enum { tag_offset = 0, channels_offset = 2, rate_offset = 4, sample_bits_offset = 14,
+           extension_size_offset = 16, valid_bits_offset = plain_bytes, speaker_mask_offset = valid_bits_offset + 2 };
+    unsigned char *bytes = calloc(1, mix_format_bytes);
     if (!bytes)
-        return (long)0x8007000e;
-    bytes[0] = mask ? 0xfe : 1;
-    bytes[1] = mask ? 0xff : 0;
-    bytes[2] = (unsigned char)channels;
-    bytes[4] = (unsigned char)(rate & 0xff);
-    bytes[5] = (unsigned char)(rate >> 8);
-    bytes[14] = 32;
+        return allocation_failed;
+    unsigned tag = mask ? extended_tag : pcm_tag;
+    bytes[tag_offset] = (unsigned char)tag;
+    bytes[tag_offset + 1] = (unsigned char)(tag >> 8);
+    bytes[channels_offset] = (unsigned char)channels;
+    sound_put_le32(bytes + rate_offset, rate);
+    bytes[sample_bits_offset] = 32;
     if (mask) {
-        bytes[16] = 22;
-        bytes[18] = 32;
-        for (unsigned i = 0; i < 4; ++i)
-            bytes[20 + i] = (unsigned char)(mask >> (8 * i));
+        bytes[extension_size_offset] = extension_bytes;
+        bytes[valid_bits_offset] = bytes[sample_bits_offset];
+        sound_put_le32(bytes + speaker_mask_offset, mask);
     }
     ++formats_out;
     *format = bytes;
@@ -417,23 +449,27 @@ static long __stdcall list_default(struct stand_in_object *self, int flow, int r
     asked(line);
     if (setting && !strcmp(setting, "none")) {
         *out = NULL;
-        return (long)0x80070490;
+        return device_missing;
     }
     *out = given(&device_object);
     return 0;
 }
 
+/* Fill a component's common calls and reject every other call by default. */
+static void fill_table(void **calls, size_t count)
+{
+    calls[0] = (void *)object_question;
+    calls[1] = (void *)object_more;
+    calls[call_release] = (void *)object_less;
+    for (size_t i = 3; i < count; ++i)
+        calls[i] = (void *)not_asked;
+}
+
 static void stand_in_tables(void)
 {
-    void **tables[3] = {list_calls, device_calls, client_calls};
-    unsigned sizes[3] = {8, 7, 15};
-    for (unsigned t = 0; t < 3; ++t) {
-        tables[t][0] = (void *)object_question;
-        tables[t][1] = (void *)object_more;
-        tables[t][2] = (void *)object_less;
-        for (unsigned i = 3; i < sizes[t]; ++i)
-            tables[t][i] = (void *)not_asked;
-    }
+    fill_table(list_calls, sizeof(list_calls) / sizeof(list_calls[0]));
+    fill_table(device_calls, sizeof(device_calls) / sizeof(device_calls[0]));
+    fill_table(client_calls, sizeof(client_calls) / sizeof(client_calls[0]));
     list_calls[4] = (void *)list_default;
     device_calls[3] = (void *)device_activate;
     client_calls[8] = (void *)client_mix_format;
@@ -465,10 +501,9 @@ long __stdcall stand_in_make(const struct stand_in_id *kind_of, void *outer, uns
     id_text(second, sizeof(second), wanted);
     snprintf(line, sizeof(line), "make %s %s %lu %s", first, second, places, outer ? "outer" : "-");
     asked(line);
-    stand_in_tables();
     if (setting && !strcmp(setting, "fail")) {
         *out = NULL;
-        return (long)0x80004005;
+        return com_failed;
     }
     *out = given(&list_object);
     return 0;

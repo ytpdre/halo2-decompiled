@@ -1,11 +1,16 @@
-/* port/runtime/windows/pc_check_devices.c: the parts of check-pc.exe on what is connected to the PC and on its windows: the
-   text window, the graphics card, sound, music and microphone, gamepads, keyboards and displays. */
+/* port/runtime/windows/pc_check_devices.c checks the PC's devices and windows for check-pc.exe.
+   Start with the part_ function for the check you want. The parts table in pc_check.c
+   lists them in report order. They cover the console window, graphics card, sound,
+   music, microphone, gamepads, keyboards and displays. */
 
 #include "pc_check.h"
 #include "../host_input.h" /* PORT_MAP_DIGITS */
 #include "../gamepad_windows.h"
 #include "../host_wave.h"
 #include "../../graphics/vulkan_api.h"
+
+/* Items in port/docs/windows_by_hand.md, also printed in the headings in pc_check.c. */
+enum { ITEM_GAMEPAD = 9, ITEM_TWO_DISPLAYS = 17, ITEM_REMOTE_DESKTOP = 21, ITEM_OTHER_KEYBOARDS = 22 };
 
 /* ---- the text window ---- */
 
@@ -278,23 +283,23 @@ enum { BATTERY_KIND, BATTERY_LEVEL, BATTERY_BYTES };
 enum { PLAIN_CELLS = 2, RECHARGED_CELLS = 3 }; /* the kinds that have a level */
 enum { BATTERY_LOW = 1 };                      /* 0 is empty, 3 full */
 
-/* the pads that Windows's gamepad library knows, by its calls in LIBRARY; how
-   many. Each is given a speed of nothing for its motors: they stay still, and
-   its answer says whether they would turn */
-static unsigned long look_at_library_pads(void *library)
+typedef unsigned long (__stdcall *pad_state_call)(unsigned long port, struct port_winpad_state *state);
+
+/* Count the pads known to the library and check their batteries and motors.
+   Request zero speed so the motors stay still. */
+static unsigned long look_at_library_pads(void *library, pad_state_call state_of)
 {
-	unsigned long (__stdcall *state_of)(unsigned long, void *) = NULL;
 	unsigned long (__stdcall *motors_of)(unsigned long, void *) = NULL;
 	unsigned long (__stdcall *battery_of)(unsigned long, unsigned char, void *) = NULL;
-	unsigned long state[8] /* nobody reads it */, port, found = 0, no_motors = 0, low = 0;
-	*(void **)&state_of = dlsym(library, "XInputGetState");
+	struct port_winpad_state state;
+	unsigned long port, found = 0, no_motors = 0, low = 0;
 	*(void **)&motors_of = dlsym(library, "XInputSetState");
 	*(void **)&battery_of = dlsym(library, "XInputGetBatteryInformation");
 	for (port = 0; port < LIBRARY_PADS; port++)
 	{
 		unsigned short still[2] = {0, 0};
 		unsigned char battery[BATTERY_BYTES] = {0, 0};
-		if (state_of(port, state) != 0)
+		if (state_of(port, &state) != 0)
 			continue;
 		found++;
 		no_motors += !motors_of || motors_of(port, still) != 0;
@@ -313,31 +318,22 @@ static unsigned long look_at_library_pads(void *library)
 	return found;
 }
 
-/* the gamepads that Nintendo's Joy-Con among these pads make, two halves each,
-   and a word about a half that is alone. One that a line of the player's says
-   how to read is no half: the game reads it by itself */
-static int pairs_of_halves(const struct port_host_pad *pads, int count)
+/* Count pairs of unmapped Joy-Con halves and report any spare halves or charging grips. */
+static int pairs_of_halves(int left, int right, int grips)
 {
-	int left = 0, right = 0, grip = 0, pairs, k;
-	for (k = 0; k < count; k++)
-	{
-		if (port_joypad_mapped(pads[k].model))
-			continue;
-		left += pads[k].model == PORT_HOST_JOY_CON_LEFT;
-		right += pads[k].model == PORT_HOST_JOY_CON_RIGHT;
-		grip += pads[k].model == PORT_HOST_JOY_CON_GRIP;
-	}
-	pairs = left < right ? left : right;
+	const int pairs = left < right ? left : right;
 	if (left != right)
 		result(TO_KNOW, "Halves of a gamepad without their other half: %d. The left and the right half play as one gamepad, so connect "
 			"both.", left + right - 2 * pairs);
-	if (grip)
+	if (grips)
 		result(TO_KNOW, "A charging grip for the two halves of a gamepad is plugged in. The game plays with it once both sit in it.");
 	return pairs;
 }
 
-/* the pads that the game reads by their own reports, KNOWN of each kind.
-   BESIDE: there is an Xbox pad too */
+/* Reports the gamepads the game reads directly from their device reports.
+   known gives the count of each kind. If beside is true, an Xbox pad is
+   also present. Warn that Windows may list the same pad twice. Otherwise
+   report the count of each kind. */
 static void tell_report_pads(const int known[PORT_HOST_PAD_KINDS], int beside)
 {
 	static const struct { const char *one, *all; } kinds[PORT_HOST_PAD_KINDS] = {
@@ -360,27 +356,38 @@ static void tell_report_pads(const int known[PORT_HOST_PAD_KINDS], int beside)
 static void look_at_other_pads(void *library, unsigned long found)
 {
 	struct port_host_pad pads[PORT_HOST_PADS];
+	int left = 0, right = 0, grips = 0;
 	int listed = port_host_other_gamepads(library, pads, PORT_HOST_PADS);
 	unsigned long model = 0, mapped = 0; /* the first that nobody knows, and the first with a list of its buttons */
 	int others = 0, by_reports = 0, known[PORT_HOST_PAD_KINDS] = {0}, k;
 	listed = listed < PORT_HOST_PADS ? listed : PORT_HOST_PADS;
 	for (k = 0; k < listed; k++)
 	{
+		int report_kind;
 		/* (a line of the player's goes before the pad's own reports, as in the game: gamepad_windows.c) */
 		if (port_joypad_mapped(pads[k].model))
-			mapped = mapped ? mapped : pads[k].model;
-		else if (port_host_report_pad(pads[k].model))
 		{
-			known[port_host_report_pad(pads[k].model)]++;
+			if (!mapped)
+				mapped = pads[k].model;
+			continue;
+		}
+		left += pads[k].model == PORT_HOST_JOY_CON_LEFT;
+		right += pads[k].model == PORT_HOST_JOY_CON_RIGHT;
+		grips += pads[k].model == PORT_HOST_JOY_CON_GRIP;
+		report_kind = port_host_report_pad(pads[k].model);
+		if (report_kind)
+		{
+			known[report_kind]++;
 			by_reports++;
 		}
 		else
 		{
-			model = model ? model : pads[k].model;
+			if (!model)
+				model = pads[k].model;
 			others++;
 		}
 	}
-	known[PORT_HOST_PAD_JOY_CON] = pairs_of_halves(pads, listed);
+	known[PORT_HOST_PAD_JOY_CON] = pairs_of_halves(left, right, grips);
 	tell_report_pads(known, found != 0);
 	if (mapped)
 		result(PASSED, "Windows%s has a gamepad that its gamepad library does not know (%04lx:%04lx), and the game has a list of its "
@@ -397,13 +404,13 @@ static void look_at_other_pads(void *library, unsigned long found)
 			"cannot use it as it is. Play with the keyboard and the mouse or with an Xbox pad, or start a program that shows this pad "
 			"to Windows as an Xbox pad, or give the game " MAP_LINE, model >> 16, model & 0xffff,
 			PORT_MAP_DIGITS_OF(model >> 16, model & 0xffff));
-		needless(9);
+		needless(ITEM_GAMEPAD);
 	}
 	else if (!found && !mapped && !by_reports)
 	{
 		result(NOT_CHECKED, "No gamepad is plugged in or switched on. The keyboard and the mouse play too. To have a gamepad looked "
 			"at, plug it in and start this again.");
-		needless(9);
+		needless(ITEM_GAMEPAD);
 	}
 }
 
@@ -412,19 +419,22 @@ void part_gamepads(void)
 	static const char *const names[] = {"xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"};
 	const char *set = port_setting("HALO2_PORT_GAMEPAD_LIBRARY");
 	void *library = NULL;
+	pad_state_call state_of = NULL;
 	size_t i;
 	if (set && *set)
 		library = dlopen(set, RTLD_NOW);
 	else
 		for (i = 0; !library && i < sizeof(names) / sizeof(names[0]); i++)
 			library = dlopen(names[i], RTLD_NOW);
-	if (!library || !dlsym(library, "XInputGetState"))
+	if (library)
+		*(void **)&state_of = dlsym(library, "XInputGetState");
+	if (!state_of)
 	{
 		result(FAILED, "Windows's gamepad library is not here: gamepads will not work. The keyboard and the "
 			"mouse do. Install Windows's updates to get it back.");
 		return;
 	}
-	look_at_other_pads(set && *set ? library : NULL, look_at_library_pads(library));
+	look_at_other_pads(set && *set ? library : NULL, look_at_library_pads(library, state_of));
 }
 
 /* ---- the keyboards ---- */
@@ -445,7 +455,7 @@ void part_keyboards(void)
 	int (__stdcall *list)(int, void **) = NULL;
 	short (__stdcall *key_of)(port_wide, void *) = NULL;
 	void *layouts[MOST_LAYOUTS];
-	int count = 0, i, layouts_with_signs = 0, written = 0;
+	int count = 0, i, layouts_with_signs = 0, layouts_with_input_window = 0;
 	size_t k;
 	if (user)
 	{
@@ -464,23 +474,23 @@ void part_keyboards(void)
 			behind |= key != -1 && (key & WITH_CTRL_AND_ALT) == WITH_CTRL_AND_ALT;
 		}
 		layouts_with_signs += behind;
-		written += language == CHINESE || language == JAPANESE || language == KOREAN;
+		layouts_with_input_window += language == CHINESE || language == JAPANESE || language == KOREAN;
 	}
 	if (stands_in("german"))
 		layouts_with_signs = 1;
 	if (stands_in("japanese"))
-		written = 1;
-	if (count <= 0 && !layouts_with_signs && !written)
+		layouts_with_input_window = 1;
+	if (count <= 0 && !layouts_with_signs && !layouts_with_input_window)
 		return;
 	if (layouts_with_signs)
 		result(TO_KNOW, "A keyboard layout of this PC has signs behind the right alt key: please try item 22 of the list for you.");
-	if (written)
+	if (layouts_with_input_window)
 		result(TO_KNOW, "A keyboard layout of this PC writes in a window of its own (Chinese, Japanese or Korean): please try item 22 "
 			"of the list for you.");
-	if (!layouts_with_signs && !written)
+	if (!layouts_with_signs && !layouts_with_input_window)
 	{
 		result(PASSED, "The keyboard layouts have no key that means two things to the game.");
-		needless(22);
+		needless(ITEM_OTHER_KEYBOARDS);
 	}
 }
 
@@ -488,6 +498,7 @@ void part_keyboards(void)
 
 #define MOST_SCALES 16
 #define SHOWN_DISPLAYS 4    /* the text names no more */
+#define MDT_EFFECTIVE_DPI 0 /* dots per inch with the user's display scaling applied */
 #define DOTS_AT_100 96      /* dots an inch at a scale of 100% */
 #define EACH_ITS_SCALE (-4) /* a program that is told each display's own scale */
 #define REMOTE_DESKTOP 0x1000
@@ -503,7 +514,9 @@ static long (__stdcall *display_scale)(void *display, int kind, unsigned int *ac
 static unsigned int scales[MOST_SCALES];
 static unsigned int displays; /* how many there are */
 
-/* Windows calls this for each display */
+/* Counts each display Windows lists. Records the scale of the first MOST_SCALES displays
+   and reports the size and scale of the first SHOWN_DISPLAYS.
+   Returns 1 so Windows continues to the next display. */
 static int __stdcall one_display(void *display, void *unused, long *edges, intptr_t word)
 {
 	struct port_display information;
@@ -514,7 +527,7 @@ static int __stdcall one_display(void *display, void *unused, long *edges, intpt
 	memset(&information, 0, sizeof(information));
 	information.size = sizeof(information);
 	display_information(display, &information);
-	if (display_scale && display_scale(display, 0, &across, &down) != 0)
+	if (display_scale && display_scale(display, MDT_EFFECTIVE_DPI, &across, &down) != 0)
 		across = DOTS_AT_100;
 	if (displays < MOST_SCALES)
 		scales[displays] = across;
@@ -555,9 +568,9 @@ void part_displays(void)
 	if (differ)
 		result(TO_KNOW, "The displays have different scales: please try item 17 of the list for you.");
 	else if (displays == 1)
-		needless(17);
+		needless(ITEM_TWO_DISPLAYS);
 	if (metric(REMOTE_DESKTOP) || stands_in("remote"))
 		result(TO_KNOW, "This is a remote desktop: please try item 21 of the list for you.");
 	else
-		needless(21);
+		needless(ITEM_REMOTE_DESKTOP);
 }

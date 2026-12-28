@@ -1,5 +1,9 @@
-/* port/window/window_test_mouse_aim.h: window_test.cpp checks how mouse
-   motion turns the view with direct mouse aiming on or off.
+/* port/window/window_test_mouse_aim.h tests how mouse motion and phone
+   tilt turn the view in window_test.cpp. Start at mode_aim for direct
+   mouse aiming on or off. aim_tilting checks phone tilt alone. The last
+   check in mode_aim combines both turns when direct mouse aiming is on.
+   mode_aim_map checks sensitivity and a reversed vertical mouse axis.
+
    window_test_aim.cpp supplies one simulated player for mouse_look.cpp.
    Each test frame reads the gamepad before applying the player's turn. */
 
@@ -14,6 +18,8 @@ void aim_test_pause(bool paused);
 void aim_test_invert(long port, bool always, bool in_flight, bool flies);
 void aim_test_script(bool holds_view, unsigned long locks);
 unsigned long aim_test_locks();
+void aim_test_phone(float right, float down);
+bool aim_test_phone_zoomed();
 /* Return the actions recorded for scripts and clear them for the next check. */
 unsigned long aim_test_seen();
 
@@ -45,9 +51,11 @@ static void aim_picture()
    Clears both totals whether the comparison passes or fails. */
 static bool aim_turned(double right, double down)
 {
-	double x = g_left / AIM_PIXEL + right, y = g_up / AIM_PIXEL + down;
-	double room = 1e-5 * (1 + (right < 0 ? -right : right) + (down < 0 ? -down : down));
-	bool same = x < room && x > -room && y < room && y > -room;
+	const double horizontal_error = g_left / AIM_PIXEL + right;
+	const double vertical_error = g_up / AIM_PIXEL + down;
+	const double tolerance = 1e-5 * (1 + (right < 0 ? -right : right) + (down < 0 ? -down : down));
+	const bool same = horizontal_error < tolerance && horizontal_error > -tolerance &&
+		vertical_error < tolerance && vertical_error > -tolerance;
 	if (!same)
 		printf("NOTE aim: %.5f right and %.5f down in place of %.5f and %.5f\n", -g_left / AIM_PIXEL,
 			-g_up / AIM_PIXEL, right, down);
@@ -71,7 +79,9 @@ static void aim_second(int right, int down, int pictures, int reports)
 	}
 }
 
-/* the window's player at the keyboard, in the game: the port, or -1 */
+/* Open the window and gamepad and return the keyboard player's port.
+   Return -1 if opening fails. On success, give the window focus, assign
+   the simulated player to that port and run one test frame. */
 static int aim_begins()
 {
 	struct port_window_status status;
@@ -85,7 +95,49 @@ static int aim_begins()
 	return status.port;
 }
 
-/* the setting is off */
+/* a picture with a phone's turn, in the pixels of the mouse's that aim_turned counts */
+static void aim_tilt(double right, double down)
+{
+	aim_test_phone((float)(right * AIM_PIXEL), (float)(down * AIM_PIXEL));
+	aim_picture();
+}
+
+/* Check how phone tilt turns the view and what scripts see.
+   Zoom, pauses and script restrictions affect tilt as they affect
+   mouse motion. The game's vertical inversion setting has no effect
+   on tilt. A player who aims by tilt alone keeps aim assist. */
+static void aim_tilting(int port)
+{
+	aim_tilt(200, 100);
+	TEST_CHECK("aim", "a tilted phone turns the view by its angle, and a lesson sees the look", aim_turned(200, 100) &&
+		aim_test_seen() == (SEEN_DOWN | SEEN_RIGHT | SEEN_HAND_DOWN) && !aim_test_phone_zoomed());
+	aim_test_zoom(5);
+	aim_tilt(200, -100);
+	TEST_CHECK("aim", "zoomed five times, a fifth of the angle, and the phone's part is told of the zoom",
+		aim_turned(40, -20) && aim_test_phone_zoomed());
+	aim_test_player(port);
+	aim_test_invert(port, true, true, true);
+	aim_test_seen();
+	aim_tilt(0, 30);
+	TEST_CHECK("aim", "the game's own inversion leaves a tilted phone alone", aim_turned(0, 30) &&
+		aim_test_seen() == (SEEN_DOWN | SEEN_HAND_DOWN));
+	aim_test_player(port);
+	aim_test_pause(true);
+	aim_tilt(50, 50);
+	aim_test_pause(false);
+	aim_test_script(true, 0);
+	aim_tilt(50, 50);
+	aim_test_script(false, SEEN_LEFT);
+	aim_tilt(-50, 50);
+	aim_test_script(false, 0);
+	aim_picture();
+	TEST_CHECK("aim", "a pause and a script hold a tilted phone's turn, and a blocked direction it alone", aim_turned(0, 50));
+	aim_test_player(port);
+}
+
+/* Check that with direct mouse aiming off, the mouse moves the right
+   stick and sends no separate turn to the game or its scripts.
+   Phone tilt still turns the view and the player keeps aim assist. */
 static void aim_not_asked_for()
 {
 	TEST_CHECK("aim", "not asked for: nobody aims with the mouse", !port_mouse_aims(0));
@@ -94,8 +146,11 @@ static void aim_not_asked_for()
 	push_motion(30, 15);
 	aim_picture();
 	TEST_CHECK("aim", "not asked for: the mouse is the right stick and turns nothing beside it",
-		aim_turned(0, 0) && g_state.Gamepad.sThumbRX > 9000 && g_state.Gamepad.sThumbRY < -9000);
+		aim_turned(0, 0) && g_state.Gamepad.sThumbRX > STICK_DEAD_ZONE &&
+		g_state.Gamepad.sThumbRY < -STICK_DEAD_ZONE);
 	TEST_CHECK("aim", "not asked for: the scripts have seen no look of the mouse's own", aim_test_seen() == 0);
+	aim_tilting(0);
+	TEST_CHECK("aim", "a player who tilts a phone keeps the help with the aim", !port_mouse_aims(0));
 }
 
 /* The same total motion gives the same turn at either frame rate.
@@ -153,7 +208,9 @@ static void aim_given_once()
 		aim_turned(0, 0));
 }
 
-/* when the game blocks some or all turns */
+/* Check that a pause discards mouse motion and a script can block
+   all turns or just selected directions. Check that the script keeps
+   its button lock and can detect a turn once the locks are clear. */
 static void aim_not_allowed()
 {
 	aim_test_pause(true);
@@ -239,19 +296,17 @@ static void mode_aim(bool on)
 	aim_not_allowed();
 	aim_inverted(port);
 	aim_other_players(port);
+	aim_test_player(port);
+	push_motion(10, 0);
+	aim_tilt(5, 7);
+	TEST_CHECK("aim", "the mouse's turn and a phone's add up", aim_turned(15, 7));
 }
 
 /* sensitivity 2.5, and the mouse's y turned round by the player's own map */
 static void mode_aim_map()
 {
-	struct port_window_status status;
-	start_input();
-	if (!open_window_and_pad(0))
+	if (aim_begins() < 0)
 		return;
-	push_window(LIBRARY_FOCUS_GAINED);
-	port_window_read_status(&status);
-	aim_test_player(status.port);
-	aim_picture();
 	push_motion(100, 40);
 	aim_picture();
 	TEST_CHECK("aim", "the mouse's speed is the measure, and mousey~ in a map turns up and down round",

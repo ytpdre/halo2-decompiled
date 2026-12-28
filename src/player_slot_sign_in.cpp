@@ -22,9 +22,10 @@
 #include "dialog_callbacks.h"
 #include "settings_and_options_screens.h"
 #include "friends_and_clan_lists.h"
+#include "window_manager_variables.h"
 
-void __stdcall player_slot_set_profile(long player, s_player_profile_settings *settings, long profile_index);
-long online_logon_add_user(long player, XONLINE_USER *user);
+void __stdcall player_slot_set_profile(long controller_index, s_player_profile_settings *settings, long profile_index);
+long online_logon_add_user(long controller_index, XONLINE_USER *user);
 void __stdcall player_slot_on_logon_update(c_ui_screen *screen);
 void player_slot_set_online_user(XONLINE_USER const *user, long index);
 void online_get_logon_users(XONLINE_USER *users);
@@ -46,7 +47,7 @@ bool gamertag_is_equal(char const *first_gamertag, char const *second_gamertag)
 // @retail 0x24b5ed
 s_player_slot_profile::s_player_slot_profile()
 {
-	player = NONE;
+	controller_index = NONE;
 	profile_index = NONE;
 	memset(&settings, 0, sizeof(settings));
 	memset(&user, 0, sizeof(user));
@@ -57,10 +58,10 @@ s_player_slot_profile::s_player_slot_profile()
 
 // Clears the pending choice and assigns this record to a controller.
 // @retail 0x24b621
-void s_player_slot_profile::initialize(long player)
+void s_player_slot_profile::initialize(long controller_index)
 {
 	profile_index = NONE;
-	this->player = player;
+	this->controller_index = controller_index;
 	memset(&settings, 0, sizeof(settings));
 	memset(&user, 0, sizeof(user));
 	memset(&unused258, 0, sizeof(unused258));
@@ -79,6 +80,7 @@ void s_player_slot_profile::set_profile_index(long profile_index)
 	}
 }
 
+// Tests whether the online account has a nonzero user ID.
 inline bool xuid_valid(XUID const *xuid)
 {
 	return xuid && xuid->qwUserID != 0;
@@ -100,15 +102,15 @@ void s_player_slot_profile::set_profile(long profile_index)
 			strncpy(gamertag, user.szGamertag, (long)sizeof(gamertag));
 			gamertag[(long)sizeof(gamertag) - 1] = 0;
 		}
-		player_slot_set_profile(player, &settings, this->profile_index);
-		global_preferences_set_profile_name(player, (wchar_t const *)settings.name);
-		player_slot_remember_gamertag(player, gamertag);
+		player_slot_set_profile(controller_index, &settings, this->profile_index);
+		global_preferences_set_profile_name(controller_index, (wchar_t const *)settings.name);
+		player_slot_remember_gamertag(controller_index, gamertag);
 	}
 }
 
 /* Signs the slot in with the pending profile. Without an online user this happens at once and passes
    true to the callback. With one, the slot saves the callback and tries to start a logon, whose result
-   passes false even on success. A missing profile also passes false. */
+   passes false even on success. A file index of NONE passes false immediately, even for Guest. */
 // @retail 0x24b664
 void s_player_slot_profile::sign_in(player_sign_in_callback callback)
 {
@@ -125,18 +127,18 @@ void s_player_slot_profile::sign_in(player_sign_in_callback callback)
 			char gamertag[XONLINE_GAMERTAG_SIZE] = { 0 };
 
 			task_type = _player_slot_task_none;
-			player_slot_set_profile(player, &settings, profile_index);
-			global_preferences_set_profile_name(player, (wchar_t const *)settings.name);
-			player_slot_remember_gamertag(player, gamertag);
+			player_slot_set_profile(controller_index, &settings, profile_index);
+			global_preferences_set_profile_name(controller_index, (wchar_t const *)settings.name);
+			player_slot_remember_gamertag(controller_index, gamertag);
 			if (callback)
 			{
-				callback(player, true);
+				callback(controller_index, true);
 			}
 		}
 	}
 	else if (callback)
 	{
-		callback(player, false);
+		callback(controller_index, false);
 	}
 }
 
@@ -145,7 +147,7 @@ void s_player_slot_profile::sign_in(player_sign_in_callback callback)
 void s_player_slot_profile::show_dialog(player_sign_in_callback callback, long dialog_id)
 {
 	this->callback = callback;
-	dialog_choice_show_default(_window_channel_submenu, k_window_channel_shared_window, 1 << player,
+	dialog_choice_show_default(_window_channel_submenu, k_window_channel_shared_window, 1 << controller_index,
 		dialog_callback_sign_out_player, dialog_id);
 }
 
@@ -160,11 +162,11 @@ void s_player_slot_profile::sign_in_live()
 		long task;
 
 		voice_stop_engine();
-		task = online_logon_add_user(player, &user);
+		task = online_logon_add_user(controller_index, &user);
 		if (task != NONE)
 		{
 			g_online_logon_qos_probe = NONE;
-			online_task_screen_open(player, task, (long)player_slot_on_logon_update, 0, (long)this);
+			online_task_screen_open(controller_index, task, (long)player_slot_on_logon_update, 0, (long)this);
 		}
 		else
 		{
@@ -173,7 +175,8 @@ void s_player_slot_profile::sign_in_live()
 	}
 }
 
-/* Ends a failed or cancelled logon. Restarts voice and passes false to the callback. */
+/* Ends the slot's pending sign-in after failure or cancellation. Restarts voice and passes false
+   to the callback if one is set. The shared logon can stay open. */
 // @retail 0x24ba33
 void s_player_slot_profile::sign_in_failed()
 {
@@ -181,18 +184,19 @@ void s_player_slot_profile::sign_in_failed()
 	task_type = _player_slot_task_none;
 	if (callback)
 	{
-		callback(player, false);
+		callback(controller_index, false);
 	}
 }
 
 /* Signs the slot out locally or requests removal of its online user. An open dialog blocks online sign-out.
-   Signing out the last active online slot while logged on signs everyone out if no other slot is active.
+   While logged on, signing out an online slot signs everyone out if at most one slot is signed in.
+   This count includes offline players.
    Otherwise, if removing the online user yields no task, the profile stays cleared, voice stays stopped
    and the callback is not called. */
 // @retail 0x24b779
 void s_player_slot_profile::sign_out()
 {
-	if (TEST_FIELD_BIT(((s_player_slot_sign_in_view *)g_player_slots)[player].live))
+	if (TEST_FIELD_BIT(g_player_slots[controller_index].live))
 	{
 		if (window_manager_channel_in_use(_window_channel_dialog))
 		{
@@ -207,27 +211,27 @@ void s_player_slot_profile::sign_out()
 		{
 			long task;
 
-			player_slot_clear_profile(player);
-			player_slot_set_online(player, false);
+			player_slot_clear_profile(controller_index);
+			player_slot_set_online(controller_index, false);
 			voice_stop_engine();
-			online_mutelist_dispose(player);
-			task = online_logon_remove_user(player);
+			online_mutelist_dispose(controller_index);
+			task = online_logon_remove_user(controller_index);
 			if (task != NONE)
 			{
 				g_online_logon_qos_probe = NONE;
-				online_task_screen_open(player, task, (long)player_slot_on_logon_update, 0, (long)this);
+				online_task_screen_open(controller_index, task, (long)player_slot_on_logon_update, 0, (long)this);
 			}
 			return;
 		}
 	}
 	else
 	{
-		player_slot_sign_out(player);
+		player_slot_sign_out(controller_index);
 		task_type = _player_slot_task_none;
 	}
 	if (callback)
 	{
-		callback(player, true);
+		callback(controller_index, true);
 	}
 }
 
@@ -236,17 +240,18 @@ void s_player_slot_profile::sign_out()
 // @retail 0x24ba50
 void s_player_slot_profile::signed_out()
 {
-	player_slot_sign_out_guests(player);
-	player_slot_sign_out(player);
+	player_slot_sign_out_guests(controller_index);
+	player_slot_sign_out(controller_index);
 	voice_start_engine();
 	task_type = _player_slot_task_none;
 	if (callback)
 	{
-		callback(player, false);
+		callback(controller_index, false);
 	}
 }
 
-/* Starts sign-out when the player confirms the dialog opened by show_dialog. Returns true to close the dialog. */
+/* Requests sign-out when the player confirms the dialog opened by show_dialog and returns true to close it.
+   The dialog closes even if another open dialog blocks online sign-out. */
 // @retail 0x24ba7d
 bool __stdcall dialog_callback_sign_out_player(long controller_index)
 {
@@ -284,28 +289,28 @@ void s_player_slot_profile::task_succeeded()
 	if (task_type == _player_slot_task_sign_in)
 	{
 		task_type = _player_slot_task_none;
-		player_slot_set_online(player, true);
-		player_slot_set_profile(player, &settings, profile_index);
-		global_preferences_set_profile_name(player, (wchar_t const *)settings.name);
-		player_slot_set_online_user(&user, player);
-		player_slot_remember_gamertag(player, user.szGamertag);
-		player_slot_refresh_clan(player);
+		player_slot_set_online(controller_index, true);
+		player_slot_set_profile(controller_index, &settings, profile_index);
+		global_preferences_set_profile_name(controller_index, (wchar_t const *)settings.name);
+		player_slot_set_online_user(&user, controller_index);
+		player_slot_remember_gamertag(controller_index, user.szGamertag);
+		player_slot_refresh_clan(controller_index);
 		if (g_online_logon_message_waiting)
 		{
 			dialog_choice_show(_window_channel_dialog, _dialog_account_message_waiting, k_window_channel_shared_window,
-				1 << player, dialog_callback_dashboard_online_menu, 0, 0);
+				1 << controller_index, dialog_callback_dashboard_online_menu, 0, 0);
 			g_online_logon_message_waiting = false;
 		}
 	}
 	else if (task_type == _player_slot_task_sign_out)
 	{
 		task_type = _player_slot_task_none;
-		player_slot_sign_out_guests(player);
-		player_slot_sign_out(player);
+		player_slot_sign_out_guests(controller_index);
+		player_slot_sign_out(controller_index);
 	}
 	if (callback)
 	{
-		callback(player, false);
+		callback(controller_index, false);
 	}
 }
 
@@ -334,36 +339,37 @@ void s_player_slot_profile::show_task_text(c_online_task_screen *screen)
 	}
 }
 
-#if !GAME_BUILD // The PC build reads the time from the window manager in globals.h.
-extern dword g_window_manager_time_ms;
-#endif
 /* Records the window manager time in milliseconds when the screen last handled a logon result. */
 dword g_player_slot_logon_finish_time;
 
-// Updates the waiting screen until the logon and any connection probe finish, then completes or fails the
-// pending task. Even for sign-out, success requires that the console is logged on, with a user ID, a gamertag
-// and no error for this slot. A missing task just closes the screen.
+// Updates the waiting screen until the logon and any connection probe finish, then handles the result.
+// The logon check passes if the console is connected and this slot has a user ID, a gamertag and no error.
+// A failed check fails a pending sign-in but still completes a pending sign-out.
+// A missing task just closes the screen.
 // @retail 0x24b869
 void __stdcall player_slot_on_logon_update(c_ui_screen *screen_base)
 {
 	c_online_task_screen *screen = (c_online_task_screen *)screen_base;
+	// The waiting screen stores the profile pointer in its callback argument.
 	s_player_slot_profile *profile = *(s_player_slot_profile **)screen->callback_argument;
 	long task = screen->task_index;
 	profile->show_task_text(screen);
 	if (task != NONE && online_task_from_index(task))
 	{
-		bool complete = false;
-		if (!online_logon_update_qos_probe(task, &complete) || complete)
+		bool probe_complete = false;
+		if (!online_logon_update_qos_probe(task, &probe_complete) || probe_complete)
 		{
-			// From here on, complete means the screen must leave the logon running when it closes.
-			complete = online_task_get_type(task) == _online_task_type_logon;
+			// The screen can close a user change task, but the logon serves all signed-in players.
+			// Reusing the probe byte here matches the original store.
+			bool &keep_logon_running = probe_complete;
+			keep_logon_running = online_task_get_type(task) == _online_task_type_logon;
 			long status = online_task_get_logon_status(task);
 			XONLINE_USER users[XONLINE_MAX_LOGON_USERS];
 			online_get_logon_users(users);
-			if (status == _online_logon_connected && users[profile->player].xuid.qwUserID &&
-				users[profile->player].szGamertag[0] && users[profile->player].hr >= 0)
+			if (status == _online_logon_connected && users[profile->controller_index].xuid.qwUserID &&
+				users[profile->controller_index].szGamertag[0] && users[profile->controller_index].hr >= 0)
 			{
-				if (complete)
+				if (keep_logon_running)
 				{
 					screen->task_index = NONE;
 				}
@@ -380,7 +386,7 @@ void __stdcall player_slot_on_logon_update(c_ui_screen *screen_base)
 				{
 					profile->signed_out();
 				}
-				if (complete)
+				if (keep_logon_running)
 				{
 					screen->task_index = NONE;
 				}

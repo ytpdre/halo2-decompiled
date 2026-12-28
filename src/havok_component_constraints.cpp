@@ -19,16 +19,6 @@
 #include "game_havok_world.h"
 #include "havok_constraint_builders.h"
 
-enum e_physics_joint_kind
-{
-	_physics_joint_hinge = 0,
-	_physics_joint_limited_hinge = 1,
-	_physics_joint_ragdoll = 2,
-	_physics_joint_spring = 3,
-	_physics_joint_ball_and_socket = 4,
-	_physics_joint_slider = 5
-};
-
 #define k_havok_component_constrained_to_world_flag 0x400
 
 /* The joint's link lists overrides by kind and index. A nonzero strength replaces the friction
@@ -90,7 +80,8 @@ struct s_physics_model_joint_owner_view
 };
 #undef s_physics_model_joint_owner_view
 
-/* The component body that a node belongs to. NONE asks for the bodies of the model that have no node. */
+/* Returns the component body index for a node, or NONE if no body maps to it.
+   A node of NONE selects the shared slot for model bodies without a node. */
 static __forceinline char rigid_body_list_get(s_list_rigid_bodies const *bodies, long node)
 {
 	return node == NONE ? bodies->unlisted : bodies->bodies[node];
@@ -112,14 +103,15 @@ static __forceinline s_havok_constraint_entities *joint_constraint_create(s_havo
 	for (long entry_index = 0; entry_index < group->count; entry_index++)
 	{
 		s_component_joint_override *entry = &group->entries[entry_index];
-		if (entry->type == iterator->type && entry->index == iterator->index)
+		if (entry->type == iterator->joint_key.type && entry->index == iterator->joint_key.index)
 		{
 			strength = entry->strength;
 			break;
 		}
 	}
 
-	/* Column 2 gives the hinge axle, ragdoll plane axis or slider axis. Column 1 gives
+	/* Each initializer fills the frame or anchors at the start of its joint description.
+	   Column 2 gives the hinge axle, ragdoll plane axis or slider axis. Column 1 gives
 	   the hinge reference direction, ragdoll twist axis or slider perpendicular. */
 	s_havok_constraint_entities *constraint;
 	switch (type)
@@ -142,12 +134,13 @@ static __forceinline s_havok_constraint_entities *joint_constraint_create(s_havo
 				&frame_a.m_rotation.m_col2.m_quad, &frame_b.m_rotation.m_col2.m_quad,
 				&frame_a.m_rotation.m_col1.m_quad, &frame_b.m_rotation.m_col1.m_quad);
 			info.friction = strength == 0.0f ? hinge->strength : strength;
-			real lower = 0.0f - hinge->minimum;
-			real upper = 0.0f - hinge->maximum;
-			info.angle_min = (lower > upper ? upper : lower) * k_radians_per_degree;
-			lower = 0.0f - hinge->minimum;
-			upper = 0.0f - hinge->maximum;
-			info.angle_max = (lower > upper ? lower : upper) * k_radians_per_degree;
+			real negated_minimum = 0.0f - hinge->minimum;
+			real negated_maximum = 0.0f - hinge->maximum;
+			info.angle_min = (negated_minimum > negated_maximum ? negated_maximum : negated_minimum) * k_radians_per_degree;
+			// The two limits use separate reads of the model angles in the original.
+			negated_minimum = 0.0f - hinge->minimum;
+			negated_maximum = 0.0f - hinge->maximum;
+			info.angle_max = (negated_minimum > negated_maximum ? negated_minimum : negated_maximum) * k_radians_per_degree;
 			constraint = (s_havok_constraint_entities *)new c_havok_limited_hinge(&info);
 		}
 		break;
@@ -235,9 +228,9 @@ void __stdcall havok_component_build_constraints(s_havok_component *component, s
 		(joint = (s_component_joint *)physics_model_constraint_iterator_get_element(&iterator, &element_size)) != NULL;
 		physics_model_constraint_iterator_advance(&iterator))
 	{
-		long index = iterator.index;
+		long index = iterator.joint_key.index;
 		long object_index = component->object_index;
-		long type = iterator.type;
+		long type = iterator.joint_key.type;
 		if (!damage_constraint_is_broken(object_index, type, index) && joint->frames.node_a != NONE)
 		{
 			// Several nodes can already belong to one body. A joint inside that body is redundant.

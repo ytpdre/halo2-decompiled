@@ -35,6 +35,7 @@ enum
 // Entries in the shared search list are addressed by byte offset to match the original's code.
 #define SEARCH_RESULT(entries, index) TABLE_ENTRY(s_session_search_result, entries, index)
 
+// Returns the network tick in milliseconds, fixed for the duration of a network update.
 PRIVATE __forceinline long search_time(void)
 {
 	return g_network_time_is_fixed ? g_network_time_fixed_value : GetTickCount();
@@ -42,6 +43,7 @@ PRIVATE __forceinline long search_time(void)
 
 s_online_search_globals g_online_search_globals = { 0 };
 
+// Ends the online search and closes its task and probes.
 // session_search_end calls online_search_stop out of line to match the original's code.
 __declspec(noinline) void online_search_stop(void);
 
@@ -83,8 +85,9 @@ bool system_link_search_start(s_session_search_result *entries, long count)
 	return g_network_link_globals.system_link.active;
 }
 
-// Starts an online search and returns true if one is active. A search that is already active keeps its list.
-// A new search clears the list only if the online task starts.
+// Starts an online search and returns true if one is active. The search stays active after the query
+// and probes finish until online_search_stop ends it. Starting an active search keeps its list and
+// sends no new query. A new search clears the list only if the online task starts.
 // @retail 0xb3100
 bool online_search_start(s_session_search_result *entries, long count)
 {
@@ -145,8 +148,9 @@ void system_link_search_update(void)
 }
 
 // Stores a host's reply in the list. It refreshes the slot with the same host address or takes the first free slot.
-// With no match or free slot, a public game with a nonzero manager state can replace the last
-// slot whose manager state has a higher numeric value.
+// With no match or free slot, the host's stage in the game determines which entry it can replace.
+// e_session_manager_state numbers these stages, with pre-game before in-game.
+// A public game with a nonzero state can replace the last slot with a higher state number.
 // @retail 0xb2fc0
 void __stdcall system_link_search_store_reply(s_network_message_search_reply const *message)
 {
@@ -193,11 +197,13 @@ void __stdcall system_link_search_store_reply(s_network_message_search_reply con
 	}
 }
 
+// Stops the search and frees the shared list. The number of callers stays unchanged.
 // Closing or stopping a search calls session_search_end out of line to match the original's code.
 __declspec(noinline) void session_search_end(void);
 
-// Allocates the shared list if there is none and starts the online or System Link search. Returns true if it runs.
-// If the search fails to start after allocation, the next attempt reuses the list.
+// Starts the online or System Link search and returns true if the search is active.
+// Allocates the shared list if there is none. If the search fails to start after allocation,
+// the next attempt reuses the list.
 // @retail 0xb3610
 bool session_search_begin(void)
 {
@@ -277,12 +283,12 @@ void online_search_update(void)
 		case _online_task_finished:
 		{
 			// The low word goes in as the slot limit and comes back as the number of results written.
-			long result_capacity = g_online_search_globals.capacity;
-			online_match_search_get_results(g_online_search_globals.task_index, buffer.results, (word *)&result_capacity);
+			long capacity_then_count = g_online_search_globals.capacity;
+			online_match_search_get_results(g_online_search_globals.task_index, buffer.results, (word *)&capacity_then_count);
 			memset(g_online_search_globals.entries, 0, g_online_search_globals.capacity * sizeof(s_session_search_result));
-			long count = (word)result_capacity;
+			long count = (word)capacity_then_count;
 			for (long i = 0; i < count; i++)
-				session_search_result_initialize((s_online_match_session_info const *)&buffer.results[i],
+				session_search_result_initialize(&buffer.results[i],
 					SEARCH_RESULT(g_online_search_globals.entries, i));
 
 			// Replace the previous probes with one target per new list entry.
@@ -291,7 +297,7 @@ void online_search_update(void)
 				qos_release(g_online_search_globals.qos_handle);
 				g_online_search_globals.qos_handle = NONE;
 			}
-			if ((word)result_capacity > 0)
+			if ((word)capacity_then_count > 0)
 			{
 				for (long i = 0; i < count; i++)
 				{
@@ -362,9 +368,11 @@ void online_search_update(void)
 	}
 }
 
-// Opens the shared search for one caller and returns true if it runs. While it is open, later callers share the
-// first caller's capacity, allocator and search type. Only successful opens count. A failed first open can leave
-// the list allocated. The next open then uses that list even with another capacity or allocator.
+// Opens the shared search for one caller and returns true if the caller must later close it.
+// An online search stays open to new callers even after its query and probes finish.
+// Later callers share the first caller's capacity, allocator and search type. Only successful opens count.
+// A failed first open can leave the list allocated. The next open then uses that list even with another
+// capacity or allocator.
 // @retail 0xb3570
 bool session_search_open(long count, c_data_allocator *allocator, bool online)
 {

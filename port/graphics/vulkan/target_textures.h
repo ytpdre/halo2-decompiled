@@ -2,8 +2,12 @@
    to the memory.
    Part of graphics_vulkan.c. */
 
-/* a target's image under a view of its own for reads in the format of S (FORMAT: its linear twin); the image stays the
-   target's. Format 0x1e reads its alpha as 1. NULL without room for it */
+enum { PORT_VK_LINEAR_ARGB8888 = 0x12, PORT_VK_LINEAR_XRGB8888 = 0x1e };
+
+/* Creates a texture view of the target image for reads in the format of s.
+   The target keeps ownership of the image. The format argument is the linear
+   equivalent of s->format. Format 0x1e reads alpha as 1.
+   Returns NULL if there is no room or the driver cannot create the view. */
 static struct port_vulkan_texture *port_vk_target_view(struct port_sampler const *s, struct port_vulkan_image *held,
 	uint64_t draw, DWORD format)
 {
@@ -12,16 +16,9 @@ static struct port_vulkan_texture *port_vk_target_view(struct port_sampler const
 	if (!texture)
 		return NULL;
 	memset(texture, 0, sizeof(*texture));
-	memset(&view_info, 0, sizeof(view_info));
-	view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-	view_info.image = held->image;
-	view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
-	view_info.format = VK_FORMAT_B8G8R8A8_UNORM;
-	if (format == 0x1e)
+	view_info = port_vk_describe_view(held->image, VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT);
+	if (format == PORT_VK_LINEAR_XRGB8888)
 		view_info.components.a = VK_COMPONENT_SWIZZLE_ONE;
-	view_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-	view_info.subresourceRange.levelCount = 1;
-	view_info.subresourceRange.layerCount = 1;
 	if (port_vk_create_view(&view_info, &texture->view) != VK_SUCCESS)
 	{
 		texture->view = VK_NULL_HANDLE;
@@ -57,11 +54,12 @@ static struct port_vulkan_texture *port_vk_target_texture(struct port_sampler co
 	struct port_vulkan_texture *texture = NULL;
 	DWORD format = port_format_linear_of(s->format);
 	int i;
+	if (!held || s->cube || s->volume || held->physical != s->physical ||
+		held->width != s->width || held->height != s->height)
+		return NULL;
 	/* a shadow map: a depth target read through the shadow compare, whose depths port_vk_texture_of asks
 	   for raw (PORT_SHADOW_RAW) */
-	if (held && held->depth && s->format == PORT_SHADOW_FORMAT && s->shadow_function == PORT_SHADOW_RAW &&
-		!s->cube && !s->volume && held->physical == s->physical && held->width == s->width &&
-		held->height == s->height)
+	if (held->depth && s->format == PORT_SHADOW_FORMAT && s->shadow_function == PORT_SHADOW_RAW)
 	{
 		if (!s->linear || s->swizzled || s->mip_reads || held->pitch != s->pitch)
 		{
@@ -70,8 +68,7 @@ static struct port_vulkan_texture *port_vk_target_texture(struct port_sampler co
 		}
 		return port_vk_depth_colour(s, held, draw, PORT_SHADOW_FORMAT);
 	}
-	if (!held || s->cube || s->volume || s->palette || (format != 0x12 && format != 0x1e) ||
-		held->physical != s->physical || held->width != s->width || held->height != s->height)
+	if (s->palette || (format != PORT_VK_LINEAR_ARGB8888 && format != PORT_VK_LINEAR_XRGB8888))
 		return NULL;
 	/* the depth buffer read as colours: in rows alone */
 	if (held->depth)
@@ -85,10 +82,14 @@ static struct port_vulkan_texture *port_vk_target_texture(struct port_sampler co
 	}
 	/* format is the linear equivalent of s->format. A difference here
 	   identifies 0x06 or 0x07, the swizzled forms of 0x12 and 0x1e. */
-	if (held->swizzled && s->swizzled && format != s->format && s->mip_reads)
-		return port_vk_target_levels(s, held, draw, format);
-	if (held->swizzled ? !s->swizzled || format == s->format :
-		!s->linear || format != s->format || held->pitch != s->pitch)
+	if (held->swizzled)
+	{
+		if (!s->swizzled || format == s->format)
+			return NULL;
+		if (s->mip_reads)
+			return port_vk_target_levels(s, held, draw, format);
+	}
+	else if (!s->linear || format != s->format || held->pitch != s->pitch)
 		return NULL;
 
 	/* The draw needs the target's pixels as they are before it writes. */

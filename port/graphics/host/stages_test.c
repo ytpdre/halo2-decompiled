@@ -1,0 +1,414 @@
+/* Test texture stages, queued draws and copies, and the state report.
+   Start with main for the checks on saved pixel inputs, texture levels,
+   bitmap and picture headers, depth ramps, memory ranges and rounding.
+   bitmap_headers builds the bitmap tag and its entries in device memory.
+   check_ramp examines each pass that port_own_passes visits. */
+#define _GNU_SOURCE
+#include "../graphics_level_internal.h"
+#include "../graphics_plan.h"
+#include "../graphics_queue.h"
+#include "../graphics_passed.h"
+#include "../graphics_shapes.h"
+
+#define TEST_NAME "stages"
+#include "host_test.h"
+
+/* Write a table word without assuming the field is aligned. */
+static void put_word(BYTE *at, DWORD value)
+{
+	memcpy(at, &value, sizeof(value));
+}
+
+/* Exercise both layouts, the special 32-bit formats and the search for another precision. */
+static void bitmap_headers(void)
+{
+	/* The tag table points to a bitmap tag, whose last two words describe the bitmap entries. */
+	enum {
+		TAG_ENTRY_BYTES = 16, TAG_ADDRESS = 8,
+		BITMAP_TAG_BYTES = 0x4c, BITMAP_COUNT = 0x44, BITMAP_ADDRESS = 0x48,
+		BITMAP_ENTRY_BYTES = 0x74, BITMAP_WIDTH = 4, BITMAP_HEIGHT = 6, BITMAP_DEPTH = 8,
+		BITMAP_FORMAT = 0xc, BITMAP_FLAGS = 0xe, BITMAP_SMALLER_LEVELS = 0x14,
+		BITMAP_RGB_565 = 6, BITMAP_COLOR_8 = 10, BITMAP_ALPHA_8_COLOR_8 = 11,
+		BITMAP_DXT1 = 14, BITMAP_DXT5 = 16, BITMAP_FORMAT_COUNT = 24,
+		FORMAT_OVERRIDE = 0x20, LINEAR_LAYOUT = 0x10, MAX_TABLE_ENTRIES = 0x100000
+	};
+	BYTE *tags = port_video_alloc(1024, 4);
+	BYTE *tag, *first, *second;
+	DWORD format = 0, size = 0;
+	int bitmap;
+	test_check("room for a bitmap tag", tags != NULL);
+	if (!tags)
+		return;
+	port_level_tags = PORT_STORE(tags);
+	tag = tags + TAG_ENTRY_BYTES;
+	first = tag + BITMAP_TAG_BYTES;
+	second = first + BITMAP_ENTRY_BYTES;
+	put_word(tags + TAG_ADDRESS, (DWORD)(uintptr_t)tag);
+	put_word(tag + BITMAP_COUNT, 2);
+	put_word(tag + BITMAP_ADDRESS, (DWORD)(uintptr_t)first);
+	first[BITMAP_WIDTH] = first[BITMAP_HEIGHT] = 32;
+	first[BITMAP_DEPTH] = 1;
+	second[BITMAP_FORMAT] = BITMAP_RGB_565;
+	for (bitmap = BITMAP_COLOR_8; bitmap <= BITMAP_ALPHA_8_COLOR_8; bitmap++)
+	{
+		first[BITMAP_FORMAT] = (BYTE)bitmap;
+		first[BITMAP_FLAGS] = FORMAT_OVERRIDE;
+		test_check("swizzled format override", port_level_bitmap(0, 0, &format, &size) == 1 &&
+			format == 0x05513329 && size == 0);
+		first[BITMAP_FLAGS] = FORMAT_OVERRIDE | LINEAR_LAYOUT;
+		test_check("linear format override", port_level_bitmap(0, 0, &format, &size) == 1 &&
+			format == 0x13629 && size == port_linear_size_word(64, 64, 256));
+	}
+	test_check("the second bitmap changes precision", port_level_other(0, 0) == 1);
+	second[BITMAP_FORMAT] = BITMAP_COLOR_8;
+	test_check("the same precision needs no other shape", port_level_other(0, 0) == PORT_LEVEL_NONE);
+	/* A 4 by 4 block is already the smallest compressed level. */
+	first[BITMAP_WIDTH] = first[BITMAP_HEIGHT] = 4;
+	first[BITMAP_FLAGS] = 0;
+	first[BITMAP_SMALLER_LEVELS] = 2;
+	for (bitmap = BITMAP_DXT1; bitmap <= BITMAP_DXT5; bitmap++)
+	{
+		first[BITMAP_FORMAT] = (BYTE)bitmap;
+		test_check("a single compressed block has no smaller levels",
+			port_level_bitmap(0, 0, &format, &size) == 1 && ((format >> 16) & 15) == 1);
+	}
+	first[BITMAP_FORMAT] = BITMAP_ALPHA_8_COLOR_8;
+	test_check("an uncompressed bitmap of the same size has smaller levels",
+		port_level_bitmap(0, 0, &format, &size) == 2 && ((format >> 16) & 15) > 1);
+	first[BITMAP_FORMAT] = BITMAP_FORMAT_COUNT;
+	test_check("format past the table", !port_level_bitmap(0, 0, &format, &size));
+	first[BITMAP_FORMAT] = BITMAP_COLOR_8;
+	second[BITMAP_FORMAT] = BITMAP_RGB_565;
+	put_word(tag + BITMAP_COUNT, MAX_TABLE_ENTRIES + 1);
+	test_check("oversized table", !port_level_bitmap(0, 0, &format, &size) && port_level_other(0, 0) == PORT_LEVEL_NONE);
+	put_word(tag + BITMAP_COUNT, 2);
+	put_word(tags + TAG_ADDRESS, 0);
+	test_check("missing tag data", !port_level_bitmap(0, 0, &format, &size) && port_level_other(0, 0) == PORT_LEVEL_NONE);
+	port_level_tags = 0;
+	port_video_free(tags);
+}
+
+/* A picture may use either layout. Trails must also clear the three unused stages. */
+static void picture_headers(void)
+{
+	DWORD format = 0, size = 0;
+	struct D3DBaseTexture headers[PORT_TEXTURE_STAGES];
+	struct port_level_trail trail = {0};
+	test_check("interface picture in rows", port_level_own(16, PORT_LEVEL_LIKELIEST, &format, &size) == 1 &&
+		format == 0x11229 && size == port_linear_size_word(60, 60, 256));
+	test_check("swizzled interface picture", port_level_own(16, PORT_LEVEL_PICTURE_SWIZZLED, &format, &size) == 1 &&
+		format == 0x05510629 && size == 0);
+	trail.format = format;
+	trail.size = size;
+	memset(headers, 0xff, sizeof(headers));
+	port_graphics.textures[3] = &headers[3];
+	port_level_trail_states(&trail, headers);
+	test_check("trail uses stage zero alone", port_graphics.textures[0] == &headers[0] &&
+		headers[0].Format == format && headers[0].Size == 0 && !port_graphics.textures[1] &&
+		!port_graphics.textures[2] && !port_graphics.textures[3] && !headers[3].Data);
+	port_graphics.textures[0] = NULL;
+}
+
+struct ramp_counts
+{
+	int ramps, wrong_stages, first_doubled, last_doubled;
+	int added, shifted_twice;
+};
+
+/* Count depth ramps, errors in their stages and level settings, and doublings
+   at the first and last steps. Each ramp reads depth on stage zero. Only
+   patches read a second surface. Return 1 to visit the next pass. */
+static int check_ramp(struct port_level_pass const *pass, void *context)
+{
+	/* Identify the four kinds of depth ramp by the words graphics_own.c puts in their combiners. */
+	enum {
+		RAMP_COMBINERS = 0x11108, RAMP_DEPTH_INPUT = 0x08010802,
+		PATCHES_INPUT = 0x39111912, SPRITE_ALPHA_INPUT = 0x19140000,
+		AIR_MODES = 1, WEATHER_MODES = 0x8421,
+		FIRST_DOUBLING = 0x1d201d20, LAST_DOUBLING = 0x10d00,
+		ALPHA_ADDED_TO_ITSELF = 0x0d200d20, ALPHA_SHIFTED_TWICE = 0x20d00
+	};
+	D3DPIXELSHADERDEF const *p = &port_graphics.pixel_shader_program;
+	struct ramp_counts *counts = context;
+	if (p->PSCombinerCount == RAMP_COMBINERS && p->PSRGBInputs[0] == RAMP_DEPTH_INPUT)
+	{
+		int const patches = p->PSRGBInputs[5] == PATCHES_INPUT;
+		int const air = p->PSTextureModes == AIR_MODES;
+		int const weather = p->PSTextureModes == WEATHER_MODES;
+		int const sprite = p->PSAlphaInputs[0] == SPRITE_ALPHA_INPUT;
+		DWORD const first = air || weather ? p->PSAlphaInputs[4] : p->PSRGBInputs[4];
+		DWORD const last = p->PSAlphaOutputs[sprite ? 7 : 6];
+		counts->ramps++;
+		counts->wrong_stages += pass->surfaces != (patches ? 3u : 1u) || pass->one_level != (air || patches);
+		counts->first_doubled += first == FIRST_DOUBLING;
+		counts->last_doubled += last == LAST_DOUBLING;
+		if (sprite || patches)
+		{
+			counts->added += p->PSAlphaInputs[5] == ALPHA_ADDED_TO_ITSELF;
+			counts->shifted_twice += p->PSAlphaOutputs[5] == ALPHA_SHIFTED_TWICE;
+		}
+	}
+	return 1;
+}
+
+/* Both directions of a copy must match a draw to the same swizzled target. */
+static void scheduled_formats(void)
+{
+	struct port_raster_queued q = {0};
+	struct port_pipe_draw draw = {0};
+	BYTE pixels[4], rows[4];
+	DWORD format;
+	draw.q = &q;
+	port_pipe_ranges_of(&draw);
+	test_check("empty reads and writes have inverted bounds", draw.read_from == (BYTE const *)~(size_t)0 &&
+		draw.write_from == draw.read_from && !draw.read_to && !draw.write_to);
+	q.target.bits = pixels;
+	q.target.format = D3DFMT_A8R8G8B8;
+	q.target.swizzled = 1;
+	q.target.pitch = 4;
+	q.target.width = q.target.height = 1;
+	q.rows = rows;
+	port_pipe_ranges_of(&draw);
+	format = draw.writes[0].format;
+	q.kind = PORT_QUEUED_SWIZZLE;
+	port_pipe_ranges_of(&draw);
+	test_check("swizzled write matches its row copy", format != D3DFMT_A8R8G8B8 && draw.writes[0].format == format &&
+		draw.reads[0].format == format);
+	test_check("copy back reads rows and writes swizzled pixels", draw.read_count == 1 && draw.write_count == 1 &&
+		draw.read_from == rows && draw.read_to == rows + sizeof(rows) && draw.reads[0].banded &&
+		draw.write_from == pixels && draw.write_to == pixels + sizeof(pixels) && !draw.writes[0].banded);
+	q.kind = PORT_QUEUED_UNSWIZZLE;
+	port_pipe_ranges_of(&draw);
+	test_check("swizzled read matches its row copy", draw.writes[0].format == format && draw.reads[0].format == format);
+	test_check("copy into rows reverses the ranges", draw.read_count == 1 && draw.write_count == 1 &&
+		draw.read_from == pixels && draw.read_to == pixels + sizeof(pixels) && draw.reads[0].banded &&
+		draw.write_from == rows && draw.write_to == rows + sizeof(rows) && !draw.writes[0].banded);
+	q.kind = PORT_QUEUED_DRAW;
+	q.target.swizzled = 0;
+	port_pipe_ranges_of(&draw);
+	test_check("linear format unchanged", draw.writes[0].format == D3DFMT_A8R8G8B8);
+}
+
+/* Two triangles in one screen band read separate texture bands. A varying divisor rules out that shortcut. */
+static void source_bands(void)
+{
+	struct port_raster_queued q = {0};
+	struct port_pipe_draw draw = {0};
+	struct port_band_vertex vertices[6] = {0};
+	unsigned const corners[2][3] = {{0, 1, 2}, {3, 4, 5}};
+	struct port_sampler *s = &q.pixel.samplers[0];
+	unsigned const saved = port_pipe_band_count;
+	BYTE pixels[4 * PORT_RASTER_BAND_ROWS];
+	setenv("HALO2_PORT_RASTER_PASSES", "1", 1);
+	port_pipe_band_count = 4;
+	draw.q = &q;
+	draw.y1 = PORT_RASTER_BAND_ROWS;
+	q.triangles.band_list = (struct port_band_triangles){vertices, corners, 2};
+	q.pixel_on = 1;
+	q.pixel.texture_modes[0] = PORT_MODE_FLAT;
+	s->bits = pixels;
+	s->width = s->pitch = 1;
+	s->size = s->height = sizeof(pixels);
+	s->on = s->linear = s->mip_levels = 1;
+	s->address_v = D3DTADDRESS_CLAMP;
+	for (int t = 0; t < 2; t++)
+	{
+		vertices[corners[t][1]].x = vertices[corners[t][2]].y = 8;
+		for (int i = 0; i < 3; i++)
+		{
+			vertices[corners[t][i]].texture[0][1] = (float)(2 * t * PORT_RASTER_BAND_ROWS + 4 + i);
+			vertices[corners[t][i]].texture[0][3] = 1;
+		}
+	}
+	port_pipe_ranges_of(&draw);
+	test_check("screen band zero reads bands zero and two", draw.reads[0].sourced &&
+		draw.sources[0][0] == ((1u << 0) | (1u << 2)) && !draw.sources[0][1]);
+	vertices[corners[1][2]].texture[0][3] = 2;
+	port_pipe_ranges_of(&draw);
+	test_check("an unbounded second triangle invalidates the whole stage", !draw.reads[0].sourced);
+	port_pipe_band_count = saved;
+}
+
+PORT_GFX_CALL(D3DDevice_SetVertexDataColor);
+PORT_GFX_CALL(D3DDevice_SetVertexData4ub);
+
+/* A packed colour and its separate bytes must agree even when a draw rounds down. */
+static void vertex_color(void)
+{
+	int const saved = fegetround();
+	fesetround(FE_DOWNWARD);
+	port_D3DDevice_SetVertexDataColor(9, 0x04010203);
+	port_D3DDevice_SetVertexData4ub(10, 1, 2, 3, 4);
+	fesetround(saved);
+	test_check("packed vertex colour follows the draw's rounding mode",
+		!memcmp(port_graphics.vertex_registers[9], port_graphics.vertex_registers[10], 4 * sizeof(float)));
+}
+
+/* At half a byte the dot mapping rounds up and the alpha test rounds to even. */
+static void channel_rounding(void)
+{
+	struct port_pixel_state state = {0};
+	float color[4] = {1, 0, 0, 0.5f / 255.0f}, vector[3];
+	port_dot_vector(color, 4, vector);
+	test_check("alpha above red in the packed vector", vector[0] == 511.0f / 65535.0f);
+	state.alpha_test = 1;
+	state.alpha_function = D3DCMP_EQUAL;
+	state.counts = &port_pixel_counts;
+	test_check("alpha test at half a byte", port_pixel_finish(&state, color, 0));
+	state.alpha_reference = 2;
+	test_check("distance uses the same alpha byte", port_pixel_alpha_close(&state, color) == PORT_CLOSE_ALPHA_FOUR);
+}
+
+/* Classify each five-bit mode by where the sampler gets its coordinates. */
+static void texture_modes(void)
+{
+	enum { NO_READ, DIRECT, PER_PIXEL };
+	static BYTE const expected[32] = {
+		[1] = DIRECT, [2] = DIRECT, [3] = PER_PIXEL, [6] = DIRECT,
+		[9] = PER_PIXEL, [11] = PER_PIXEL, [12] = PER_PIXEL
+	};
+	DWORD mode;
+	int reads = 1, lookups = 1;
+	for (mode = 0; mode < sizeof(expected) / sizeof(expected[0]); mode++)
+	{
+		reads &= port_pixel_mode_reads(mode) == (expected[mode] != NO_READ);
+		lookups &= port_pixel_mode_looks_up(mode) == (expected[mode] == PER_PIXEL);
+	}
+	test_check("only texture sampling modes read texels", reads && !port_pixel_mode_reads(~0u));
+	test_check("cube and dot product reads compute positions at each pixel", lookups && !port_pixel_mode_looks_up(~0u));
+}
+
+/* At a tie, both the position and the change in texels must use the X face. */
+static void cube_projection(void)
+{
+	float const direction[3][3] = {{2, 2, -1}, {1, 0, 0}, {0, 0, 0}};
+	float const zero[3][3] = {{0}};
+	float face, u, v;
+	int valid;
+	port_lodc_cube_place(direction[0], &face, &u, &v, &valid);
+	test_check("equal X and Y select positive X", valid && face == 0 && u == 0.75f && v == 0);
+	/* Changing the divisor moves the lookup one texel across and two down. */
+	test_check("the cube level uses the same face", port_lodc_cube_rho(direction, 8, 8) == 5);
+	port_lodc_cube_place(zero[0], &face, &u, &v, &valid);
+	test_check("zero direction is invalid with finite coordinates and distance",
+		!valid && u == 0.5f && v == 0.5f && port_lodc_cube_rho(zero, 8, 8) == 0);
+}
+
+/* Flat reads use the larger change in texels, both for triangles and at a pixel. */
+static void texture_levels(void)
+{
+	struct port_pixel_state state = {0};
+	struct port_sampler *s = &state.samplers[0];
+	struct port_lod_planes planes = {0};
+	float dx[4][4] = {{0.125f}}, dy[4][4] = {{0, 0.5f}}, lods[4];
+	s->on = s->mip_reads = 1;
+	s->mip_levels = 5;
+	s->width = 16;
+	s->height = 8;
+	s->mip_filter = D3DTEXF_LINEAR;
+	test_check("triangle changes by four texels vertically", port_pixel_lods(&state, dx, dy, lods) && lods[0] == 2);
+	planes.stages = 1;
+	planes.q[0] = 0.5f;
+	planes.q[1] = 0.25f;
+	planes.p[0][0][0] = 0.5f;
+	planes.p[0][0][1] = 0.5f;
+	planes.p[0][1][2] = 0.25f;
+	port_pixel_lods_at(&state, &planes, 0, 0, lods);
+	test_check("perspective changes by eight texels horizontally", lods[0] == 3);
+}
+
+/* Both accessors must report zero for a missing row even after counting starts. */
+static int empty_row(int stage, DWORD state)
+{
+	unsigned long counts[5] = {1, 1, 1, 1, 1};
+	port_passed_counts_of(stage, state, counts);
+	return !(counts[0] || counts[1] || counts[2] || counts[3] || counts[4] || port_passed_unset_of(stage, state));
+}
+
+/* A NaN in one lane makes the whole span retry. Both paths must read the saved inputs in lane order. */
+static void saved_span(void)
+{
+	static struct port_pixel_plan plan;
+	struct port_lod_planes planes = {0};
+	struct port_pixel_counts counts = {0};
+	struct port_pixel_state state = { .counts = &counts };
+	struct port_plan_band const *band = &port_plan_bands[0];
+	unsigned long const before = port_plan_waits[0].redone;
+	long const columns[2] = { 1, 0 };
+	plan.fog = 1;
+	state.texture_modes[0] = PORT_MODE_COORDINATES;   /* read the texture coordinates as color */
+	planes.needs = 1;
+	planes.q[0] = 1.0f;
+	for (int retry = 0; retry < 2; retry++)
+	{
+		float const value = retry ? 0.25f : 0.75f;
+		float const diffuse[4] = { value }, specular[4] = { 0, value }, texture[4][4] = { { 0, 0, value } };
+		planes.p[0][0][0] = retry ? NAN : 0.0f;
+		port_pixel_plan_lods_triangle(&plan, 0, &planes);
+		port_pixel_plan_span_wait(0, 0, diffuse, specular, texture, value);
+		port_pixel_plan_span_wait(0, 1, specular, diffuse, texture, 1.0f - value);
+		port_pixel_plan_span_lods(&plan, 0, 2, &state, &planes, columns, 0);
+		test_check(retry ? "saved inputs on a span retry" : "saved inputs on an ordinary span",
+			port_plan_waits[0].redone == before + retry && counts.shaded == 2u * (retry + 1) &&
+			band->span_in[0][0][0] == value && band->span_in[1][1][0] == value &&
+			band->span_in[2][1][3] == 1.0f - value && band->span_in[3][0][2] == value);
+	}
+}
+
+/* Only the flat stage crosses the minification threshold as its slope grows. */
+static void stage_bounds(void)
+{
+	static struct port_pixel_plan plan;
+	struct port_sampler const sampler = { .on = 1, .width = 8, .height = 8, .mip_levels = 1 };
+	struct port_lod_planes planes = {0};
+	DWORD const cube = 1u << (PORT_LOD_NEAR_CUBES + 1);
+	planes.q[0] = 1.0f;
+	planes.stages = 1;
+	planes.needs = plan.cube_lods = 2;
+	planes.p[0][0][1] = 1.0f / 32.0f;
+	planes.p[1][0][0] = 1.0f;
+	for (int i = 0; i < 2; i++)
+	{
+		port_stage_lod_numbers(&sampler, plan.textures[i].numbers);
+		plan.textures[i].near_most = 1.0f;
+	}
+	test_check("flat and cube bounds have separate bits", port_pixel_plan_near(&plan, &planes, -2, 3, -1, 4) == (cube | 1));
+	planes.p[0][0][1] = 0.25f;
+	test_check("two texels per pixel exceed the flat bound", port_pixel_plan_near(&plan, &planes, -2, 3, -1, 4) == cube);
+	planes.p[1][0][0] = 0.0f;
+	test_check("zero direction has no cube bound", !port_pixel_plan_near(&plan, &planes, -2, 3, -1, 4));
+	plan.textures[0].any_level = 1;
+	test_check("a flat stage accepting any level skips the bound", port_pixel_plan_near(&plan, &planes, -2, 3, -1, 4) == 1);
+	planes.q[0] = 0.0f;
+	test_check("the box needs positive reciprocal w", !port_pixel_plan_near(&plan, &planes, -2, 3, -1, 4));
+}
+
+int main(void)
+{
+	struct ramp_counts counts = {0};
+	saved_span();
+	stage_bounds();
+	bitmap_headers();
+	picture_headers();
+	port_own_passes(PORT_OWN_LEVELS, 1, check_ramp, &counts);
+	test_check("depth ramp surfaces and mip levels", counts.ramps == 118 && !counts.wrong_stages);
+	/* 68 ramps need more than three doublings. Only eight need none. */
+	test_check("first and final ramp doublings", counts.first_doubled == 68 && counts.last_doubled == 110);
+	/* Stage 5 shifts twice from six doublings on and adds a copy from seven on. */
+	test_check("sprite and patch alpha at stage 5", counts.shifted_twice == 32 && counts.added == 20);
+	scheduled_formats();
+	source_bands();
+	vertex_color();
+	channel_rounding();
+	texture_modes();
+	cube_projection();
+	texture_levels();
+	test_check("no report yet", empty_row(0, D3DTSS_ADDRESSU));
+	setenv("HALO2_PORT_PASSED_OVER", "1", 1);
+	test_check("counting enabled", port_passed_read());
+	port_passed_stage_state(0, D3DTSS_ADDRESSU, D3DTADDRESS_WRAP);
+	test_check("no row beyond a table", empty_row(PORT_TEXTURE_STAGES, 0) && empty_row(0, PORT_TEXTURE_STATE_COUNT) &&
+		empty_row(-1, PORT_RENDER_STATE_COUNT) && !empty_row(0, D3DTSS_ADDRESSU));
+	printf("stages checked %d, depth ramps %d\n", test_checks, counts.ramps);
+	return test_done();
+}

@@ -10,21 +10,24 @@ class c_havok_body_pair_filter;
 struct s_havok_agent_dispatcher;
 struct s_havok_pair_filter_view;
 
-/* Islands use the dispatcher and collision filter to restore pairs when they wake.
+/* These fields let the island listener rebuild missing collision handlers when an island wakes.
+   An island is a group of bodies simulated together. It keeps the pairs when it releases their handlers.
+   filter_object decides which pairs may collide. The table in collision_input selects their handlers.
    The separate body pair filter selects pairs for a search for the time of first contact. */
 class c_havok_collision_world_view
 {
 public:
-	c_havok_body_pair_filter *filter();
+	c_havok_body_pair_filter *first_contact_filter();
 	char unknown00[0xcc];
-	s_havok_agent_dispatcher *dispatch;
+	s_havok_agent_dispatcher *collision_input;
 	s_havok_pair_filter_view *filter_object;
 	char unknown_d4[0x250 - 0xd4];
 	c_havok_body_pair_filter *body_pair_filter;
 };
 
-/* Fixed and keyframed motions keep a saved motion here. The post-simulation callback
-   uses the same accessor for the world's final listener at 0xc0. */
+/* Holds the saved dynamic motion of a fixed or keyframed body. The game moves keyframed bodies.
+   Zero means the body has no saved motion and cannot resume dynamic motion.
+   The post-simulation callback uses the same accessor for the world's final listener at 0xc0. */
 struct s_havok_saved_motion_slot
 {
 	char unknown0[0xc0];

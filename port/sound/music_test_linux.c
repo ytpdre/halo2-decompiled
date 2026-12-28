@@ -12,7 +12,10 @@ struct codec { const char *name, *full_name; int type, id; };
 struct form { int type, id; uint32_t tag; uint8_t *settings; int settings_bytes; };
 struct block { void *owner; int64_t shown, decoded; uint8_t *data; int size; };
 struct sound { uint8_t *data[8]; int line[8]; uint8_t **planes; int width, height, samples, kind; };
-enum { form_room = 256, block_room = 256, sound_room = 1024 };
+enum { form_room = 256, block_room = 256, sound_room = 1024, buffer_padding = 64 };
+/* The stand-in gives each channel a separate array from format 5 on,
+   even for format numbers the reader does not recognize. */
+enum { format_float = 3, first_planar_format = 5, format_float_planar = 8 };
 /* Its errors are the system's numbers below zero: EAGAIN, ENOMEM and EINVAL. */
 enum { no_sound_yet = -11, no_memory = -12, wrong_form = -22 };
 enum { music_kind = 0x161 }; /* the format's number in the music's header */
@@ -22,7 +25,8 @@ enum { music_kind = 0x161 }; /* the format's number in the music's header */
    none). */
 struct context { int channels, rate, bits, block, opened; uint8_t settings[settings_bytes]; long held, ready; };
 
-static const struct codec codec = {"wmav2", "stand-in", 1, 86024};
+enum { media_audio = 1, codec_wma_v2 = 86024 };
+static const struct codec codec = {"wmav2", "stand-in", media_audio, codec_wma_v2};
 
 EXPORT const struct codec *avcodec_find_decoder_by_name(const char *name)
 {
@@ -38,9 +42,12 @@ EXPORT const struct codec *avcodec_find_decoder_by_name(const char *name)
 
 EXPORT void *avcodec_alloc_context3(const struct codec *of)
 {
+    if (of != &codec)
+        return NULL;
     struct context *c = calloc(1, sizeof(*c));
-    c->held = c->ready = -1;
-    return of == &codec ? c : NULL;
+    if (c)
+        c->held = c->ready = -1;
+    return c;
 }
 
 EXPORT void avcodec_free_context(struct context **c)
@@ -70,11 +77,18 @@ EXPORT int avcodec_parameters_to_context(struct context *c, const struct form *f
 
 EXPORT int av_opt_set_int(struct context *c, const char *name, int64_t number, int flags)
 {
-    int *to = !strcmp(name, "ar") ? &c->rate : !strcmp(name, "b") ? &c->bits : !strcmp(name, "block_align") ? &c->block :
-              !strcmp(name, "ac") ? &c->channels : NULL;
-    if (!to || flags)
+    if (flags)
         return -1;
-    *to = (int)number;
+    if (!strcmp(name, "ar"))
+        c->rate = (int)number;
+    else if (!strcmp(name, "b"))
+        c->bits = (int)number;
+    else if (!strcmp(name, "block_align"))
+        c->block = (int)number;
+    else if (!strcmp(name, "ac"))
+        c->channels = (int)number;
+    else
+        return -1;
     return 0;
 }
 
@@ -114,12 +128,15 @@ EXPORT void av_packet_free(struct block **b)
 
 EXPORT int av_new_packet(struct block *b, int size)
 {
-    b->data = calloc(1, (size_t)size + 64);
+    b->data = calloc(1, (size_t)size + buffer_padding);
     b->size = size;
     return b->data ? 0 : no_memory;
 }
 
-/* A block, or NULL at the end: the one that waited can now be taken. */
+/* Accepts a block and makes the previous block ready for output.
+   Pass NULL at the end to make the last block ready. Returns 0 on
+   success. A wrong size or a fifth byte of 255 returns -1 and leaves
+   both blocks unchanged. */
 EXPORT int avcodec_send_packet(struct context *c, const struct block *b)
 {
     if (b && (b->size != c->block || b->data[4] == 255))
@@ -151,9 +168,10 @@ EXPORT int avcodec_receive_frame(struct context *c, struct sound *s)
     empty(s);
     if (c->ready < 0)
         return no_sound_yet;
-    s->kind = kind ? atoi(kind) : 8;
+    s->kind = kind ? atoi(kind) : format_float_planar;
     s->samples = block_pairs;
-    int apart = s->kind > 4, floats = s->kind == 3 || s->kind == 8;
+    int apart = s->kind >= first_planar_format;
+    int floats = s->kind == format_float || s->kind == format_float_planar;
     for (int channel = 0; channel < c->channels; ++channel) {
         uint8_t **data = &s->data[apart ? channel : 0];
         if (!*data)

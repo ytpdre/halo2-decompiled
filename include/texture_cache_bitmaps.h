@@ -35,18 +35,20 @@ void __fastcall texture_cache_initialize_for_new_map(void);
 /* Clears the texture that each cached bitmap remembers and restarts the frame count. */
 void __fastcall texture_cache_forget_recent_textures(void);
 
-/* Request a bitmap ahead of use and return true only for a resident full-size level.
-   Mark an existing full-size block as used. Otherwise queue one request if there is room.
-   A closed request pool returns false. */
+/* Request a bitmap ahead of use and return true if the request pool is open and the full-size read
+   has finished. Even a short read counts. Mark an existing full-size block as used. Otherwise queue
+   the bitmap if it has no pending request and there is room. A closed request pool returns false. */
 bool __fastcall texture_cache_bitmap_request(s_bitmap_data *bitmap);
 
 /* Remove the request and levels of a cached bitmap. Ignore other bitmaps. A pinned level makes the call
    wait until the map closes. */
 void __fastcall texture_cache_bitmap_unload(s_bitmap_data *bitmap);
 
-/* Lend size bytes and return a 4 KB aligned address, or zero on failure. The optional update and release
-   callbacks receive that address and user_data. Release must return the block. Without it the borrower
-   must return the block before the cache empties. */
+/* Lend size bytes and return a 4 KB aligned address, or zero on failure.
+   The optional update and release callbacks both have the signature
+   void __stdcall callback(void *address, long user_data).
+   The cache passes the borrowed address and user_data to each callback.
+   Release must return the block. Without it the borrower must return the block before the cache empties. */
 long __stdcall texture_cache_borrow_memory(long size, long user_data, long update, long release);
 
 /* Set g_texture_cache_map_is_closing so pinned levels can be freed, empty the cache and close
@@ -60,7 +62,8 @@ enum { k_texture_cache_initial_frame_index = 4 };
 enum { k_texture_loan_short_updates = 30 };
 #define k_texture_loan_short_seconds 0.1f
 
-/* Wait for the map's shared pixels, if present. They stand in for missing levels. */
+/* Allocate memory for the map's shared pixels, read them and wait for the read to finish.
+   Skip this work if the map has no shared pixels. They stand in for missing levels. */
 void __fastcall texture_cache_load_shared_data(void);
 
 /* Borrow size bytes as in texture_cache_borrow_memory, retrying according to e_texture_loan_patience.
@@ -68,20 +71,27 @@ void __fastcall texture_cache_load_shared_data(void);
 long __fastcall texture_cache_borrow_memory_with_timeout(
 	long patience, long size, long user_data, long update, long release);
 
-/* Takes back a block lent by one of the two functions above, given the address that they returned. */
+/* Takes back a block given the address returned by texture_cache_borrow_memory
+   or texture_cache_borrow_memory_with_timeout. */
 void __fastcall texture_cache_take_back_block(long address);
 
 /* Loads and pins the bitmap's eligible levels and returns true if every one has a cache block.
-   Waits for the reads and keeps the levels pinned until the map closes. Skips reduced levels of
-   1 KB or less. If any allocation fails, returns false and leaves successful allocations pinned. */
+   A level needs a file location and a nonzero size. Reduced levels must exceed 1 KB.
+   Waits for the reads and keeps the levels pinned until the map closes.
+   If any allocation fails, returns false and leaves successful allocations pinned. */
 bool __fastcall texture_cache_bitmap_load_and_pin(s_bitmap_data *bitmap);
 
-/* Returns the texture of a bitmap at the size that suits bias, loading it or waiting for it as the flags in
-   bitmap_texture_fetch.h ask. With dynamic scaling, the bitmap and cache biases are added to bias. Adjusted
-   values of 1 and 2 allow half and quarter size respectively.
-   Shared pixels can take precedence at the bitmap's minimum_scale, tested against the original bias.
-   A full-size-only miss returns NULL. Otherwise try the last resident level found, then shared pixels,
-   then a placeholder if still waiting or NULL. Uncached bitmaps supply their own texture. */
+/* Returns the bitmap's texture at the size that suits bias. The flags in bitmap_texture_fetch.h
+   control loading and waiting. Waiting for a read requires the load flag.
+   With dynamic scaling, the bitmap and cache biases are added to bias. Adjusted values of 1 and 2
+   allow half and quarter size respectively.
+   When reduced sizes are allowed, shared pixels take precedence if the cache prefers them for this
+   format or the original bias reaches the bitmap's minimum_scale. An available shared texture
+   cancels the wait unless the bitmap says to keep waiting. A three-frame countdown can override
+   this choice for all loads or just those with cache format 3 when the game waits for the map
+   structure. These loads wait only on the last frame of the countdown.
+   A full-size-only miss returns NULL. On other misses try the smallest resident level, then shared
+   pixels, then a placeholder if still waiting or NULL. Uncached bitmaps supply their own texture. */
 D3DTexture *__fastcall texture_cache_bitmap_fetch_texture(s_bitmap_data *bitmap, dword flags, real bias);
 
 #endif

@@ -17,7 +17,9 @@ typedef unsigned short port_wchar;
 #define PORT_SPIN_PAUSE() __asm__ __volatile__("yield")
 #endif
 
-/* Only the successful exchange needs to acquire the protected data. */
+/* Take the lock, waiting while another thread holds it.
+   The waiting reads can be relaxed because only the successful
+   exchange needs to acquire the protected data. */
 static inline void port_spin_lock(volatile int *lock)
 {
 	while (__sync_lock_test_and_set(lock, 1))
@@ -42,7 +44,8 @@ int port_rand(void)
 	return (int)((port_rand_state >> 16) & 0x7fff);
 }
 
-/* The virtual keyboard moves text both ways within one buffer.
+/* Copy bytes even when the source and destination overlap.
+   The virtual keyboard moves text both ways within one buffer.
    string.h handles constant-size copies separately. */
 void *port_memcpy(void *destination, const void *source, size_t count)
 {
@@ -88,7 +91,8 @@ FILE *port_fopen(const char *name, const char *mode)
 }
 
 #ifdef __aarch64__
-/* A negative offset needs sign extension to the host's long. */
+/* Seek from the given origin using the game's 32-bit offset.
+   Convert it to the host's long so negative offsets keep their sign. */
 int port_fseek(FILE *file, int offset, int origin)
 {
 	return fseek(file, offset, origin);
@@ -200,8 +204,9 @@ static void port_stop(const char *message)
 #include "runtime/reciprocal_blocks.h"
 #include "runtime/checks.h"
 
-/* Older Windows libraries lack exp2. Read the base at run time to
-   keep clang from turning this pow back into exp2. */
+/* Compute 2 raised to the given power for older Windows libraries
+   that lack exp2. Read the base at run time to keep clang from
+   turning this pow back into exp2. */
 #if !defined(__ELF__)
 double pow(double base, double power);
 double exp2(double power);

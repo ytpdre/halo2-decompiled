@@ -1,12 +1,21 @@
-"""port/runtime/pc_check_cases.py: the cases of pc_check_test.py, and the
-lines check-pc.exe must say in them and in a run without a fault."""
+"""port/runtime/pc_check_cases.py defines the cases that pc_check_test.py runs
+and the messages it expects from check-pc.exe.
 
-# the stand-ins' names: the gamepad library, the films' decoder under the names of its two files, and the file that sits in the
-# graphics memory's place
+Start with GOOD for the messages that normally pass. Each entry in CASES
+says what to change, which messages to expect and which of GOOD to leave out.
+"""
+
+# These are the names of the gamepad library, the two files of the film
+# decoder and the file that occupies part of the graphics memory.
+# In a "sits" setting, a final "*" tells the program that it has used
+# all its restarts. A final "+" skips the mapping and tells the program
+# that a library of that name caused one restart.
 PAD_LIBRARY = "port_test_gamepad.dll"
 DECODER = ("avcodec-62.dll", "avutil-60.dll")
 SITS_FILE = "port_test_overlay.dll"
-# the sound's stand-in: no device from the start on
+# The sound stand-in has no device from the start. In each SOUND_STAND_IN_LOSE
+# setting, 0 means before the first write and 600000 is the time in
+# milliseconds before another device can open.
 SOUND_AWAY = "0:600000:absent"
 
 # lines that pass in a run without a fault; a case may turn some of them
@@ -43,7 +52,7 @@ ONLY_WHEN_ASKED = ("This folder is in a synced one", "The settings file", "There
                    "Windows's firewall ", "Windows's privacy settings", "The microphone is switched off",
                    "This is test build", "The battery saver is on", "The battery is low", "A keyboard layout of this PC", "This is a remote desktop",
                    "The way out of this PC is a tunnel", "Windows keeps programs from writing here", "In 10 of the 10 ",
-                   "If you play from the image of your disc", "The game cannot write in \"halo2-port\"",
+                   "If you want the files of your disc's image copied", "The game cannot write in \"halo2-port\"",
                    "Windows does not let a program write into the game's own folder")
 # what depends on the host the test runs on, not on the check: how evenly it
 # waits under load, how fast it writes files and the kind of network it is on
@@ -73,15 +82,24 @@ PAD_MAP = "03000000341200007956000000000000,Pad,a:b1,b:b2,platform:Windows,"
 PAD_MAP_PLAYSTATION = "030000004c050000e60c000000000000,Pad,a:b1,b:b2,platform:Windows,"
 # and one for the right half of a gamepad in two
 PAD_MAP_HALF = "030000007e0500000720000000000000,Pad,a:b1,b:b2,platform:Windows,"
+# its pictures stop, and come again
+STOPPED = "port link: no new picture for 10 s\n"
+GOES_ON = "port link: a new picture again, after 12 s\n"
 LOG_KEYS = "port window: map: \"lefttriger:f\" is left out: the part before the colon is no button of the gamepad.\n"
 LOG_KEYS_FILE = "port window: map: the file C:\\Users\\@USER@\\keys.txt cannot be read, so its keys do not count.\n"
 LOG_FAULT = "port windows: crash: exception 0xc0000005 at 0x00401000 in C:\\Users\\@USER@\n"
 
-# the cases: name, what is put in (settings, "folder": what is done to the
-# made folders, "data": the folder given), the lines that must come with
-# "DID NOT PASS" (or another label before a colon), and GOOD's lines that
-# must not come. What does not meet is put into one run together: each has
-# a line of its own that must come
+CARD_NAME_OMITTED = "to know:Vulkan offers a graphics card: (its name is left out)."
+
+# Each case gives a name, changes to the test setup, expected messages and
+# the keys of GOOD whose passing messages must be absent.
+# The setup includes settings, changes to the test folders ("folder") and
+# the folder given to the check ("data").
+# Each expected message is part of a "DID NOT PASS" line unless a label
+# before a colon says otherwise. "spared" gives the exact list of by-hand.txt
+# item numbers the report says to skip. The runner adds item 17 on a PC
+# with one display.
+# Independent changes share a run when each has its own expected message.
 CASES = [
     ("as it is", {}, ["not checked:No game was played from this folder yet."], []),
     ("a PC in order, after a good game", {"build": ("test build 5", "test build 5"), "settings": IN_ORDER, "log": LOG_START + LOG_CARD, "window": "open: 640 x 480\n",
@@ -145,6 +163,12 @@ CASES = [
         "window": "open: 640 x 480\n", "log": LOG_START + LOG_CARD + "sound: Windows wave output unavailable, using silence. Restart the PC\n"
         "sound: music: a decoder does not take the game's music, the music is silent. Let Windows Update bring it up to date\n"},
      ["The last game had no sound: no way to the speakers opened.", "The last game had no music"], []),
+    ("a last game whose pictures had stopped", {
+        "window": "open: 640 x 480\n", "log": LOG_START + LOG_CARD + STOPPED + GOES_ON + STOPPED},
+     ["The last game showed no new picture for 10 seconds or more, and none came until it ended."], []),
+    ("a last game whose pictures stopped for a while", {
+        "window": "open: 640 x 480\n", "log": LOG_START + LOG_CARD + STOPPED + GOES_ON},
+     ["passed:The last game opened its window."], ["no new picture"]),
     ("a last game that the processor drew", {
         "window": "open: 640 x 480\n", "log": LOG_START + LOG_KEYS + LOG_KEYS_FILE +
         LOG_CARD.replace("a card of @USER@", "llvmpipe (LLVM 20.1.2, 256 bits)") +
@@ -183,15 +207,16 @@ CASES = [
      ["Windows keeps programs from writing here", "not checked:Two copies on one folder were not tried"],
      ["drives", "replaced", "files", "room", "lock"]),
     ("a missing folder of the game's files", {"data": "gone", "log": "port link: game data: there is no folder\n"},
-     ["The folder given for the game's files is not there", "not checked:No game was played from this folder yet."],
+     ["The folder or the image given for the game's files is not there", "not checked:No game was played from this folder yet."],
      ["data", "executable", "films"]),
     ("a folder without a maps folder", {"data": "maps itself"},
      ["The folder given for the game's files holds no maps folder."], ["data", "executable", "films"]),
-    ("a file given for the folder, and a lock that keeps nobody out", {"data": "a file", "PORT_PC_CHECK_PC": "no-lock"},
-     ["What was given as the folder with the game's files is a file.", "Two copies held the saves at once."], ["data", "executable", "films", "lock"]),
-    ("the disc's image dropped on the check of a player's folder", {"layout": "player", "data": "a file"},
-     ["What was given as the folder with the game's files is a file. The image of your disc is for halo2-port.exe: drop it there"],
-     ["data", "executable", "films", "left"]),
+    ("a file given for the folder, and a lock that keeps nobody out", {
+        "data": "a file", "PORT_PC_CHECK_PC": "no-lock", "aloud": ["is no image of an Xbox disc."]},
+     ["What was given as the game's files is a file, and none that the game can play from.", "Two copies held the saves at once."],
+     ["data", "executable", "films", "lock"]),
+    ("the disc's image dropped on the check of a player's folder", {"layout": "player", "data": "an image"},
+     ["passed:The image of your disc and the maps folder in it are there, and every file can be opened"], ["data", "left"]),
     ("default.xbe given for the folder it is in", {"data": "default.xbe"}, [], []),
     ("the folder around the right one, on a PC with much to do", {"data": "one further out", "PORT_PC_CHECK_PC": "busy"},
      ["holds no maps folder, but a folder in it does. Give that one.", "not checked:Whether two copies on one folder take turns was not seen"],
@@ -232,7 +257,7 @@ CASES = [
     # user's, and after a start the program has written down where the copy of the game is
     ("a player's folder before its first start", {"layout": "player", "data": None, "PORT_PC_CHECK_PC": "half-disk"},
      ["not checked:No folder with the game's files was given. The game asks for your copy at its first start",
-      "to know:If you play from the image of your disc, its files are copied there too, once"],
+      "to know:If you want the files of your disc's image copied, they go there too"],
      ["data", "executable", "films", "left"]),
     ("a player's folder after a good game", {
         "layout": "player", "data": None, "last copy": "whole", "log": LOG_START + LOG_CARD, "window": "open: 640 x 480\n",
@@ -242,7 +267,7 @@ CASES = [
     ("a player's folder, its copy of the game gone and its disk full", {
         "layout": "player", "data": None, "last copy": "gone", "PORT_PC_CHECK_PC": "small-disk", "copies": 1, "window": "open: 640 x 480\n",
         "log": LOG_START + LOG_CARD + "port runtime: drives: the disk of C:\\@USER@\\n is full: the game could not write\n"},
-     ["The folder with your copy of the game's files, which the last start used, is not there now.",
+     ["The folder or the image with your copy of the game's files, which the last start used, is not there now.",
       "Only 900 MB are free there. The game keeps up to about 1,500 MB of copies.",
       "The disk ran full in the last game.", "passed:The last game opened its window.",
       "passed:The last game was drawn through the graphics driver."],
@@ -316,13 +341,13 @@ CASES = [
     ("a graphics driver that does not come back", {"PORT_PC_CHECK_CARD": "hang", "PORT_PC_CHECK_SECONDS": "25"},
      ["This part did not come back in 25 s"], ["card"]),
     ("a card named after the user", {"PORT_PC_CHECK_CARD": "Card of @USER@"},
-     ["to know:Vulkan offers a graphics card: (its name is left out)."], []),
+     [CARD_NAME_OMITTED], []),
     ("a card named after the computer", {"PORT_PC_CHECK_CARD": "@COMPUTER@ card"},
-     ["to know:Vulkan offers a graphics card: (its name is left out)."], []),
+     [CARD_NAME_OMITTED], []),
     ("a card with an address in its name", {"PORT_PC_CHECK_CARD": "Card at 192.0.2.7"},
-     ["to know:Vulkan offers a graphics card: (its name is left out)."], []),
+     [CARD_NAME_OMITTED], []),
     ("a card with a folder in its name", {"PORT_PC_CHECK_CARD": "Card C:\\Players\\somebody"},
-     ["to know:Vulkan offers a graphics card: (its name is left out)."], []),
+     [CARD_NAME_OMITTED], []),
     ("no gamepad library", {"HALO2_PORT_GAMEPAD_LIBRARY": "port_no_such_library.dll"},
      ["Windows's gamepad library is not here"], ["pad"]),
     ("no gamepad", {"PORT_PC_CHECK_PC": "pad-none"}, ["not checked:No gamepad is plugged in or switched on."], ["pad"]),

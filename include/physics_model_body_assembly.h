@@ -1,5 +1,6 @@
-/* Damage can loosen or break the joints between an object's nodes. The game combines bodies
-   that still move together and builds a collision shape, mass and inertia for each group. */
+/* The game combines bodies that still move together after damage loosens or breaks joints.
+   It builds a collision shape, mass and inertia for each group. The object's kind and the
+   group's motion help choose a collision layer that determines what the group can hit. */
 
 #ifndef PHYSICS_MODEL_BODY_ASSEMBLY_H
 #define PHYSICS_MODEL_BODY_ASSEMBLY_H
@@ -24,9 +25,12 @@ enum
 	_collision_layer_vehicle_no_level = 14
 };
 
-/* The highest level among a crate's bodies chooses its collision layer. Up to the first number it is the low
-   layer and the crate is no obstacle to actors. From the second number on it is the high layer, in between
-   the middle one. Scenery needs a body above the first number to collide. */
+/* The highest body level in a nonfixed crate group selects its collision layer.
+   Levels up to the first limit select the low layer. Levels at or above the second select
+   the high layer. Levels between them select the middle layer.
+   Actors ignore a crate as an obstacle if all its bodies are at or below the first limit.
+   For scenery with a physics model, a permutation can supply a collision shape only if
+   its first body is above the first limit. */
 enum { k_maximum_low_body_level = 1, k_minimum_high_body_level = 5 };
 
 struct s_havok_component;
@@ -37,7 +41,8 @@ struct hkVector4;
 struct hkRotation;
 
 /* One rigid body in the physics model tag. Shape construction replaces its key with a pointer.
-   The active region permutation determines whether the object uses this body. */
+   The active region permutation (the model variant selected for that part) determines whether
+   the object uses this body. A phantom is a volume that tracks what overlaps it. */
 struct s_physics_rigid_body
 {
 	short node_index; /* NONE places the body relative to the object itself. */
@@ -46,14 +51,17 @@ struct s_physics_rigid_body
 	byte unknown06[0x18 - 6];
 	union
 	{
-		/* On the first body, bit 1 forces collision layer 2 and bit 3 requests no level collision
-		   for vehicles and movable machines. Bit 2 suppresses impact recording, bit 4 marks the
-		   body to track for carrier motion and bit 5 enables replacement. */
+		/* On the first body, bit 1 forces the group onto the override layer (2).
+		   This layer ignores collisions with bipeds, vehicles, crates, machines and creatures.
+		   Bit 3 lets vehicles and movable machines pass through objects on the fixed collision
+		   layer, including level geometry. Bit 2 suppresses impact recording.
+		   Bit 4 marks the body to track for carrier motion. Bit 5 enables replacement. */
 		byte flags;
 		word flags_word;
 	};
-	/* Modes 0 through 3 are movable, 4 keyframed and 5 fixed. Adding 2 gives the motion kind
-	   before the object's overrides. */
+	/* Modes 0 through 3 let the body move freely. Mode 4 is keyframed, so the body follows
+	   prescribed motion. Mode 5 keeps it fixed. Adding 2 gives the motion kind before the
+	   object's overrides. */
 	short simulation_mode;
 	short replacement; /* Body index to substitute when phantoms are inactive. */
 	short level; /* Highest level in a crate group selects its collision layer. */
@@ -101,11 +109,16 @@ long __fastcall havok_component_select_collision_layer(
 
 /* Builds the shape, mass and inertia of the bodies that move together starting at node_index.
    NONE selects bodies without a node. Writes the model body indices after any replacements.
-   The caller clears visited_nodes once for the model and starts each group at an unvisited node.
-   The walk marks each node with bodies it reaches. It skips visited neighbors and neighbors
-   whose first body is keyframed. It does not test the starting node. motion_kinds has one entry per model body.
-   A link without constraints joins nodes only if neither first body is fixed. A constrained link
-   needs a flagged constraint that is not loose and an intact constraint. These can be different.
+   The caller supplies room in body_indices for up to 64 model bodies. The walk does not check
+   the limit. The caller clears visited_nodes once for the model and starts each group at an
+   unvisited node.
+   The walk marks each node it reaches that has bodies. It skips visited neighbors and neighbors
+   whose first body is keyframed. It skips those two tests for the starting node.
+   motion_kinds has one entry per model body.
+   A link without constraints joins nodes only if neither first body is fixed.
+   A constrained link needs a constraint whose flag lets it hold the nodes together and
+   that damage has not loosened. It also needs a constraint that damage has neither
+   loosened nor broken. The two constraints can be different.
    Such a link to the world sets anchored_to_world. The group can record impacts if any member can.
    Returns a reference to the single shape or a new list. Mass, center and inertia use the first
    body's frame. An empty group returns NULL and leaves mass, center, inertia and highest_level alone.

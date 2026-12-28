@@ -3,6 +3,10 @@
    has an overshield. full_house_test.cpp and full_house_plans_test.cpp include
    this file.
 
+   Start at looks_frame to see what each copy records. For pickups, start at
+   finds_host_frame to see where the host puts players and finds_pad to see
+   how a local player takes or drops a second weapon.
+
    In every game each copy writes down when one of these changes there.
    DIR/NAME-looks has four numbers a line: the clock that all copies share, 0, a
    player's number times LOOKS and what it is about (LOOK_* below), and the
@@ -12,8 +16,10 @@
    Players who only run about seldom find a power-up or a second weapon. With
    PORT_TEST_FINDS 1 the host puts them where such things lie, one player after
    another. A power-up is taken by who touches it. At a weapon that can be held
-   beside another the player's own copy holds Y, and some seconds later it taps Y,
-   which lets the second weapon fall. The rest is the game's: the host gives a
+   beside another the player's own copy holds Y. With PORT_TEST_FINDS 1,
+   a player holding two weapons taps Y to drop the second during the first
+   FIND_TAP milliseconds of each FIND_KEEP interval. The intervals follow
+   the test clock and do not start at pickup. The rest is the game's: the host gives a
    client's player the weapon (simulation_event_request_weapon_pickup), and tells
    the others. For some of the meetings (full_house_test_hits.h) the host does so
    too, with what they are fought with: second weapons, or grenades that stick. */
@@ -87,12 +93,14 @@ static long look_at_the_weapon(const s_unit_record *unit, long hand)
    player's settings; what is behind the name's end is nobody's to see */
 static long look_at_the_settings(const s_player_datum *player)
 {
-	dword sum = 2166136261UL;
+	const dword fnv_offset_basis = 2166136261UL;
+	const dword fnv_prime = 16777619UL;
+	dword sum = fnv_offset_basis;
 	for (long i = 0; i < s_player_datum::k_name_capacity && player->name[i]; i++)
-		sum = (sum ^ player->name[i]) * 16777619UL;
+		sum = (sum ^ player->name[i]) * fnv_prime;
 	for (long i = 0; i < s_player_datum::k_appearance_size; i++)
-		sum = (sum ^ player->appearance[i]) * 16777619UL;
-	sum = (sum ^ player->team_byte) * 16777619UL;
+		sum = (sum ^ player->appearance[i]) * fnv_prime;
+	sum = (sum ^ player->team_byte) * fnv_prime;
 	return (long)(sum & 0x7fffffff);
 }
 
@@ -210,9 +218,10 @@ static bool has_sticking_grenades(long player)
 	return unit && unit->grenade_counts[STICKING_GRENADE] > 0;
 }
 
-/* the host: every FIND_EVERY milliseconds the next thing of the wanted kinds that
-   lies about gets the next player who lives, does not have one yet, is not busy (a
-   bit for each who is) and has not just been put somewhere */
+/* The host tries to move a player to the next item of a wanted kind every
+   FIND_EVERY milliseconds. It skips dead players, players it recently moved
+   and players whose bit is set in busy. For a weapon it also skips anyone
+   holding two weapons. For a sticking grenade it skips anyone who has one. */
 static void finds_host_frame(dword wanted, dword busy)
 {
 	static unsigned int last;
@@ -254,12 +263,11 @@ static bool weapon_beside(const real *at)
    stands still and holds Y; and of one who has taken one and lets it fall */
 static void finds_pad(long local, s_pad_state *pad)
 {
-	long player = g_local_player_assignments ? g_local_player_assignments->entries[local] : NONE, parent = NONE;
+	long player = house_local_player(local), parent = NONE;
 	unsigned int now = port_link_test_milliseconds();
 	real at[3];
 	if (player == NONE)
 		return;
-	player &= 15;
 	if (!voice_player_is_alive(player) || player_unit(player, &parent) == NONE || parent != NONE)
 		return;
 	if (holds_two_weapons(player))

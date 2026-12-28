@@ -73,7 +73,9 @@ struct s_slot_table
 	long warning_ticks[k_variant_player_limit];  /* must pass this tick to repeat a blocked action warning */
 	long defending_team;  /* rotates between rounds in single-defender games */
 	byte unknown1f8[4];
-	bool can_extend_round;  /* a carried, contested or planted item can keep play going */
+	bool can_extend_round;  /* A carried item or a planted bomb can keep play going.
+	                           So can a player whose team can carry the item if the player is
+	                           within pickup range, even when the item is at home. */
 	byte unknown1fd[3];
 	long overtime_ticks;  /* extra time remaining */
 	word is_drop_event_suppressed;  /* set during a return or plant */
@@ -107,7 +109,7 @@ struct s_ctf_globals_update
 		s_long_triple triples[k_planter_triple_count];
 		long bomb_placers[k_objective_slot_count];
 	};
-	byte unknown80;  /* Cleared at startup, never sent or read. */
+	byte unused_byte_80;  /* Cleared at startup, never sent or read. */
 	byte unknown81[3];
 };
 CHECK_OFFSET(s_ctf_globals_update, defensive_team, 0x24);
@@ -119,21 +121,25 @@ class c_game_engine_markers : public c_game_engine
 {
 public:
 	virtual long get_type();
-	/* Finds the spawn and goal markers and clears the item timers. Always returns true. */
+	/* Finds the spawn and goal markers, clears the item timers and always returns true. */
 	virtual bool initialize_for_map();
 	/* Returns true if the base has a spawn marker or a first goal marker. */
 	virtual bool can_use_base(long base_index);
 	/* Welcomes a player who has a team and announces the sole defender if there is one. */
 	virtual void on_player_ready(long player_index);
-	/* The host or local game chooses the defender and creates the objectives. */
+	/* Creates the objectives on the host or in a local game. In a game with one defending team,
+	   it chooses that team first. */
 	virtual void on_game_started();
-	/* Assault draws rings at opposing goals for teams with a bomb or a shared neutral bomb. */
+	/* Draws rings at opposing teams' goals in Assault. The player's team must have a bomb
+	   unless the game uses a neutral bomb. Only teams with players get rings. */
 	virtual void draw_objective_markers(long player_index);
-	/* Shows scoring goals to carriers and teammates in the same vehicle. The marker setting controls
-	   which other items appear on the HUD. */
-	virtual void draw_player_hud(long local_player_index);
+	/* Shows scoring goals to carriers and teammates in the same vehicle. Friendly carriers have an
+	   item icon on their marker. Otherwise enemy flags and friendly bombs show on the local user's
+	   HUD regardless of the marker setting. The setting controls the remaining items. */
+	virtual void draw_player_hud(long local_user_index);
 
-	/* Checks the carrier's goal. An unarmed bomb loses three charge ticks per tick outside the arming zone.
+	/* Updates bomb charge and lets a carrier capture a flag or plant an armed bomb at a goal.
+	   An unarmed bomb loses three charge ticks per tick outside the arming zone.
 	   A fully charged bomb can be planted on the next tick. In multi-flag games the home-flag rule
 	   blocks scoring if the carrier's own flag is missing or away from home. */
 	virtual void update_player(long player_index);
@@ -141,15 +147,20 @@ public:
 	   During play, NONE for either index skips the restrictions against picking up friendly flags,
 	   opposing bombs and planted bombs. Outside play the result is always false. */
 	virtual bool can_pick_up_objective(long player_index, long object_index);
-	/* Touching a friendly flag or opposing bomb away from home can return it or give a warning.
-	   Neutral items ignore touches. */
-	virtual void on_player_at_objective(long player_index, long objective_object_index);
+	/* Handles a player touching a friendly flag or an opposing bomb away from home.
+	   Touch return sends the item home. Returning a planted bomb detonates it and can
+	   score a point for the planter. Distributed clients leave returns to the host.
+	   The finish countdown disables returns. If touch return is off, the player can
+	   receive a warning instead. Ignores neutral items. */
+	virtual void on_player_at_objective(long player_index, long object_index);
 	/* Advances item timers and checks overtime. If the sole defending team has no players left,
 	   the round ends without a winner. Distributed clients only update HUD warnings. */
 	virtual void update();
-	/* Carriers move at 0.75, 1 or 1.25 times normal speed. */
+	/* Returns the player's speed multiplier. Carriers get 0.75, 1 or 1.25 according to the
+	   variant. Other players get 1. */
 	virtual real get_player_speed_multiplier(long player_index);
-	/* Returns the player with the most kills for this item, or NONE. */
+	/* Returns the player with the most kills on the item's team, or NONE.
+	   A neutral item counts all players. */
 	virtual long get_objective_top_scorer(long object_index);
 	/* Gives the new flag or bomb its team color. */
 	virtual void on_objective_registered(long object_index);
@@ -165,17 +176,21 @@ public:
 	   or the overtime clock clears. */
 	virtual long get_round_ticks_remaining(long ticks, bool updates_overtime, bool allows_overtime);
 	/* Returns the first team to consider when assigning bases, normally the defender.
-	   The map can request the first playing team instead. */
+	   The map can request a search for the first team with players instead.
+	   The search checks teams 0 through 6 and returns NONE if none has players. */
 	virtual long get_first_team();
-	/* Only credited kills of carriers earn a medal and a special announcement. */
+	/* Records a carrier kill and awards a medal to the player who gets credit for it. */
 	virtual void on_player_kill(long killer, long victim, bool kill_uncredited, long award);
+	/* Returns the announcement event for a credited kill of a flag or bomb carrier.
+	   Returns NONE for any other death. */
 	virtual long get_kill_event(long killer, long victim, bool kill_uncredited);
-	/* Returns true if the spawn point's applicable home or away conditions allow the spawn.
+	/* Returns true if the spawn zone's applicable home or away conditions allow the spawn.
 	   Checks the team's item or the sole defender's item. A missing item passes the test. */
-	virtual bool meets_objective_conditions(long player_index, long query_address);
-	/* Accepts only selector zero. */
+	virtual bool meets_objective_conditions(long player_index, long spawn_zone_address);
+	/* Returns true only for selector zero. The purpose of the selector is unknown. */
 	virtual bool accepts_selector(long selector);
-	/* Uses the variant's carrier bonuses and the shared rules for other players. */
+	/* Returns true if the player has the requested bonus. The variant controls camouflage,
+	   extra damage and damage resistance for carriers. The shared rules decide for other players. */
 	virtual bool player_has_bonus(long player_index, long bonus_type);
 	/* Rotates the defending team when a round starts. */
 	virtual void on_round_state_changed(long round_state);
@@ -183,11 +198,17 @@ public:
 	virtual long get_player_status_message(long player_index, byte *allow_shared_message);
 
 	virtual long get_simulation_entity_type() { return _simulation_entity_ctf_globals; }
-	/* The new host checks each item slot and marks carried or displaced items as away from home. */
+	/* Repairs the objective state when this machine becomes the host.
+	   Removes duplicate and inactive items, creates missing items and marks carried
+	   or displaced items as away from home. */
 	virtual void on_authority_transfer();
-	/* Starts a client update with no active timers or planters. All three calls ignore state_size. */
+	/* Initializes a client update for flags or bombs.
+	   Return timers, fuse timers and bomb planters start at NONE. Charge ticks start at zero.
+	   The caller must supply a full s_ctf_globals_update through the pointer to its
+	   shared settings. All three calls ignore state_size. */
 	virtual void initialize_mode_state(long state_size, s_engine_settings *update_address);
-	/* Replaces the requested mask with the fields that changed. */
+	/* Copies the requested match and objective fields into the client's update.
+	   Replaces the input mask with a mask of the requested fields that changed. */
 	virtual void build_mode_update(dword *flags, long state_size, long update_address);
 	/* Applies the selected match and objective fields and returns true unless the shared update fails.
 	   The objective fields still take effect on failure. Planter slots become player indices,

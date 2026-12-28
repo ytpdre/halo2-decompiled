@@ -2,7 +2,7 @@
 /* Builds one local player's action for the simulation each frame.
    Start at player_control_build_action. It reads the gamepad and updates the view, weapon,
    grenade and zoom choices. The action carries these choices and the stick, trigger and
-   button inputs to the simulation. */
+   button inputs to the simulation. The port adds mouse movement to the gamepad turn. */
 
 #include "object_kinds.h"
 #include "camera_modes.h"
@@ -25,6 +25,8 @@
 #include "unit_record.h"
 #include "player_datum.h"
 #include "player_profile_storage.h"
+#include "player_slots.h"
+#include "port_differences.h"
 
 enum
 {
@@ -32,6 +34,7 @@ enum
 	k_maximum_hold_frames = 0x7f,
 	k_online_session_type_plus_one = 3,
 	k_raise_weapon_on_melee_or_fire = (1 << _input_melee_bit) | (1 << _input_fire_bit),
+	// Both bits cancel the lowered weapon pose. Bit 9 has no known action name.
 	// Bit 22 is secondary fire for the offhand weapon. The gamepad sets neither bit here.
 	k_raise_weapon_bits_9_and_22 = (1 << 9) | (1 << _unit_input_offhand_secondary_bit),
 	k_other_raise_weapon_buttons = k_raise_weapon_bits_9_and_22 |
@@ -44,12 +47,11 @@ enum
 
 #define k_recenter_movement_threshold 0.5f
 #define k_recenter_pitch_threshold 0.0001f
-#define k_full_yaw_turn 6.2831855f
 #define k_pitch_wrap_bias 9.424778f
 #define k_angle_wrap_period 6.2831854820251465
-#define k_pitch_wrap_origin 3.1415927f
 
-CHECK_OFFSET(s_player_slot_head, settings, 0x18 + offsetof(s_player_profile, type_flags));
+CHECK_OFFSET(s_player_slot_head, settings,
+	offsetof(s_player_slot_view, profile) + offsetof(s_player_profile, controller_flags));
 CHECK_OFFSET(s_current_game, network_session_type_plus_one, 0xd);
 CHECK_OFFSET(s_player_control_globals_view, entries, 0x14);
 CHECK_SIZE(s_player_control_view, sizeof(s_player_control_action_state));
@@ -70,6 +72,8 @@ void __stdcall player_control_build_action(long acting_player_index, real frame_
 	s_player_action *action)
 {
 	// The gamepad supplies one sample per frame, even while a menu has control.
+	// The low word of the player handle selects the slot. The caller supplies a current handle
+	// so this lookup skips the identifier check.
 	s_player_datum *player_record = (s_player_datum *)g_player_records->data + (acting_player_index & k_player_slot_mask);
 	// Casting before indexing keeps the control table load in order.
 	s_player_control_action_state *control_state =
@@ -81,9 +85,7 @@ void __stdcall player_control_build_action(long acting_player_index, real frame_
 	input_context.gamepad = NULL;
 	player_control_read_gamepad(player_record->controller_index, player_record->user_index, frame_seconds, elapsed_seconds,
 		&input_context, &input_sample);
-#if GAME_BUILD
-	port_mouse_look(acting_player_index, &input_sample.yaw_delta, &input_sample.pitch_delta);
-#endif
+	PORT_ONLY(port_mouse_look(acting_player_index, &input_sample.yaw_delta, &input_sample.pitch_delta);)
 
 	// A new confirm press can still request a cutscene revert while input is blocked.
 	byte input_blocked = window_manager_is_input_captured(player_record->controller_index) | main_has_pending_request() |
@@ -115,7 +117,8 @@ void __stdcall player_control_build_action(long acting_player_index, real frame_
 
 		// A second weapon blocks cycling. The search starts at the requested slot, or at the unit's current
 		// slot if none is requested. Cycling searches forward (direction one). With neither slot set and
-		// no cycling, direction zero picks the most recently readied weapon.
+		// no cycling, direction zero prefers the most recently readied weapon.
+		// In either search, a weapon that cannot be put away takes priority.
 		bool cycle_weapon = (request_flags & (long)k_input_switch_weapon) != 0;
 		char search_slot = control_state->main_hand_slot;
 		if (unit->secondary_weapon_index != NONE)
@@ -277,11 +280,11 @@ void __stdcall player_control_build_action(long acting_player_index, real frame_
 			// yaw and pitch together.
 			if ((bool)((biped->biped_flags >> (long)_biped_copy_aim_to_view_bit) & 1))
 			{
-				vector3f_get_yaw_and_pitch((vector2f *)&control_state->facing_yaw, &biped->aim_direction);
-				control_state->facing_yaw = (real)fmod((double)(control_state->facing_yaw + k_full_yaw_turn),
+				vector3f_get_yaw_and_pitch((vector2f *)&control_state->facing, &biped->aim_direction);
+				control_state->facing_yaw = (real)fmod((double)(control_state->facing_yaw + k_unit_full_turn),
 					k_angle_wrap_period);
 				control_state->facing_pitch = (real)fmod((double)(control_state->facing_pitch + k_pitch_wrap_bias),
-					k_angle_wrap_period) - k_pitch_wrap_origin;
+					k_angle_wrap_period) - k_unit_half_turn;
 				biped->biped_flags &= ~(long)k_biped_copy_aim_to_view;
 			}
 		}

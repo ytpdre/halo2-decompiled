@@ -7,47 +7,52 @@ from rules.places import LEVEL
 from rules.saves import WHOLE
 
 RATE = 30                                               # the game's ticks a second
+WAKE_EXTRA_SECONDS = 1
+WAKE_RATE_MARGIN = 0.15
+WAKE_EXTRA_TICKS = 6
 
 
 def judge_close(place, seconds, status, lines, usual=-signal.SIGINT):
     """Check the exit status, log and elapsed SECONDS after closing the window at PLACE.
     STATUS is None if the program failed to exit. USUAL is the platform's expected Ctrl+C status."""
     faults = []
-    waits = place in LEVEL
+    must_leave_level = place in LEVEL
     if status is None:
         faults.append("the program did not end")
     elif status != usual:
         faults.append("the program ended with %s, not as at Ctrl+C" % status)
-    if status is not None and seconds > (45 if waits else 10):
+    if status is not None and seconds > (45 if must_leave_level else 10):
         faults.append("the program took %.0f s to end" % seconds)
     if not any("port window: the window was closed; " in line for line in lines):
         faults.append("the window did not say that it was closed")
-    if waits != any("the window was closed in a campaign level" in line for line in lines):
-        faults.append("the level was not left first" if waits else "a level was left where none is played")
+    if must_leave_level != any("the window was closed in a campaign level" in line for line in lines):
+        faults.append("the level was not left first" if must_leave_level else "a level was left where none is played")
     if any("the level did not end" in line for line in lines):
         faults.append("the level did not end")
     return faults + crashes(lines)
 
 
-CRASH = re.compile(r"port runtime: .*(?:crash|signal (?:11|4|6|7|8)\b)|Segmentation|AddressSanitizer|terminate called",
-                   re.I)
+# Match the Linux signal numbers in the log even on a host that numbers signals differently.
+CRASH_SIGNALS = {"SIGSEGV": 11, "SIGILL": 4, "SIGABRT": 6, "SIGBUS": 7, "SIGFPE": 8}
+CRASH = re.compile(r"port runtime: .*(?:crash|signal (?:%s)\b)|Segmentation|AddressSanitizer|terminate called"
+                   % "|".join(map(str, CRASH_SIGNALS.values())), re.I)
 
 
 def crashes(lines):
     return ["a crash: " + line[:160] for line in lines if CRASH.search(line)][:3]
 
 
-def judge_sleep(place, before, after, seconds, state_before, state_after):
+def judge_sleep(place, tick_on_waking, tick_after_wait, seconds, state_before_sleep, state_after_wait):
     """Check that the game keeps its state and advances at a reasonable pace after waking.
-    BEFORE is the tick on waking and AFTER is the tick SECONDS later. Sleeps.sleep checks ticks during sleep."""
+    SECONDS measures the wait after waking. Sleeps.sleep checks ticks during sleep."""
     faults = []
-    if state_after != state_before:
-        faults.append("the game is in another place after it (%s, was %s)" % (state_after, state_before))
-    elif None in (before, after):
+    if state_after_wait != state_before_sleep:
+        faults.append("the game is in another place after it (%s, was %s)" % (state_after_wait, state_before_sleep))
+    elif None in (tick_on_waking, tick_after_wait):
         faults.append("the game's time cannot be read")
-    elif after - before > (seconds + 1) * RATE * 1.15 + 6:
-        faults.append("the game runs ahead: %d ticks in %.1f s" % (after - before, seconds))
-    elif after <= before:
+    elif tick_after_wait - tick_on_waking > (seconds + WAKE_EXTRA_SECONDS) * RATE * (1 + WAKE_RATE_MARGIN) + WAKE_EXTRA_TICKS:
+        faults.append("the game runs ahead: %d ticks in %.1f s" % (tick_after_wait - tick_on_waking, seconds))
+    elif tick_after_wait <= tick_on_waking:
         faults.append("the game stands still")
     return ["%s: %s" % (place, fault) for fault in faults]
 
@@ -68,7 +73,7 @@ def judge_card(ticks, heard_before, heard_after, lines):
 
 
 def judge_cards(times, lines):
-    """What the port counted by the end of a run whose card was taken TIMES times."""
+    """Report a fault unless the log gives exactly one final count of TIMES sound card losses."""
     counted = [int(m.group(1)) for m in (
         re.match(r"sound: .* the host stopped (\d+) times", line) for line in lines) if m]
     return [] if counted == [times] else ["the card went %d times, the port counted %s" % (times, counted or "none")]
@@ -112,5 +117,5 @@ def judge_killed(status, killed, before, after, unfinished):
     gone = sorted(set(before) - set(after))
     if gone:
         faults.append("of the saves' files these are gone: %s" % ", ".join(gone))
-    changed = [name for name in before if after.get(name, before[name]) != before[name]]
-    return faults, new or bool(changed)
+    changed = any(name in after and after[name] != digest for name, digest in before.items())
+    return faults, new or changed

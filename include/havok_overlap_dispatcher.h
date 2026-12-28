@@ -1,5 +1,6 @@
-/* The broad phase reports which pairs of objects start or stop overlapping. The dispatcher filters the new
-   pairs and tells a listener about each change. */
+/* The dispatcher tells listeners when two objects' bounding boxes start or stop overlapping.
+   The broad phase finds these pairs before the collision agents test the shapes for contact.
+   The dispatcher filters new pairs before reporting them. */
 
 #ifndef HAVOK_OVERLAP_DISPATCHER_H
 #define HAVOK_OVERLAP_DISPATCHER_H
@@ -11,8 +12,10 @@
 /* The answer of a collision filter, defined in havok_matrix_compare.h. */
 struct s_havok_bool_result;
 
-/* The filter decides whether a new pair may start to overlap. Both arguments are collidables. The dispatcher
-   calls accept through c_havok_broadphase_pair_filter in havok_broadphase_pairs.h, which declares the same entry. */
+/* Returns true if the dispatcher may report the new overlap to its listener.
+   Both arguments are collidables, the records that link shapes to their owners.
+   The dispatcher calls accept through c_havok_broadphase_pair_filter in havok_broadphase_pairs.h,
+   which declares the same entry. */
 class c_havok_pair_filter_interface
 {
 public:
@@ -24,20 +27,22 @@ class c_havok_referenced_pair_filter : public c_havok_referenced_object, public 
 {
 };
 
-/* The dispatcher forwards pairs to the current callback. */
+/* The dispatcher calls this listener when two bodies start or stop overlapping. */
 struct s_havok_pair_callback_interface
 {
 	void const *table;
 };
 
-/* The world's pair listener table. Entity insertion may temporarily replace one listener
-   to collect pairs for a fixed body. */
+/* The dispatcher selects a listener by the kinds of the two objects.
+   handler is the entry for two bodies in the table shown in havok_pair_dispatch.h.
+   Inserting or removing a fixed body temporarily replaces that entry to collect its pairs.
+   The other entries keep their listeners. */
 class c_havok_overlap_dispatcher
 {
 public:
-	char unknown0[0x24];
+	char listener_slots_before_handler[0x24];
 	s_havok_pair_callback_interface *handler;
-	char unknown28[0x100 - 0x28];
+	char listener_slots_after_handler[0x100 - 0x28];
 	/* Callers restore this handler after using a temporary one. */
 	s_havok_pair_callback_interface own_handler;
 

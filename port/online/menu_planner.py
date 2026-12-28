@@ -1,6 +1,9 @@
-"""port/online/menu_planner.py: carries out a plan of menu_plans.py on one copy: it
-looks at the copy's screens and lists (menu_screens.py) and writes the presses for
-its gamepad (menu_pad.c). Guests plays the gamepads beside the first."""
+"""Run a plan from menu_plans.py on one copy of the game.
+
+Start with Planner.step. It uses the screens and lists from menu_screens.py
+to decide when to send commands to menu_pad.c. It calls a step here or in
+ProfileSteps, GuestSteps or EndSteps. The Guests thread controls the extra
+gamepads during play."""
 import os
 import random
 import threading
@@ -8,11 +11,15 @@ import time
 
 from menu_end_steps import EndSteps
 from menu_guest_steps import GuestSteps
-from menu_plans import (CHANGE_WAIT, GAME_SECONDS, JOIN_FAILURES, JOIN_TRIES, MENU_MOVE_WAIT, MENU_RESULTS,
-                        MENU_SETTLE, MOVE_WAIT, PRESSES, SETTLE)
+from menu_plans import (CHANGE_WAIT, GAME_SECONDS, JOIN_FAILURES, JOIN_TRIES, MENU_CHOICE_RETRIES, MENU_MOVE_WAIT,
+                        MENU_RESULTS, MENU_SETTLE, MOVE_WAIT, PRESSES, SETTLE, SIGN_IN_SCREEN, SPLIT_SCREEN, SYSTEM_LINK)
 from menu_profile_steps import ProfileSteps
 from menu_screens import (DIALOG_SCREEN, LOBBY_SCREEN, RESULTS_SCREEN, SESSION_IN_GAME, SESSION_LEADS,
                           SESSION_MARK, SESSION_POST_GAME, SESSION_PRE_GAME)
+
+
+GUEST_STEER_READS = 45
+LOBBY_START_TAPS = 3
 
 
 class Guests(threading.Thread):
@@ -42,8 +49,9 @@ class Guests(threading.Thread):
             text = ""
             for k in range(self.copy.guests):
                 act = self.ACTS[(turn + 3 * k) % len(self.ACTS)]
-                text += "pad %d steer 45%s left %.2f %.2f right %.2f 0\n" % (
-                    k + 2, "".join(" " + b for b in act), chance.uniform(-0.4, 0.4), chance.choice((1.0, 1.0, 1.0, -0.6)),
+                text += "pad %d steer %d%s left %.2f %.2f right %.2f 0\n" % (
+                    k + 2, GUEST_STEER_READS, "".join(" " + b for b in act),
+                    chance.uniform(-0.4, 0.4), chance.choice((1.0, 1.0, 1.0, -0.6)),
                     chance.uniform(-0.5, 0.5))
             with open(self.copy.planner.pad_file, "a") as f:
                 f.write(text)
@@ -79,7 +87,7 @@ class Planner(ProfileSteps, GuestSteps, EndSteps):
         self.join_failures = 0
         self.join_windows = []     # (from, to, how it ended) of each join: its A to its result
         self.join_ended = None     # when the join step ended (joined, or the plan stopped in it)
-        self.tries = 0
+        self.menu_choice_failures = 0
         self.stopped = None        # the step a plan stopped at before its end (halt), from 1
         self.profile = None        # a "profile" step under way: its phase, the screens and the time at its press, the presses
         self.profile_moved = False  # --profile kept: the step left the name screen and moved down the list once
@@ -88,8 +96,7 @@ class Planner(ProfileSteps, GuestSteps, EndSteps):
         self.profile_name = None   # --profile-name: the saved profile to take, by its name
         self.list_views = []       # (time, description) when the profile list changed and when a guest read it
         self.profile_moves = 0     # moves asked for from the list read in memory, without retries
-        self.moving_from = None    # the focus before the last of them: (its position, the profile of the item there)
-        self.moving_button = None  # and its button
+        self.profile_move = None   # [time, taps, (position, file index) before the move, button]
         self.profile_item = None   # the item A was pressed on, as the list read then
         self.profile_sign_in_tried = False  # the game went to sign the profile in at once (the online task screen)
         self.profile_auto_dialog = None  # when the automatic sign-in's dialog was answered with Cancel
@@ -119,7 +126,7 @@ class Planner(ProfileSteps, GuestSteps, EndSteps):
         self.leave_move = None     # its move in the dialog under way: [time, taps, focus before, button]
         self.review = None         # a "review" step under way: [phase, time, taps]
         self.starting = None       # a "start-if-leader" step: [time, taps] of the leader's A, False for any other copy
-        self.read_house = None     # () -> the session's players and the machine's own, as Session.house reads them
+        self.read_house = None     # () -> the session's players and the machine's own, as Session.read_session_details reads them
         self.guest = None          # a "guests" or "make-guests" step under way: [the guest, phase, time, presses]
         self.guest_outcomes = []   # (time, guest, how its sign-in ended)
 
@@ -131,7 +138,7 @@ class Planner(ProfileSteps, GuestSteps, EndSteps):
         self.index = len(self.steps)
 
     def give_up(self, t, why):
-        """The same with the note."""
+        """Record why the plan stops and halt it at the current step."""
         self.note(t, "%s: the plan stops at step %d" % (why, self.index + 1))
         self.halt()
 
@@ -140,16 +147,26 @@ class Planner(ProfileSteps, GuestSteps, EndSteps):
         with open(os.path.join(self.copy.folder, "plan.txt"), "a") as f:
             f.write("%8.1f %s\n" % (t, text))
 
-    def press(self, t, button, hold, why):
-        if self.taps:
-            hold = None
+    def tap(self, t, buttons, why, pad=1):
+        """A tap (menu_pad.c): each button down for one of the game's reads
+        of the gamepad, two for an analog button."""
+        which = "" if pad == 1 else "pad %d " % pad
         with open(self.pad_file, "a") as f:
-            f.write("tap %s\n" % button if hold is None else "press %s %g\n" % (button, hold))
-        self.note(t, "%s %s (%s)" % ("tap" if hold is None else "press", button, why))
+            f.write("%stap %s\n" % (which, buttons))
+        self.note(t, "%stap %s (%s)" % (which, buttons, why))
+
+    def press(self, t, button, hold, why):
+        if self.taps or hold is None:
+            self.tap(t, button, why)
+            return
+        with open(self.pad_file, "a") as f:
+            f.write("press %s %g\n" % (button, hold))
+        self.note(t, "press %s (%s)" % (button, why))
 
     def step(self, t, screens, history):
-        """One look at the copy, about a second after the last: SCREENS is what
-        it shows now, HISTORY what each copy has shown, and since when."""
+        """Advance the current step if it is ready, or leave it for the next call.
+        Calls come about a second apart. SCREENS gives the screens this copy
+        shows now. HISTORY records what each copy has shown and since when."""
         if screens is None:
             return
         if screens != self.shown:
@@ -206,7 +223,10 @@ class Planner(ProfileSteps, GuestSteps, EndSteps):
             self.pressed = (t, screens, count + 1)
 
     def press_step(self, t, screens, settled, screen, button, hold, a_move=False):
-        """("press", ...) and, with A_MOVE, ("move", ...)."""
+        """Press a button once the requested screen has settled.
+        A "press" waits for a screen change and retries if needed.
+        With A_MOVE, a "move" advances immediately and delays the next
+        step by MOVE_WAIT seconds."""
         if not settled or (screen != "*" and screen not in screens):
             return
         self.press(t, button, hold, "step %d, on %s" % (self.index + 1, ", ".join(screens) or "none"))
@@ -235,20 +255,36 @@ class Planner(ProfileSteps, GuestSteps, EndSteps):
                       ", the session's owner state %d since %.1f s" % (state, seen[SESSION_MARK % state])))
             self.index += 1
 
+    def next_step(self):
+        """Return the step after the current one, or None at the end of the plan."""
+        return self.steps[self.index + 1] if self.index + 1 < len(self.steps) else None
+
+    def previous_menu_step(self):
+        """Return the index of the last main menu choice before this step."""
+        return max(i for i in range(self.index) if self.steps[i][0] == "menu")
+
+    def retry_menu_choice(self, t, stop_message):
+        """Count a failed choice and return True if the plan may retry it.
+        The menu and its expected screen share one retry limit across the plan."""
+        self.menu_choice_failures += 1
+        if self.menu_choice_failures <= MENU_CHOICE_RETRIES:
+            return True
+        self.note(t, stop_message)
+        self.halt()
+        return False
+
     def expect_step(self, t, screens, settled, screen, item):
         if not settled:
             return
         if screen in screens:
             self.index += 1
         elif "c_main_menu_screen" in screens and not any(
-                n in screens for n in ("c_4way_signin_screen", "c_session_lobby_screen")):
+                n in screens for n in (SIGN_IN_SCREEN, LOBBY_SCREEN)):
             self.note(t, "%s not shown: the main menu's choice again, from item %d" % (screen, item))
             self.focus = item
-            self.tries += 1
-            if self.tries > 3:
-                self.give_up(t, "%s not shown after three choices" % screen)
-            else:
-                self.index = max(i for i in range(self.index) if self.steps[i][0] == "menu")
+            stop = "%s not shown after three choices: the plan stops at step %d" % (screen, self.index + 1)
+            if self.retry_menu_choice(t, stop):
+                self.index = self.previous_menu_step()
         else:
             self.press(t, "b-button", 2, "%s not shown, back" % screen)
             self.wait_until = t + CHANGE_WAIT / 2
@@ -278,13 +314,18 @@ class Planner(ProfileSteps, GuestSteps, EndSteps):
         self.tap(t, button, "step %d, %s: from item %d towards item %d, %s" % (self.index + 1, where, at + 1, target + 1, wanted))
         return [t, 1, at if focus is None else focus, button]
 
-    def tap(self, t, buttons, why, pad=1):
-        """A tap (menu_pad.c): each button down for one of the game's reads
-        of the gamepad, two for an analog button."""
-        which = "" if pad == 1 else "pad %d " % pad
-        with open(self.pad_file, "a") as f:
-            f.write("%stap %s\n" % (which, buttons))
-        self.note(t, "%stap %s (%s)" % (which, buttons, why))
+    def play_start_time(self, screens, seen):
+        """Return the later of game start and the last screen closing, or None until both happen."""
+        began = seen.get(SESSION_MARK % SESSION_IN_GAME)
+        if began is None or screens:
+            return None
+        return max(began, self.since)
+
+    def results_time(self, screens, seen):
+        """Return the post-game time only when play has begun and the results are visible."""
+        if self.game_since is not None and RESULTS_SCREEN in screens:
+            return seen.get(SESSION_MARK % SESSION_POST_GAME)
+        return None
 
     def in_game_step(self, t, screens, history, seconds):
         """("in-game", SECONDS): the copy has been in the game
@@ -294,18 +335,19 @@ class Planner(ProfileSteps, GuestSteps, EndSteps):
         ended by its own rules), the step ends there and a host's end-game
         step after it is left out."""
         seen = history.get(self.copy.name, {})
-        if self.game_since is not None and RESULTS_SCREEN in screens and (SESSION_MARK % SESSION_POST_GAME) in seen:
+        ended = self.results_time(screens, seen)
+        if ended is not None:
             # the game's own end (its score or its time limit) came before SECONDS were over: the
             # host's end-game step, when it is the next one, has nothing left to do
             self.note(t, "the results are shown after %.0f s in the game: the game has ended by itself"
-                      % (seen[SESSION_MARK % SESSION_POST_GAME] - self.game_since))
+                      % (ended - self.game_since))
             self.game_since = None
-            self.index += 2 if self.steps[self.index + 1:self.index + 2] == [("end-game",)] else 1
+            next_step = self.next_step()
+            self.index += 2 if next_step == ("end-game",) else 1
             return
-        began = seen.get(SESSION_MARK % SESSION_IN_GAME)
-        if began is None or screens:
+        began = self.play_start_time(screens, seen)
+        if began is None:
             return
-        began = max(began, self.since)
         if self.game_since != began:
             self.game_since = began
             self.note(t, "in the game since %.1f s (the session's owner state %d, no screen shown)"
@@ -326,30 +368,32 @@ class Planner(ProfileSteps, GuestSteps, EndSteps):
         opens a pause screen."""
         seen = history.get(self.copy.name, {})
         fighter = self.copy.fighter
-        if RESULTS_SCREEN in screens and (SESSION_MARK % SESSION_POST_GAME) in seen and self.game_since is not None:
+        ended = self.results_time(screens, seen)
+        if ended is not None:
             fighter.stop(t)
             game = fighter.games[-1]
             self.note(t, "the results are shown after %.0f s in the game: %s" % (
-                seen[SESSION_MARK % SESSION_POST_GAME] - self.game_since, game["ended"] or "its end was not read"))
+                ended - self.game_since, game["ended"] or "its end was not read"))
             self.game_since = None
             self.index += 1
             return
-        if (SESSION_MARK % SESSION_IN_GAME) not in seen or screens:
-            return
         if self.game_since is None:
-            self.game_since = max(seen[SESSION_MARK % SESSION_IN_GAME], self.since)
+            began = self.play_start_time(screens, seen)
+            if began is None:
+                return
+            self.game_since = began
             self.note(t, "in the game since %.1f s (the session's owner state %d, no screen shown): the fight"
                       % (self.game_since, SESSION_IN_GAME))
             fighter.begin(t)
 
     def start_if_leader_step(self, t, screens, history, seconds, settled):
-        """("start-if-leader", SECONDS): in the lobby a game came
-        back to, on a copy that may or may not lead the session (one that
-        stayed when the host quit). The copy whose memory says it leads
-        (Session: network_session_manager_is_leader's test) taps A on the lobby's first item
-        SECONDS after the lobby came back, which starts the next game, as
-        the first host's plan does; any other copy waits. The step ends on
-        every copy with the session in the game."""
+        """Start the next game on the session leader and wait on the other copies.
+        After the host quits, each remaining copy checks whether it leads
+        the session. Session reads the game's network_session_manager_is_leader
+        test from memory. Once the lobby is back and the session is in the
+        pre-game state, the leader waits SECONDS and taps A on the first
+        lobby item, as the original host does. The step ends on each copy
+        when its session enters the game."""
         n = self.index + 1
         seen = history.get(self.copy.name, {})
         if (SESSION_MARK % SESSION_IN_GAME) in seen:
@@ -373,7 +417,7 @@ class Planner(ProfileSteps, GuestSteps, EndSteps):
             self.note(t, "this copy leads the session since %.1f s (its memory)" % seen[SESSION_LEADS])
             self.tap(t, "a-button", "step %d, on %s: the lobby's first item, start the game" % (n, ", ".join(screens)))
         elif t - self.starting[0] >= CHANGE_WAIT * 2:
-            if self.starting[1] >= 3:
+            if self.starting[1] >= LOBBY_START_TAPS:
                 self.give_up(t, "no game after %d taps of A on the lobby's first item" % self.starting[1])
                 return
             self.tap(t, "a-button", "step %d: the lobby's first item again" % n)
@@ -414,16 +458,16 @@ class Planner(ProfileSteps, GuestSteps, EndSteps):
             chosen = None
             for name, item in MENU_RESULTS:
                 if name in screens and name not in before:
-                    chosen = item if item is not None else (target if target in (2, 3) else 2)
+                    chosen = item
+                    if item is None:
+                        chosen = SYSTEM_LINK if target == SYSTEM_LINK else SPLIT_SCREEN
             if chosen == target:
                 self.note(t, "main menu: item %d chosen" % target)
                 self.menu = None
                 self.index += 1
                 return
-            self.tries += 1
-            if self.tries > 3:
-                self.note(t, "main menu: item %s chosen in place of %d three times: the plan stops" % (chosen, target))
-                self.halt()
+            stop = "main menu: item %s chosen in place of %d three times: the plan stops" % (chosen, target)
+            if not self.retry_menu_choice(t, stop):
                 return
             self.focus = chosen if chosen is not None else 0
             self.press(t, "b-button", 2, "main menu: item %s chosen in place of %d, back" % (chosen, target))
@@ -462,8 +506,8 @@ class Planner(ProfileSteps, GuestSteps, EndSteps):
                 # the main menu's choice again (its focus stays on the item chosen last), then the
                 # plan's steps from there to the browser, and this join again
                 self.join = None
-                self.focus = 3
-                self.index = max(i for i in range(self.index) if self.steps[i][0] == "menu")
+                self.focus = SYSTEM_LINK
+                self.index = self.previous_menu_step()
                 self.note(t, "the main menu again: system link, then join %d" % (self.join_tries + 1))
 
     def join_asked(self, t, screens):
@@ -471,15 +515,17 @@ class Planner(ProfileSteps, GuestSteps, EndSteps):
         (menu_pad.c): A goes down at the read after the move's, giving the browser's
         list less time to change in between (with two taps, three reads apart,
         the focus was often back on the first item when A came)."""
-        with open(self.pad_file, "a") as f:
-            f.write("tap dpad-down a-button\n")
+        self.tap(t, "dpad-down a-button", "join %d: the game under the first item" % (self.join_tries + 1))
         self.join_tries += 1
-        self.note(t, "tap dpad-down a-button (join %d: the game under the first item)" % self.join_tries)
         self.join = ["sent", screens, t]
 
     def join_answered(self, t, screens, history, at):
-        """What came of the A pressed AT: a lobby, the found game's or one of this
-        copy's own, or a message on the main menu."""
+        """Decide whether the A press at time at joined the other game.
+        In a lobby, look for XNetCreateKey in the log starting one second
+        before the press. Without that call, count the join as successful.
+        With it, this copy created its own game. Back out and retry unless
+        the attempt limit is reached. A message on the main menu counts
+        against the separate failure limit."""
         if LOBBY_SCREEN not in screens:
             if "c_dialog_ok_screen" in screens and "c_main_menu_screen" in screens:
                 self.join_failures += 1

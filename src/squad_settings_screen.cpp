@@ -117,6 +117,7 @@ enum
 
 enum
 {
+	k_squad_settings_pane_count = 1,
 	k_squad_setting_count = 9,
 	k_squad_setting_pool_capacity = 10, /* room in the list for more than any mode of the lobby puts there */
 	k_visible_squad_setting_count = 7
@@ -136,8 +137,8 @@ public:
 	virtual void bind_item_row(c_ui_widget *item, long unused);
 
 	/* Open the chosen setting or switch lobby modes.
-	   item points to the datum index of the chosen row's record. */
-	void handle_item(s_controller_reference **controller, long *item);
+	   datum_index identifies the chosen row's record in the list's pool. */
+	void handle_item(s_controller_reference **controller, long *datum_index);
 
 	c_ui_list_entry items[k_visible_squad_setting_count];
 	c_list_item_handler handler;
@@ -196,7 +197,7 @@ void c_squad_settings_screen::load(void *parameters)
 	s_screen_layout layout =
 	{
 		0,
-		1,
+		k_squad_settings_pane_count,
 		{
 			{ 0, 0, &list, 0 }
 		}
@@ -528,7 +529,8 @@ void c_squad_setting_list::bind_item_row(c_ui_widget *item, long unused)
 	list_item_set_table_text(this, item, table, 0, k_squad_setting_count);
 }
 
-/* Opens the rules for the game type of the session's variant. Without a known type it does nothing. */
+/* Opens the rules for the game type of the session's variant. The session must have a variant.
+   An unrecognized game type opens no screen. */
 // @retail 0x2bb978
 void squad_settings_open_variant_rules(s_controller_reference **controller)
 {
@@ -617,7 +619,7 @@ void __stdcall squad_settings_change_playlist(c_squad_setting_list *list, s_cont
 }
 
 // Passes every event to the usual list handler and returns true if that handler uses it.
-// A continue event opens the matchmaking playlists first.
+// The continue event opens the matchmaking playlists first. No controller sends this event.
 // c_widget::handle_event calls c_ui_item_list::handle_event.
 // @retail 0x2bb7dd
 bool c_squad_setting_list::handle_event(s_widget_event *event)

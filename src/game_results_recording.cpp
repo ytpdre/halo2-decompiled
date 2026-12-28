@@ -17,9 +17,6 @@
 
 enum
 {
-	k_first_damage_range = k_results_statistic_count,
-	k_first_pair_range = k_first_damage_range + k_results_category_statistics,
-	k_first_medal_range = k_first_pair_range + k_results_pair_statistics,
 	_result_event_kill = 1,
 	_result_event_objective_holder = 2,
 	_result_event_flag_score = 3,
@@ -50,7 +47,8 @@ void game_results_get_player_appearance(long index, s_game_results_appearance *a
 }
 
 // Gets the player's adjusted skill level from the final results, or -1.
-// The hopper skill level occupies the following short.
+// In s_game_results_player_record, hopper_skill_level follows adjusted_skill_level.
+// It holds the player's skill level for the matchmaking playlist (the hopper).
 // @retail 0x196da0
 long game_results_get_player_level(long index)
 {
@@ -62,12 +60,12 @@ long game_results_get_player_level(long index)
 
 // Adds to the player's kills (0) or deaths (1) against this opponent within the statistic limits.
 // @retail 0x196dd0
-void game_results_add_versus_statistic(long player_index, long statistic_index, long opponent_index, long delta)
+void game_results_add_versus_statistic(long player_slot, long statistic_index, long opponent_slot, long delta)
 {
 	if (g_game_results.enabled && !g_game_results.locked)
 	{
 		long counter_index = statistic_index +
-			(player_index * (long)k_results_slot_count + opponent_index) * (long)k_results_pair_statistics;
+			(player_slot * (long)k_results_slot_count + opponent_slot) * (long)k_results_pair_statistics;
 		s_game_results_counter *counter = &(&g_game_results.counters.pairs[0][0][0])[counter_index];
 		long minimum = g_game_results_statistic_table[(long)k_first_pair_range + statistic_index].minimum;
 		long maximum = g_game_results_statistic_table[(long)k_first_pair_range + statistic_index].maximum;
@@ -78,14 +76,14 @@ void game_results_add_versus_statistic(long player_index, long statistic_index, 
 // Adds to one of the player's counters for this damage category within the statistic limits.
 // The statistics run from kills (0) through headshots (6).
 // @retail 0x196e60
-void game_results_add_category_statistic(long player_index, long statistic_index, long damage_category, long delta)
+void game_results_add_category_statistic(long player_slot, long statistic_index, long damage_category, long delta)
 {
 	if (g_game_results.enabled && !g_game_results.locked)
 	{
-		long counter_index = player_index * (long)k_results_player_stride + statistic_index
+		long counter_index = player_slot * (long)k_results_player_stride + statistic_index
 			+ damage_category * (long)s_game_results_snapshot::k_damage_counter_stride;
 		s_game_results_counter *counter =
-			&(&g_game_results.counters.groups[0][s_game_results_snapshot::k_damage_counter_offset])[counter_index];
+			&(&g_game_results.counters.player_counters[0][s_game_results_snapshot::k_damage_counter_offset])[counter_index];
 		long minimum = g_game_results_statistic_table[(long)k_first_damage_range + statistic_index].minimum;
 		long maximum = g_game_results_statistic_table[(long)k_first_damage_range + statistic_index].maximum;
 		counter->value = PIN(counter->value + delta, minimum, maximum);
@@ -110,7 +108,7 @@ long game_results_category_from_damage_type(byte damage_code)
 	case _damage_collision:
 		category = 2;
 		break;
-	case _damage_melee_3:
+	case _damage_melee_ordinary:
 		category = 3;
 		break;
 	case 4:
@@ -165,10 +163,10 @@ long game_results_category_from_damage_type(byte damage_code)
 		break;
 
 	// Codes 39 and 40 use categories 20 and 21, so codes 20 through 24 map to categories 22 through 26.
-	case _damage_melee_14:
+	case _damage_melee_battery_drain:
 		category = 22;
 		break;
-	case 21:
+	case _damage_nonsticky_grenade:
 		category = 23;
 		break;
 	case _damage_sticky:
@@ -236,15 +234,15 @@ long game_results_category_from_damage_type(byte damage_code)
 	return category;
 }
 
-// Adds to the number of medal medal_index (0 to 31) that player_index earned, held within its limits.
+// Adds to the player's count for one medal (0 to 31), clamping the count to that medal's limits.
 // @retail 0x1970a0
-void game_results_add_medal(long player_index, long medal_index, long delta)
+void game_results_add_medal(long player_slot, long medal_index, long delta)
 {
 	if (g_game_results.enabled && !g_game_results.locked)
 	{
-		long counter_index = player_index * (long)k_results_player_stride + medal_index;
+		long counter_index = player_slot * (long)k_results_player_stride + medal_index;
 		s_game_results_counter *counter =
-			&(&g_game_results.counters.groups[0][s_game_results_snapshot::k_medal_counter_offset])[counter_index];
+			&(&g_game_results.counters.player_counters[0][s_game_results_snapshot::k_medal_counter_offset])[counter_index];
 		long minimum = g_game_results_statistic_table[(long)k_first_medal_range + medal_index].minimum;
 		long maximum = g_game_results_statistic_table[(long)k_first_medal_range + medal_index].maximum;
 		counter->value = PIN(counter->value + delta, minimum, maximum);
@@ -252,6 +250,7 @@ void game_results_add_medal(long player_index, long medal_index, long delta)
 }
 
 // Adds an event to the results, overwriting the oldest event when the buffer is full.
+// Each sample is one s_result_event copied as a block of dwords.
 // @retail 0x197120
 void game_results_append_event(const s_game_results_event_words *sample)
 {
@@ -262,6 +261,9 @@ void game_results_append_event(const s_game_results_event_words *sample)
 		g_game_results.sample_index = (event_index + 1) % (long)k_results_event_capacity;
 	}
 }
+
+/* The three event writers clear from &event.player_index to the end, leaving only the type byte.
+   Taking the union member's address directly can change the stack layout. */
 
 // Records a kill with the killer, victim, both positions, damage category and time.
 // Stores player slots and passes full player indices to the position lookup, which uses only the slot bits.

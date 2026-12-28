@@ -1,5 +1,6 @@
 /* Campaign options, squad settings and online menus share list rows, images and player previews.
-   The campaign menu reads the save header before resuming. Notifications show who sent a message. */
+   The campaign menu reads the save header before resuming. Notifications show who sent a message.
+   The online sign-in screen also uses the connection probe declared here. */
 
 #ifndef SETTINGS_AND_OPTIONS_SCREENS_H
 #define SETTINGS_AND_OPTIONS_SCREENS_H
@@ -83,7 +84,8 @@ public:
 	/* Closing the list cancels any pending header read and waits for it to stop. */
 	virtual void dispose();
 
-	/* Once the read finishes, the menu opens the loading screen or shows an error. */
+	/* Resume the campaign after a successful header read. Open the loading screen
+	   with the saved level and difficulty, or show an error if the read fails. */
 	virtual void update_tree();
 
 	/* Return the array of row widgets. This list and c_legalese_acceptance_list share one copy
@@ -94,7 +96,9 @@ public:
 	/* Choose the label from the option stored in the row. The index argument is unused. */
 	virtual void bind_item_row(c_ui_widget *widget, long index);
 
-	/* Resume starts one read at a time. A built-in profile needs a name before level selection. */
+	/* Start the chosen campaign action. Resume reads the saved header. The other choices open
+	   level selection or cooperative sign-in. Only one read can run at a time.
+	   A player with a built-in profile must name a new profile before level selection. */
 	void handle_item(s_controller_reference **controller, long *item);
 
 	c_ui_list_entry items[k_campaign_option_widget_count];
@@ -126,14 +130,16 @@ long __fastcall widget_item_record_text_pointer(s_widget_item *item);
 long __fastcall widget_item_get_text_id(s_widget_item *item);
 long __fastcall widget_item_get_team(s_widget_item *item);
 
-/* Return true if the item requests default colors. These make the first two tints white
-   even when the player has a team. */
+/* Return true if the item requests default colors. When the item supplies a player's appearance,
+   these colors make the first two tints white even if the player has a team.
+   Without an appearance, the group ignores this flag and uses the team color for the first tint if available. */
 bool __fastcall widget_item_uses_default_colors(s_widget_item *item);
 
 /* Return true if the row shows an extra bitmap and label, as the new profile entry does. */
 bool __fastcall widget_item_shows_placeholder(s_widget_item *item);
 
-/* Setting NONE hides the range icon. The getter returns NONE for a hidden icon. */
+/* Set or get the range index that selects the icon frame for a value such as a player's level.
+   Setting NONE hides the icon. The getter returns NONE for a hidden icon. */
 void __fastcall widget_item_set_range(s_widget_item *item, short range);
 long __fastcall widget_item_get_range(s_widget_item *item);
 
@@ -165,8 +171,9 @@ void __fastcall bitmap_widget_set_screen_bitmap(long screen_bitmap_index, c_ui_i
 /* Return true if the parent skips this emblem when it measures its children. */
 bool __fastcall emblem_widget_is_excluded_from_bounds(c_emblem_widget *widget);
 
-/* The widget stores team_index but draws the emblem in the player's own colors.
-   Widgets that require a range index are hidden when range_index is NONE. */
+/* Set the player's appearance for the emblem. The widget stores team_index but draws
+   the emblem in the player's own colors. Widgets that require a range index are hidden
+   when range_index is NONE. */
 void __fastcall emblem_widget_set_appearance(
 	c_emblem_widget *widget, short team_index, short range_index, void const *appearance);
 
@@ -186,7 +193,8 @@ void __fastcall playlist_listing_screen_open(long controller_index, bool matchma
 /* Allocate the background screen and return it without queuing it. */
 c_ui_screen *__stdcall main_menu_background_screen_load(s_screen_parameters *parameters);
 
-/* The notification channel builds the prompt immediately when the online menu becomes available. */
+/* Build the online menu prompt immediately and return it.
+   The notification channel calls this when the online menu becomes available. */
 c_ui_screen *__stdcall online_menu_prompt_screen_load(s_screen_parameters *parameters);
 
 /* Build the notification immediately and return it, or return null if allocation fails.
@@ -207,7 +215,8 @@ c_ui_screen *__stdcall actions_screen_load_profile(s_screen_parameters *paramete
    for the same list. */
 c_ui_screen *__stdcall playlist_listing_screen_load_matchmaking(s_screen_parameters *parameters);
 
-/* Poll sign-in and the connection probe. A true result means the caller waits unless completion is true.
+/* Poll sign-in and the connection probe and return true if the caller should wait or the probe has finished.
+   The caller waits only when the result is true and completion is false.
    Once connected, try to start the probe. A finished probe sets completion and still returns true.
    A failed sign-in returns false. */
 bool __fastcall online_logon_update_qos_probe(long task_index, bool *completion);

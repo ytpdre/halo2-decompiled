@@ -1,6 +1,7 @@
 /* A swept shape (c_havok_swept_shape) wraps a convex child, uses its radius and adds its body's motion to
-   some collision queries. Contact queries extend the child along the motion of one time step if the body is
-   faster than a threshold. The bounds include that motion at any speed while the body belongs to a world.
+   some collision queries. Contact queries extend the child along one step of motion when the body exceeds
+   the speed threshold. They skip the extension for a rider whose current or former platform is still in
+   the carrier list. The bounds include the motion at any speed while the body belongs to a world.
    Ray queries test the child without it. */
 
 #ifndef HAVOK_SWEPT_SHAPE_H
@@ -11,6 +12,8 @@
 #include "counted_reference_objects.h"
 #include "havok_shape_hit_report.h"
 #include "havok_referenced_objects.h"
+#include "havok_rounded_shape_types.h"
+#include "havok_shape_user_value.h"
 #include <xmmintrin.h>
 #include "layout_checks.h"
 
@@ -92,6 +95,8 @@ public:
 
 	c_havok_sweep_shape_base() { user_value = 0; }
 	c_havok_sweep_shape_base(s_havok_swept_shape_description const &info) { user_value = info.user_value; }
+
+	virtual void *get_type_descriptor() { return &g_havok_shape_base_type; }
 };
 
 /* The rounded base holds the radius used in reach queries. */
@@ -108,6 +113,8 @@ public:
 	{
 		radius = radius_;
 	}
+
+	virtual void *get_type_descriptor() { return &g_havok_rounded_shape_type; }
 };
 
 /* The wrapper retains the child. Only contact queries set the local displacement. */
@@ -137,7 +144,8 @@ public:
 		return dot + radius;
 	}
 
-	/* Tests the child directly, ignoring the sweep offset. */
+	/* Returns the child's ray result unchanged as four floats.
+	   The ray tests the child directly and ignores the sweep offset. */
 	virtual s_havok_swept_ray_result cast_ray(long ray, long hit);
 
 	/* Casts the ray and reports a hit to the collector, with the shape key and the normal in world space.
@@ -152,7 +160,7 @@ public:
 		{
 			__m128 const local_normal = hit.normal;
 			hit.shape_key = body->key;
-			__m128 const *rotation = body->placement->rotation;
+			__m128 const *rotation = body->placement->transform.axes;
 			hit.normal = _mm_add_ps(_mm_add_ps(
 				_mm_mul_ps(rotation[0],
 					_mm_shuffle_ps(local_normal, local_normal, k_havok_swept_repeat_x)),

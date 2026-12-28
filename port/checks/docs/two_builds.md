@@ -9,6 +9,7 @@ states part. What the language leaves open, a compiler may answer another way wh
     python3 port/checks/states.py --rounded --play 2 --levels 3000 --data DIR --xbe FILE -- --seconds 1500
     python3 port/checks/states.py --windows --play 2 --levels 3000 --data DIR --xbe FILE -- --seconds 1500
     python3 port/checks/states.py --checked --split-screen --levels 900 --data DIR --xbe FILE -- --seconds 1500
+    python3 port/checks/states.py --checked --play 4 --levels 900 --tour 20 --data DIR --xbe FILE -- --seconds 2400
     python3 port/checks/states.py --game-opt 0 --flag=-ftrivial-auto-var-init=zero --data DIR
     python3 port/checks/states.py --compare FIRST.tsv OTHER.tsv [AGAIN.tsv]
 
@@ -24,6 +25,12 @@ With `--split-screen` four gamepads play one game of each of the seven types on 
 reports as `run.py` does: after a change the quick way to have the checkers see every level and every type of game.
 `--checked --windows` does it on the Windows program ([The Windows program
 checked](how_it_works.md#the-windows-program-checked)).
+
+Most of what a campaign level's scripts do waits until a player is in one of the level's trigger volumes. `--tour 20`
+puts the first player into the next of them every 20 ticks, from the level's 300th on, so scripts far down a level run
+without a way to them. One that has no room for the player, or lies in a part of the level that is not loaded, is passed
+over until the tour comes round to it again. The game's log has a line for each visit (`run-stderr.txt` in the build's
+folder under `build/port`), which tells where a finding came up.
 
 The game is built with `host/states.cpp` beside its start-up, which writes a line after every tick: the map's number,
 the random seed, for each table of the game's state the number of its records and a sum of their bytes, a sum of the
@@ -62,7 +69,7 @@ otherwise:
 | the player's Linux program and the player's Windows program under Wine | all 13 levels, 39,000 ticks | the same |
 | the same two programs with one player | all 15 levels, 29,156 ticks | the same |
 | the same two programs, on the hardest difficulty | all 13 levels, 11,700 ticks | the same |
-| the same two programs, the campaign for four | all 13 levels, 11,700 ticks | the same, every whole object and the cameras too |
+| the same two programs, the campaign for four | all 13 levels, 11,700 ticks | the same, and the cameras too |
 | the same two programs, four players on one screen | one game of each of the seven types, each on another map, 22,260 ticks | the same, and so is every table but those of what is only seen and heard |
 | the unoptimised build and `-O2`, as in the first row, four players on one screen | the same games, 7,560 ticks | the same, and so is every table but those |
 | `-O1` and `-O2`, both with the console's roundings | the third to the fifth level | apart within 64 to 315 ticks |
@@ -78,6 +85,17 @@ settle on each other lay elsewhere in each build. The console's stack holds 0 th
 with the console's roundings, the Windows one under Wine, in the prefix that `port/winplay` keeps. The program is
 `port/link.py`'s own Windows link made once more with `host/states.cpp` in it. The linker for Windows has nothing that
 puts a function in front of a C++ one, so the game's ones get another name in copies of their objects.
+
+**Two versions of the source.** `--compare` also answers whether a rewriting of the game's source changed the play. Keep
+`first.tsv` of the older source and give the same play to the newer one, twice. Then name three files: the newer
+source's first run, the older source's run, and the newer one's second run:
+
+    python3 port/checks/states.py --compare NEWER.tsv OLDER.tsv NEWER-AGAIN.tsv
+
+The first and the third file must be of the same source. What differs between those two is left out as the clock's or the
+machine's doing. In another order that hides what the rewriting changed. Where the play went another way, take back one
+change at a time and play again. The rounding step (`port/compat/float_unit.py`) is part of each build: a new rule there
+moves objects with no change in the source.
 
 The last but one command compares the usual build with one in which every variable that a function makes and does not
 set is cleared: what differs then was made from whatever the stack held.

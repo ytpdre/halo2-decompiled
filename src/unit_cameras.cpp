@@ -47,8 +47,10 @@ enum
 
 #define CAMERA_SEATS(definition) ((s_unit_seat_definition *)(definition)->unit.seats.address)
 
-// Uses a vehicle seat's camera when it hides the rider, steers or uses third person.
-// Otherwise the unit supplies its own camera.
+// Returns the camera settings for the following view used by aim assistance.
+// A vehicle seat supplies them if it hides the rider, allows steering or uses third person.
+// Otherwise the unit supplies its own settings. The player's following camera uses
+// player_control_get_camera, which takes the seat's settings whenever the unit has a seat.
 // @retail 0x23c270
 s_unit_definition_camera *camera_get_active(long unit_index)
 {
@@ -62,7 +64,7 @@ s_unit_definition_camera *camera_get_active(long unit_index)
 
 		if (vehicle)
 		{
-			s_unit_definition *definition = (s_unit_definition *)tags[vehicle->definition_index & 0xffff].bytes;
+			s_unit_definition *definition = (s_unit_definition *)tags[vehicle->definition_index & k_tag_index_mask].bytes;
 			s_unit_seat_definition *seat = &CAMERA_SEATS(definition)[unit->parent_seat_index];
 
 			if (TEST_FIELD_BIT(seat->flags.can_steer) || TEST_FIELD_BIT(seat->flag_bits & k_seat_hide_rider) ||
@@ -74,7 +76,7 @@ s_unit_definition_camera *camera_get_active(long unit_index)
 	}
 	if (!camera)
 	{
-		camera = &((s_unit_definition *)tags[unit->definition_index & 0xffff].bytes)->unit.camera_settings;
+		camera = &((s_unit_definition *)tags[unit->definition_index & k_tag_index_mask].bytes)->unit.camera_settings;
 	}
 	return camera;
 }
@@ -125,7 +127,7 @@ void camera_build_first_person_command(long unit_index, vector3f const *forward,
 			s_object_common_datum *parent = (s_object_common_datum *)object_try_get(parent_index, k_object_vehicle_flag);
 			if (parent)
 			{
-				s_unit_definition *definition = (s_unit_definition *)g_tag_instances[parent->definition_index & 0xffff].bytes;
+				s_unit_definition *definition = (s_unit_definition *)g_tag_instances[parent->definition_index & k_tag_index_mask].bytes;
 				if (TEST_FIELD_BIT(CAMERA_SEATS(definition)[unit->parent_seat_index].flags.uses_camera_marker))
 				{
 					s_object_marker marker;
@@ -171,7 +173,7 @@ void camera_get_first_person_view(long unit_index, point3f *position, vector3f *
 
 		if (vehicle)
 		{
-			s_unit_definition *definition = (s_unit_definition *)g_tag_instances[vehicle->definition_index & 0xffff].bytes;
+			s_unit_definition *definition = (s_unit_definition *)g_tag_instances[vehicle->definition_index & k_tag_index_mask].bytes;
 
 			if (TEST_FIELD_BIT(CAMERA_SEATS(definition)[unit->parent_seat_index].flags.uses_camera_marker))
 			{
@@ -195,7 +197,9 @@ struct s_view_path_tag
 
 CHECK_SIZE(s_view_path_tag, 0x8);
 
-/* Each key gives the camera's position relative to the unit and its orientation there. */
+/* Each key gives the camera's position as an offset and its orientation there.
+   Aim assistance measures the offset from the unit's eye. The player's following camera
+   measures it from the eye or the vehicle's center of mass. */
 struct s_camera_track_key
 {
 	point3f position;
@@ -274,9 +278,11 @@ PRIVATE __forceinline s_view_path_tag *camera_track_get_reference(s_unit_definit
 	return reference;
 }
 
-// Interpolates four keys at a time from 0 to 1. A missing track reference falls back to the globals tag.
-// Either output may be null for a valid track. If the definition is missing or has fewer than four keys,
-// the original writes defaults to both outputs without checking them.
+// Finds the camera's position and forward direction at a point on the selected track.
+// Time runs from 0 at the first key to 1 at the last. Each sample interpolates four keys.
+// A missing track reference falls back to the globals tag. Either output may be null for a valid track.
+// If the definition is missing or has fewer than four keys, the original writes defaults to both
+// outputs without checking them.
 // @retail 0x23c300
 void camera_track_sample(s_unit_definition_camera const *camera, real time, point3f *position,
 	vector3f *direction, bool alternate)
@@ -285,7 +291,7 @@ void camera_track_sample(s_unit_definition_camera const *camera, real time, poin
 	long tag_index;
 	if (!reference || (tag_index = reference->index) == NONE)
 		tag_index = g_globals_tag->camera_tracks->index;
-	s_camera_track_definition *definition = (s_camera_track_definition *)g_tag_instances[tag_index & 0xffff].bytes;
+	s_camera_track_definition *definition = (s_camera_track_definition *)g_tag_instances[tag_index & k_tag_index_mask].bytes;
 	if (definition && camera_track_get_key_count(definition) >= k_camera_cubic_key_count &&
 		definition->count >= k_camera_cubic_key_count)
 	{
@@ -316,10 +322,10 @@ void camera_track_sample(s_unit_definition_camera const *camera, real time, poin
 
 // Uses the unit's aim for the first person command unless a seat marker overrides it.
 // @retail 0x23c0e0
-void camera_build_unit_view_command(long object_index, s_observer_command *command)
+void camera_build_unit_view_command(long unit_index, s_observer_command *command)
 {
-	s_unit_record *unit = UNIT_RECORD_AT(object_index);
-	camera_build_first_person_command(object_index, &unit->aim_direction, command);
+	s_unit_record *unit = UNIT_RECORD_AT(unit_index);
+	camera_build_first_person_command(unit_index, &unit->aim_direction, command);
 }
 
 // Finds the track time for a pitch in radians. The search assumes pitch increases along the track
@@ -360,7 +366,9 @@ real g_camera_minimum_field_of_view = g_math_degrees_to_radians;
 real g_camera_maximum_field_of_view = g_camera_first_person_fov_limit;
 
 // Builds the first person camera command from the local player's view angles and zoom.
-// The first word of the camera state remembers the last field of view so changes can blend separately.
+// camera_modes_update passes the address of s_camera_mode_state::state as previous_fov.
+// Its first 32 bits, first_person.previous_field_of_view, hold the last field of view in radians
+// so changes can blend separately.
 // @retail 0x23c110
 void __stdcall camera_apply_player_look(void *previous_fov, void *input, s_observer_command *command)
 {
@@ -369,7 +377,7 @@ void __stdcall camera_apply_player_look(void *previous_fov, void *input, s_obser
 	if (local_player_is_active(((s_camera_update_input *)input)->local_player_index))
 	{
 		long player = player_get_index(((s_camera_update_input *)input)->local_player_index);
-		unit_index = ((s_player_datum *)players->data)[player & 0xffff].unit_index;
+		unit_index = ((s_player_datum *)players->data)[player & k_record_pool_index_mask].unit_index;
 	}
 	else
 		unit_index = NONE;
@@ -380,7 +388,7 @@ void __stdcall camera_apply_player_look(void *previous_fov, void *input, s_obser
 	s_view_angles *angles = &g_player_control_globals->entries[((s_camera_update_input *)input)->local_player_index].angles;
 	vector3f forward;
 	real horizontal = (real)cos(angles->pitch);
-	s_player_datum const *current_player = &((s_player_datum *)players->data)[player & 0xffff];
+	s_player_datum const *current_player = &((s_player_datum *)players->data)[player & k_record_pool_index_mask];
 	forward.i = horizontal * (real)cos(angles->yaw);
 	forward.j = horizontal * (real)sin(angles->yaw);
 	forward.k = (real)sin(angles->pitch);
@@ -412,28 +420,29 @@ void __stdcall camera_apply_player_look(void *previous_fov, void *input, s_obser
 // Gets the following camera position and the unit's aim direction for aim assistance.
 // The unit's pitch selects a track position and its yaw turns the offset around the eye.
 // @retail 0x23ca20
-void camera_get_follow_view(long unit_index, point3f *position, vector3f *forward)
+void camera_get_follow_view(long unit_index, point3f *position, vector3f *aim_direction)
 {
 	s_unit_record *unit = UNIT_RECORD_AT(unit_index);
 	s_unit_definition_camera *camera = camera_get_active(unit_index);
 	unit_get_eye_position(unit_index, position);
-	*forward = unit->aim_direction;
+	*aim_direction = unit->aim_direction;
 	bool alternate = false;
 	s_unit_record *object = (s_unit_record *)object_try_get(unit_index, k_object_unit_mask);
 	if (object)
 		alternate = (bool)((object->state_flags >> _unit_alternate_camera_bit) & 1);
-	real vertical = forward->k;
+	real vertical = aim_direction->k;
 	real clamped = vertical < -1.f ? -1.f : vertical > 1.f ? 1.f : vertical;
 	real time = camera_track_find_pitch_time(camera, (real)asin(clamped), alternate);
-	vector3f direction;
+	// The track supplies both an offset and a direction. This view uses only the offset.
+	vector3f track_direction;
 	point3f offset;
-	camera_track_sample(camera, time, &offset, &direction, alternate);
+	camera_track_sample(camera, time, &offset, &track_direction, alternate);
 	struct
 	{
 		real i, j;
 	} planar;
-	planar.i = forward->i;
-	planar.j = forward->j;
+	planar.i = aim_direction->i;
+	planar.j = aim_direction->j;
 	real length = (real)sqrt(planar.i * planar.i + planar.j * planar.j);
 	if (!(fabs(length) < k_real_epsilon))
 	{
@@ -518,10 +527,10 @@ void __stdcall camera_follow_update(void *state, void *input, s_observer_command
 		real total_pitch = follow->pitch + angles.pitch;
 		real pitch = total_pitch < -k_camera_pitch_limit ? -k_camera_pitch_limit :
 			total_pitch > k_camera_pitch_limit ? k_camera_pitch_limit : total_pitch;
-		real time = camera_track_find_pitch_time((s_unit_definition_camera *)target.camera, pitch, alternate);
-		vector3f direction;
+		real time = camera_track_find_pitch_time(target.camera, pitch, alternate);
+		vector3f track_direction;
 		point3f offset;
-		camera_track_sample((s_unit_definition_camera *)target.camera, time, &offset, &direction, alternate);
+		camera_track_sample(target.camera, time, &offset, &track_direction, alternate);
 
 		// The observer turns the offset by yaw, then steps back along forward by distance.
 		// Adding that step here recovers the track position at scale 1. Positive offset.j is right.
@@ -532,9 +541,9 @@ void __stdcall camera_follow_update(void *state, void *input, s_observer_command
 		real sine = (real)sin(pitch);
 		real distance = (real)sqrt(offset.x * offset.x + offset.y * offset.y + offset.z * offset.z);
 		command->distance = distance;
-		command->offset.i = (cosine * distance + offset.x) * follow->scale;
-		command->offset.j = -follow->scale * offset.y;
-		command->offset.k = (sine * distance + offset.z) * follow->scale;
+		command->offset.i = (cosine * distance + offset.x) * follow->camera_offset_scale;
+		command->offset.j = -follow->camera_offset_scale * offset.y;
+		command->offset.k = (sine * distance + offset.z) * follow->camera_offset_scale;
 		object_root_read_velocities(target.unit_index, &command->velocity, 0);
 		command->flags |= k_camera_command_sets_view_flag;
 		vector3f_get_up_for_forward(forward, &command->up);

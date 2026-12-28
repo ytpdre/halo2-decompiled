@@ -1,6 +1,7 @@
 // @flags /O1 /Ob1 /arch:SSE /Gr
-/* The messages on a player's HUD: their queue, their timing and their drawing. Each local player has an action prompt,
-   a message queue and a timed event line. The players share the tutorial, timed message and countdown.
+/* Queues, times and draws messages on the heads-up display (HUD).
+   Each local player has an action prompt, a message queue and a timed event line.
+   The players share the tutorial, timed message and countdown.
    Start at hud_draw_player_messages, at the end. */
 
 #include "hud_status.h"
@@ -72,8 +73,9 @@ enum
 	k_hud_message_font = 6
 };
 
-/* The lines of the display, in pixels. The queue starts below the top left anchor, higher in split screen,
-   and the event line and the game's status stand above the bottom of the view. */
+/* The offsets and measurement size are in pixels. The message box holds five lines.
+   The queue starts below the top left anchor, higher in split screen.
+   The event line and the game's status stand above the bottom of the view. */
 enum
 {
 	k_message_top_offset = 60,
@@ -91,7 +93,6 @@ enum
 
 enum
 {
-	k_last_timer_corner = 4,
 	k_hud_has_alternate_tutorial_color_flag = 1, /* s_hud_globals_definition::tutorial_color_flags */
 	k_prompt_quiet_fraction = 4 /* a quarter of a second */
 };
@@ -189,7 +190,8 @@ void hud_timer_set_paused(bool is_paused)
 }
 
 // Shows or hides a local player's action prompt. Enabling it clears its old text.
-// Changes in visibility made here stay recorded until a message is added to the queue.
+// A visibility change stays recorded until the player gets a new queued message
+// or an existing message gains another count.
 // @retail 0x24c98c
 void hud_prompt_set_visible(long local_player_index, bool is_visible)
 {
@@ -209,7 +211,7 @@ void hud_prompt_set_visible(long local_player_index, bool is_visible)
 	player->last_prompt_visibility = is_visible;
 }
 
-/* Returns the messages of a local player. */
+/* Returns the local player's HUD record, which holds the message queue, action prompt and event line. */
 static inline s_hud_player *hud_player_get(long local_player_index)
 {
 	return &g_hud_state->players[local_player_index];
@@ -250,8 +252,9 @@ void hud_prompt_set_from_string(long local_player_index, long string_handle, lon
 	hud_prompt_set_text(local_player_index, text, prompt_key, sound_tag_index);
 }
 
-/* Returns the slot of a player's queue that a new message takes: the first one in the scan that is free or holds a
-   matching pickup count. If neither exists, the oldest message gives up its slot. */
+/* Returns the first free slot or the first unexpired counting message with matching text, whichever comes first.
+   The existing count selects which text to compare. Counts above one use the plural form.
+   If neither slot exists, the oldest message gives up its slot. */
 // @retail 0x24ccdb
 s_hud_message *hud_message_select_slot(s_hud_player *player, word const *text, word const *plural_text)
 {
@@ -284,8 +287,8 @@ s_hud_message *hud_message_select_slot(s_hud_player *player, word const *text, w
 	return oldest;
 }
 
-// Adds a pickup to the message that counts its kind, or queues a new message. Each pickup refreshes the message time.
-// The accumulated total selects the singular or plural text.
+// Adds a count to a matching message or starts a new message. Both pickups and game events use this function.
+// Each addition refreshes the message time. The accumulated total selects the singular or plural text.
 // @retail 0x24caac
 void hud_message_add_count(long local_player_index, word const *text, word const *plural_text, long count)
 {
@@ -460,7 +463,9 @@ bool __stdcall hud_prompt_on_quad_draw(real *vertices, long flash_bits)
 
 	if (flash > 0.0f)
 	{
+		// The text callback receives the four corners of one letter as a flat array.
 		s_interface_quad_vertex *quad = (s_interface_quad_vertex *)vertices;
+		// Opposite corners give the center of the letter.
 		real center_x = (quad[0].position.x + quad[2].position.x) * 0.5f;
 		real center_y = (quad[0].position.y + quad[2].position.y) * 0.5f;
 
@@ -504,6 +509,7 @@ void hud_draw_player_messages(long local_player_index)
 	if (settings && local_player_index != NONE && !cutscene_is_playing() &&
 		game_engine_can_draw_hud(player_get_index(local_player_index)))
 	{
+		// s_local_player_assignments and s_players_globals share the short user_count field at offset 8.
 		// The number of local players is read through s_players_globals to match the original's code.
 		bool split_screen = ((s_players_globals *)g_local_player_assignments)->user_count > 1;
 		long font = split_screen ? k_hud_split_screen_message_font : k_hud_message_font;
@@ -565,6 +571,7 @@ void hud_draw_player_messages(long local_player_index)
 			color.rgb = player_get_marker_color(local_player_index)->rgb;
 			color.alpha = new_hud_get_opacity(local_player_index);
 			long fade_ticks = g_game_time_globals->ticks_per_second / k_prompt_quiet_fraction;
+			// The shared black colors store RGB as a point and ARGB as alpha bits and a vector.
 			color3f const *black = (color3f *)g_color_rgb_black;
 			shadow_color.rgb = *black;
 			shadow_color.alpha = color.alpha;
@@ -664,13 +671,14 @@ void hud_draw_player_messages(long local_player_index)
 			long message_height = 0;
 			text_set_style(font, NONE, _text_justification_left, 0, &color, &shadow_color);
 
-			/* The text of a pickup message names the count, which parse_text_substitutions reads from the HUD. */
+			/* For a nonzero count, parse_text_substitutions reads the total from the HUD.
+			   A zero count leaves the message text unchanged. */
 			if (message->has_count)
 			{
 				if (message->count)
 				{
 					unicode_string_copy(text, message->text, k_hud_message_text_length);
-					((s_new_hud_globals *)g_new_hud_state)->text_count = message->count;
+					g_new_hud_state->text_count = message->count;
 					parse_text_substitutions(text, k_hud_message_text_length);
 					if (text_string_is_ready(text, g_text_draw_state.font))
 					{

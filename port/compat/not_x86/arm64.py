@@ -43,7 +43,7 @@ NAME = r'(?:"[^"]*"|[-\w$.]+)'
 ATOMIC_LOAD = re.compile(r"^(\s*)(%s = )load atomic volatile (.*?) acquire, (align \d+.*)$" % ("%" + NAME), re.M)
 ATOMIC_STORE = re.compile(r"^(\s*)store atomic volatile (.*?) release, (align \d+.*)$", re.M)
 FUNCTION = re.compile(r"^define [^\n]*\{\n.*?^\}\n", re.M | re.S)
-VARIADIC_CALL = re.compile(r"^(\s*(?:%s = )?(?:tail |notail )?call [^\n]*?)\((?:([^()]*), )?\.\.\.\) ([@%%]%s)\((.*)\)([^()]*)$"
+VARIADIC_CALL = re.compile(r"^(\s*(?:%s = )?)(?:tail |notail )?(call [^\n]*?)\((?:([^()]*), )?\.\.\.\) ([@%%]%s)\((.*)\)([^()]*)$"
                            % ("%" + NAME, NAME), re.M)
 VARIADIC_DECLARED = re.compile(r"^(declare [^\n]*?)(@%s)\((.*?)(?:, )?\.\.\.\)" % NAME, re.M)
 VARIADIC_C = re.compile(r"^(?:define|declare) [^@\n]*@([-\w$.]+)\([^\n]*\.\.\.\)", re.M)
@@ -71,19 +71,20 @@ def split_values(text):
 
 
 def values_type(value):
-    """(type, size, place's multiple, the value itself) of one value that a variadic call hands over"""
+    """Return one variadic argument's type, size in bytes, alignment in bytes and value.
+    Strip the argument attributes from the value."""
     m = re.match(r"(\[\d+ x i(?:32|64)\]|\w+) (.*)$", value)
     kind, rest = m.groups()
     array = re.match(r"\[(\d+) x i(32|64)\]", kind)
     if array:
         each = int(array.group(2)) // 8
-        size, place = int(array.group(1)) * each, each
+        size, alignment = int(array.group(1)) * each, each
     elif kind in SIZES:
-        size, place = SIZES[kind]
+        size, alignment = SIZES[kind]
     else:
         raise ValueError("a value of type %s in a variadic call" % kind)
-    return kind, size, place, re.sub(r"^(?:(?:noundef|nonnull|zeroext|signext|align \d+|dereferenceable(?:_or_null)?\(\d+\)) )*",
-                                     "", rest)
+    value = re.sub(r"^(?:(?:noundef|nonnull|zeroext|signext|align \d+|dereferenceable(?:_or_null)?\(\d+\)) )*", "", rest)
+    return kind, size, alignment, value
 
 
 def variadic(function):
@@ -100,37 +101,40 @@ def variadic(function):
         head = re.sub(r"(, )?\.\.\.\)", lambda m: (m.group(1) or "") + "ptr noundef %port.values)", head, count=1)
         body = re.sub(r"call void @llvm\.va_start(?:\.p0)?\(ptr ([^)]*)\)[^\n]*", r"store ptr %port.values, ptr \1, align 4", body)
         body = re.sub(r"^\s*call void @llvm\.va_end(?:\.p0)?\([^\n]*\n", "", body, flags=re.M)
-    places = []
+    allocations = []
 
     def call(m):
-        begin, fixed, name, values, end = m.groups()
+        result, begin, fixed, name, values, end = m.groups()
         fixed = split_values(fixed or "")
         values = split_values(values)
-        area = "%%port.values.%d" % len(places)
-        lines, at = [], 0
+        area = "%%port.values.%d" % len(allocations)
+        lines, offset = [], 0
         for number, value in enumerate(values[len(fixed):]):
-            kind, size, place, what = values_type(value)
-            at = (at + place - 1) & -place
-            lines.append("  %s.%d = getelementptr i8, ptr %s, i32 %d" % (area, number, area, at))
-            lines.append("  store %s %s, ptr %s.%d, align %d" % (kind, what, area, number, place))
-            at += size
-        places.append("  %s = alloca [%d x i64], align 8\n" % (area, max(1, (at + 7) // 8)))
+            kind, size, alignment, argument_value = values_type(value)
+            offset = (offset + alignment - 1) & -alignment
+            lines.append("  %s.%d = getelementptr i8, ptr %s, i32 %d" % (area, number, area, offset))
+            lines.append("  store %s %s, ptr %s.%d, align %d" % (kind, argument_value, area, number, alignment))
+            offset += size
+        allocations.append("  %s = alloca [%d x i64], align 8\n" % (area, max(1, (offset + 7) // 8)))
         return "\n".join(lines + ["%s(%s) %s(%s)%s" % (
-            begin.replace("tail call", "call").replace("nocall", "call"), ", ".join(fixed + ["ptr"]), name,
+            result + begin, ", ".join(fixed + ["ptr"]), name,
             ", ".join(values[:len(fixed)] + ["ptr noundef " + area]), end)])
 
     body = VARIADIC_CALL.sub(call, body)
     label = re.match(r"%s:[^\n]*\n" % NAME, body)       # the first block's, where clang keeps the names
     start = label.end() if label else 0
-    return head + "\n" + body[:start] + "".join(places) + body[start:]
+    return head + "\n" + body[:start] + "".join(allocations) + body[start:]
 
 
 def convert(code, numbers=lambda code: code):
-    """The first step's text for the new processor. port/probe.py supplies numbers for console roundings and pc_numbers.
+    """Convert clang's 32-bit ARM intermediate form to 64-bit ARM code with 32-bit pointers.
+    Return the rewritten text after passing it through numbers. port/probe.py supplies
+    that function to apply the console's rounding rules and pc_numbers.
 
-    1. The names of the processor and the layout, and the first one's calling convention, which this one does not have.
-       And every name is said to lie in the program itself (dso_local): otherwise its address is read from a table of
-       the linker's, whose entries have 8 bytes in a 64-bit program.
+    1. Set the new processor and data layout. Remove the 32-bit ARM calling convention.
+       Mark symbols as local to the program (dso_local) so LLVM can use their addresses directly.
+       Otherwise LLVM reads them from the global offset table, whose entries are 8 bytes in a 64-bit program.
+       Optional symbols can still use the table. make_object adjusts those loads.
     2. A volatile access that keeps its place (-fms-volatile) becomes a plain access and a fence. The processor's own
        instructions for it (ldar, stlr) stop the program at an address that is not a multiple of the value's size, and
        the game keeps such values at such addresses.
@@ -163,15 +167,16 @@ def convert(code, numbers=lambda code: code):
     # stand-in for a member function is variadic too, and nobody else sees it as one)
     names = {m.group(1) for m in VARIADIC_C.finditer(code)}
     code = FUNCTION.sub(lambda m: variadic(m.group(0)) if "..." in m.group(0) else m.group(0), code)
-    code = VARIADIC_DECLARED.sub(lambda m: "%s%s(%s)" % (
-        m.group(1), m.group(2), ", ".join([m.group(3)] * bool(m.group(3)) + ["ptr noundef"])), code)
+    code = VARIADIC_DECLARED.sub(lambda m: "%s%s(%sptr noundef)" % (
+        m[1], m[2], m[3] + ", " if m[3] else ""), code)
     if names:
         code = re.sub(r"@(%s)(?![-\w$.])" % "|".join(map(re.escape, sorted(names))), r"@%s\1" % OUTSIDE, code)
     return numbers(code)
 
 
 def narrow_parameters(line):
-    """a function's first line without what it says about the upper bits of its parameters. The result keeps its word"""
+    """Remove zeroext and signext from the parameters in a function definition.
+    Keep these attributes on the return type."""
     m = re.match(r"(define .*?@%s\()(.*)$" % NAME, line)
     return m.group(1) + re.sub(r"\b(?:zeroext|signext) ", "", m.group(2))
 
@@ -184,8 +189,10 @@ def tool(name):
     sys.exit("arm64.py: no %s found (Debian and Ubuntu: the package llvm)" % name)
 
 
-# A host size_t takes all 64 bits. A game call can still have the
-# high half of a truncated value in the register, even in a tail call.
+# Each tuple lists the argument registers that pass a size_t to the named host functions.
+# The host reads all 64 bits. The game can leave the high half of a truncated value
+# in the register, even in a tail call. Moving a 32-bit register to itself clears
+# the high half of its 64-bit register.
 SIZE_REGISTERS = {
     (0,): b'malloc "??2@YAPAXI@Z" "??_U@YAPAXI@Z"',
     (0, 1): b"calloc",
@@ -199,8 +206,10 @@ SIZE_CALL = re.compile(rb"^\tbl?\t(" + b"|".join(map(re.escape, SIZE_MOVES)) + r
 
 
 def make_object(code, obj, level="2", numbers=lambda code: code, env=None, keep=None, sections=False):
-    """OBJ from the first step's text. Returns the exit code and the messages of the step that failed, or of the last.
-    keep: a file for the assembly text"""
+    """Build the object file obj from clang's 32-bit ARM intermediate text.
+    Convert the text, optimize it with opt, generate assembly with llc and assemble it with clang.
+    If keep names a file, save the assembly there before running clang.
+    Return the exit code and messages of the first step that fails or of the last step on success."""
     env = dict(env or os.environ, LC_ALL="C")
     text = convert(code, numbers)
     steps = [[tool("opt"), "-passes=default<O%s>" % level] + OPT_FLAGS + ["-o", "-", "-"],
@@ -221,15 +230,15 @@ def make_object(code, obj, level="2", numbers=lambda code: code, env=None, keep=
         steps[1][1:1] = ["-function-sections", "-data-sections"]
     data, messages = text.encode("utf-8", "surrogateescape"), ""
     for step in steps:
-        # An optional (extern_weak) name may be zero. LLVM still reads
-        # it from the GOT even with dso_local. The Linux linker's slots
-        # and their relocations are eight bytes, also for a low address.
-        if step is steps[-1] and b":got_lo12:" in data:
-            data = re.sub(rb"(\bldr\s+)w(\d+,\s*\[x\d+,\s*:got_lo12:)", rb"\1x\2", data)
         if step is steps[-1]:
+            # An optional (extern_weak) symbol may resolve to zero. Even with dso_local, LLVM reads it
+            # through the global offset table. Linux uses eight-byte slots and relocations there,
+            # including for addresses below 4 GB.
+            if b":got_lo12:" in data:
+                data = re.sub(rb"(\bldr\s+)w(\d+,\s*\[x\d+,\s*:got_lo12:)", rb"\1x\2", data)
             data = SIZE_CALL.sub(lambda m: SIZE_MOVES[m[1]] + m[0], data)
-        if keep and step is steps[-1]:
-            Path(keep).write_bytes(data)
+            if keep:
+                Path(keep).write_bytes(data)
         done = subprocess.run(step, input=data, capture_output=True, env=env)
         messages = done.stderr.decode("utf-8", "replace")
         if done.returncode:

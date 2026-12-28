@@ -2,6 +2,8 @@
    IN selects the generated .call file on every processor or the .inc file on 32-bit x86.
    CALLED selects the wrapper for product. Local names must match BLOCKS in x86_in_c_test.py. */
 
+#include "../../include/estimate_instructions.h"  /* names in the blocks: the plain instructions here */
+
 BLOCK long real_to_long(real value)
 {
 	long result;
@@ -79,6 +81,9 @@ BLOCK dword pack_color4f(real const *color)
 #include IN(pack_color4f)
 	return pixel;
 }
+/* The block represents 1.0 as 2^14. After the high half of the multiply,
+   each of the four 16-bit color lanes still has one fractional bit.
+   Add one to each lane before shifting right to round to the nearest integer. */
 BLOCK dword pixel32(real t, dword second, dword first)
 {
 	static real scale = 16384.0f;
@@ -88,7 +93,6 @@ BLOCK dword pixel32(real t, dword second, dword first)
 }
 BLOCK dword checksum(void const *buffer, dword count)
 {
-	enum { ahead = 0x108 };
 	byte seed[8];
 #include IN(checksum)
 }
@@ -110,8 +114,10 @@ BLOCK long points(real const *matrix, long count, real const *source, real *dest
 {
 #include IN(points)
 }
-/* The assembly reads its arguments from the __fastcall registers and stack
-   and ends with ret 4. It needs a naked wrapper. The replacement does not. */
+/* Multiply matrices a and b and store the product in result.
+   The assembly reads its arguments from the __fastcall registers and stack
+   and ends with ret 4. It needs a naked wrapper so the compiler leaves the
+   stack setup and return to the assembly. The replacement needs no such wrapper. */
 #if CALLED
 BLOCK long product(real const *a, real const *b, real *result)
 #else
@@ -120,7 +126,7 @@ __attribute__((naked, noinline)) static int __fastcall product(real const *a, re
 {
 #include IN(product)
 }
-BLOCK void to_matrix(real *matrix, real const *rotation)
+BLOCK void to_matrix(real *matrix, real const *orientation)
 {
 	static real epsilon = 0.0001f, one = 1.0f;
 	__attribute__((aligned(16))) static dword sign[4] = {0x80000000, 0, 0, 0x80000000};
@@ -133,10 +139,6 @@ BLOCK void between(real const *a, real const *b, real t, real *result)
 BLOCK void load(void const *packed, real *result)
 {
 #include IN(load)
-}
-BLOCK void load_macro(void const *packed, real *result)
-{
-#include IN(load_macro)
 }
 BLOCK void blend_macro(void const *a, void const *b, real t0, real t1, real *result)
 {

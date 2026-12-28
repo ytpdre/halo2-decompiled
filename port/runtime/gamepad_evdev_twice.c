@@ -32,15 +32,18 @@ unsigned port_evdev_down(const struct port_evdev_pad *pad)
 	int i;
 	port_evdev_state(pad, &buttons, analog, sticks);
 	down = buttons;
-	for (i = 0; i < 8; i++)
+	for (i = 0; i < PORT_ANALOG_COUNT; i++)
 		down |= analog[i] > 0x40 ? 0x10000u << i : 0;
 	for (i = 0; i < 4; i++)
 		down |= sticks[i] > 0x4000 ? 0x1000000u << i : sticks[i] < -0x4000 ? 0x10000000u << i : 0;
 	return down;
 }
 
-/* Finds a port for a pad that has none; with the lock. A program's pad takes that
-   of a real one if no real pad has ever said anything there */
+/* Finds a port for a pad that has none. The caller holds the lock.
+   A virtual pad first tries the lowest port held by a real pad with
+   no input recorded for that port. A real pad that reclaims its
+   remembered port keeps its input history. A new claimant that gets
+   a port through port_gamepad_claim clears that history. */
 static void port_evdev_play(struct port_evdev_pad *pad)
 {
 	int i, silent = -1;
@@ -67,31 +70,32 @@ static void port_evdev_play(struct port_evdev_pad *pad)
 		return;
 	if (!pad->is_virtual && pad->port < PORT_EVDEV_PORTS)
 		port_evdev_last[pad->port].spoke = 1; /* its press brought it here */
+	/* The press that was looked at may be over, and one given before
+	   port_gamepad_device waits for the game's read */
+	if (pad->pressed)
+		port_gamepad_set_state(pad->port, pad->press_buttons, pad->press_analog, 0, 0, 0, 0);
 	port_gamepad_device(pad->port);
 	port_evdev_publish(pad);
 	fprintf(stderr, "port runtime: gamepads: the gamepad %04x:%04x plays in port %d now%s\n", pad->who.id.vendor, pad->who.id.product,
 		pad->port + 1, silent >= 0 ? ", in the place of one that has said nothing" : "");
 }
 
-/* whether a program's press at WHEN is a real pad's at THEIRS too */
+/* Returns 1 if the virtual pad's press at WHEN falls between 40 ms before
+   and 150 ms after the real pad's press at THEIRS, inclusive. A zero
+   THEIRS means no press. Only the times have to match. */
 static int port_evdev_shared(uint64_t when, uint64_t theirs)
 {
 	return theirs && theirs <= when + PORT_EVDEV_COPY_BEFORE && theirs + PORT_EVDEV_COPY_AFTER >= when;
 }
 
-/* when a real pad had the press that a program's has at WHEN, or 0 */
-static uint64_t port_evdev_its_press(const struct port_evdev_pad *pad, uint64_t when)
-{
-	int i;
-	for (i = 0; pad->fd >= 0 && !pad->is_virtual && i < PORT_EVDEV_STIRS; i++)
-		if (port_evdev_shared(when, pad->stirred[i]))
-			return pad->stirred[i];
-	return 0;
-}
+/* Records a match between virtual pad COPY and real pad PAD. The caller
+   holds the lock. AFTER is the time of COPY's press minus the time of
+   PAD's press in nanoseconds. A negative value means COPY came first.
 
-/* Counts a press of a program's pad, COPY, that the real PAD had too. It came
-   AFTER nanoseconds later than PAD's (below 0: earlier). With enough of them in
-   a row PAD has the port of COPY from then on; with the lock */
+   Clear the pending press even if COPY has no port. If it has a port,
+   count consecutive matches with the same real pad at similar delays.
+   After enough matches, disconnect both pads and try to give COPY's
+   port to PAD. */
 static void port_evdev_share(struct port_evdev_pad *copy, struct port_evdev_pad *pad, long long after)
 {
 	const int port = copy->port;
@@ -127,6 +131,25 @@ static void port_evdev_share(struct port_evdev_pad *copy, struct port_evdev_pad 
 	}
 	fprintf(stderr, "port runtime: gamepads: the gamepad %04x:%04x, which a program shows, is the gamepad %04x:%04x; that one plays "
 		"in port %d now\n", copy->who.id.vendor, copy->who.id.product, pad->who.id.vendor, pad->who.id.product, port + 1);
+}
+
+/* Count the virtual pad's press at WHEN and return true if this real pad
+   shared it. Use the first matching timestamp in the history. */
+static int port_evdev_try_share(struct port_evdev_pad *copy, struct port_evdev_pad *pad, uint64_t when)
+{
+	int i;
+	if (pad->fd < 0 || pad->is_virtual)
+		return 0;
+	for (i = 0; i < PORT_EVDEV_STIRS; i++)
+	{
+		const uint64_t matched = pad->stirred[i];
+		if (port_evdev_shared(when, matched))
+		{
+			port_evdev_share(copy, pad, (long long)(when - matched));
+			return 1;
+		}
+	}
+	return 0;
 }
 
 /* Checks a report's new presses for signs that a program's pad copies a real
@@ -165,14 +188,18 @@ void port_evdev_look(struct port_evdev_pad *pad)
 	if (!(fresh & PORT_EVDEV_BUTTONS))
 		return;
 	pad->used = 1;
-	/* (the pad that shared the last one before any other: somebody else may press just then too) */
-	other = pad->like && port_evdev_its_press(pad->like, when) ? pad->like : port_evdev_pads;
-	while (other < port_evdev_pads + PORT_EVDEV_MAX && !port_evdev_its_press(other, when))
-		other++;
-	if (other < port_evdev_pads + PORT_EVDEV_MAX)
-		port_evdev_share(pad, other, (long long)(when - port_evdev_its_press(other, when)));
-	else if (!pad->pressed)
+	/* Prefer the previous match when two players press at once. */
+	if (pad->like && port_evdev_try_share(pad, pad->like, when))
+		return;
+	for (other = port_evdev_pads; other < port_evdev_pads + PORT_EVDEV_MAX; other++)
+		if (other != pad->like && port_evdev_try_share(pad, other, when))
+			return;
+	if (!pad->pressed)
+	{
+		short sticks[4];
 		pad->pressed = when;
+		port_evdev_state(pad, &pad->press_buttons, pad->press_analog, sticks);
+	}
 }
 
 /* Gives a program's pad a chance to claim a port once its press has gone
@@ -181,7 +208,7 @@ void port_evdev_look(struct port_evdev_pad *pad)
 int port_evdev_settle(void)
 {
 	uint64_t now = port_monotonic_ns();
-	int i, real = 0, looked_at = 0;
+	int i, real = 0, waiting_for_match = 0;
 	for (i = 0; i < PORT_EVDEV_MAX; i++)
 		real |= port_evdev_pads[i].fd >= 0 && !port_evdev_pads[i].is_virtual;
 	for (i = 0; i < PORT_EVDEV_MAX; i++)
@@ -191,14 +218,14 @@ int port_evdev_settle(void)
 			continue;
 		if (now < pad->pressed + PORT_EVDEV_COPY_AFTER)
 		{
-			looked_at = 1;
+			waiting_for_match = 1;
 			continue;
 		}
-		pad->pressed = 0;
 		pad->shares = 0;
 		pad->apart = real; /* (with none there it may be the copy of one that sleeps) */
 		if (pad->port < 0)
 			port_evdev_play(pad);
+		pad->pressed = 0;
 	}
-	return looked_at;
+	return waiting_for_match;
 }

@@ -1,6 +1,6 @@
-/* Walks over the units that ride on a unit, and reads or sets single things of a unit: where it aims, the
-   ammunition of its weapons, the sound of its animation, how much it boosts, and how recently its other hand
-   fired. */
+/* Visits a unit's riders and reads or changes individual parts of its state.
+   These include aim, assignments received in unit updates, weapon ammunition,
+   animation sounds, boost strength and how recently the other hand fired or failed to fire. */
 
 #ifndef UNIT_ACCESSORS_H
 #define UNIT_ACCESSORS_H
@@ -20,7 +20,9 @@ struct s_object_child_iterator
 	short parent_seat_index; /* NONE for a unit attached outside a seat. */
 };
 
-/* Climbs from a variant child to its root unit before starting the walk. */
+/* Starts the rider walk at the root unit. A variant child is an object that its parent's
+   model variant creates. The walk starts by climbing to the parent while the current
+   object is a variant child and its parent is a biped or vehicle. */
 void unit_rider_iterator_begin(s_object_child_iterator *iterator, long object_index);
 
 /* Advances to the next rider and returns true when the iterator holds its index, parent and seat.
@@ -39,15 +41,18 @@ void __stdcall unit_clear_replicated_assignments(long object_index);
 void __fastcall unit_update_weapon_ammunition(
 	long object_index, long loaded_rounds, long reserve_rounds, real battery_used, long slot);
 
-/* Clears the sound of the unit's animation state if it is the one given. Called when that sound stops. */
+/* Clears the sound tag from the unit's animation control if its sound layer uses the given tag.
+   Called when that sound stops. */
 void __fastcall unit_animation_clear_sound_trigger(long object_index, long sound_tag_index);
 
 /* Returns the unit's current boost fraction. It rises from zero to one, then falls during recovery.
    Returns zero once only the cooldown remains. */
 real __fastcall unit_get_boost_fraction(long object_index);
 
-/* Returns the other hand's remaining firing time divided by 0.3 seconds, clamped to [0, 1].
-   Returns one if either index is NONE. */
+/* Returns the weight of the weapon's alternate spread and damage settings.
+   Each hand starts its own timer when it fires or fails to fire.
+   The weapon uses the other hand's timer. The weight is the time left on that timer
+   divided by 0.3 seconds, clamped to [0, 1]. Returns one if either index is NONE. */
 real __fastcall unit_weapon_get_barrel_blend(long object_index, long weapon_index);
 
 #endif

@@ -2,8 +2,8 @@
 /* Joint behaviors, which several actors carry out together. The actor that starts one leads the joint and
    invites others. A higher priority invitation can displace an unanswered one. Start at
    joint_initiate, near the end. The functions before it manage the places in the joint and the invitations
-   that each actor holds. The functions after it are callbacks for the behaviors' handlers. An actor keeps
-   each of its running behaviors in a slot (slot_owner.h). */
+   that each actor holds. An actor keeps each of its running behaviors in a slot (slot_owner.h).
+   The slot type selects the callbacks. The state after the header holds the joint index. */
 
 #include "base_definitions.h"
 #include "globals.h"
@@ -31,6 +31,10 @@ enum
 // The callbacks of a joint behavior. An ordinary one updates the actor directly. A group chooses a child
 // behavior instead, so its definition has another layout. Both have the same create and leave callbacks.
 // Only the leader gathers candidates.
+// joint_choose_behavior receives the proposed behavior slot's address in candidate_slot.
+// Its argument is a long on the port and a bool on the console. See t_slot_choice_argument
+// in slot_handler.h. The choose_child declaration below uses bool on both builds, so the
+// port converts the address to a truth value when it calls choose_child.
 typedef long (__stdcall *t_joint_create)(long actor_index, s_joint_behavior_state *behavior);
 typedef void (__stdcall *t_joint_proc)(long actor_index, s_joint_behavior_state *behavior, joint_state *joint);
 typedef bool (__stdcall *t_joint_test)(long actor_index, s_joint_behavior_state *behavior, joint_state *joint);
@@ -79,8 +83,9 @@ short g_ai_joint_behavior_done = NONE;
 #define ACTOR_ENTRY(index) \
 	((s_slot_owner_entry *)(g_actors->data + ((index) & k_record_pool_index_mask) * sizeof(s_slot_owner_entry)))
 
-// Creates a joint with the actor as its leader and first participant. Returns NONE when the pool is full or the
-// actor has no clump, the group of nearby teammates from which guests come.
+// Creates a joint with the actor as its leader and first participant.
+// Returns NONE when the pool is full or the actor has no clump, a group of nearby teammates.
+// The behavior chooses where to look for guests.
 // @retail 0x26e940
 long joint_create(long actor_index)
 {
@@ -267,7 +272,9 @@ void joint_send_invitations(s_joint_invitation_message const *invitation, long l
 }
 
 // Adds the actor to the count of accepted participants and always returns true.
-// Records the joint and the actor's place in its behavior slot, then clears the invitation.
+// Records the joint and the actor's place in its behavior slot.
+// Sets the invitation type to NONE. The caller can still read the joint index
+// until the invitation slot is reused.
 // @retail 0x26ecc0
 bool joint_accept_invitation(long actor_index, short invitation_index, s_joint_behavior_state *behavior)
 {
@@ -413,9 +420,12 @@ void joint_limit_participants(long joint_index, short maximum_participants)
 	}
 }
 
-// Moves the joint on and tells whether this actor goes on with it. While the leader waits, the joint starts
-// once all have answered or the time is up. Too few participants end it instead. Others stop when
-// they have been turned away.
+// Advances the joint and returns true if this actor should continue.
+// The leader waits until the timer runs out or no candidate remains marked invited.
+// A candidate can still count even if the actor has no room for the invitation.
+// The joint starts if enough actors have accepted. Otherwise it ends.
+// A rejected guest stops while the joint waits for replies or when the guest first sees
+// that the joint is active. Later updates of an active joint skip the rejection test.
 // @retail 0x26e3d0
 bool joint_update_participation(long joint_index, short minimum_participants, short maximum_participants,
 	s_joint_behavior_state *behavior)
@@ -507,7 +517,7 @@ bool __stdcall joint_update(long actor_index, s_slot *slot)
 // @retail 0x26e6d0
 void __stdcall joint_tick(long actor_index, s_slot *slot)
 {
-	s_joint_behavior_definition *definition = JOINT_DEFINITION(((s_joint_behavior_state *)slot)->header.type);
+	s_joint_behavior_definition *definition = JOINT_DEFINITION(slot->type);
 	if (definition->tick)
 		definition->tick(actor_index, (s_joint_behavior_state *)slot,
 			JOINT_STATE(((s_joint_behavior_state *)slot)->joint_index));
@@ -517,7 +527,7 @@ void __stdcall joint_tick(long actor_index, s_slot *slot)
 // @retail 0x26e710
 void __stdcall joint_update_controls(long actor_index, s_slot *slot)
 {
-	s_joint_behavior_definition *definition = JOINT_DEFINITION(((s_joint_behavior_state *)slot)->header.type);
+	s_joint_behavior_definition *definition = JOINT_DEFINITION(slot->type);
 	if (definition->update_controls)
 		definition->update_controls(actor_index, (s_joint_behavior_state *)slot,
 			JOINT_STATE(((s_joint_behavior_state *)slot)->joint_index));
@@ -637,8 +647,9 @@ bool __stdcall joint_group_initiate(long actor_index, s_slot *slot)
 	return result;
 }
 
-// Advances the joint and lets the group choose the actor's child behavior. Returns the child's type, or
-// g_ai_joint_behavior_done when the actor must stop.
+// Advances the joint and returns the group's choice for this actor.
+// The group can choose a child behavior, keep the current child or end the group.
+// If participation ends before the group chooses, returns g_ai_joint_behavior_done.
 // @retail 0x26e8a0
 short __stdcall joint_choose_behavior(long actor_index, short slot_index, t_slot_choice_argument candidate_slot)
 {

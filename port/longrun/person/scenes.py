@@ -4,6 +4,7 @@ import os
 import signal
 import struct
 
+from person.body import POOL_DATA, POOL_HIGH_WATER
 from person.hands import GaveUp
 
 # (global pointer, byte offset, value) from cutscene_begin in src/cutscene_begin_end.cpp
@@ -18,10 +19,13 @@ SCENE_BEGINS = (
 # Script 391 sets up this part of the level, places the players and switches the active scripts.
 # Nothing calls it during play, so we run it on the first script's thread.
 # The script numbers come from port/link.py --script-body.
-OWN_LEVEL, OWN_FIRST, OWN_MIDDLE, OWN_TRIGGER, OWN_VOLUME = 6, 377, 391, 296, 53
+CUTSCENE_LEVEL, TRIGGER_VOLUME = 6, 53
+FIRST_SCRIPT, MIDDLE_SETUP_SCRIPT, TRIGGER_SCRIPT = 377, 391, 296
 THREADS, THREAD_NOW, SCENARIO, STRUCTURE = \
     "g_hs_threads", "g_hs_running_thread_index", "g_scenario", "g_scenario_loaded_structure"
-THREAD_SIZE, THREAD_SCRIPT, THREAD_STACK = 0x418, 0x4, 0x18        # include/hs_scheduler.h: s_hs_thread
+# include/hs_scheduler.h, k_maximum_hs_threads and s_hs_thread
+MAX_THREADS, THREAD_SIZE = 0x140, 0x418
+THREAD_FLAGS, THREAD_SCRIPT, THREAD_STACK = 0x3, 0x4, 0x18
 VOLUMES, VOLUME_SIZE, VOLUME_PLACE = 0x10c, 0x44, 0x24             # a volume's corner, then its extents
 # The game image must contain all these symbols.
 NAMES = (THREADS, THREAD_NOW, SCENARIO, STRUCTURE) + tuple(name for name, _, _ in SCENE_BEGINS)
@@ -32,8 +36,8 @@ class Scenes:
         """The address of the script's thread, or None."""
         m = self.game.memory
         pool = m.word(m.at(THREADS))
-        count, data = m.word(pool + 0x38, "<i"), m.word(pool + 0x44)          # (s_record_pool)
-        for i in range(max(0, min(count, 0x140))):
+        count, data = m.word(pool + POOL_HIGH_WATER, "<i"), m.word(pool + POOL_DATA)
+        for i in range(min(count, MAX_THREADS)):
             at = data + i * THREAD_SIZE
             if m.word(at, "<H") and m.word(at + THREAD_SCRIPT, "<i") == script:
                 return at
@@ -48,18 +52,19 @@ class Scenes:
             thread = self.thread_of(first)
             if not thread or m.word(m.at(THREAD_NOW), "<i") != -1:
                 return False
+            # Clear sleep_until and saved_sleep_until and point frame at the bottom of the stack.
             m.poke(thread + THREAD_SCRIPT, struct.pack("<iiiI", other, 0, 0, thread + THREAD_STACK))
-            m.poke(thread + 3, b"\0")
+            m.poke(thread + THREAD_FLAGS, b"\0")
             return True
         finally:
             os.kill(m.pid, signal.SIGCONT)
 
-    def own_middle(self):
+    def run_middle_setup(self):
         """Run the level's setup script for the middle section and wait for the loaded structure to change."""
         m = self.game.memory
         was = m.word(m.at(STRUCTURE), "<h")
         for _ in range(40):
-            if self.give_script(OWN_FIRST, OWN_MIDDLE):
+            if self.give_script(FIRST_SCRIPT, MIDDLE_SETUP_SCRIPT):
                 break
             yield from self.wait(0.3)
         else:
@@ -67,27 +72,27 @@ class Scenes:
         if not (yield from self.until(lambda: m.word(m.at(STRUCTURE), "<h") != was, 20)):
             raise GaveUp("the level did not go to that part of it")
 
-    def own_begins(self):
+    def trigger_level_cutscene(self):
         """Reach the middle section and trigger its cutscene by enlarging the trigger volume. Leave it enlarged."""
         m = self.game.memory
         yield from self.played()
-        if self.thread_of(OWN_TRIGGER) is None:
+        if self.thread_of(TRIGGER_SCRIPT) is None:
             raise GaveUp("the level's scripts are others")
         # A save from the middle section already has this thread.
-        if self.thread_of(OWN_MIDDLE) is None:
-            yield from self.own_middle()
+        if self.thread_of(MIDDLE_SETUP_SCRIPT) is None:
+            yield from self.run_middle_setup()
         yield from self.wait(4)
         # Expand the trigger volume to cover the whole level.
-        volume = m.word(m.word(m.at(SCENARIO)) + VOLUMES) + OWN_VOLUME * VOLUME_SIZE
+        volume = m.word(m.word(m.at(SCENARIO)) + VOLUMES) + TRIGGER_VOLUME * VOLUME_SIZE
         self.game.memory.poke(volume + VOLUME_PLACE, struct.pack("<6f", *[-1000.0] * 3 + [2000.0] * 3))
         if not (yield from self.until(lambda: self.game.scene, 40)):
             raise GaveUp("no scene of the level's own began")
 
     def own_scene(self, seconds):
         """Choose the level, start its cutscene and check that it still plays after SECONDS."""
-        yield from self.chosen_level(OWN_LEVEL)
+        yield from self.chosen_level(CUTSCENE_LEVEL)
         yield from self.in_level()
-        yield from self.own_begins()
+        yield from self.trigger_level_cutscene()
         self.note("a scene of the level's own begins")
         yield from self.wait(seconds)
         if not self.game.scene:
@@ -96,7 +101,7 @@ class Scenes:
 
     def past_own_scene(self, kept, seconds):
         """Resume from the save made at the start of the cutscene.
-        Wait for the scene to end, then check that play continues for SECONDS."""
+        Wait for the scene to end. After SECONDS, check that the tick has advanced and no scene is playing."""
         yield from self.to_level(kept)
         yield from self.in_level()
         if not (yield from self.until(lambda: not self.game.scene, 60)):

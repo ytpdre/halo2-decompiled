@@ -1,7 +1,8 @@
 // @flags /O2 /arch:SSE /Gr
 /* The inspect behavior (type 0x23) sends an actor to a position overlooking its lost target's
    suspected location or to a corner from which it can peek. Start at actor_behavior_inspect_move
-   for the position search and actor_behavior_inspect_tick for what happens on arrival. */
+   for the position search and actor_behavior_inspect_tick for what happens on arrival.
+   A prop reference records what the actor knows about the target. */
 
 #include "base_definitions.h"
 #include "actor_behavior.h"
@@ -18,6 +19,7 @@
 #include "structure_point_cluster.h"
 #include "actor_movement_goals.h"
 #include "ai.h"
+#include "port_differences.h"
 
 enum
 {
@@ -49,7 +51,8 @@ struct s_inspection_state
 };
 
 // The start and evaluate callbacks use the whole slot to match the original's code.
-// The other callbacks address local_variables.
+// The other callbacks receive the same slot and work through a pointer to the
+// inspection state after its header.
 struct s_inspection_slot
 {
 	s_slot_header header;
@@ -60,8 +63,9 @@ CHECK_OFFSET(s_inspection_slot, inspection.point, 0x20);
 
 bool __stdcall actor_behavior_inspect_move(long actor_index, s_slot *slot);
 
-// Gives inspection high priority for a lost target whose last known position is unchecked.
-// A separate investigation point qualifies even after that position has been checked.
+// Gives inspection high priority for a remembered target or one the actor is reacquiring
+// if its last known position is unchecked. A target the actor has just lost does not qualify yet.
+// A separate investigation point qualifies even after the last known position has been checked.
 // Neither qualifies while close approach is enabled.
 // @retail 0x1b84a0
 short __stdcall actor_behavior_inspect_priority(long actor_index)
@@ -81,7 +85,8 @@ short __stdcall actor_behavior_inspect_priority(long actor_index)
 	return result;
 }
 
-// Start only when the actor lacks clear visual contact.
+// Start inspection and return true if the actor has a target reference but lacks
+// clear visual contact with that target. Otherwise return false.
 // @retail 0x1b8540
 bool __stdcall actor_behavior_inspect_start(long actor_index, s_slot *slot)
 {
@@ -106,7 +111,7 @@ bool __stdcall actor_behavior_inspect_start(long actor_index, s_slot *slot)
 void __stdcall actor_behavior_inspect_tick(long actor_index, s_slot *slot)
 {
 	s_actor_view *actor = actor_get(actor_index);
-	s_inspection_state *state = (s_inspection_state *)slot->local_variables;
+	s_inspection_state *state = &((s_inspection_slot *)slot)->inspection;
 
 	if (actor->prop_ref_index != NONE)
 	{
@@ -142,23 +147,20 @@ void __stdcall actor_behavior_inspect_tick(long actor_index, s_slot *slot)
 		state->is_finished = true;
 }
 
+// Raises the weapon, sets aim and allows flight boost or half throttle when appropriate.
 // Looks toward the target or investigation point unless the actor can look ahead along the path.
 // Only an obstruction near the actor counts down the delay before looking ahead. Near the goal,
 // the actor keeps watching the search point.
 // @retail 0x1b8ae0
-void __stdcall actor_behavior_inspect_check_position_look(long actor_index, s_slot *slot)
+void __stdcall actor_behavior_inspect_update_controls(long actor_index, s_slot *slot)
 {
 	s_actor_view *actor = actor_get(actor_index);
 
 	if (actor->prop_ref_index != NONE)
 	{
 		s_prop_view_fields *view = prop_node_view(prop_node_get(actor->prop_ref_index));
-#if GAME_BUILD
-		// The tick can end the search before the controls run.
-		if (!view)
-			return;
-#endif
-		s_inspection_state *state = (s_inspection_state *)slot->local_variables;
+		PORT_LEAVE_IF(!view); // the tick can end the search before the controls run
+		s_inspection_state *state = &((s_inspection_slot *)slot)->inspection;
 
 		actor->wants_weapon_raised = true;
 		if (view->visibility != _sight_blocked_near_source)
@@ -202,7 +204,7 @@ void __stdcall actor_behavior_inspect_check_position_look(long actor_index, s_sl
 
 // Ends the inspection once its finished flag is set.
 // @retail 0x1b8c60
-short __stdcall actor_behavior_inspect_evaluate(long actor_index, s_slot *slot, bool candidate_slot)
+short __stdcall actor_behavior_inspect_evaluate(long actor_index, s_slot *slot, bool candidate_slot_byte)
 {
 	s_inspection_slot *state = (s_inspection_slot *)slot;
 	short result = g_actor_behavior_result_continue;
@@ -222,7 +224,7 @@ s_slot_action_handler g_actor_behavior_inspect =
 			slot_proc_nothing, NONE, {0},
 		0, 0, 0, 0, 0, 0, 0
 	},
-	actor_behavior_inspect_move, actor_behavior_inspect_tick, actor_behavior_inspect_check_position_look
+	actor_behavior_inspect_move, actor_behavior_inspect_tick, actor_behavior_inspect_update_controls
 };
 static c_slot_mask_initializer actor_inspect_initialize_mask(g_actor_behavior_inspect.head.mask, g_actor_behavior_inspect_mask);
 
@@ -235,7 +237,7 @@ bool __stdcall actor_behavior_inspect_move(long actor_index, s_slot *slot)
 {
 	bool result = true;
 	s_actor_view *actor = actor_get(actor_index);
-	s_inspection_state *state = (s_inspection_state *)slot->local_variables;
+	s_inspection_state *state = &((s_inspection_slot *)slot)->inspection;
 	if (actor->prop_ref_index == NONE)
 		result = false;
 	else if (actor->can_update_path)
@@ -270,7 +272,7 @@ bool __stdcall actor_behavior_inspect_move(long actor_index, s_slot *slot)
 			if (view && view->search_mode == _search_investigation_point)
 			{
 				path_point_get_world_position(&view->investigation_destination, &request.explicit_point);
-				short cluster = view->investigation_destination.output_index == NONE ?
+				short cluster = view->investigation_destination.binding_index == NONE ?
 					view->investigation_cluster_index :
 					structure_find_cluster_above_point(g_loaded_level_section, &request.explicit_point);
 				request.has_explicit_point = true;

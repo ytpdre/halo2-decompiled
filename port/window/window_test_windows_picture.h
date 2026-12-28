@@ -1,7 +1,11 @@
-/* port/window/window_test_windows_picture.h is part of window_test_windows.c.
-   It reads pixels back from the Windows window to check frame scaling,
-   black bars and the linear and sharp filters (docs/picture.md, "Sharp or smooth
-   pixels"). */
+/* port/window/window_test_windows_picture.h reads pixels back from the
+   Windows window to check frame scaling, black bars and the linear and
+   sharp filters. It is part of window_test_windows.c.
+
+   Start at mode_frames for frame formats and scaling. The size tests in
+   window_test_windows_size.h use compare_fitted to check the picture's
+   position, size and black bars. Start at mode_filter for the filter
+   tests. See docs/picture.md, "Sharp or smooth pixels". */
 
 /* ---- frames ---- */
 
@@ -37,8 +41,41 @@ static int show_frame(unsigned width, unsigned height, unsigned pitch, unsigned 
 	return shown;
 }
 
-/* the window's own pixels against the frame, each frame pixel scale x
-   scale: the pixels that differ, or -1 when the window cannot be read */
+/* Store the packed color in *pixel and return true if GetPixel succeeds.
+   On failure GetPixel stores all ones in the result and this function
+   returns false. Keep the color packed until we know whether the pixel
+   lies in a black bar. */
+static inline __attribute__((always_inline)) int read_window_pixel(void *dc, unsigned x, unsigned y, uint32_t *pixel)
+{
+	*pixel = system_get_pixel(dc, (int)x, (int)y);
+	return *pixel != 0xffffffffu;
+}
+
+/* GetPixel puts red in the low byte. Unpack the channels in frame order. */
+static inline __attribute__((always_inline)) void unpack_pixel(uint32_t pixel, unsigned char colour[3])
+{
+	colour[0] = (unsigned char)(pixel >> 16);
+	colour[1] = (unsigned char)(pixel >> 8);
+	colour[2] = (unsigned char)pixel;
+}
+
+/* Compare the three visible bytes, ignoring the frame's fourth byte. */
+static inline __attribute__((always_inline)) int pixel_differs(uint32_t pixel, const unsigned char *frame)
+{
+	unsigned char got[3];
+	unpack_pixel(pixel, got);
+	return got[2] != frame[2] || got[1] != frame[1] || got[0] != frame[0];
+}
+
+/* Return true for a pixel in the black bars around the fitted picture. */
+static inline __attribute__((always_inline)) int in_black_bar(const struct port_window_picture *fit,
+	unsigned x, unsigned y)
+{
+	return x < fit->x || x >= fit->x + fit->width || y < fit->y || y >= fit->y + fit->height;
+}
+
+/* Count pixels that differ from the frame scaled equally in both directions.
+   Return -1 when the window cannot be read. */
 static long compare_window(unsigned width, unsigned height, unsigned pitch, unsigned scale)
 {
 	void *dc = system_get_dc(test_window);
@@ -47,18 +84,20 @@ static long compare_window(unsigned width, unsigned height, unsigned pitch, unsi
 	if (!dc)
 		return -1;
 	for (y = 0; y < height * scale && wrong >= 0; y++)
+	{
+		const unsigned row = (y / scale) * pitch;
 		for (x = 0; x < width * scale; x++)
 		{
-			const unsigned char *f = test_frame + (y / scale) * pitch + (x / scale) * 4;
-			uint32_t pixel = system_get_pixel(dc, (int)x, (int)y); /* red in the low byte */
-			if (pixel == 0xffffffffu)
+			const unsigned char *f = test_frame + row + (x / scale) * 4;
+			uint32_t pixel;
+			if (!read_window_pixel(dc, x, y, &pixel))
 			{
 				wrong = -1;
 				break;
 			}
-			if ((pixel & 0xff) != f[2] || ((pixel >> 8) & 0xff) != f[1] || ((pixel >> 16) & 0xff) != f[0])
-				wrong++;
+			wrong += pixel_differs(pixel, f);
 		}
+	}
 	system_release_dc(test_window, dc);
 	return wrong;
 }
@@ -69,27 +108,103 @@ static int client_is(int width, int height)
 	return system_client(test_window, &rect) && rect.right - rect.left == width && rect.bottom - rect.top == height;
 }
 
-static int test_wide; /* frames are shown a third wider (mode_wide) */
+static int test_wide;      /* frames are shown a third wider (mode_wide) */
+static int test_stretched; /* and over the whole window (mode_stretch) */
 
-/* Independently calculates the position and size of the largest centered
-   picture that fits the area at the frame's aspect ratio. In wide mode
-   the picture is a third wider for the same height. */
-static void rule_fit(unsigned width, unsigned height, unsigned area_width, unsigned area_height,
-	unsigned *fit_x, unsigned *fit_y, unsigned *fit_width, unsigned *fit_height)
+enum fit_result { FIT_UNREADABLE, FIT_MISMATCH, FIT_MATCH };
+
+/* Check the reported size and picture against the largest centered frame
+   that fits the window. In wide mode the picture is a third wider for
+   the same height, and a stretched one fills the window. Keep both readings
+   for the mismatch diagnostic. */
+static enum fit_result check_fit(unsigned width, unsigned height, struct port_window_picture *fit,
+	struct port_window_status *status)
 {
+	struct test_rect rect = {0, 0, 0, 0};
+	unsigned area_width, area_height;
+	port_window_read_status(status);
+	if (!system_client(test_window, &rect))
+		return FIT_UNREADABLE;
+	fit->area_width = area_width = (unsigned)(rect.right - rect.left);
+	fit->area_height = area_height = (unsigned)(rect.bottom - rect.top);
 	const unsigned long long across = test_wide ? 4 * width : width, down = test_wide ? 3 * height : height;
-	if (area_width * down <= area_height * across)
+	if (test_stretched)
 	{
-		*fit_width = area_width;
-		*fit_height = (unsigned)((area_width * down * 2 + across) / (2 * across));
+		fit->width = area_width;
+		fit->height = area_height;
+	}
+	else if (area_width * down <= area_height * across)
+	{
+		fit->width = area_width;
+		fit->height = (unsigned)((area_width * down * 2 + across) / (2 * across));
 	}
 	else
 	{
-		*fit_height = area_height;
-		*fit_width = (unsigned)((area_height * across * 2 + down) / (2 * down));
+		fit->height = area_height;
+		fit->width = (unsigned)((area_height * across * 2 + down) / (2 * down));
 	}
-	*fit_x = (area_width - *fit_width) / 2;
-	*fit_y = (area_height - *fit_height) / 2;
+	fit->x = (area_width - fit->width) / 2;
+	fit->y = (area_height - fit->height) / 2;
+	if (status->width != area_width || status->height != area_height || status->picture_x != fit->x ||
+		status->picture_y != fit->y || status->picture_width != fit->width || status->picture_height != fit->height)
+		return FIT_MISMATCH;
+	return FIT_MATCH;
+}
+
+#include "window_test_filter.h"
+
+/* Count a mismatch against the source pixel at this position in the fitted picture. */
+static inline __attribute__((always_inline)) int fitted_pixel_differs(const struct filter_frame *frame,
+	unsigned x, unsigned y, uint32_t pixel, double *unused)
+{
+	const unsigned char *source = frame->pixels + (y * frame->height / frame->down) * frame->pitch +
+		(x * frame->width / frame->across) * 4;
+	return pixel_differs(pixel, source);
+}
+
+/* Count a pixel once if any channel misses the blend by more than half a rounding step. */
+static inline __attribute__((always_inline)) int filtered_pixel_differs(const struct filter_frame *frame,
+	unsigned x, unsigned y, uint32_t pixel, double *most)
+{
+	unsigned char got[3];
+	int c, out = 0;
+	unpack_pixel(pixel, got);
+	for (c = 0; c < 3; c++)
+	{
+		double want = filtered_byte(frame, x, y, c);
+		double off = got[c] > want ? got[c] - want : want - got[c];
+		if (off > *most)
+			*most = off;
+		if (off > 0.5 + 1e-6)
+			out = 1;
+	}
+	return out;
+}
+
+/* Count nonblack bar pixels and picture mismatches, or return -1 on a failed read.
+   Release the drawing context even if a pixel cannot be read. */
+static inline __attribute__((always_inline)) long scan_picture(void *dc, const struct port_window_picture *fit,
+	const struct filter_frame *frame, int (*differs)(const struct filter_frame *, unsigned, unsigned, uint32_t, double *),
+	double *most)
+{
+	unsigned x, y;
+	long wrong = 0;
+	for (y = 0; y < fit->area_height && wrong >= 0; y++)
+		for (x = 0; x < fit->area_width; x++)
+		{
+			uint32_t pixel;
+			if (!read_window_pixel(dc, x, y, &pixel))
+			{
+				wrong = -1;
+				break;
+			}
+			if (in_black_bar(fit, x, y))
+				wrong += (pixel & 0xffffff) != 0;
+			else
+				wrong += differs(frame, x - fit->x, y - fit->y, pixel, most);
+		}
+	system_release_dc(test_window, dc);
+	return wrong;
 }
 
 /* Count pixels that differ from the fitted frame or its black bars.
@@ -99,65 +214,44 @@ static void rule_fit(unsigned width, unsigned height, unsigned area_width, unsig
 static long compare_fitted(unsigned width, unsigned height, unsigned pitch)
 {
 	struct port_window_status status;
-	struct test_rect rect = {0, 0, 0, 0};
-	unsigned area_width, area_height, fit_width, fit_height, fit_x, fit_y, x, y;
+	struct port_window_picture fit;
+	enum fit_result result;
 	void *dc;
-	long wrong = 0;
-	port_window_read_status(&status);
-	if (!system_client(test_window, &rect))
+	long wrong;
+	result = check_fit(width, height, &fit, &status);
+	if (result == FIT_UNREADABLE)
 		return -1;
-	area_width = (unsigned)(rect.right - rect.left);
-	area_height = (unsigned)(rect.bottom - rect.top);
-	rule_fit(width, height, area_width, area_height, &fit_x, &fit_y, &fit_width, &fit_height);
-	if (status.width != area_width || status.height != area_height || status.picture_x != fit_x ||
-		status.picture_y != fit_y || status.picture_width != fit_width || status.picture_height != fit_height)
+	if (result == FIT_MISMATCH)
 	{
 		char text[240];
 		snprintf(text, sizeof(text), "the picture: the window's inside %u x %u, the status's %u x %u with the picture "
-			"%u x %u at %u, %u; the rule's %u x %u at %u, %u", area_width, area_height, status.width, status.height,
-			status.picture_width, status.picture_height, status.picture_x, status.picture_y, fit_width, fit_height,
-			fit_x, fit_y);
+			"%u x %u at %u, %u; the rule's %u x %u at %u, %u", fit.area_width, fit.area_height, status.width, status.height,
+			status.picture_width, status.picture_height, status.picture_x, status.picture_y, fit.width, fit.height,
+			fit.x, fit.y);
 		test_line("NOTE", "picture", text);
-		return (long)area_width * area_height;
+		return (long)fit.area_width * fit.area_height;
 	}
+	struct filter_frame frame = {.pixels = test_frame, .width = width, .height = height, .pitch = pitch,
+		.across = fit.width, .down = fit.height};
 	dc = system_get_dc(test_window);
 	if (!dc)
 		return -1;
-	for (y = 0; y < area_height && wrong >= 0; y++)
-		for (x = 0; x < area_width; x++)
-		{
-			uint32_t pixel = system_get_pixel(dc, (int)x, (int)y);
-			if (pixel == 0xffffffffu)
-			{
-				wrong = -1;
-				break;
-			}
-			if (x < fit_x || x >= fit_x + fit_width || y < fit_y || y >= fit_y + fit_height)
-				wrong += (pixel & 0xffffff) != 0;
-			else
-			{
-				const unsigned char *f = test_frame + ((y - fit_y) * height / fit_height) * pitch +
-					((x - fit_x) * width / fit_width) * 4;
-				if ((pixel & 0xff) != f[2] || ((pixel >> 8) & 0xff) != f[1] || ((pixel >> 16) & 0xff) != f[0])
-					wrong++;
-			}
-		}
-	system_release_dc(test_window, dc);
+	wrong = scan_picture(dc, &fit, &frame, fitted_pixel_differs, NULL);
 	if (wrong)
 	{
 		char text[160];
 		snprintf(text, sizeof(text), "the picture: %ld of the %u x %u inside's pixels differ from the rule's", wrong,
-			area_width, area_height);
+			fit.area_width, fit.area_height);
 		test_line("NOTE", "picture", text);
 	}
 	return wrong;
 }
 
-/* after a failed check of the frames or display-none mode's window: what
-   the system then says of the window (its inside, its outer rectangle,
-   whether it is minimised) and of the desktop, as a note under the mode's
-   area, so that a miss under a busy Wine says what the window was given
-   (docs/desktops.md, "Full screen and the display's size") */
+/* Log the window's inside size, outer rectangle and minimized state
+   along with the desktop size. Write the note under the mode's area.
+   The frames and display-none modes call this after a failed window
+   check so the log shows what size a busy Wine actually gave the window.
+   See docs/desktops.md, "Full screen and the display's size". */
 static void note_window_shape(const char *area, const char *when)
 {
 	struct test_rect inside = {0, 0, 0, 0}, outer = {0, 0, 0, 0}, desk = {0, 0, 0, 0};
@@ -174,11 +268,19 @@ static void note_window_shape(const char *area, const char *when)
 	test_line("NOTE", area, text);
 }
 
+/* Build a tightly packed frame and return whether it was shown. */
+static int present_sized(unsigned width, unsigned height, unsigned seed)
+{
+	make_frame(width, height, width * 4, seed);
+	return show_frame(width, height, width * 4, PORT_WINDOW_FORMAT_LINEAR_A);
+}
+
 static int present_test_frame(void)
 {
-	make_frame(320, 240, 320 * 4, 9);
-	return show_frame(320, 240, 320 * 4, PORT_WINDOW_FORMAT_LINEAR_A);
+	return present_sized(320, 240, 9);
 }
+
+#define TEST_KEEP_DISPLAY_ON 0x80000002u /* continuous, display required */
 
 static void mode_frames(void)
 {
@@ -212,19 +314,18 @@ static void mode_frames(void)
 	   previous execution state. */
 	test_check("port_window_present", "the process is marked aware of the display's density when the window opens "
 		"(not before)", aware_before == 0 && system_density_aware() != 0);
-	kept_state = system_execution_state(0x80000002u);
+	kept_state = system_execution_state(TEST_KEEP_DISPLAY_ON);
 	snprintf(text, sizeof(text), "the execution state the window left: 0x%08x", (unsigned)kept_state);
 	test_line("NOTE", "frames", text);
 	test_check("port_window_present", "the display is kept on while the window is open (the execution state: "
-		"continuous, display required)", kept_state == 0x80000002u);
+		"continuous, display required)", kept_state == TEST_KEEP_DISPLAY_ON);
 	test_check("port_window_present", "the window holds the frame, each pixel 2 x 2 (the rows' room and the fourth "
 		"byte left out)", compare_window(320, 240, pitch, 2) == 0);
 	make_frame(320, 240, 320 * 4, 77);
 	shown = show_frame(320, 240, 320 * 4, PORT_WINDOW_FORMAT_LINEAR_B);
 	test_check("port_window_present", "a frame of the other linear format (0x1e), rows end to end, replaces it",
 		shown == 1 && compare_window(320, 240, 320 * 4, 2) == 0);
-	make_frame(160, 120, 160 * 4, 31);
-	shown = show_frame(160, 120, 160 * 4, PORT_WINDOW_FORMAT_LINEAR_A);
+	shown = present_sized(160, 120, 31);
 	port_window_read_status(&status);
 	resized = shown == 1 && status.width == 320 && status.height == 240 && client_is(320, 240) &&
 		compare_window(160, 120, 160 * 4, 2) == 0;
@@ -246,12 +347,9 @@ static void mode_frames(void)
 	test_line("NOTE", "frames", text);
 }
 
-static int present_sized(unsigned width, unsigned height, unsigned seed)
-{
-	make_frame(width, height, width * 4, seed);
-	return show_frame(width, height, width * 4, PORT_WINDOW_FORMAT_LINEAR_A);
-}
-
+#define TEST_KEEP_POSITION 0x0002u
+#define TEST_KEEP_ORDER 0x0004u
+#define TEST_NO_ACTIVATE 0x0010u
 #define TEST_STYLE_INDEX (-16)
 #define TEST_STYLE_CAPTION 0x00c00000u
 #define TEST_STYLE_SIZING 0x00040000u
@@ -259,84 +357,13 @@ static int present_sized(unsigned width, unsigned height, unsigned seed)
 /* ---- the picture's filter (docs/picture.md, "Sharp or smooth pixels"), worked
    out here again from its rule ---- */
 
-/* a frame of noise: every colour byte of every pixel from a hash of its
-   place, so a blend of the wrong pixels or at the wrong place is far from
-   the rule's */
-static void make_noise_frame(unsigned width, unsigned height, unsigned pitch, unsigned seed)
-{
-	unsigned x, y, c;
-	for (y = 0; y < height; y++)
-		for (x = 0; x < width; x++)
-		{
-			unsigned char *p = test_frame + y * pitch + x * 4;
-			for (c = 0; c < 3; c++)
-			{
-				unsigned h = (x * 73856093u) ^ (y * 19349663u) ^ ((c + 1) * 83492791u) ^ (seed * 2654435761u);
-				h ^= h >> 13;
-				h *= 0x5bd1e995u;
-				h ^= h >> 15;
-				p[c] = (unsigned char)h;
-			}
-			p[3] = 0x5a;
-		}
-}
-
-/* the filter asked for: 1 linear, 2 sharp, 0 nearest (any other word) */
+/* Read the filter setting, defaulting to nearest for any other word. */
 static int filter_asked(void)
 {
 	const char *how = getenv("HALO2_PORT_WINDOW_FILTER");
-	return how && strcmp(how, "linear") == 0 ? 1 : how && strcmp(how, "sharp") == 0 ? 2 : 0;
-}
-
-/* one colour byte of the frame magnified by whole factors (each pixel
-   factor_x across, factor_y down), the place held to its edges */
-static double magnified_byte(unsigned width, unsigned height, unsigned pitch, unsigned factor_x, unsigned factor_y,
-	int i, int j, int c)
-{
-	int last_i = (int)(width * factor_x) - 1, last_j = (int)(height * factor_y) - 1;
-	i = i < 0 ? 0 : i > last_i ? last_i : i;
-	j = j < 0 ? 0 : j > last_j ? last_j : j;
-	return test_frame[(unsigned)j / factor_y * pitch + (unsigned)i / factor_x * 4 + (unsigned)c];
-}
-
-/* the place of a picture pixel's centre in the magnified frame, less a
-   half (whole numbers are the magnified pixels' centres), rounded to a
-   256th of a magnified pixel, halves up, as the window's own drawing
-   places it (docs/picture.md) */
-static double filter_place(unsigned at, unsigned magnified, unsigned count)
-{
-	double place = (at + 0.5) * magnified / count;
-	return (double)(unsigned long long)(place * 256 + 0.5) / 256 - 0.5;
-}
-
-/* Calculate the expected colour channel c at (x, y) in an across by down
-   picture. Sharp first repeats each frame pixel by the largest whole
-   factor that fits on each axis, at least once. Linear uses a factor
-   of one. Both blend the four pixels around the mapped centre. */
-static double filtered_byte(unsigned width, unsigned height, unsigned pitch, unsigned across, unsigned down,
-	int filter, unsigned x, unsigned y, int c)
-{
-	unsigned factor_x = 1, factor_y = 1;
-	double u, v, fu, fv, top, bottom;
-	int i, j;
-	if (filter == 2)
-	{
-		factor_x = across / width ? across / width : 1;
-		factor_y = down / height ? down / height : 1;
-	}
-	u = filter_place(x, width * factor_x, across);
-	v = filter_place(y, height * factor_y, down);
-	/* Shift before truncating to round down even when u or v is
-	   between -0.5 and 0 at the top or left edge. */
-	i = (int)(u + 1.0) - 1;
-	j = (int)(v + 1.0) - 1;
-	fu = u - i;
-	fv = v - j;
-	top = (1 - fu) * magnified_byte(width, height, pitch, factor_x, factor_y, i, j, c) +
-		fu * magnified_byte(width, height, pitch, factor_x, factor_y, i + 1, j, c);
-	bottom = (1 - fu) * magnified_byte(width, height, pitch, factor_x, factor_y, i, j + 1, c) +
-		fu * magnified_byte(width, height, pitch, factor_x, factor_y, i + 1, j + 1, c);
-	return (1 - fv) * top + fv * bottom;
+	if (how && strcmp(how, "linear") == 0)
+		return PORT_WINDOW_LINEAR;
+	return how && strcmp(how, "sharp") == 0 ? PORT_WINDOW_SHARP : PORT_WINDOW_NEAREST;
 }
 
 /* Counts window pixels that differ from the filtered frame or its black bars, allowing half a step for rounding.
@@ -345,81 +372,53 @@ static double filtered_byte(unsigned width, unsigned height, unsigned pitch, uns
 static long compare_filtered(unsigned width, unsigned height, unsigned pitch, double *most)
 {
 	struct port_window_status status;
-	struct test_rect rect = {0, 0, 0, 0};
-	unsigned area_width, area_height, fit_width, fit_height, fit_x, fit_y, x, y;
-	int filter = filter_asked(), c;
+	struct port_window_picture fit;
+	enum fit_result result;
+	int filter = filter_asked();
 	void *dc;
-	long wrong = 0;
+	long wrong;
 	*most = 0;
-	port_window_read_status(&status);
-	if (!system_client(test_window, &rect))
+	result = check_fit(width, height, &fit, &status);
+	if (result == FIT_UNREADABLE)
 		return -1;
-	area_width = (unsigned)(rect.right - rect.left);
-	area_height = (unsigned)(rect.bottom - rect.top);
-	rule_fit(width, height, area_width, area_height, &fit_x, &fit_y, &fit_width, &fit_height);
-	if (status.width != area_width || status.height != area_height || status.picture_x != fit_x ||
-		status.picture_y != fit_y || status.picture_width != fit_width || status.picture_height != fit_height)
-		return (long)area_width * area_height;
+	if (result == FIT_MISMATCH)
+		return (long)fit.area_width * fit.area_height;
+	struct filter_frame frame = {.pixels = test_frame, .width = width, .height = height, .pitch = pitch};
+	prepare_filter_frame(&frame, fit.width, fit.height, filter, 1);
 	dc = system_get_dc(test_window);
 	if (!dc)
 		return -1;
-	for (y = 0; y < area_height && wrong >= 0; y++)
-		for (x = 0; x < area_width; x++)
-		{
-			uint32_t pixel = system_get_pixel(dc, (int)x, (int)y); /* red in the low byte */
-			unsigned char got[3];
-			int out = 0;
-			if (pixel == 0xffffffffu)
-			{
-				wrong = -1;
-				break;
-			}
-			if (x < fit_x || x >= fit_x + fit_width || y < fit_y || y >= fit_y + fit_height)
-			{
-				wrong += (pixel & 0xffffff) != 0;
-				continue;
-			}
-			got[0] = (unsigned char)(pixel >> 16);
-			got[1] = (unsigned char)(pixel >> 8);
-			got[2] = (unsigned char)pixel;
-			for (c = 0; c < 3; c++)
-			{
-				double want = filtered_byte(width, height, pitch, fit_width, fit_height, filter, x - fit_x, y - fit_y, c);
-				double off = got[c] > want ? got[c] - want : want - got[c];
-				if (off > *most)
-					*most = off;
-				if (off > 0.5 + 1e-6)
-					out = 1;
-			}
-			wrong += out;
-		}
-	system_release_dc(test_window, dc);
+	wrong = scan_picture(dc, &fit, &frame, filtered_pixel_differs, most);
 	if (wrong)
 	{
 		char text[200];
 		snprintf(text, sizeof(text), "the picture: %ld of the %u x %u inside's pixels out of the rule's blend (the "
-			"largest difference %.2f)", wrong, area_width, area_height, *most);
+			"largest difference %.2f)", wrong, fit.area_width, fit.area_height, *most);
 		test_line("NOTE", "filter", text);
 	}
 	return wrong;
 }
 
-/* the window's inside made width x height by the system's own size call,
-   as the player's drag ends */
-static void filter_inside(int width, int height)
+/* Resize the inside of the window to width by height without moving it.
+   Allow for the window frame that the given style adds. */
+static void resize_inside(int width, int height, uint32_t style)
 {
-	struct test_rect outer;
-	uint32_t style = (uint32_t)system_get_long(test_window, TEST_STYLE_INDEX);
-	outer.left = outer.top = 0;
-	outer.right = width;
-	outer.bottom = height;
+	struct test_rect outer = {0, 0, width, height};
 	system_adjust(&outer, style, 0, 0);
-	system_place(test_window, NULL, 0, 0, outer.right - outer.left, outer.bottom - outer.top, 0x0002u | 0x0004u);
+	system_place(test_window, NULL, 0, 0, outer.right - outer.left, outer.bottom - outer.top,
+		TEST_KEEP_POSITION | TEST_KEEP_ORDER);
 }
 
-/* wine_test.py runs this mode with linear and sharp. Check a 160 x 120
-   noise frame at twice its size and after each resize. At whole multiples
-   sharp reproduces the nearest pixel while linear still blends neighbours. */
+/* Simulate the player dragging the edges of the current window. */
+static void drag_inside(int width, int height)
+{
+	resize_inside(width, height, (uint32_t)system_get_long(test_window, TEST_STYLE_INDEX));
+}
+
+/* Check the filtered pixels of a 160 x 120 noise frame at twice its
+   size and after each resize. wine_test.py runs this mode with linear
+   and sharp. At whole multiples sharp reproduces the nearest pixel
+   while linear still blends neighbors. */
 static void mode_filter(void)
 {
 	static const struct { int width, height; const char *what; } sizes[] = {
@@ -432,7 +431,7 @@ static void mode_filter(void)
 	double most = 0, largest = 0;
 	char text[200];
 	unsigned k;
-	make_noise_frame(160, 120, 160 * 4, 1);
+	make_noise_frame(test_frame, 160, 120, 160 * 4, 1);
 	show_frame(160, 120, 160 * 4, PORT_WINDOW_FORMAT_LINEAR_A);
 	port_window_read_status(&status);
 	test_window = find_test_window();
@@ -445,8 +444,8 @@ static void mode_filter(void)
 	largest = most;
 	for (k = 0; k < sizeof(sizes) / sizeof(sizes[0]); k++)
 	{
-		filter_inside(sizes[k].width, sizes[k].height);
-		make_noise_frame(160, 120, 160 * 4, 2 + k);
+		drag_inside(sizes[k].width, sizes[k].height);
+		make_noise_frame(test_frame, 160, 120, 160 * 4, 2 + k);
 		show_frame(160, 120, 160 * 4, PORT_WINDOW_FORMAT_LINEAR_A);
 		test_check("filter", sizes[k].what, client_is(sizes[k].width, sizes[k].height) &&
 			compare_filtered(160, 120, 160 * 4, &most) == 0);

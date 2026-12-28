@@ -1,5 +1,6 @@
 /* Each local player has a HUD with weapon, score, unit and seat layouts. The HUD tracks shield and
-   ammunition warnings and keeps the last complete display while new images and text load. */
+   ammunition warnings. While a new status waits for images or text, the HUD draws the last status
+   that passed the loading checks. */
 
 #ifndef NEW_HUD_STATE_AND_LAYOUTS_H
 #define NEW_HUD_STATE_AND_LAYOUTS_H
@@ -10,9 +11,14 @@
 /* Space for a message and its terminator, in UTF-16 code units. */
 enum { k_hud_message_text_length = 256 };
 
+// The first warning flash can be shorter or longer to line up with another icon.
+// Later flashes last half a second.
+#define k_warning_icon_flash_seconds 0.5f
+
 struct s_name_buffer;
 
-/* Last fully loaded HUD for each local player. */
+/* Last HUD status that passed the loading checks for each local player.
+   A widget that changes fonts can still need characters when drawn. */
 extern s_hud_player_status g_new_hud_drawn_statuses[k_hud_user_count];
 
 /* Sets the opacity of the HUD of a local player, from 0 for transparent to 1 for opaque. Stores the value
@@ -26,9 +32,10 @@ real __fastcall new_hud_get_opacity(long user_index);
    no saved layouts to draw while the next HUD loads. */
 void __fastcall new_hud_clear_drawn_status(long user_index);
 
-/* Writes target_flags anew from what the unit aims at. object_index names the aiming unit. The flags tell
-   whether the target is a non-hostile unit. At full aim they also give the marks of the target on its
-   model and whether a charged weapon with a HUD layout can track it. */
+/* Rebuilds target_flags for the object the unit aims at. object_index names the aiming unit.
+   One flag identifies a non-hostile unit. At full aim the HUD copies two flags from the selected
+   target on the object's model. It also records whether a charged weapon with a HUD layout can
+   track the target. */
 void __fastcall new_hud_status_set_target_flags(long object_index, s_hud_player_status *status);
 
 /* Resets the HUD for a new map: fully opaque, with no warning sounds and no shield level shown yet. */
@@ -71,11 +78,13 @@ real __fastcall new_hud_icon_pulse_scale(s_interface_pulse const *pulse, bool en
 void __fastcall hud_get_message_text(long string_handle, word *buffer);
 
 /* Fills the weapon record from the first magazine, battery, heat, trigger, barrel and target lock.
-   Writes the weapon's HUD layout tag or NONE to definition_out. */
-void __fastcall new_hud_status_set_weapon(long object_index, long *definition_out, s_hud_weapon_record *record);
+   Writes the weapon's HUD layout tag index or NONE to layout_index_out. */
+void __fastcall new_hud_status_set_weapon(long object_index, long *layout_index_out, s_hud_weapon_record *record);
 
 /* Makes this s_hud_player_status current and returns true if no visible widget has a pending request.
-   The checks request images and text. The stowed weapon is checked both before and after the other weapons. */
+   The checks request images and characters in the font already set for drawing.
+   A widget that selects a different font can still need characters when drawn.
+   The stowed weapon is checked both before and after the other weapons. */
 bool __fastcall new_hud_status_is_loaded(long user_index, byte *status_data);
 
 /* Makes this s_hud_player_status current and draws its weapon, score, unit and seat layouts.

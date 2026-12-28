@@ -29,7 +29,8 @@ long __fastcall particle_system_is_in_sky(s_particle_system_datum *particle_syst
 void __stdcall particle_systems_advance_roots(real dt);
 
 /* For each set bit n in mask, store particle input n in values[n]. Other entries stay unchanged.
-   Use only bits in k_particle_inputs_all. The caller supplies room for k_particle_input_count values. */
+   Use only bits in k_particle_inputs_all. The caller supplies room for k_particle_input_count values.
+   Supply a system when requesting either effect scale. Other inputs give zero if their source is missing. */
 void __stdcall particle_evaluate_inputs(
 	dword mask, s_particle_system_datum *system, s_particle_location_datum *location,
 	s_particle_datum const *particle, real *values);
@@ -47,13 +48,14 @@ void __fastcall particle_location_visit_particles(
 void __stdcall particle_system_emit_particle(
 	s_particle_system_datum *system, point3f const *position, vector3f const *velocity);
 
-/* Queues this system and its children for drawing. Only the locations of the pass can queue a draw: the first person
-   locations when view_pass is true, the world locations otherwise. A transparent draw covers the location that queued
-   it. A material draw covers every location of the system, also those of the other pass.
+/* Queues this system and its children for drawing. Only first person locations can queue a draw when
+   first_person_locations is true, world locations otherwise. Zoom can select the same locations in both passes.
+   A transparent draw covers the location that queued it. A material draw covers every location of the system,
+   including those of the other pass.
    Independently, camera_relative transforms the sort position from camera space and bypasses culling. force_visible
    skips cluster and frustum tests but keeps distance fading outside the sky for locations in world space. */
 void __stdcall particle_system_queue_tree(
-	long system_index, bool view_pass, bool camera_relative, bool force_visible);
+	long system_index, bool first_person_locations, bool camera_relative, bool force_visible);
 
 /* Queues the roots that the current view can see, with their children. view_pass is true for the first person pass,
    which normally is the only one to draw the effects on the viewer's weapon. While the viewer zooms, draws_when_zoomed

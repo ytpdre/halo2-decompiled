@@ -1,11 +1,13 @@
 """Format a run's settings, outcome and kept frames for report.txt."""
 from harness.frame_time import frame_time_text
 from harness.launch import XBE_SETTING
+from harness.outcome import PACE_WINDOW
 from harness.script_copy import DIFFICULTIES, DIFFICULTY_DEFAULT
 
 
 def game_path(f):
-    """A file the game tried to open, by its game path with map names replaced by letters."""
+    """Format a file's drive and path as the game sees them.
+    The caller supplies the path with map names already replaced by letters."""
     return "%s:\\%s" % (f["drive"].rstrip(":") or "?", f["path"].replace("/", "\\"))
 
 
@@ -21,8 +23,11 @@ def file_result(f):
         result = "opened %d, failed %d (%s)" % (opens - failed, failed, f["first failure"] or "?")
     else:
         result = "opened %d time%s" % (opens, "s" if opens != 1 else "")
-    return result + (", %d for writing" % writes if writes else "") + (" [%s]" % f["kind"] if f["kind"] and
-                                                                       f["kind"] != "file" else "")
+    if writes:
+        result += ", %d for writing" % writes
+    if f["kind"] and f["kind"] != "file":
+        result += " [%s]" % f["kind"]
+    return result
 
 
 def report_text(settings, summary, frames):
@@ -158,9 +163,10 @@ def gamepad_lines(steps):
 
 def held_text(held):
     """The frames presented while each press was held (outcome.held_frames)."""
+    around = held[0].get("around", PACE_WINDOW) if held else PACE_WINDOW
     lines = ["presses and the frames presented while each was held (about the game's reads that saw it: a d-pad move "
-             "needs one or two, a stick push one; the pace 20 s around it: the median and longest time between two "
-             "frames and the shortest two frames in a row, in seconds):"]
+             "needs one or two, a stick push one; the pace %g s around it: the median and longest time between two "
+             "frames and the shortest two frames in a row, in seconds):" % around]
     for h in held:
         gaps = [h[k] for k in ("median gap", "longest gap", "shortest two") if h[k] is not None]
         lines.append("  line %-3d %-24s %7.1f to %7.1f s (%4.1f s): %d frames; %s  %s" % (

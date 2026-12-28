@@ -17,15 +17,15 @@ your copy of the game.
 | `python3 port/probe.py` | which game files GCC reads. For the port's Linux compiler use `--compiler clang --target msvc-elf`. Read the count of files that compile in `build/port/probe/summary.txt` |
 | `python3 port/compat/msvc_runtime_test.py` | the compiler layer's runtime: the C library as the game meets it, `new` and `delete`, the reports, 40,000 random numbers printed; `--target msvc --wine` as Windows programs |
 | `python3 port/runtime/settings_test.py` | that each setting the code reads is in [Settings](settings.md) and each one there is read, that the player's file has no other than a PC needs, and that the scripts and the Python programs read it alike |
-| `python3 port/compat/float_unit_test.py` | 162 patterns with and without SSE, 20,000 inputs, the cases the compiler step must leave alone, and its list of functions; `--arm`: the patterns on both kinds of ARM too, in an emulator |
+| `python3 port/compat/float_unit_test.py` | the console's roundings in small functions with and without SSE, 20,000 inputs each, the cases the compiler step must leave alone, and its list of functions; `--arm`: on both kinds of ARM too, in an emulator |
 | `python3 port/compat/start_order_test.py --tag TAG` | whether the order of the files' start-up code can matter: a linked Linux program is started with its own order, the other way round and mixed, stopped where `main` begins, and its variables are compared |
 | `python3 port/runtime/test.py` | the runtime on Linux, and the settings; with `--windows --wine` as Windows programs, and `--windows-library ucrtbase` with Windows's other C library |
 | `python3 port/runtime/linux/test.py` | `check-pc.sh`, `play.sh` and `make-report.sh` on made-up PCs |
 | `python3 port/runtime/pc_check_test.py` | `check-pc.exe` and `make-report.cmd`, under Wine, with faults put in |
 | `python3 port/compat/console_results_test.py` | the game's functions against the console's results. Names after the command (`tree_cells`, `'direction*'`) run those tests alone. With no names it also checks that a playlist's name is copied before its buffer goes away |
-| `python3 port/compat/console_code_test.py --tag TAG` | first [build the console program](../../README.md#build-and-check) and link the Linux game with `--game-opt 2`. The test compares functions that use floats in `build/halo2.exe` and the Linux game on the same made-up inputs. `--all` adds the others it can call. `port/compat/console_code_runner_test.py` tests the comparison itself |
+| `python3 port/compat/console_code_test.py --tag TAG` | first [build the console program](../../README.md#build-and-check) and link the Linux game with `--game-opt 2`. The test compares functions that use floats in `build/halo2.exe` and the Linux game on the same made-up inputs. `--all` adds the others it can call. `port/compat/console_code_runner_test.py` and `port/compat/console_code_registers_test.py` test the comparison itself: how it calls a function, and how it finds the registers in which one takes its arguments |
 | `python3 port/compat/two_forms_test.py` | functions with code under `GAME_BUILD`. Each case says which results must agree with that code switched on and off, and which must differ |
-| `python3 port/compat/network_limits_test.py` | network messages that say more than there is room for: the state of a running game, a request to join, a party's list, a game in the list, voices, and what happens in the game. The game's own functions refuse each. `--wine` and `--arm` run the tests as Windows and ARM programs |
+| `python3 port/compat/network_limits_test.py` | network messages that say more than there is room for: the state of a running game, a request to join, a party's list, a game in the list, voices, and what happens in the game; and messages that speak for another machine. The game's own functions refuse each. `--wine` and `--arm` run the tests as Windows and ARM programs |
 | `python3 port/compat/file_limits_test.py`, `port/compat/level_limits_test.py` | the same for a file that cannot be read back or holds too much, and for a level that somebody made with more of something than the game has room for; also with `--wine` and `--arm` |
 | `python3 port/compat/same_code.py COMMIT` | no test, a comparison for a clean-up of the game's source: whether every function still makes the same code for the port as COMMIT's source does |
 | `python3 port/compat/evaluation_order_test.py` | that no result of the game's source depends on which part of an expression is worked out first, which C++ leaves to the compiler |
@@ -34,6 +34,7 @@ your copy of the game.
 | `python3 port/compat/reciprocal_test.py`, `port/compat/replaced_names_test.py` | the tables of approximate reciprocals, against the processor's own, and the routines the game's assembly blocks call; that the port's function is kept where the game has a body of the same name. `reciprocal_test.py --windows` runs the routines as Windows programs under Wine |
 | `python3 port/compat/x86_in_c_test.py` | that what stands in for x86 on ARM ([Another processor: ARM](../compat/docs/arm.md)) answers like the game's `__asm` blocks and the PC's vector instructions, bit for bit, for a million inputs each; `--every` takes all 2^32 floats where a body has one input; `--arm` runs what stands in on ARM too, in an emulator |
 | `python3 port/compat/not_x86/same_answers.py`, `arm64_test.py` there | the first compares what the game's functions return and write on a PC and on both kinds of ARM. Many need a running game and give [no answer](../compat/not_x86/docs/same_answers.md). The second checks calls between the game's 64-bit ARM code and ordinary C |
+| `python3 port/compat/not_x86/same_levels.py --data DIR --xbe FILE` | the 15 levels of the campaign on a PC and on ARM in an emulator, 400 ticks each, compared after every tick; `--split-screen`: a game of each type for four players. It takes half an hour, most of it the builds and the emulator, and needs your copy of the game |
 | `python3 port/platform/test.py` | the sizes of the platform layer's records |
 | `python3 port/graphics/test.py` | the graphics device, both ways |
 | `python3 port/sound/test.py` | the sound device and the outputs |
@@ -44,7 +45,7 @@ your copy of the game.
 | `python3 port/link/first_start_test.py`, `port/link/player_folder_test.py` | choosing a copy of the game and testing both player folders, including simulated Linux PCs |
 | `port/play/test.py`, `port/winplay/test.py`, `port/menus/test.py`, `port/speed/test.py` | the programs that play |
 | `port/longrun/test.py`, `port/longrun/evening_test.py` | counters that come round; the made-up player that plays an evening, closes the window, pulls gamepads out and presses every key |
-| `python3 port/checks/test.py` | the checkers' marks on the game's pools, page caches, heaps and level data, their reports, the table of values at odd addresses and the list of known places, the comparison of two builds, and each fault mended |
+| `python3 port/checks/test.py` | the checkers' marks on the game's pools, page caches, heaps and level data, the race detector, their reports, the table of values at odd addresses and the list of known places, the comparison of two builds, and each fault mended |
 
 **To play the menus on your own copy**, run `python3 port/menus/run.py --data copy` with the folder
 that holds `maps` in place of `copy`. Status 1 means a path through the menus differed from its script.
@@ -65,6 +66,8 @@ A check may take longer on a busy PC. It may not give another answer. For a new 
   the processor time used, and say so in the check's words.
 - Take free ports from the system, and a folder of its own for each run. Wine's programs in one folder share what they know
   of the display: a test that looks at windows makes one of its own with `port/test_wine_folder.py`.
+- Make a disc image, a folder of the game's files or a map with `port/test_discs.py`: they are made up and small. No
+  test needs a real disc.
 - Write a stand-in program with `port/test_programs.py` when the test has several threads. The system refuses to start a
   file that somebody has open to write to, and a start on another thread can hold it so for a moment.
 

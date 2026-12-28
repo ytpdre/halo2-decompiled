@@ -2,6 +2,7 @@
    c_network_game_session. Its state tells how this machine is linked to the session (e_network_session_state),
    its session_mode what all the members do together (e_network_session_mode).
    A session has one member per machine and up to four players per member.
+   A peer is a member other than the host. The session uses one channel per remote machine.
    The leader chooses what to play. The host sends the roster and settings to the other machines.
    If the host leaves, it can hand the session over or the remaining machines can elect a successor. */
 
@@ -255,7 +256,8 @@ struct s_message_header
 	byte data[sizeof(s_session_id)];
 };
 
-/* The party host publishes the new session's address and key so the other machines can follow. */
+/* The party host publishes the new session's address and key so the other machines can follow.
+   The byte arrays hold the session ID (XNKID), its key (XNKEY) and the host's network address (XNADDR). */
 struct s_session_join_destination
 {
 	long uses_local_addresses;
@@ -295,9 +297,10 @@ struct s_session_parameters
 	long downstream_bandwidth;      /* probe result in bits per second, zero before a result */
 	long estimated_bandwidth;       /* upload in bits per second, zero before the first report, NONE if unknown */
 	long address_translation_mode;  /* e_online_nat_type */
-	/* The mask includes this machine and each peer with a probe result. The next three values
-	   give the minimum, trimmed mean and maximum of the peers' median round-trip times.
-	   Each median is clamped to 50 through k_member_latency_maximum milliseconds. */
+	/* The mask includes this machine and each remote member with a probe result.
+	   The next three values give the minimum, trimmed mean and maximum of the remote
+	   members' median round-trip times. Each median is clamped to 50 through
+	   k_member_latency_maximum milliseconds. */
 	byte member_latency[k_member_latency_word_count * sizeof(long)];
 	long hopper_map_status[k_matchmaking_hopper_count]; /* one e_hopper_map_status per playlist */
 	long online_round_status;                           /* e_online_round_status for the session's round key */
@@ -381,7 +384,7 @@ struct s_session_member
 		};
 		byte properties_block[sizeof(dword) + sizeof(s_session_parameters)];
 	};
-	s_session_id id;                /* party that brought this machine, zero if none supplied */
+	s_session_id party_session_id;  /* party that brought this machine, zero if none supplied */
 	long player_count;
 	long player_indices[MAXIMUM_PLAYERS_PER_MACHINE]; /* NONE for an empty local slot */
 };
@@ -419,10 +422,12 @@ struct s_game_roster_players
 };
 CHECK_SIZE(s_game_roster_players, sizeof(((s_game_options *)0)->players));
 
-/* Each session player keeps two copies, the settings requested by their machine and those
-   assigned by the host. The codec (s_player_message_properties) and lobby (s_matchmaking_player)
-   read the clan name as wide characters and use signed levels so 0xff reads as NONE. s_match_player_properties in
-   session_states.cpp uses different field widths for the copy made when assigning teams. */
+/* Each session player keeps the settings their machine requests and those the host assigns.
+   The codec (s_player_message_properties) and lobby (s_matchmaking_player) read the clan name
+   as wide characters. The codec reads both level bytes as signed, so 0xff means NONE.
+   The lobby reads displayed_level as signed and highest_level as unsigned.
+   s_match_player_properties in session_states.cpp uses different field widths for the copy
+   made when assigning teams. */
 struct s_player_properties
 {
 	wchar_t name[k_session_player_name_length];
@@ -503,7 +508,7 @@ CHECK_OFFSET(s_network_session_membership, players, 0x10d4);
 struct s_network_session_member_state
 {
 	byte is_initialized;
-	bool has_channel;
+	bool has_channel;              /* assigned, even while the connection is opening */
 	bool owes_mode_ack;             /* the host is waiting for this member to confirm the new mode */
 	bool needs_reestablishment;     /* hold updates until the peer reestablishes its connection */
 	long channel_index;             /* observer channel, or NONE */
@@ -599,7 +604,8 @@ CHECK_OFFSET(s_session_peer_map, reachable_mask, 0xb8);
 
 /* The session keeps one of the following records at a time. Times use the network clock in milliseconds. */
 
-/* A joining machine repeats the same request until the host answers. */
+/* A joining machine repeats the same request while it waits for the host's first roster and settings.
+   It needs both to finish joining. The connection and the wait for updates have separate time limits. */
 struct s_network_session_joining_data
 {
 	long host_channel_index;
@@ -680,7 +686,7 @@ struct s_network_session_election_data
 	dword failed_member_mask;       /* initially the former host, then also peers that drop out */
 	union
 	{
-		long answer_times[MAXIMUM_PLAYERS_PER_SESSION]; /* last message from each member */
+		long answer_times[MAXIMUM_PLAYERS_PER_SESSION]; /* time of each member's last valid election proposal */
 		__int64 stack_alignment;    /* the original aligns a local copy of this record to eight bytes */
 	};
 };
@@ -704,9 +710,11 @@ CHECK_SIZE(s_session_refused_player, 0xd);
 class c_network_game_session : public c_network_channel_owner
 {
 public:
-	/* Both tests return true if the live session accepts the channel.
+	/* accepts_channel returns true if the observer should send a packet to keep an idle channel open.
+	   channel_is_trusted returns true if the channel qualifies for a target packet rate and extra
+	   traffic during a bandwidth probe. Both tests require a live session.
 	   A peer accepts only the host's channel. The host accepts any member's channel. */
-	bool channel_is_host_or_local(long channel_index);
+	bool accepts_channel(long channel_index);
 	bool channel_is_trusted(long channel_index);
 
 	/* Return true if the channel may retry its connection. The channel needs a member slot.
@@ -714,8 +722,9 @@ public:
 	   A departing peer cannot retry even with force set. */
 	bool channel_may_retry_connection(long channel_index, bool force);
 
-	/* Announce a connection to the host. On loss, the host clears the peer's saved versions
-	   and a peer losing the host resets refusals and clock requests. Ignores local_sequence. */
+	/* Handle a channel opening or closing. In a live session, a peer announces itself when
+	   its channel to the host opens. On loss, the host clears the peer's saved versions.
+	   A peer losing the host resets refusals and clock requests. The function ignores local_sequence. */
 	void channel_connection_changed(long channel_index, long local_sequence, bool connected);
 
 	/* Return the index of the member that uses this channel, or NONE if no member does.
@@ -855,7 +864,7 @@ public:
 		byte awaiting_mode_acks_byte;
 	};
 	byte unknown765d[3];
-	long previous_mode;             /* session mode before the change awaiting acknowledgement */
+	long previous_mode;             /* mode before a change, or the current mode when a new host asks for confirmation */
 	long mode_ack_start_time;       /* network time in milliseconds when the host began waiting */
 	s_network_session_reservation reservations[MAXIMUM_PLAYERS_PER_SESSION];
 
@@ -869,7 +878,8 @@ public:
 	/* True only for a live session whose leader has requested the end of the game. */
 	byte has_end_request();
 
-	/* Returns the selected playlist or NONE, including when the session is not live. */
+	/* Returns the index of the selected matchmaking playlist, called a hopper.
+	   Returns NONE if the session is not live or no playlist is selected. */
 	long get_hopper_index();
 
 	/* Returns the host's s_session_summary or NULL if the session is inactive or the summary is missing. */
@@ -886,33 +896,38 @@ public:
 	/* Return the game ID for a live session or NONE otherwise. */
 	__int64 get_game_id();
 
-	/* These functions change the host's game settings and return true on success, except for
-	   set_voice_relay_index, which always returns false. Only a live host can make these changes.
+	/* These four functions change game settings and return true if this machine hosts a live session.
+	   Otherwise they return false and leave the settings alone.
 	   Each change advances update_count. The player limit includes split-screen players. */
 	bool set_max_player_count(long player_limit);
 	bool set_game_id(long low, long high);
 	bool clear_end_requested();
 	bool write_initial_random_seed(long seed);
 
-	/* Copies both parts of the starting roster. Passing NULL for roster_machines clears both. */
+	/* Set or clear the starting roster and return true if this machine hosts a live session.
+	   A machine list requires a player list. Passing NULL for roster_machines clears both. */
 	bool set_game_roster(
 		const s_game_roster_machines *roster_machines, const s_game_roster_players *roster_players);
 
-	/* Set the ID under which the online service lists the session.
+	/* Set or clear the online listing ID and return true if this machine hosts a live session.
+	   The online service lists the session under this ID.
 	   NULL clears has_listing_id but leaves the stored ID intact. */
 	bool set_listing_id(const s_session_id *new_listing_id);
 
-	/* Choose the member that relays voice for the others. NONE removes the relay.
-	   Always return false, even when the host changes the relay. */
+	/* Set the voice relay on a live host and always return false.
+	   NONE removes the relay. Each change advances update_count. */
 	bool set_voice_relay_index(long member_index);
 
 	/* Return true if this machine hosts the session.
 	   This includes disbanding, handoff and the new host's transition. */
 	bool is_session_host();
 
-	/* A peer cancels a join or asks to leave. A host seeks a successor or disbands if immediately
-	   is set. During a transition the new host waits for it to finish. During an election an immediate
-	   departure sends a refusal. Closed sessions, pending departures and membership errors do nothing. */
+	/* Begin this machine's departure from the session.
+	   A peer cancels a join or asks to leave. A host seeks a successor unless immediately is set
+	   or there are no peers, in which case it disbands. A new host waits out the transition.
+	   During an election leave(true) only sends a refusal. Otherwise the machine closes the session,
+	   which calls leave(true) to send the refusal before closing.
+	   Closed sessions, pending departures and membership errors do nothing. */
 	void leave(bool immediately);
 };
 #pragma pack(pop)
@@ -924,8 +939,9 @@ CHECK_OFFSET(c_network_game_session, state_data, 0x7420);
 CHECK_OFFSET(c_network_game_session, membership_change_count, 0x7618);
 CHECK_OFFSET(c_network_game_session, awaiting_mode_acks_byte, 0x765c);
 
-/* Clear the shared state block before copying size bytes of the new link state. A smaller
-   record leaves the rest zero. The caller supplies at most SESSION_STATE_DATA_SIZE bytes. */
+/* Switch the session to the new link state and store its data.
+   Clear the shared state block before copying size bytes. A smaller record leaves the rest zero.
+   The caller supplies at most SESSION_STATE_DATA_SIZE bytes. */
 static inline void network_session_enter_state_with_data(
 	c_network_game_session *session, long state, void const *data, long size)
 {
@@ -934,14 +950,16 @@ static inline void network_session_enter_state_with_data(
 	session->state = state;
 }
 
+/* Begins this machine's departure. An immediate request can disband a hosted session. */
 inline void network_session_leave(c_network_game_session *session, bool immediately)
 {
 	session->leave(immediately);
 }
 
-/* Both functions return true when the leader of a live session acts on a request to pass leadership
-   to another member or boot that member. A peer requests the change from the host.
-   Both return false for a missing member or the leader's own machine.
+/* Request a transfer of leadership or the removal of a member and return true if this machine
+   leads a live session and names another member. Both functions return false for a missing
+   member or the leader's own machine. A peer sends the request to the host if it has a channel.
+   It still returns true without one.
    Delegating leadership leaves the host in place. A handoff or disband can prevent removal
    even when the boot request returns true. */
 bool __stdcall network_session_delegate_leader(
@@ -949,43 +967,52 @@ bool __stdcall network_session_delegate_leader(
 bool __stdcall network_session_boot_machine(
 	c_network_game_session *session, const s_session_member_identity *identity);
 
-/* Only the leader of a live session can change these settings. Other calls return false.
-   A leader who hosts the session applies the change directly. On a peer, true means the leader
-   requested the change, even if the host channel is missing. */
+/* The next six functions request changes to session settings. Only the leader of a live
+   session can make a request. Other calls return false. A leader who hosts the session
+   applies the change directly. A peer returns true even if it has no channel to send the request. */
 
-/* Choose between a campaign or custom game and matchmaking (e_party_purpose). */
+/* Request a party purpose and return true if this machine leads a live session.
+   Choose between a campaign or custom game and matchmaking (e_party_purpose). */
 bool network_session_parameters_set_lobby_mode(c_network_game_session *session, long lobby_mode);
 
-/* Ask to end the current game. The host clears the request before the next game. */
+/* Ask to end the current game and return true if this machine leads a live session.
+   The host clears the request before the next game. */
 bool network_session_parameters_request_end(c_network_game_session *session);
 
-/* Select the map by campaign ID, map ID and scenario path.
+/* Request a map selection and return true if this machine leads a live session.
+   Supply the campaign ID, map ID and scenario path.
    The copy truncates the path to leave room for a terminator. */
 bool network_session_parameters_set_map_selection(
 	c_network_game_session *session, long campaign_id, long map_id, const char *scenario_path);
 
-/* Tell the other members whether the leader is editing settings.
-   The function reads only the first byte of leader_edits. */
+/* Request an update to the leader's editing status and return true if this machine leads a live session.
+   The first byte of leader_edits tells the other members whether the leader is editing settings.
+   The function reads only that byte. */
 bool network_session_parameters_set_leader_editing_flags(c_network_game_session *session, const byte *leader_edits);
 
-/* Set the campaign difficulty. Values from 0 to 3 select campaign. NONE selects multiplayer. */
+/* Request a campaign difficulty and return true if this machine leads a live session.
+   Values from 0 to 3 select campaign. NONE selects multiplayer. */
 bool network_session_parameters_set_campaign_difficulty(c_network_game_session *session, short difficulty);
 
-/* Set who can join (e_network_session_privacy). */
+/* Request a change to who can join and return true if this machine leads a live session.
+   Supply an e_network_session_privacy value. */
 bool network_session_parameters_set_privacy(c_network_game_session *session, long privacy);
 
-/* Stops the countdown. Returns true on a live host, even if it had already stopped. */
+/* Stops the countdown and returns true if this machine hosts a live session,
+   even if the countdown has already stopped. */
 bool network_session_stop_countdown(c_network_game_session *session);
 
-/* Asks for a change to the countdown before a game. A peer sends the request to the host.
-   Returns false only outside a live session. True does not mean that the countdown changed.
-   Only the leader can start or stop the countdown. Other members can delay it. Supply seconds
-   remaining, an e_countdown_delay and, for a player delay, a pointer to that player's XUID. */
-bool network_session_start_countdown(
+/* Request a change to the countdown before a game and return true if the session is live.
+   A peer sends the request only if it has a channel to the host. True does not mean that
+   the countdown changed. Only the leader can start or stop the countdown. Other members
+   can shorten or delay it. Supply seconds remaining, an e_countdown_delay and, for a player delay,
+   a pointer to that player's XUID. */
+bool network_session_request_countdown_change(
 	c_network_game_session *session, bool start, long countdown, long mode, const long *delaying_player_id);
 
-/* Copies the session ID, XNKEY, registry slot and local address flag. All outputs are optional.
-   A closed session or one without a key returns false and leaves the outputs alone. */
+/* Copy the session ID, XNKEY, registry slot and local address flag and return true if the
+   session is open and has a key. All outputs are optional. A closed session or one without
+   a key returns false and leaves the outputs alone. */
 bool network_session_get_key(
 	c_network_game_session *session, s_session_id *id, byte *key, long *key_index, long *uses_local_addresses);
 

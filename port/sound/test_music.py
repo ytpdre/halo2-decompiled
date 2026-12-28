@@ -11,10 +11,22 @@ from test_build import OUT
 from test_runs import first_difference
 
 BLOCK_BYTES, BYTES_A_SECOND, BLOCK_PAIRS = 743, 16000, 2048
+PACKET_BYTES = {"whole": 790, "several": 2400, "parts": 620, "streams": 790}
+OBJECT_HEADER_BYTES, CONTAINER_HEADER_BYTES, DATA_HEADER_BYTES = 24, 30, 50
+PACKET_FIELDS = struct.Struct("<HIH")  # padding length, send time and duration
+DURATION_MS = 46
+# ASF packet fields read by next_packet and payload in music.c.
+ERROR_CORRECTION = 0x82  # two bytes follow
+PADDING_LENGTH_16 = 0x10
+MULTIPLE_PAYLOADS = 0x01
+PAYLOAD_WIDTHS = 0x5d  # stream, block number, offset and extra header length take 1, 1, 4 and 1 bytes
+KEY_FRAME = 0x80       # high bit of the stream number
+PAYLOAD_LENGTH_16 = 0x80  # high two bits of the payload count
+INTERLEAVED_S16, INTERLEAVED_FLOAT, PLANAR_S16 = "1", "3", "6"
 SETTINGS = bytes.fromhex("00880000170000000000")
 SILENT_PAIRS = BLOCK_BYTES * 44100 // BYTES_A_SECOND       # the time of a block that is left out
 LASTS_MS, BEFORE_MS = 1857, 1579        # a length that a header gives, and the time it counts before the start
-NAMES = {name: bytes.fromhex(text) for name, text in {
+ASF_OBJECT_IDS = {name: bytes.fromhex(text) for name, text in {
     "container": "3026b2758e66cf11a6d900aa0062ce6c", "file": "a1dcab8c47a9cf118ee400c00c205365",
     "stream": "9107dcb7b7a9cf118ee600c00c205365", "audio": "409e69f84d5bcf11a8fd00805f5c442b",
     "spread": "50cdc3bf8f61cf118bb200aa00b4e220", "data": "3626b2758e66cf11a6d900aa0062ce6c",
@@ -23,7 +35,10 @@ REQUEST_BYTES = 65536           # what the game asks for at a time in the main m
 
 
 def music_block(number, refused=False):
-    """The stand-in reads the block number from the first four bytes and rejects a block whose fifth byte is 255."""
+    """Return a numbered block for the stand-in decoder.
+    The decoder reads the number from the first four bytes. If REFUSED is true, set the fifth byte
+    to 255 so the decoder rejects the block.
+    """
     return struct.pack("<IB", number, 255 if refused else 0) + bytes(
         (number * 7 + i) & 255 for i in range(BLOCK_BYTES - 5))
 
@@ -43,42 +58,49 @@ def music_packets(blocks, layout, size):
     # Zero selects the single-payload header. Other values give the maximum payloads per packet.
     group = {"whole": 0, "streams": 0, "several": 3, "parts": 2}[layout]
     packets = []
+
+    def payload(part):
+        """Pack one block or fragment, including its length only in a multi-payload packet."""
+        stream, number, whole, at, data = part
+        extra_header = struct.pack("<II", whole, 0)  # whole block size and presentation time
+        header = struct.pack("<BBIB", stream | KEY_FRAME, number & 255, at, len(extra_header)) + extra_header
+        return header + (struct.pack("<H", len(data)) if group else b"") + data
+
+    flags = PADDING_LENGTH_16 | (MULTIPLE_PAYLOADS if group else 0)
+    head = bytes([ERROR_CORRECTION, 0, 0, flags, PAYLOAD_WIDTHS])
     for i in range(0, len(parts), group or 1):
-        def payload(part, counted):
-            stream, number, whole, at, data = part
-            return struct.pack("<BBIBII", stream | 0x80, number & 255, at, 8, whole, 0) + \
-                (struct.pack("<H", len(data)) if counted else b"") + data
-        body = b"".join(payload(part, bool(group)) for part in parts[i:i + (group or 1)])
+        pieces = parts[i:i + (group or 1)]
+        body = b"".join(map(payload, pieces))
         if group:
-            body = bytes([len(parts[i:i + group]) | 0x80]) + body
-        # the padding's length in two bytes
-        head = bytes([0x82, 0, 0, 0x10 | bool(group), 0x5d])
-        padding = size - len(head) - 2 - 6 - len(body)
-        packets.append(head + struct.pack("<HIH", padding, i * 46, 46) + body + bytes(padding))
+            body = bytes([len(pieces) | PAYLOAD_LENGTH_16]) + body
+        padding = size - len(head) - PACKET_FIELDS.size - len(body)
+        packets.append(head + PACKET_FIELDS.pack(padding, i * DURATION_MS, DURATION_MS) + body + bytes(padding))
     return b"".join(packets)
 
 
-def music_file(blocks, layout="whole", channels=2, rate=44100, span=1, kind=0x161, lasts=0):
+def music_file(blocks, layout="whole", channels=2, rate=44100, span=1, kind=0x161, lasts=0, lead_ms=BEFORE_MS):
     """Return an ASF file as bytes. LAYOUT controls packet contents. SPAN sets the header's spread field.
-    LASTS gives the playback duration in ms. Zero leaves the duration unspecified.
+    LASTS gives the playback duration in ms after subtracting LEAD_MS. Zero leaves the duration unspecified.
     """
-    size = {"whole": 790, "several": 2400, "parts": 620, "streams": 790}[layout]
+    size = PACKET_BYTES[layout]
     packets = music_packets(blocks, layout, size)
-    wave = struct.pack("<HHIIHHH", kind, channels, rate, BYTES_A_SECOND, BLOCK_BYTES, 16, 10) + SETTINGS
+    wave = struct.pack("<HHIIHHH", kind, channels, rate, BYTES_A_SECOND, BLOCK_BYTES, 16, len(SETTINGS)) + SETTINGS
     spread = struct.pack("<BHHHB", span, BLOCK_BYTES, BLOCK_BYTES, 1, 0)
 
     def piece(name, body):
-        return NAMES[name] + struct.pack("<Q", 24 + len(body)) + body
+        """Prefix an ASF object with its identifier and total byte count."""
+        return ASF_OBJECT_IDS[name] + struct.pack("<Q", OBJECT_HEADER_BYTES + len(body)) + body
+
     objects = [piece("file", bytes(16) + struct.pack("<QQQQQQIIII", 0, 0, len(packets) // size,
-                                                     (lasts + BEFORE_MS) * 10000 if lasts else 0, 0,
-                                                     BEFORE_MS if lasts else 0, 2, size, size, BYTES_A_SECOND * 8)),
+                                                     (lasts + lead_ms) * 10000 if lasts else 0, 0,
+                                                     lead_ms if lasts else 0, 2, size, size, BYTES_A_SECOND * 8)),
                piece("other", bytes(33)),
-               piece("stream", NAMES["audio"] + NAMES["spread"] +
+               piece("stream", ASF_OBJECT_IDS["audio"] + ASF_OBJECT_IDS["spread"] +
                      struct.pack("<QIIHI", 0, len(wave), len(spread), 1, 0) + wave + spread)]
     body = b"".join(objects)
-    header = NAMES["container"] + struct.pack("<QIBB", 30 + len(body), len(objects), 1, 2) + body
-    return header + NAMES["data"] + struct.pack("<Q", 50 + len(packets)) + bytes(16) + \
-        struct.pack("<QH", len(packets) // size, 0x101) + packets
+    header = ASF_OBJECT_IDS["container"] + struct.pack("<QIBB", CONTAINER_HEADER_BYTES + len(body), len(objects), 1, 2)
+    data = ASF_OBJECT_IDS["data"] + struct.pack("<Q", DATA_HEADER_BYTES + len(packets)) + bytes(16)
+    return header + body + data + struct.pack("<QH", len(packets) // size, 0x101) + packets
 
 
 def music_pairs(numbers, channels=2):
@@ -130,6 +152,9 @@ def music_cases(bench):
     blocks, sound = [music_block(n) for n in range(40)], music_pairs(range(40))
     silent = bytes(4 * (LASTS_MS * 44100 // 1000))
     whole = music_file(blocks, lasts=LASTS_MS)
+    # Leave the twelfth packet 100 bytes short.
+    trailing_packets = len(blocks) - 12
+    truncated = whole[:len(whole) - trailing_packets * PACKET_BYTES["whole"] - 100]
     opened = f"open 2 44100 {BYTES_A_SECOND} {BLOCK_BYTES} {SETTINGS.hex()}"
     refused = [music_block(n, n == 7) for n in range(40)]
     cases = [Case("one block a packet, as the game's own", whole, sound, opened),
@@ -138,10 +163,13 @@ def music_cases(bench):
              Case("blocks in three parts over packets", music_file(blocks, "parts"), sound, opened),
              Case("another stream's packets between", music_file(blocks, "streams"), sound, opened),
              Case("one channel", music_file(blocks, channels=1), music_pairs(range(40), 1), opened.replace("open 2", "open 1")),
-             Case("cut short in its 12th packet", whole[:len(whole) - 28 * 790 - 100], music_pairs(range(11)), opened),
+             Case("cut short in its 12th packet", truncated, music_pairs(range(11)), opened),
              Case("a block the decoder refuses", music_file(refused), music_pairs([None if n == 7 else n for n in range(40)]),
                   opened),
              Case("no output playing", whole, silent, MUSIC_TEST_NO_OUTPUT="1"),
+             # Both times need their high words. The duration counts 100 ns ticks, the lead-in counts ms.
+             Case("64-bit duration and lead-in", music_file(blocks, lasts=LASTS_MS, lead_ms=2**32 + 750000),
+                  silent, MUSIC_TEST_NO_OUTPUT="1"),
              Case("no output playing, a header without the length", music_file(blocks), bytes(4 * SILENT_PAIRS * 40),
                   MUSIC_TEST_NO_OUTPUT="1"),
              Case("no decoder on the host", whole, silent, said=MISSING[bench.system],
@@ -154,12 +182,13 @@ def music_cases(bench):
              Case("a header cut short", whole[:200], b"", said=NOT_READ),
              # The callback supplies at most 7,000 bytes. read_plain treats the short read as the end
              # and fills the entire 65,536-byte request with silence.
-             Case("no container: silence", bytes(range(256)) * 300, bytes(65536))]
+             Case("no container: silence", bytes(range(256)) * 300, bytes(REQUEST_BYTES))]
     if bench.system == "windows":
         cases.append(Case("the decoder made ready on another thread while the game waits", whole, sound, opened,
                           MUSIC_TEST_OTHER_THREAD="1"))
     if bench.system == "linux":
-        cases += [Case(f"samples of kind {kind}", whole, sound, opened, MUSIC_STAND_IN_KIND=kind) for kind in ("1", "3", "6")]
+        for kind in (INTERLEAVED_S16, INTERLEAVED_FLOAT, PLANAR_S16):
+            cases.append(Case(f"samples of kind {kind}", whole, sound, opened, MUSIC_STAND_IN_KIND=kind))
         cases.append(Case("the older versions' channel setting", whole, sound, opened, MUSIC_STAND_IN_OLDER="1"))
         cases += library_cases(bench.folder, whole, sound, opened, silent)
     return cases

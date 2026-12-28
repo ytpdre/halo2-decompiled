@@ -1,12 +1,16 @@
-"""The second thread for the drawing (graphics_second.h): second_test.cpp with it off and on. The game's side writes
-over a call's words. The pictures must match however late the second thread comes, except as SECOND_ROUNDED allows."""
+"""Test the second drawing thread in graphics_second.h and check for data races.
+run_second_test compares pictures from second_test.cpp with the thread off and on.
+The game reuses the memory it passes to each call. The pictures must match even when
+the thread runs late, except as SECOND_ROUNDED allows. A separate run deliberately
+overwrites vertices to check that the memory check catches it.
+run_race_test runs second_test.cpp and merge_test.cpp under ThreadSanitizer."""
 
 import concurrent.futures
 import os
 import re
 
 import test_settings
-from card_tests import build_layer_tests
+from card_tests import build_layer_tests, vulkan_line
 from graphics_tools import OUT, ROOM_256, SOFTWARE_VULKAN_DEVICE, build_test, run, run_built
 
 SECOND_TEST = "second_test.cpp"
@@ -24,8 +28,9 @@ SECOND_MODES = {
     "software": {"HALO2_PORT_SECOND_THREAD": "1"},      # the software way keeps to the game's thread
 }
 SECOND_QUEUES = {"off": False, "software": False}       # whether a run queues any call: the others do
-# the runs that show the processor's pixels, which are rounded as the thread has it and the card's are not: their last
-# picture is their own
+# These runs show the processor's pixels. The processor follows the thread's
+# rounding mode, while the card does not. Require all four pictures but compare
+# only the first three with the Vulkan run that has the second thread off.
 SECOND_ROUNDED = ("software", "late, with the backend's check")
 
 # the compiler's own finder of accesses that two threads make in no order, in all of the device: it comes for 64-bit
@@ -58,7 +63,7 @@ def run_second_test(objs, log, report):
         broken = pool.submit(run, SECOND_MODES["check"], "broken", ("broken",))
         got = dict(zip(SECOND_MODES, pool.map(lambda mode: run(SECOND_MODES[mode], mode), SECOND_MODES)))
         broken = broken.result()
-    if "\nbackend vulkan" not in "\n" + got["off"]["output"]:
+    if not vulkan_line(got["off"]["output"]):
         report.append("a second thread for the drawing (%s): NOT RUN: no Vulkan here" % SECOND_TEST)
         return 0
     status = 0
@@ -87,8 +92,12 @@ def run_second_test(objs, log, report):
 
 
 def run_race_test(_objs, log, report):
-    """RACE_TESTS with the second thread on and the device's accesses watched except for the display thread.
-    Returns 0 when the checks pass and no races are reported, or this computer has not what that needs"""
+    """Run RACE_TESTS under ThreadSanitizer with the second drawing thread on.
+    Ignore reports from the display thread. Skip the suite if the compiler
+    cannot build the probe or the probe cannot run. Skip individual programs
+    that do not report a Vulkan backend.
+    Return 0 if all tests that run pass without race reports, including when
+    all tests are skipped. Return 1 if the test build or a check fails."""
     probe = OUT / "race-probe"
     if run(["clang", *RACE_WORDS, "-x", "c", "-", "-o", str(probe)], log, input="int main(void) { return 0; }\n").returncode or \
             run([str(probe)], log).returncode:
@@ -109,7 +118,7 @@ def run_race_test(_objs, log, report):
     status = 0
     for test, program in programs.items():
         result = run_built(program, log, env, "race-" + test.split("_")[0])
-        if "\nbackend vulkan" not in "\n" + result["output"]:
+        if not vulkan_line(result["output"]):
             report.append("accesses without order (%s): NOT RUN: no Vulkan here" % test)
             continue
         states = [state for checks in result["calls"].values() for state, _ in checks]

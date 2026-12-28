@@ -1,5 +1,10 @@
-/* Lights placed by the level, attached to objects or created by effects. The renderer finds them
-   by cluster (region of the level), fades them with distance and draws their beams and lens flares. */
+/* Manages lights placed by the level, attached to objects or created by effects.
+   An attachment follows a marker, a named position and orientation on a node of the object's
+   model. An effect can also make a light follow a node by giving its position and axes
+   relative to that node. This light counts as an effect light even while it follows the object.
+   The light partition lists the lights that reach each cluster, a region of the level.
+   The renderer uses these lists to find lights, fades them with distance and draws their
+   beams and lens flares. */
 
 #ifndef DYNAMIC_LIGHTS_H
 #define DYNAMIC_LIGHTS_H
@@ -47,16 +52,18 @@ bool __fastcall light_is_bright_enough(long index);
 long __fastcall light_find_by_scenario_name(short name_index);
 
 /* Lists the lights that follow the camera in first person and are allowed in this view, and returns
-   their number, at most maximum. NONE for player_index returns zero. Other indices all use the same search. */
-long __fastcall lights_collect_first_person(long player_index, long *indices, long maximum);
+   their number, at most maximum. The interface view (NONE) returns zero.
+   All numbered views use the same search. */
+long __fastcall lights_collect_first_person(long view_index, long *indices, long maximum);
 
 /* Works out the distance fades of every lit light for the current camera. */
 void __fastcall lights_update_distance_fades();
 
 /* Fills in the drawing part of a shape from the light's frame. A sphere has both radii scaled by
-   frame->radius_scale and is drawn with the larger one. The other kinds get their direction, slopes, near
-   and far distances and the sizes at both ends, and a bitmap multiplies their height-to-width ratio by its
-   own. The origin lies at the light, or behind it for a kind that widens from a width of its own. */
+   frame->radius_scale and is drawn with the larger one. Other shapes get their direction, slopes,
+   near and far distances and the sizes at the light and at the far distance. A bitmap multiplies
+   their height-to-width ratio by its own. The origin lies at the light. For a light that widens
+   from a width of its own, the origin moves behind the light if the horizontal slope exceeds 0.0001. */
 void __fastcall light_shape_compute_extents(
 	s_light_frame const *frame, s_light_shape *shape, s_light_settings const *definition);
 
@@ -65,12 +72,15 @@ void __fastcall light_shape_compute_extents(
    or more players also suppresses lights unless marked always enabled. */
 bool __fastcall light_prepare_for_render(long light_index, s_light_shape *shape, bool respect_engine);
 
-/* Queues the lens flare of a lit light allowed in this view, at the first matching marker or at the
-   light itself when no marker is specified. Also queues its beam if defined. */
-void __stdcall light_submit_lens_flare(long light_index, long unused);
+/* Queues the lens flare and beam of a lit light allowed in this view, if defined.
+   An attachment gets a flare at its first matching marker. Other lights get it at the light
+   itself. The callback ignores the requested visibility flags. */
+void __stdcall light_submit_lens_flare(long light_index, long unused_requested_flags);
 
-/* Builds the projections of a light, each a camera of the visibility search: six for a sphere, one for each
-   face of a cube round it, and one along its direction for the other kinds. */
+/* Builds cameras to find the clusters visible from the light and writes the camera count to count.
+   Provide space in entries for six cameras for a sphere, one for each face of a cube around it.
+   Other shapes need one camera looking along the light. For these shapes, a zero origin_offset
+   causes a division by zero when computing the camera bounds. */
 void __stdcall light_shape_build_projections(
 	s_light_frame const *frame, s_light_shape const *shape, s_planar_camera *entries,
 	short *count);
@@ -102,14 +112,15 @@ void __fastcall lights_pool_create();
 long __stdcall lights_reconnect_on_object(long object_index, byte remove_from_partition, byte update);
 
 /* Creates the light of an attachment of an object and returns its index or NONE. The object function
-   named by function_name blends the colors and intensity. color_index selects an object tint.
-   A flare-only light needs a lens flare. A game_type_restriction of 2 allows only game types 4 and 5,
-   which have no name in e_game_loop_state. */
+   named by function_name blends the colors and intensity. color_index selects an object tint, though
+   the blend gives it no weight. A flare-only light needs a lens flare. A game_type_restriction of 2
+   allows only game types 4 and 5, which have no name in e_game_loop_state. */
 long __stdcall light_create_for_attachment(
 	long tag_index, long object_index, short attachment_index, long function_name, short color_index);
 
-/* Updates every light. One in the cluster partition is taken out and connected again if its object is
-   updated after the physics, and one past its lifetime is deleted. */
+/* Updates every light and deletes lights past their lifetime. If an object's late update flag
+   requests an update after physics, removes its connected lights from the cluster partition
+   and connects them again. */
 void __fastcall lights_advance_tick();
 
 /* Creates the light of an effect part, in the world or on a node of an object, and returns its index or

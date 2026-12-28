@@ -2,7 +2,9 @@
 // Sends queued events to one machine and dispatches received events.
 // The players on that machine supply the viewpoints used to rate outgoing changes (collect_observers).
 // For outgoing events, start at list_candidates. For incoming events, start at read_blocks.
-// The last functions answer for all channels of a packet: whether they have work and how many bits their ends take.
+// The last functions answer for all channels of a packet. They tell whether the channels have work
+// and how many bits their ends take.
+// network_heap_allocate supplies memory for events, simulation entities and network stream fragments.
 
 #include "base_definitions.h"
 #include <string.h>
@@ -48,17 +50,17 @@ bool c_replication_event_channel::has_pending_work()
 	return pending > 0;
 }
 
-// Returns how long an event has been in the queue, in milliseconds of the network clock.
+// Returns the network milliseconds since replication_node_start gave the event to its recipients.
 static __forceinline long replication_node_get_age(s_replication_event_node const *node)
 {
 	bool fixed_time = g_network_time_is_fixed;
-	long queued_at = node->time;
+	long started_at = node->time;
 	long now;
 	if (fixed_time)
 		now = g_network_time_fixed_value;
 	else
 		now = GetTickCount();
-	return now - queued_at;
+	return now - started_at;
 }
 
 // Gets the event's priority for these observers and the estimated size of its payload in bits.
@@ -70,8 +72,10 @@ static __forceinline void replication_node_get_priority(c_replication_event_chan
 }
 
 // Lists the events that this machine still needs and that have positive priority, as s_replication_event_candidate
-// in entries. Returns their number, at most max_count. An event already in flight is left out: a bit in
-// in_flight_mask means that a packet carries it and the delivery is still open. Also drops expired events.
+// in entries. Returns their number, at most max_count. Skips events already in flight. A bit in in_flight_mask
+// means that a packet carries the event and delivery is still open.
+// Drops expired events for this machine. An event can delay deletion of the entities it names.
+// The last recipient to finish with the event releases those holds and removes it from the queue.
 // @retail 0x970b0
 long c_replication_event_channel::list_candidates(long observers, long max_count, void *entries)
 {
@@ -134,11 +138,11 @@ long c_replication_event_channel::list_candidates(long observers, long max_count
 					}
 					else
 					{
-						// An event that no longer matters to this machine and is old enough gets a timeout of zero,
-						// unless it has one. The timeout is shared, so every recipient still waiting drops the
-						// event at its next check.
-						long queued_at = node->time;
-						if (time_now() - queued_at >= g_network_configuration.irrelevant_event_expiry_time &&
+						// An event that no longer matters to this machine and is old enough gets a timeout of zero
+						// unless it already has a timeout. All recipients share the timeout. Each drops the event
+						// at its next check unless a packet carrying it is still in flight for that recipient.
+						long started_at = node->time;
+						if (time_now() - started_at >= g_network_configuration.irrelevant_event_expiry_time &&
 							node->timeout == NONE)
 							node->timeout = k_expire_event_immediately;
 					}
@@ -279,7 +283,8 @@ PRIVATE __forceinline long replication_event_read_data(c_replication_event_chann
 }
 
 // Reads events into separate blocks until a clear bit ends the channel. Returns an e_replication_read_error.
-// The caller must release completed blocks even on error.
+// count_out gives the number of completed blocks even on error.
+// The caller must free any payloads those blocks still hold.
 // @retail 0x974c0
 long c_replication_event_channel::read_blocks(dword key, s_bitstream *stream, long max_blocks,
 	s_replication_receive_block *blocks, long *count_out)
@@ -311,7 +316,8 @@ long c_replication_event_channel::read_blocks(dword key, s_bitstream *stream, lo
 				break;
 			}
 
-			// Each presence bit controls whether an index and salt follow.
+			// Each presence bit controls whether an index and salt follow. The salt distinguishes
+			// successive occupants of one entity slot.
 			long *payload_count = (long *)&blocks;
 			*payload_count = 0;
 			dword handles[k_event_entity_limit];
@@ -342,7 +348,8 @@ long c_replication_event_channel::read_blocks(dword key, s_bitstream *stream, lo
 			block->definition_index = type;
 			block->count = decoded_count;
 			if (decoded_count > 0)
-				memcpy(block->data, payload, decoded_count * (long)sizeof(s_replication_payload_item));
+				memcpy(block->items, payload, decoded_count * (long)sizeof(s_replication_payload_item));
+			// Events use the first two 32-bit slots in the shared reference array for handles.
 			((dword *)block->event_references)[0] = handles[0];
 			((dword *)block->event_references)[1] = handles[1];
 		}
@@ -358,8 +365,9 @@ void c_replication_event_channel::apply_block(s_replication_receive_block *block
 	// Read the argument from its stack slot before dispatch.
 	s_replication_receive_block *volatile *block_address = &block;
 	s_replication_receive_block *received = *block_address;
+	// The dispatch interface takes both the entity handles and the payload items as 32-bit words.
 	owner->manager->apply_event(received->definition_index, (dword *)&received->event_references[0],
-		received->count, (dword *)received->data);
+		received->count, (dword *)received->items);
 }
 
 // Frees the record of the events that a packet carried.
@@ -437,8 +445,8 @@ void c_replication_event_channel::packet_retired(long key, bool is_delivered)
 	settle_packet_events(key, is_delivered);
 }
 
-// Collects the observers of a view: the places and aims of up to four players on that machine, by which changes are
-// rated. A player without a unit can use the previous unit. The view of a host has none.
+// Returns the positions and aim directions used to rate changes for up to four players on the client machine.
+// A player without a unit can use the previous unit. The view of a host has no observers.
 // @retail 0x97830
 s_replication_observer_set *c_replication_relevance_source::collect_observers()
 {
@@ -451,8 +459,8 @@ s_replication_observer_set *c_replication_relevance_source::collect_observers()
 	{
 		observers.is_unsynchronized = view->is_synchronized == 0;
 		observers.player_mask = view->player_mask;
-		s_current_game *options = g_current_game;
-		if (options != 0 && options->is_running != 0)
+		s_current_game *current_game = g_current_game;
+		if (current_game != 0 && current_game->is_running != 0)
 		{
 			s_record_pool *headers = g_object_headers;
 			for (long user_index = 0; user_index < MAXIMUM_PLAYERS_PER_MACHINE; user_index++)
@@ -503,7 +511,8 @@ void c_replication_relevance_source::get_update_interval(long control_index, lon
 		simulation_object_get_update_interval(unit_index, (s_relevance_observers const *)observer_set, relevance, update_interval);
 }
 
-// Tells whether a locally owned entity is marked for deletion.
+// Returns true if the recipient's channel holds this handle and the entity is locally owned and marked for deletion.
+// A different occupant of the same slot does not qualify.
 // @retail 0x979f0
 bool replication_entity_is_being_deleted(c_replication_relevance_source *source, long handle)
 {

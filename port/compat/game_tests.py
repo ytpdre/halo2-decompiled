@@ -43,18 +43,25 @@ class Compiler:
 
 
 def run(command, text=True):
-    return subprocess.run(command, capture_output=True, **({"text": True, "errors": "replace"} if text else {}))
+    return subprocess.run(command, capture_output=True, text=text, errors="replace" if text else None)
+
+
+# Byte offsets in the ELF32 file header and in each section header.
+ELF32_SECTION_TABLE_OFFSET = 32
+ELF32_SECTION_ENTRY_SIZE_OFFSET = 46  # The section count immediately follows the entry size.
+ELF32_SECTION_TYPE_OFFSET = 4
+SHT_STRTAB = 3
 
 
 def rename(path):
     """Replace @ with ~ in the object's string tables.
     GNU ld treats @ as a version separator and can merge distinct Microsoft names with the same prefix."""
     data = bytearray(path.read_bytes())
-    table, = struct.unpack_from("<I", data, 32)
-    size, count = struct.unpack_from("<HH", data, 46)
+    table, = struct.unpack_from("<I", data, ELF32_SECTION_TABLE_OFFSET)
+    size, count = struct.unpack_from("<HH", data, ELF32_SECTION_ENTRY_SIZE_OFFSET)
     for i in range(count):
-        kind, _, _, start, length = struct.unpack_from("<IIIII", data, table + i * size + 4)
-        if kind == 3:  # a table of names
+        kind, _, _, start, length = struct.unpack_from("<IIIII", data, table + i * size + ELF32_SECTION_TYPE_OFFSET)
+        if kind == SHT_STRTAB:
             data[start:start + length] = data[start:start + length].replace(b"@", b"~")
     path.write_bytes(data)
 
@@ -105,3 +112,13 @@ def words_of(source, mark):
     """What the lines "// @MARK ..." at the head of a test say."""
     head = re.match(r"(?://[^\n]*\n)*", Path(source).read_text()).group(0)
     return re.findall(r"^// @%s (.*)$" % mark, head, re.M)
+
+
+def directive_words(source, mark):
+    """Split all occurrences of a directive into words in source order."""
+    return [word for line in words_of(source, mark) for word in line.split()]
+
+
+def sources_for(test):
+    """Return the test followed by the files named in its @with lines."""
+    return [str(test)] + directive_words(test, "with")

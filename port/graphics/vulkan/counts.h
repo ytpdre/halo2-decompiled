@@ -1,7 +1,7 @@
 /* port/graphics/vulkan/counts.h: counts of the backend's work, for the notes beside a frame file and for the tests
-   (graphics_test_calls.h and graphics_vulkan.h say what each number of a list is). Three functions do other work:
-   the device calls port_vulkan_forget_all as the game lets it go, a busy test calls port_vulkan_memory_marked, as the
-   game may write a texture's memory after it, and port_vulkan_computes tells whether the queue runs compute shaders.
+   (graphics_test_calls.h and graphics_vulkan.h say what each number of a list is).
+   Device release and shutdown also discard target images here. A busy test calls port_vulkan_memory_marked
+   because the game may write a texture's memory afterward. port_vulkan_computes reports queue support for compute shaders.
    Part of graphics_vulkan.c. */
 
 void port_vulkan_submit_counts(unsigned long counts[3])
@@ -13,13 +13,19 @@ void port_vulkan_submit_counts(unsigned long counts[3])
 	pthread_mutex_unlock(&port_vulkan_lock);
 }
 
-void port_vulkan_forget_all(void)
+/* Discard every target image on device release or shutdown. The caller holds the backend lock. */
+static void port_vk_destroy_target_images(void)
 {
 	int i;
+	for (i = 0; i < PORT_VULKAN_IMAGES; i++)
+		port_vk_image_destroy(&port_vulkan_images[i]);
+}
+
+void port_vulkan_forget_all(void)
+{
 	pthread_mutex_lock(&port_vulkan_lock);
 	if (port_vulkan_state > 0)
-		for (i = 0; i < PORT_VULKAN_IMAGES; i++)
-			port_vk_image_destroy(&port_vulkan_images[i]);
+		port_vk_destroy_target_images();
 	port_vk_carried.count = 0;
 	pthread_mutex_unlock(&port_vulkan_lock);
 }
@@ -30,17 +36,16 @@ void port_vulkan_texture_compare_counts(unsigned long counts[4])
 {
 	int i;
 	pthread_mutex_lock(&port_vulkan_lock);
-	counts[0] = port_vk_compare_count[0];
-	counts[1] = port_vk_compare_count[1];
-	counts[2] = port_vk_compare_count[2];
+	memcpy(counts, port_vk_compare_count, sizeof(port_vk_compare_count));
 	counts[3] = 0;
 	for (i = 0; i < port_vk_texture_top; i++)
 		counts[3] += port_vk_textures[i].kept_size;
 	pthread_mutex_unlock(&port_vulkan_lock);
 }
 
-/* The textures whose bytes or palette lie over this memory are marked: each one's epoch is set to none, so its next draw
-   compares its bytes with the kept copy. How many were */
+/* Marks textures whose bytes or palette overlap this memory and returns the number newly marked.
+   Clearing a texture's comparison epoch makes its next draw compare its bytes with the saved copy.
+   Textures whose epoch is already clear do not count again. */
 unsigned port_vulkan_memory_marked(void const *bits, size_t bytes)
 {
 	BYTE const *low = (BYTE const *)bits, *high = low + bytes;
@@ -65,7 +70,7 @@ unsigned port_vulkan_memory_marked(void const *bits, size_t bytes)
 			if (!texture->used || !texture->compared_epoch)
 				continue;
 			if ((texture->kept_low < high && low < texture->kept_high) ||
-				(palette && palette < high && low < palette + 256 * sizeof(DWORD)))
+				(palette && palette < high && low < palette + PORT_VK_PALETTE_BYTES))
 			{
 				texture->compared_epoch = 0;
 				marked++;
@@ -83,10 +88,8 @@ unsigned port_vulkan_memory_marked(void const *bits, size_t bytes)
    failed attempts to stage texels as bytes. The lighter path can retry with rounded bytes. */
 void port_vulkan_texture_byte_counts(unsigned long long counts[4])
 {
-	int i;
 	pthread_mutex_lock(&port_vulkan_lock);
-	for (i = 0; i < 4; i++)
-		counts[i] = port_vk_byte_counts[i];
+	memcpy(counts, port_vk_byte_counts, sizeof(port_vk_byte_counts));
 	pthread_mutex_unlock(&port_vulkan_lock);
 }
 
@@ -102,12 +105,13 @@ void port_vulkan_texture_room_counts(unsigned long long counts[4])
 	pthread_mutex_unlock(&port_vulkan_lock);
 }
 
-/* the images of fours made, their fillings */
+/* Returns the number of images created and the number of times they are filled.
+   Each image texel packs the bytes of the four neighboring texels used for a filtered read
+   (texel_formats.h). */
 void port_vulkan_texture_four_counts(unsigned long long counts[2])
 {
 	pthread_mutex_lock(&port_vulkan_lock);
-	counts[0] = port_vk_four_counts[0];
-	counts[1] = port_vk_four_counts[1];
+	memcpy(counts, port_vk_four_counts, sizeof(port_vk_four_counts));
 	pthread_mutex_unlock(&port_vulkan_lock);
 }
 
@@ -115,22 +119,18 @@ void port_vulkan_texture_four_counts(unsigned long long counts[2])
    because their hashes differ and entries with matching hashes. */
 void port_vulkan_lookup_counts(unsigned long long counts[3])
 {
-	int i;
 	pthread_mutex_lock(&port_vulkan_lock);
-	for (i = 0; i < 3; i++)
-		counts[i] = port_vk_lookups[i];
+	memcpy(counts, port_vk_lookups, sizeof(port_vk_lookups));
 	pthread_mutex_unlock(&port_vulkan_lock);
 }
 
 /* counts[0..1] give texture comparisons and bytes compared.
    counts[2..5] give target comparisons, depth comparisons among them,
    target comparisons that found changes and total target bytes compared. */
-void port_vulkan_memory_compare_counts(unsigned long long counts[6])
+void port_vulkan_memory_compare_counts(unsigned long long counts[PORT_COMPARED_COUNTS])
 {
-	int i;
 	pthread_mutex_lock(&port_vulkan_lock);
-	for (i = 0; i < 6; i++)
-		counts[i] = port_vk_memory_compares[i];
+	memcpy(counts, port_vk_memory_compares, sizeof(port_vk_memory_compares));
 	pthread_mutex_unlock(&port_vulkan_lock);
 }
 
@@ -160,10 +160,12 @@ unsigned long port_vulkan_depth_carried(void)
 	return count;
 }
 
-/* shadow maps' raw depths made on the host device, such reads
-   left to the way through the memory, reads of raw depths made at an
-   earlier draw (the map unchanged since), and reads of a depth buffer's
-   words made at an earlier draw */
+/* Reports how the backend supplies depth textures.
+   counts[0] counts conversions to raw shadow map depths on the host device.
+   counts[1] counts raw depth reads that go through video memory.
+   counts[2] counts reads that reuse raw depths from an earlier draw because
+   the shadow map is unchanged.
+   counts[3] counts reads that reuse depth buffer words from an earlier draw. */
 void port_vulkan_shadow_raw_counts(unsigned long counts[4])
 {
 	pthread_mutex_lock(&port_vulkan_lock);
@@ -175,11 +177,9 @@ void port_vulkan_shadow_raw_counts(unsigned long counts[4])
 }
 
 /* The seven counts follow the PORT_CARRY_ enum in carried_ranges.h, from PARKED through TURNS. */
-void port_vulkan_carry_counts(unsigned long counts[7])
+void port_vulkan_carry_counts(unsigned long counts[PORT_CARRY_COUNTS])
 {
-	int i;
 	pthread_mutex_lock(&port_vulkan_lock);
-	for (i = 0; i < PORT_CARRY_COUNTS; i++)
-		counts[i] = port_vk_carry_count[i];
+	memcpy(counts, port_vk_carry_count, sizeof(port_vk_carry_count));
 	pthread_mutex_unlock(&port_vulkan_lock);
 }

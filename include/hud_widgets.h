@@ -47,10 +47,10 @@ enum e_hud_widget_input
 	_hud_input_out_of_grenades, /* Tests only the selected grenade type. */
 	_hud_input_first_grenade_count,
 	_hud_input_second_grenade_count,
-	_hud_input_seconds_while_shield_low,
+	_hud_input_game_seconds_if_shield_low,
 	_hud_input_camouflage_left = 24,
-	_hud_input_unused_32 = 32,
-	_hud_input_unused_33,
+	_hud_input_zero_32 = 32,
+	_hud_input_zero_33,
 
 	_hud_input_loaded_rounds = 48,
 	_hud_input_heat,
@@ -59,14 +59,14 @@ enum e_hud_widget_input
 	_hud_input_barrel_cycle,
 	_hud_input_is_overheated,
 	_hud_input_loaded_fraction,
-	_hud_input_seconds_while_overheated,
+	_hud_input_game_seconds_if_overheated,
 	_hud_input_battery_fraction, /* Fraction remaining, as for battery_percent expressed in percent. */
 	_hud_input_target_fraction, /* Lock acquisition progress. Zero again once the target is locked. */
 
 	_hud_input_score_fraction = 64,
 	_hud_input_rival_score_fraction,
-	_hud_input_shown_lead,
-	_hud_input_charge_fraction,
+	_hud_input_shown_lead, /* With scores visible, moves between zero and one (leading) in half a second. */
+	_hud_input_charge_fraction, /* Charge of the bomb the player holds in Assault, or capture progress in Territories. */
 
 	k_hud_widget_input_count = 4
 };
@@ -81,6 +81,8 @@ enum e_hud_condition_mask
 	k_hud_condition_mask_count
 };
 
+/* The player's model selects the HUD style. The alternate style uses a second set of images,
+   colors and sounds. See new_hud_is_alternate_style. */
 enum e_hud_unit_conditions
 {
 	k_hud_unit_always_flag = 1 << 0,
@@ -99,6 +101,9 @@ enum e_hud_unit_conditions
 	k_hud_unit_alternate_style_flag = 1 << 13
 };
 
+/* These conditions come from the player's target flags. At full primary aim strength, the HUD
+   copies the first and second marks from the selected model target's lock_on_flags.
+   The target check leaves the unset flag clear. */
 enum e_hud_target_conditions
 {
 	k_hud_aims_at_not_hostile_flag = 1 << 0,
@@ -150,7 +155,9 @@ enum e_hud_bitmap_widget_flags
 	k_hud_bitmap_extend_flag = 1 << 4
 };
 
-/* s_new_hud_bitmap_widget::color_source: which values of the status the shader gets as its colors. */
+/* s_new_hud_bitmap_widget::color_source selects the colors for the shader.
+   Player, rival and zone colors come from the HUD status. The first shield layer uses
+   the HUD style's colors. The other layers use a fixed palette. */
 enum e_hud_color_source
 {
 	_hud_color_player_appearance = 1,
@@ -199,8 +206,11 @@ CHECK_SIZE(s_widget_transform_block, 0x8);
 CHECK_OFFSET(s_widget_transform_block, count, 0x0);
 CHECK_OFFSET(s_widget_transform_block, address, 0x4);
 
-/* A widget shows if one of the required conditions holds and none of the excluded ones. The limits
-   apply to the weapon of the layout and set three bits of its weapon conditions. */
+/* A widget shows if one of the required conditions holds and none of the excluded ones.
+   The limits apply to the weapon of the layout and set three bits of its weapon conditions.
+   The depleted flag has a separate test. It requires a spent battery or an empty magazine
+   and empty reserve that both have capacity. When the HUD decides whether to suggest a weapon
+   change, weapon_status_is_depleted also accepts an empty reserve with no capacity. */
 struct s_condition_masks
 {
 	word required[k_hud_condition_mask_count];
@@ -274,7 +284,9 @@ struct s_text_widget : s_hud_widget
 {
 	byte unknown20[0x4];
 	long shader_tag_index;
-	long text; /* Message or numeric function ID. Zero skips the widget. */
+	long text; /* Zero skips the widget. A label uses a message ID. A number uses a string ID
+	              that names the value to read with new_hud_function_evaluate.
+	              A widget that shows the talker's name needs only a nonzero value. */
 	word alignment; /* e_hud_text_alignment */
 	byte unknown2e[0x2];
 	char fonts[k_hud_layout_size_count];

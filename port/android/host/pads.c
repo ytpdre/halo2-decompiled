@@ -1,9 +1,15 @@
 /* Game threads copy the app's pad snapshots into input.c and send
-   motor speeds back. The app can update the snapshots even while
-   the game is loading, paused or shutting down. */
+   motor speeds back. A read of the first pad also picks up a tap
+   during a film or a turn of the phone.
+   The app can update the snapshots even while the game is loading,
+   paused or shutting down. */
 #include "app_internal.h"
+#include "tilt.h"
 #include "../../runtime/host_input.h"
 #include "../../runtime/host_settings.h"
+
+/* Indices in the analog button array defined by runtime/host_input.h. */
+enum { BUTTON_A = 0, BUTTON_X = 2, BUTTON_Y = 3 };
 
 static unsigned present; /* One bit per pad that input.c knows about. */
 static int enabled, swap_xy_buttons;
@@ -13,6 +19,7 @@ void port_android_film(int shown)
 	pthread_mutex_lock(&session->input);
 	session->film = shown;
 	session->tap = 0;
+	session->tilt = (struct port_tilt_turn){0};
 	pthread_mutex_unlock(&session->input);
 }
 
@@ -34,15 +41,16 @@ static void update_pad(int port, int reading)
 		   Polling for connections leaves the tap pending. */
 		if (reading && port == 0 && session->tap)
 		{
-			pad.analog[0] = 255;
+			pad.analog[BUTTON_A] = 255;
 			session->tap = 0;
 		}
 		if (swap_xy_buttons)
 		{
-			unsigned char x = pad.analog[2];
-			pad.analog[2] = pad.analog[3];
-			pad.analog[3] = x;
+			unsigned char x = pad.analog[BUTTON_X];
+			pad.analog[BUTTON_X] = pad.analog[BUTTON_Y];
+			pad.analog[BUTTON_Y] = x;
 		}
+		port_gamepad_touch(port, pad.touch);
 		port_gamepad_set_state(port, pad.buttons, pad.analog,
 			pad.left_x, pad.left_y, pad.right_x, pad.right_y);
 	}
@@ -54,9 +62,12 @@ static void update_pad(int port, int reading)
 	pthread_mutex_unlock(&session->input);
 }
 
+/* Brings a pad up to date just before the game reads it. The phone's turn belongs to the first one. */
 static void read_pad(int port)
 {
 	update_pad(port, 1);
+	if (port == 0)
+		port_android_tilt_read();
 }
 
 static void motors(void)
@@ -83,6 +94,7 @@ void port_android_pads(void)
 	if (!port_setting_off("HALO2_PORT_GAMEPADS"))
 	{
 		swap_xy_buttons = port_setting_number("HALO2_PORT_GAMEPAD_SWAP_XY", 0) == 1;
+		port_android_tilt_settings();
 		port_gamepad_backend_calls(read_pad, motors);
 		enabled = 1;
 		port_android_changes();

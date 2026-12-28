@@ -2,6 +2,10 @@
 // An actor runs a stack of up to four behaviors. Each group chooses a child for the next level.
 // The deepest behavior directs movement and sets the controls. The handler table and several behaviors'
 // callbacks are here. Start at actor_behavior_start_at_level to see how a behavior replaces others on the stack.
+// Each level has a slot for the behavior's state. The evaluators here ignore the low byte of the proposed
+// slot's address. A prop reference records what the actor knows about an object.
+// The callbacks below the table handle retreat, visits to fallen allies, point circuits, waiting,
+// boarding, weapon deployment and close approaches.
 
 #include "unit_request_dispatch.h"
 #include "base_definitions.h"
@@ -71,6 +75,7 @@
 #include "ai_team_sides.h"
 #include "props.h"
 #include "object_script_values.h"
+#include "port_differences.h"
 
 enum
 {
@@ -81,11 +86,10 @@ enum
 	_flight_steering_reset = 0,
 	_firing_position_search_combat = 0,
 	k_retreat_path_exclusion_limit = 4,
-	_ignore_firing_direction = 1,
-	_request_retreat_animation = 0
+	_ignore_firing_direction = 1
 };
 
-#define k_vehicle_exit_delay_seconds 1.0f
+#define k_vehicle_exit_check_delay_seconds 1.0f
 #define k_player_vehicle_delay_seconds 0.5f
 #define k_vehicle_collect_delay_seconds 2.5f
 #define k_body_visit_distance_squared 4.0f
@@ -94,7 +98,7 @@ enum
 #define k_approach_radius 2.5f
 #define k_reposition_distance 1.75f
 #define k_resume_approach_distance 3.75f
-#define k_enemy_exclusion_radius 3.75f
+#define k_enemy_distance_bonus_radius 3.75f
 #define k_settle_distance 1.25f
 
 extern s_slot_group_handler g_actor_behavior_wait;
@@ -121,7 +125,7 @@ s_slot_child g_actor_behavior_root_child_table[] =
 	{_behavior_vehicle_escape, k_child_can_interrupt_flag, NONE, {0}, 0, 0, 0},
 	{_behavior_vehicle_halt, k_child_can_interrupt_flag, NONE, {0}, 0, 0, 0},
 	{_behavior_vehicle_crouch, k_child_can_interrupt_flag, NONE, {0}, 0, 0, 0},
-	{_behavior_vehicle_exit, k_child_can_interrupt_flag, _vehicle_exit_timer, {0}, k_vehicle_exit_delay_seconds, 0, 0},
+	{_behavior_vehicle_exit, k_child_can_interrupt_flag, _vehicle_exit_timer, {0}, k_vehicle_exit_check_delay_seconds, 0, 0},
 	{_behavior_cover_group, k_child_can_interrupt_flag, NONE, {0}, 0, 0, 0},
 	{_behavior_player_vehicle, k_child_can_interrupt_flag, _player_vehicle_timer, {0}, k_player_vehicle_delay_seconds, 0, 0},
 	{_behavior_vehicle_enter, k_child_can_interrupt_flag, NONE, {0}, 0, 0, 0},
@@ -143,11 +147,8 @@ s_slot_group_handler g_actor_behavior_root =
 		actor_behavior_priority_minimum, actor_behavior_evaluate_continue, 0, 0, NONE, {0},
 		0, 0, 0, 0, 0, 0, 0
 	},
-#if GAME_BUILD
-	actor_behavior_choose_prioritized, (long)NUMBEROF(g_actor_behavior_root_child_table), g_actor_behavior_root_child_table
-#else
-	0, 0, 0
-#endif
+	PORT_OR_CONSOLE(actor_behavior_choose_prioritized, 0), PORT_OR_CONSOLE((long)NUMBEROF(g_actor_behavior_root_child_table), 0),
+	PORT_OR_CONSOLE(g_actor_behavior_root_child_table, 0)
 };
 
 s_slot_action_handler g_actor_behavior_idle =
@@ -162,6 +163,8 @@ s_slot_action_handler g_actor_behavior_idle =
 
 // Behavior numbers index this table directly. Empty entries keep later handlers at their assigned indices.
 // Triggers share the handler's first five fields, so their entries cast the trigger itself to a handler.
+// The default, wait and keep distance handlers start with zero masks. Startup supplies their allowed
+// alert states and movement modes. See the mask initializers in port_startup_values.h.
 s_slot_handler *g_actor_behavior_handler_table[k_slot_type_count] =
 {
 	/* 0x00 */ NULL,
@@ -386,7 +389,8 @@ bool actor_behavior_start_at_level(long actor_index, short type, s_slot *state, 
 }
 
 /* Returns true if it queues a temporary request to try an extra child of the group.
-   A full queue admits the request only if its priority exceeds the lowest priority already there.
+   The queue compares and stores queue_priority as a signed short. A full queue admits the request
+   only if that value exceeds the lowest priority already there.
    When the group chooses, the child's handler supplies its priority. A trigger gets high priority
    when it selects an eligible behavior. */
 // @retail 0x1a8220
@@ -461,7 +465,7 @@ short __stdcall actor_behavior_priority_minimum(long)
 	return k_actor_priority_minimum;
 }
 
-// Use the same alert stance as combat.
+// Starts the default behavior in the same alert stance as combat and always returns true.
 // @retail 0x1a8380
 bool __stdcall actor_behavior_default_start(long actor_index, s_slot *)
 {
@@ -500,7 +504,7 @@ void __stdcall actor_behavior_retreat_update_controls(long actor_index, s_slot *
 	actor->aiming_mode = _actor_aim_to_fire;
 	actor->aiming_direction_type = _actor_direction_path;
 	actor->firing_override_flags[_ignore_firing_direction] = true;
-	actor->animation_mode_flags[_request_retreat_animation] = true;
+	actor->animation_mode_flags[_actor_mode_request_retreat] = true;
 	actor->should_crouch_at_rest = true;
 	actor->unused_retreat_flag = true;
 	actor->should_weave = true;
@@ -531,6 +535,7 @@ void __stdcall actor_behavior_retreat_update_controls(long actor_index, s_slot *
 	}
 }
 
+// Returns the squared distance to the visit point, including the height difference.
 static inline real actor_behavior_distance_squared3d(point3f const *from, point3f const *to)
 {
 	real dx = from->x - to->x;
@@ -552,7 +557,7 @@ void __stdcall actor_behavior_visit_ally_body_control(long actor_index, s_slot *
 	real distance_squared;
 
 	// A point attached to an object must first be brought into world space.
-	if (destination->output_index == NONE)
+	if (destination->binding_index == NONE)
 	{
 		vector3f offset;
 
@@ -572,7 +577,7 @@ void __stdcall actor_behavior_visit_ally_body_control(long actor_index, s_slot *
 		path_point_get_world_position(destination, &point);
 		distance_squared = actor_behavior_distance_squared3d(&actor->position, &point);
 	}
-	// Stop within one unit of the body.
+	// Request a hold within one unit of the saved visit point.
 	if (state->visit.radius * state->visit.radius > distance_squared)
 		actor_hold_position(actor_index);
 	if (state->visit.prop_ref_index != NONE)
@@ -611,7 +616,8 @@ void __stdcall actor_behavior_visit_ally_body_control(long actor_index, s_slot *
 bool __stdcall actor_behavior_point_circuit_move(long actor_index, s_slot *slot);
 bool __stdcall actor_behavior_wait_start(long actor_index, s_slot *slot);
 
-// Request takeoff and start at the first point of the circuit even if takeoff fails.
+// Starts the circuit at its first point and always returns true.
+// The actor requests takeoff, but a failed request does not prevent the circuit from starting.
 // @retail 0x1bcee0
 bool __stdcall actor_behavior_point_circuit_start(long actor_index, s_slot *slot)
 {
@@ -628,7 +634,7 @@ bool __stdcall actor_behavior_point_circuit_start(long actor_index, s_slot *slot
 
 /* Moves the point circuit on to its next point when the actor reaches one. It never finishes by itself. */
 // @retail 0x1bcf90
-short __stdcall actor_behavior_point_circuit_evaluate(long actor_index, s_slot *slot, bool candidate_slot)
+short __stdcall actor_behavior_point_circuit_evaluate(long actor_index, s_slot *slot, bool candidate_slot_byte)
 {
 	if (actor_get(actor_index)->route_status == k_route_arrived)
 	{
@@ -653,7 +659,7 @@ void __stdcall actor_behavior_point_circuit_control(long actor_index, s_slot *sl
 
 /* Ends the wait when its ticks run out. */
 // @retail 0x1bd330
-short __stdcall actor_behavior_wait_evaluate(long actor_index, s_slot *slot, bool candidate_slot)
+short __stdcall actor_behavior_wait_evaluate(long actor_index, s_slot *slot, bool candidate_slot_byte)
 {
 	s_counter_behavior_state *state = (s_counter_behavior_state *)slot;
 	short result = g_actor_behavior_result_continue;
@@ -663,8 +669,9 @@ short __stdcall actor_behavior_wait_evaluate(long actor_index, s_slot *slot, boo
 	return result;
 }
 
-/* Chooses a child of the wait behavior by priority, stops the actor and has it aim at its target if it has
-   one. */
+/* Returns the chosen child's behavior type, the continue result to keep the current child,
+   or NONE to end the wait. Chooses by priority. Requests a hold and has the actor aim at
+   its target if it has one. */
 // @retail 0x1bd350
 short __stdcall actor_behavior_wait_choose(long actor_index, short level, t_slot_choice_argument candidate_slot)
 {
@@ -707,9 +714,10 @@ s_slot_group_handler g_actor_behavior_wait =
 	actor_behavior_wait_choose, 1, g_actor_behavior_wait_child_table
 };
 
-/* Draws a wait from the character's range. A recent hit or a draw that rounds to less than one tick
-   prevents the wait. Aimed or point-blank fire halves the count after that check, so a one-tick
-   draw can start with zero ticks. */
+/* Returns true if the actor starts a wait drawn from the character's range.
+   A recent hit, a missing range or a nonpositive upper bound prevents the wait.
+   The draw must round to at least one tick. Aimed or point-blank fire halves the count
+   after that check, so a one-tick draw can start with zero ticks. */
 // @retail 0x1bd230
 bool __stdcall actor_behavior_wait_start(long actor_index, s_slot *slot)
 {
@@ -795,7 +803,7 @@ bool __stdcall actor_behavior_point_circuit_move(long actor_index, s_slot *slot)
 	if (!actor->has_valid_path || actor->route_status != k_route_following)
 	{
 		s_firing_position_request request;
-		s_firing_position_candidate_view points[k_behavior_candidate_limit];
+		s_firing_position_candidate_view points[k_maximum_firing_position_candidates];
 		memset(&request, 0, sizeof(request));
 		request.uses_flight_paths = true;
 		short point_count = firing_position_collect_candidates(actor_index, points, (long)NUMBEROF(points), &request);
@@ -808,14 +816,15 @@ bool __stdcall actor_behavior_point_circuit_move(long actor_index, s_slot *slot)
 			s_path_node_position destination;
 			path_point_get_world_position(points[state->counter].path_position, &position);
 			destination.point = position;
-			destination.output_index = NONE;
+			destination.binding_index = NONE;
 			actor_fly_toward_point(actor_index, &destination);
 		}
 	}
 	return true;
 }
 
-// Keep aiming in the direction saved when boarding the vehicle.
+// Aims along the seat's entry direction while the boarding approach supplies one.
+// With no saved direction the actor's aim is left alone.
 // @retail 0x1c0230
 void __stdcall actor_behavior_vehicle_board_control(long actor_index, s_slot *slot)
 {
@@ -851,10 +860,7 @@ void actor_behavior_record_deployed_weapon(long actor_index, long deployed_weapo
 // @retail 0x1c1590
 short __stdcall actor_behavior_keep_distance_priority(long actor_index)
 {
-#if GAME_BUILD
-	if (actor_get(actor_index)->prop_ref_index == NONE)
-		return k_actor_priority_none;
-#endif
+	PORT_RETURN_IF(actor_get(actor_index)->prop_ref_index == NONE, k_actor_priority_none);
 	short result = k_actor_priority_none;
 
 	if (actor_get(actor_index)->is_close_approach_enabled)
@@ -891,12 +897,9 @@ void __stdcall actor_behavior_keep_distance_stop(long actor_index, s_slot *slot)
 // Before a position search, the actor drops its movement goal as it closes in. After a search, it starts
 // the approach over if the target moves far enough away.
 // @retail 0x1c1670
-short __stdcall actor_behavior_keep_distance_evaluate(long actor_index, s_slot *slot, bool candidate_slot)
+short __stdcall actor_behavior_keep_distance_evaluate(long actor_index, s_slot *slot, bool candidate_slot_byte)
 {
-#if GAME_BUILD
-	if (actor_get(actor_index)->prop_ref_index == NONE)
-		return g_actor_behavior_result_none;
-#endif
+	PORT_RETURN_IF(actor_get(actor_index)->prop_ref_index == NONE, g_actor_behavior_result_none);
 	s_keep_distance_slot_state *state = (s_keep_distance_slot_state *)slot;
 	short result = g_actor_behavior_result_continue;
 	s_actor_view *actor = actor_get(actor_index);
@@ -933,7 +936,7 @@ short __stdcall actor_behavior_keep_distance_evaluate(long actor_index, s_slot *
 	return result;
 }
 
-// Return the current prop and advance the caller to the next one.
+// Return the current prop reference and advance the caller to the next reference.
 static inline s_prop_node_view *actor_behavior_prop_next(long *prop_ref_index)
 {
 	s_prop_node_view *prop = NULL;
@@ -947,14 +950,13 @@ static inline s_prop_node_view *actor_behavior_prop_next(long *prop_ref_index)
 }
 
 // Chooses where to move during a close approach and always returns true, even without a new goal.
-// Approach a distant target directly. At close range favor firing positions farther from nearby enemies.
+// Beyond 5 units the actor approaches the target directly. The first position search starts below
+// 1.75 units. Between those thresholds this callback leaves the goal alone until a search has run.
+// Later searches can run anywhere within 5 units. They favor positions farther from nearby enemies.
 // @retail 0x1c1730
 bool __stdcall actor_behavior_keep_distance_move(long actor_index, s_slot *slot)
 {
-#if GAME_BUILD
-	if (actor_get(actor_index)->prop_ref_index == NONE)
-		return true;
-#endif
+	PORT_RETURN_IF(actor_get(actor_index)->prop_ref_index == NONE, true);
 	s_keep_distance_slot_state *state = (s_keep_distance_slot_state *)slot;
 	s_actor_view *actor = actor_get(actor_index);
 
@@ -993,7 +995,7 @@ bool __stdcall actor_behavior_keep_distance_move(long actor_index, s_slot *slot)
 					s_prop_state_view *other_state = prop_node_state(other);
 
 					search.spheres[search.sphere_count].center = other_state->position;
-					search.spheres[search.sphere_count].radius = k_enemy_exclusion_radius;
+					search.spheres[search.sphere_count].radius = k_enemy_distance_bonus_radius;
 					search.sphere_count++;
 				}
 			}
@@ -1017,10 +1019,7 @@ bool __stdcall actor_behavior_keep_distance_move(long actor_index, s_slot *slot)
 // @retail 0x1c18f0
 void __stdcall actor_behavior_keep_distance_control(long actor_index, s_slot *slot)
 {
-#if GAME_BUILD
-	if (actor_get(actor_index)->prop_ref_index == NONE)
-		return;
-#endif
+	PORT_LEAVE_IF(actor_get(actor_index)->prop_ref_index == NONE);
 	s_keep_distance_slot_state *state = (s_keep_distance_slot_state *)slot;
 	s_actor_view *actor = actor_get(actor_index);
 	s_prop_node_view *prop = prop_node_get(actor->prop_ref_index);
@@ -1043,8 +1042,8 @@ void __stdcall actor_behavior_keep_distance_control(long actor_index, s_slot *sl
 	}
 }
 
-/* Forgets the slot's prop when that prop goes away. Shared by the behaviors that keep a prop index right
-   after the slot header, including body visits and close approach. */
+/* Clears the slot's prop reference when the actor loses that reference. Body visits, close approach
+   and other behaviors share this callback because they store the reference index right after the slot header. */
 // @retail 0x1c1990
 void __stdcall actor_behavior_release_prop(long actor_index, s_slot *slot, long prop_ref_index)
 {

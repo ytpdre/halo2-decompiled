@@ -5,11 +5,11 @@
    as a process of its own with its lines in log.txt beside the program, and
    waits for it in the text window:
 
-   1. the look (HALO2_PORT_DATA_CHECK): the program finds the player's copy of
-      the game or asks for it (port/link/first_start.c), looks at it
-      before the game starts, prints its folder and ends. What is wrong is
-      said before the game starts;
-   2. the game, with that folder.
+   1. check_game_files starts the program with HALO2_PORT_DATA_CHECK set.
+      The program finds the player's copy or asks for it
+      (port/link/first_start.c). It checks the files, prints the folder
+      name and exits. The launcher reports problems before the game starts.
+   2. The launcher starts the game with that folder.
 
    It is a process beside the game because the game does not always have the
    last word: a graphics driver or Windows can end it in the middle of
@@ -20,8 +20,9 @@
    names in HALO2_PORT_FILE_FIRST, so that the player's settings file goes
    before them (settings.c). It asks for a window itself.
 
-   When port_launch does not recognize a player's start, as with a test
-   that sets HALO2_PORT_WINDOW, it says so and the caller goes on. */
+   Start with port_launch. If it does not recognize a player's start, as
+   with a test that sets HALO2_PORT_WINDOW, it returns PORT_LAUNCH_NOT
+   without a message. The caller continues in the same process. */
 
 #ifdef _WIN32
 
@@ -63,6 +64,8 @@ int __cdecl _open_osfhandle(intptr_t file, int flags);
 
 /* how the game ends (port/docs/trouble.md) */
 #define ENDED_BY_CLOSE 0xc000013aul /* Ctrl+C, and the close of a window */
+#define ENDED_BY_TASK_MANAGER 1
+#define ENDED_WITHOUT_ANSWER 0xcffffffful /* by Windows, once the player let it close a window that answered no more */
 #define ENDED_AT_LIMIT 5            /* HALO2_PORT_WINDOWS_SECONDS were over */
 #define ENDED_WITHOUT_PLACE 2       /* another copy has one of the game's folders, or a memory reservation failed */
 #define ENDED_AT_FAULT 3
@@ -125,8 +128,9 @@ static void say(const char *text)
 		WriteConsoleW(output, wide, (unsigned long)length - 1, &written, NULL);
 }
 
-/* The player reads what is above and presses Enter, or closes the window. A
-   launcher has nobody at the keyboard */
+/* Prints the prompt and waits for the player to press Enter or close
+   the window. If RECOMPLAUNCHER is set, another launcher starts the
+   program with nobody at the keyboard, so skip the prompt and the wait. */
 static void let_read(const char *words)
 {
 	char letter;
@@ -139,7 +143,8 @@ static void let_read(const char *words)
 
 /* ---- the folder and its files ---- */
 
-/* The next call writes over the name. */
+/* Returns the path to name in the program's folder.
+   The next call overwrites the path. */
 static const char *beside(const char *name)
 {
 	static char path[NAME];
@@ -193,7 +198,8 @@ static int log_open(void)
 	return log_file >= 0;
 }
 
-/* why the log could not be opened: 0, for the caller to give */
+/* Tells the player why the log cannot be opened.
+   Always returns 0 so the caller can return it as a failure. */
 static int log_refused(void)
 {
 	if (RtlGetLastWin32Error() == ERROR_HELD_BY_ANOTHER)
@@ -205,9 +211,12 @@ static int log_refused(void)
 	return 0;
 }
 
-/* Takes the log for this start. The last game's goes to log-before.txt: a
-   player whose game crashed starts it again first, and looks for the reason
-   afterwards */
+/* Opens the log for this start. Returns 1 with the log open for writing
+   or 0 after telling the player why it cannot be opened.
+   Try to save the last game's log as log-before.txt because a player
+   may restart after a crash before looking for the cause. Skip an empty
+   log or one that still starts with look_line. If the rename fails
+   even after retries, continue with the old log in place. */
 static int log_take(void)
 {
 	char before[NAME], first[sizeof(look_line)];
@@ -250,7 +259,9 @@ static void set(const char *name, const char *value)
 	_putenv(setting);
 }
 
-/* a setting the player has not made, and its name for the settings file */
+/* Sets a default if the environment has no value for this setting.
+   Adds its name to HALO2_PORT_FILE_FIRST so the player's settings file
+   can override the default. */
 static void choose(const char *name, const char *value)
 {
 	char names[NAME];
@@ -323,10 +334,14 @@ static void bare_name(char *name)
 	*to = 0;
 }
 
-/* Which copy of the game: the one that was dropped or typed; the one the
-   environment names, a launcher's; the settings file's; the maps folder beside
-   the program; else the program knows the one of last time, or asks. 1 when
-   this start asks the program to find the copy */
+/* Chooses how the program finds the player's copy of the game.
+   Returns 1 when play should use the folder the check reports, or ask
+   again if it reports none. Returns 0 to keep the copy named in the
+   environment, which another launcher may have set.
+
+   A dropped or typed name takes priority over the environment.
+   Next comes the settings file, then a maps folder beside the program.
+   Otherwise the program uses the last copy it remembers or asks. */
 static int choose_copy(int argc, char **argv)
 {
 	static char line[2 * LINE], name[NAME], asked[NAME + 8];
@@ -369,9 +384,11 @@ static void *handed_on(void *handle)
 	return handle;
 }
 
-/* starts it with these files for its input and output (no name: this
-   program's own input) and waits for its end; 0, with words said, when Windows
-   does not start it */
+/* Starts another copy of this program and waits for it to exit.
+   Uses the named input and output files and sends errors to the log.
+   A null input name selects this program's own input.
+   Returns 1 after the child exits and puts its exit code in *status.
+   If Windows cannot start the child, prints the reason and returns 0. */
 static int run(const char *input, const char *output, unsigned long *status)
 {
 	unsigned short program[NAME], line[NAME + 3];
@@ -426,7 +443,10 @@ static enum told ask_for_help(void)
 	return TOLD_WRONG;
 }
 
-/* why the game, or the look before it, ended */
+/* Explains why the game or the file check ended.
+   Returns TOLD_NOTHING for a normal exit or a close that needs no advice,
+   TOLD_ADVICE for a close the log attributes to exhausted address space,
+   or TOLD_WRONG for a failure or an expired time limit. */
 static enum told say_end(unsigned long status)
 {
 	static const struct
@@ -439,6 +459,8 @@ static enum told say_end(unsigned long status)
 		{0xc0000142ul, "a library it needs could not start"},
 		{0xc0000374ul, "its memory was damaged, by itself or by a program that adds itself to others"},
 		{0xc0000409ul, "a library it uses, often the graphics card's driver, stopped it at a fault"},
+		{ENDED_WITHOUT_ANSWER, "its window had not answered for some seconds. A slow PC can take so long to\n"
+			"begin a level. Wait 15 seconds the next time: then the log says where it was"},
 	};
 	const char *limit = port_setting("HALO2_PORT_WINDOWS_SECONDS");
 	char words[NAME + 200];
@@ -447,6 +469,12 @@ static enum told say_end(unsigned long status)
 	{
 		say("The game closed itself: its own words above say why.\n");
 		return TOLD_ADVICE;
+	}
+	if ((status == ENDED_BY_CLOSE || status == ENDED_BY_TASK_MANAGER || status == ENDED_WITHOUT_ANSWER) &&
+		log_lines(LOG_STANDSTILL, 0) > log_lines(LOG_WENT_ON, 0))
+	{
+		say("The game had shown no new picture for a while when it was ended. Its log says\nwhere it was.\n");
+		return ask_for_help();
 	}
 	if (status == 0 || status == ENDED_BY_CLOSE)
 	{
@@ -506,9 +534,9 @@ static int was_silent(void)
 		log_lines(LOG_LOST_SOUND, 0) > log_lines(LOG_SOUND_BACK, 0);
 }
 
-/* what the game's own lines say of the window, the player's files, the graphics
-   card, the disk, the sound and the settings; a player who could have it better
-   is told so */
+/* Reports what the window and log say about the game's display, files,
+   graphics, disk, sound and settings. Returns TOLD_ADVICE if the player
+   gets advice or a warning, or TOLD_NOTHING for routine information alone. */
 static enum told say_game(void)
 {
 	static char line[LINE];
@@ -580,14 +608,16 @@ static void read_found(void)
 		fclose(file);
 }
 
-/* the program's look at the player's copy: 1 when the game may start */
+/* Checks the player's copy in a separate process and reports any problems.
+   Returns 1 if the game may start, even if some files are missing.
+   Returns 0 if the launcher must stop. */
 static int look(void)
 {
 	unsigned long status = 0;
 	int copying;
 	say("Looking at your copy of the game's files; this takes a few seconds. The first\n"
-		"time a small window asks for it. The files of a disc's image are then copied,\n"
-		"once, which takes some minutes: this window says how far it is.\n");
+		"time a small window asks for it. When you have the files of a disc's image\n"
+		"copied, which takes some minutes, this window says how far it is.\n");
 	log_empty();
 	write(log_file, look_line, sizeof(look_line) - 1);
 	set("HALO2_PORT_DATA_CHECK", "1");
@@ -719,11 +749,15 @@ static int is_the_games_name(const char *program)
 	return 0;
 }
 
-/* Whether a player started this program. play.cmd says so. Else nobody has
-   chosen whether there is a window, as whoever starts the game itself does
-   (this file, a tool, the check of the PC), and either the program has a text
-   window to itself, as after a double click; or it lies in a player's folder,
-   with neither the game's copy nor the saves folder named in the environment */
+/* Returns 1 if the launcher should handle this start for a player.
+   A start through play.cmd always qualifies. Otherwise the program's
+   name must begin with halo2-port or image-, ignoring case, and
+   HALO2_PORT_WINDOW must have no value. This launcher, tools and the PC
+   check set that value when they start the game itself.
+
+   The program must also have a text window to itself, as after a double
+   click, or have play.cmd beside it with neither the game's copy nor
+   the saves folder named in the environment. */
 static int is_for_a_player(const char *program, int alone)
 {
 	if (port_setting(PORT_START_FILE_SETTING))

@@ -28,8 +28,8 @@ enum e_message_send_opener
 };
 
 /* The composer lends the recording screen a buffer and two counters. These fields follow
-   the widgets and timers in c_voice_message_record_screen. The sender writes the capacity
-   as a long and the recorder reads it as a dword. */
+   the state and two timers in c_voice_message_record_screen, before the recording buttons.
+   The sender writes the capacity as a long and the recorder reads it as a dword. */
 struct s_voice_record_screen_view
 {
 	byte unknown000[0x61c];
@@ -56,14 +56,16 @@ public:
 	/* Labels the row by its item ID. The skin index is unused. */
 	virtual void bind_item_row(c_ui_widget *widget, long skin_index);
 
-	/* Runs the chosen item. The low 16 bits of the selected record index are an e_message_send_item, and
-	   NONE does nothing. Offline or after a send attempt it only plays the error sound. */
+	/* Runs the chosen item. Offline or after a send attempt it plays only the error sound,
+	   even for NONE. Otherwise it ignores NONE and reads the low 16 bits of the selected
+	   record index as an e_message_send_item. */
 	void handle_item(s_controller_reference **controller, long *item);
 
-	/* Tries to send the draft to the chosen recipients. A plain draft needs text or a recording with a WAVE
-	   header and a nonzero duration. Without either the list keeps the draft, the editor stays open and the
-	   error sound plays. Once called, the send routine owns the draft. A missing draft or a failure to start
-	   a task still counts as a send attempt. */
+	/* Tries to send the draft to the chosen recipients. If the draft block exists, a plain message needs
+	   text or a recording with a WAVE header and a nonzero duration. Without either the list keeps the
+	   draft, the editor stays open and the error sound plays. Calling online_message_send_to_users or
+	   online_message_send_to_gamertag transfers ownership of the block even if no task starts.
+	   A missing block or a failure to start a task still counts as a send attempt. */
 	void send(s_controller_reference **controller);
 
 	/* Opens the keyboard with the current text or, if empty, the default for this message type. */
@@ -104,7 +106,8 @@ public:
 	virtual screen_load_proc get_load_proc();
 
 	c_xbox_live_message_send_list list;
-	/* Set by send, even if no send task starts. */
+	/* Set by send even if the draft block is missing or no task starts.
+	   Rejecting an empty plain message leaves this flag clear. */
 	bool send_attempted;
 	byte unknowna4d[3];
 	/* The calling menu sets this e_message_send_opener for group messages. */
@@ -119,8 +122,9 @@ CHECK_OFFSET(c_xbox_live_message_send_screen, opener, 0xa50);
    since a rejected queue request frees the screen but the function still returns its address. */
 c_ui_screen *xbox_live_message_send_screen_new(s_screen_parameters *parameters, long type, bool to_gamertag);
 
-/* Opens the recorder and clears the previous byte count and duration. A controller that cannot
-   talk gets the error sound and keeps its recording. */
+/* Tries to open the voice recorder for a controller that can talk. Clears the previous byte
+   count and duration even if the recorder fails to load. A controller that cannot talk gets
+   the error sound and keeps its recording. */
 void xbox_live_message_send_record_voice(s_controller_reference **controller);
 
 #endif

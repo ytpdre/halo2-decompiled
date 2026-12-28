@@ -8,9 +8,14 @@
    target of 400 rows, the least the setting works on. They are queued: a group
    with the setting off, then the same group with it on.
 
-   With it on, a draw with a depth test must leave the even rows as the first
-   one does, colour, depth and stencil, and every odd row as the even one above
-   it. Any other draw must leave every row as the first one does.
+   A fourth of the draws are lights: a texture, half of it black, added to the
+   picture, so that many spans leave the colors as they were.
+
+   The setting applies to draws with a pixel stage and a depth test unless
+   the run uses "whole". In row mode the even rows must match the first draw
+   in color, depth and stencil. Each odd row must match the even row above it.
+   With "columns" the same rule also applies to pairs of columns.
+   Draws outside these modes must match the first draw everywhere.
 
    Argument 1: how many draws. Behind it, one of
      whole    for a run whose other settings ask for a form of drawing that this
@@ -24,10 +29,12 @@
               the first draw's, each pixel stands in two columns of two rows, and
               a count is four times that of the even columns of the even rows
 
-   Prints "half_rows: <draws> draws, <of them> with every second row, <pixels>
-   pixels written, <wrong> wrong". The pixel figure counts changed colour and depth words. */
+   Prints "half_rows: <draws> draws, <of them> with every second row, <words>
+   words changed, <wrong> wrong". The count includes changed color and depth
+   words separately. */
 
 #include "../../graphics/graphics_raster.c"
+#include "../../graphics/graphics_plan.h"
 #define TEST_WIDTH 96
 #define TEST_HEIGHT 400
 #include "test_plain_draws.h"
@@ -50,6 +57,14 @@ static int test_count_too;      /* "count": the draws' counts are compared as we
 static int test_whole;          /* "whole": a form the setting does not reach */
 static int test_value = 1;      /* the setting's value: 2 with "columns" */
 
+/* Return the even row's word, also taking the even column in two-column mode. */
+static inline __attribute__((always_inline)) unsigned test_source_word(unsigned word)
+{
+	if (word / TEST_WIDTH % 2)
+		word -= TEST_WIDTH;
+	return test_value == 2 ? word & ~1u : word;
+}
+
 /* the memory M with the setting on against the draw with it off */
 static void test_compare(struct test_memory const *m)
 {
@@ -57,19 +72,20 @@ static void test_compare(struct test_memory const *m)
 	int half = m->pixel.depth && !m->plain && !test_whole, part;
 	test_halves += half;
 	for (k = 0; k < TEST_WORDS; k++)
+	{
+		unsigned from = half ? test_source_word(k) : k;
 		for (part = 0; part < 2; part++)
 		{
-			unsigned from = half && k / TEST_WIDTH % 2 ? k - TEST_WIDTH : k;
-			if (half && test_value == 2)
-				from -= from & 1;
 			test_words_changed += m->half[part][k] != m->before[part][k];
 			bad += m->half[part][k] != m->whole[part][from];
 		}
+	}
 	if (bad && test_wrong++ < 5)
 		fprintf(stderr, "half_rows: %u words of the target and the depth buffer wrong%s\n", bad, half ? "" : " (a whole draw)");
 }
 
-/* the draw of memory M again, as it was made up */
+/* Restores the triangles and drawing state saved in M for the next call
+   to test_make. */
 static void test_again(struct test_memory const *m)
 {
 	memcpy(test_triangles, m->triangles, sizeof(test_triangles));
@@ -83,9 +99,113 @@ static void test_again(struct test_memory const *m)
    rows, or their even columns (the top bit is column 0) */
 static DWORD test_rows[32];
 
+/* Makes the draw just made a light's: a texture in rows added to the picture. Every other stretch of 32 texels is black.
+   There red, green and blue stay as they are, while the alpha, a depth or a stencil may still be written, in both rows.
+   test_weighing_program in test_twice.h explains the words of a color program. */
+static void test_as_light(void)
+{
+	static DWORD __attribute__((aligned(64))) texels[64 * 64];
+	struct port_sampler *s = &test_pixel.samplers[0];
+	D3DPIXELSHADERDEF *p = &test_pixel.definition;
+	unsigned k, i;
+	for (k = 0; k < 64 * 64; k++)
+		texels[k] = k & 32 ? 0xff000000u : 0xff404040u + k;
+	memset(s, 0, sizeof(*s));
+	s->on = 1;
+	s->kind = PORT_TEXEL_ARGB8888;
+	s->bits = (BYTE *)texels;
+	s->linear = 1;
+	s->bytes = 4;
+	s->width = s->height = 64;
+	s->depth = 1;
+	s->mip_levels = 1;
+	test_levels_in_memory(s, 4);
+	s->address_u = s->address_v = s->address_w = D3DTADDRESS_CLAMP;
+	s->mag_filter = s->min_filter = D3DTEXF_POINT;
+	test_pixel.texture_modes[0] = PORT_MODE_FLAT;
+	memset(p, 0, sizeof(*p));
+	p->PSCombinerCount = TEST_SEPARATE_CONSTANTS | 1;
+	p->PSRGBInputs[0] = 0x08200000;        /* the texel by 1, */
+	p->PSRGBOutputs[0] = 0xc0;             /* into R0 */
+	p->PSFinalCombinerInputsABCD = 0x0c;   /* the pixel's color is R0's, */
+	p->PSFinalCombinerInputsEFG = 0x3000;  /* its alpha is 1 */
+	test_pixel.alpha_test = 0;
+	test_pixel.blend = 1;
+	test_pixel.source_factor = test_pixel.destination_factor = D3DBLEND_ONE;
+	test_pixel.operation = D3DBLENDOP_ADD;
+	test_plain = 0;
+	for (k = 0; k < test_count; k++)
+		for (i = 0; i < 3; i++)
+		{
+			struct port_triangle *t = &test_triangles[k];
+			t->texture[i][0][0] = 64.0f * test_part();
+			t->texture[i][0][1] = 64.0f * test_part();
+			t->texture[i][0][3] = 1.0f;
+		}
+}
+
+/* Save a random draw and give both runs the same matching pairs of rows and, if requested, columns. */
+static inline __attribute__((always_inline)) void test_prepare_draw(struct test_memory *m)
+{
+	unsigned w;
+	test_draw(TEST_WIDTH - 8, TEST_HEIGHT - 8);
+	if (test_next(4) == 0)
+		test_as_light();
+	memcpy(m->triangles, test_triangles, sizeof(m->triangles));
+	m->pixel = test_pixel;
+	m->mask = test_mask;
+	m->count = test_count;
+	m->plain = test_plain;
+	for (w = 0; w < TEST_WORDS; w++)
+	{
+		unsigned above = test_source_word(w);
+		if (above != w)
+		{
+			m->before[0][w] = m->before[0][above];
+			m->before[1][w] = m->before[1][above];
+			continue;
+		}
+		test_initial_pixel(m->before, w);
+	}
+	memcpy(m->whole, m->before, sizeof(m->whole));
+	memcpy(m->half, m->before, sizeof(m->half));
+}
+
+/* Queue a full-resolution draw for each set of buffers. */
+static void test_draw_group(void)
+{
+	unsigned k;
+	port_raster_half_value = 0;
+	for (k = 0; k < TEST_WAITING; k++)
+	{
+		test_prepare_draw(&test_memories[k]);
+		test_make(test_memories[k].whole);
+	}
+}
+
+/* Replay the draw at the requested resolution and check immediate pixel counts against the stipple pattern. */
+static inline __attribute__((always_inline)) void test_replay_draw(struct test_memory *m)
+{
+	unsigned long made, even;
+	test_again(m);
+	made = test_make(m->half);
+	if (!test_count_too || !m->pixel.depth || m->plain)
+		return;
+	memcpy(test_other, m->before, sizeof(test_other));
+	test_again(m);
+	port_raster_half_value = 0;
+	D3D__RenderState[D3DRS_STIPPLEENABLE] = 1;
+	even = test_make(test_other);
+	D3D__RenderState[D3DRS_STIPPLEENABLE] = 0;
+	port_raster_half_value = test_value;
+	test_counted += even;
+	if (made != 2 * (unsigned long)test_value * even && test_wrong++ < 5)
+		fprintf(stderr, "half_rows: %lu pixels counted, the even ones are %lu\n", made, even);
+}
+
 int main(int argc, char **argv)
 {
-	unsigned draws = test_count_of(argc, argv, 480), d, k, part;
+	unsigned draws = test_count_of(argc, argv, 480), d, k;
 	test_whole = argc > 2 && strcmp(argv[2], "whole") == 0;
 	test_count_too = argc > 2 && strcmp(argv[2], "count") == 0;
 	for (k = 2; k < (unsigned)argc; k++)
@@ -96,62 +216,11 @@ int main(int argc, char **argv)
 	port_graphics.stipple = test_rows;
 	for (d = 0; d < draws; d += TEST_WAITING)
 	{
-		port_raster_half_value = 0;
-		for (k = 0; k < TEST_WAITING; k++)
-		{
-			struct test_memory *m = &test_memories[k];
-			unsigned w;
-			test_draw(TEST_WIDTH - 8, TEST_HEIGHT - 8);
-			memcpy(m->triangles, test_triangles, sizeof(m->triangles));
-			m->pixel = test_pixel;
-			m->mask = test_mask;
-			m->count = test_count;
-			m->plain = test_plain;
-			for (w = 0; w < TEST_WORDS; w++)
-			{
-				/* (the word that this one must be like) */
-				unsigned above = w / TEST_WIDTH % 2 ? w - TEST_WIDTH : w;
-				if (test_value == 2)
-					above -= above & 1;
-				if (above != w)
-				{
-					m->before[0][w] = m->before[0][above];
-					m->before[1][w] = m->before[1][above];
-					continue;
-				}
-				m->before[0][w] = test_state >> 9 & 0xffffffffu;
-				test_next(2);
-				m->before[1][w] = ((DWORD)(w * 2654435761u) & 0xffffff00u) | (w & 0xff);
-			}
-			for (part = 0; part < 2; part++)
-			{
-				memcpy(m->whole[part], m->before[part], sizeof(m->whole[part]));
-				memcpy(m->half[part], m->before[part], sizeof(m->half[part]));
-			}
-			test_make(m->whole);
-		}
+		test_draw_group();
 		port_raster_finish();
 		port_raster_half_value = test_value;
 		for (k = 0; k < TEST_WAITING; k++)
-		{
-			struct test_memory *m = &test_memories[k];
-			unsigned long made, even;
-			test_again(m);
-			made = test_make(m->half);
-			if (!test_count_too || !m->pixel.depth || m->plain)
-				continue;
-			for (part = 0; part < 2; part++)
-				memcpy(test_other[part], m->before[part], sizeof(test_other[part]));
-			test_again(m);
-			port_raster_half_value = 0;
-			D3D__RenderState[D3DRS_STIPPLEENABLE] = 1;
-			even = test_make(test_other);
-			D3D__RenderState[D3DRS_STIPPLEENABLE] = 0;
-			port_raster_half_value = test_value;
-			test_counted += even;
-			if (made != 2 * (unsigned long)test_value * even && test_wrong++ < 5)
-				fprintf(stderr, "half_rows: %lu pixels counted, the even ones are %lu\n", made, even);
-		}
+			test_replay_draw(&test_memories[k]);
 		port_raster_finish();
 		for (k = 0; k < TEST_WAITING; k++)
 			test_compare(&test_memories[k]);

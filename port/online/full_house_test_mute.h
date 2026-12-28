@@ -21,16 +21,21 @@
 #ifndef PORT_ONLINE_FULL_HOUSE_TEST_MUTE_H
 #define PORT_ONLINE_FULL_HOUSE_TEST_MUTE_H
 
-enum { HOUSE_MUTE_PARTS = 3 };
+enum
+{
+	HOUSE_MUTE_PARTS = 3,
+	HOUSE_MUTE_LEAD_MS = 1500,
+	HOUSE_MUTE_TIMEOUT_MS = 15000
+};
 static bool house_mutes;	/* PORT_TEST_MUTE */
 
-/* whether this copy's headset is to play a talker, */
+/* Returns true if this copy has a headset and neither player has muted the other. */
 static bool mute_headset_plays(long talker)
 {
 	return house_own_talker != NONE && !muted_pair(house_own_talker, talker);
 }
 
-/* and whether its speakers are */
+/* The speakers play a talker if a guest can hear them and nobody here has muted them. */
 static bool mute_speakers_play(long talker)
 {
 	dword here = voice_get_local_player_mask();
@@ -57,8 +62,9 @@ static void house_mute(long part, long host_player)
 	mute_list_read(1);
 }
 
-/* when the parts begin, by the shared clock: the host says so in a file; 0 when
-   no word of it came */
+/* Share the start time for the three parts, returning 0 on timeout.
+   The 15 seconds include file setup. Unlike the voice turns, muting needs
+   no readiness files, and the caller checks the time and host player together. */
 static unsigned int house_mute_from(const char *directory, bool hosting)
 {
 	char file[1024];
@@ -66,10 +72,10 @@ static unsigned int house_mute_from(const char *directory, bool hosting)
 	path(file, directory, "mute-from");
 	if (hosting)
 	{
-		begin = port_link_test_shared_milliseconds() + 1500;
+		begin = port_link_test_shared_milliseconds() + HOUSE_MUTE_LEAD_MS;
 		check(port_link_test_write(file, &begin, sizeof(begin)) == 0, "mute: the host says when");
 	}
-	while (!begin && port_link_test_milliseconds() - waited < 15000)
+	while (!begin && port_link_test_milliseconds() - waited < HOUSE_MUTE_TIMEOUT_MS)
 	{
 		frame();
 		pace();
@@ -99,7 +105,7 @@ static void house_mute_talk(unsigned int from, s_house_mute_part *seen)
 		frame();
 		pace();
 		if ((int)(port_link_test_shared_milliseconds() - (from + MUTE_LISTEN)) < 0)
-			continue;		/* the first talk has come by now */
+			continue;		/* Give the first speech time to arrive before checking the speakers. */
 		seen->looks++;
 		for (long k = 0; k < house_talker_count; k++)
 			seen->loud[house_talkers[k]] += port_voice_speakers_on((unsigned int)house_talkers[k]) != 0;
@@ -108,8 +114,12 @@ static void house_mute_talk(unsigned int from, s_house_mute_part *seen)
 	house_frames_until(from + MUTE_TALK + MUTE_LISTEN);
 }
 
-/* whether a talker was played where the game's rule wants it (in more than nine of ten
-   frames, allowing for losses, or looks) and nowhere else (not once) */
+/* Returns true if both the headset and the speakers follow the mute rule.
+   When the headset should play the talker, the frames played plus the
+   loss allowance must exceed 90 percent of the expected frames.
+   When the speakers should play the talker, the talker must be on in
+   more than 90 percent of the speaker checks. An output that should
+   be silent must never play the talker. */
 static bool house_mute_is_right(long part, const char *words, long talker, const s_house_mute_part *seen)
 {
 	const unsigned int most = MUTE_TALK / PORT_VOICE_FRAME_MILLISECONDS;
@@ -134,7 +144,7 @@ static void house_muting_in_the_lobby(const char *directory, bool hosting)
 	if (!house_mutes)
 		return;
 	step("voice: muting with guests in the lobby");
-	bool muter = !hosting && port_link_test_setting_number("PORT_TEST_CLIENT", 1) == 1;
+	bool muter = original_machine == 1;
 	/* which talker is the host's player */
 	house_find_talkers();
 	s_network_session_player *players = (s_network_session_player *)voice_get_players();

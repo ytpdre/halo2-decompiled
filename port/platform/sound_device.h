@@ -2,11 +2,17 @@
    its buffers and streams, mix bins, filters, envelopes, low-frequency
    oscillators, 3d and reverb parameters, the effects image, wave formats,
    media packets and the in-memory WMA decoder. Part of the platform
-   layer's xtl.h; the calls are made in port/sound.
+   layer's xtl.h. The calls are made in port/sound.
 
-   Every field offset, size and value below was read from the game's own
-   compiled code (the matched function named beside it). Fields the game
-   never touches are padding named for their offset. Argument counts follow
+   Start at "the calls" for the C functions or "the objects" for their
+   C++ member forms. The sections above them describe the records and
+   flags they take. The decoder's virtual methods are under "the
+   in-memory decoder".
+
+   The field offsets, sizes and values come from the game's compiled code.
+   The comments name the matching functions. The game uses the two flush
+   flags together, so the port chooses which flag gets which bit.
+   Fields the game never touches are padding named for their offset. Argument counts follow
    the game's build, which calls each device call as a C function with the
    object first; the member forms the game also writes (buffer->Play(...))
    forward to those calls, exactly as the build compiles them. Only the
@@ -28,7 +34,7 @@ struct IDirectSoundBuffer;
 struct IDirectSoundStream;
 /* the decoder object (below); C files see these four as incomplete types,
    since their bodies are C++ */
-struct XMediaObject;
+struct XWmaFileMediaObject;
 typedef struct IDirectSound *LPDIRECTSOUND;
 typedef struct IDirectSoundBuffer *LPDIRECTSOUNDBUFFER;
 typedef struct IDirectSoundStream *LPDIRECTSOUNDSTREAM;
@@ -67,7 +73,10 @@ typedef WAVEFORMATEX *LPWAVEFORMATEX;
 
 /* ---- mix bins ---- */
 
-/* 8 bytes: sound_mixbins_add writes [pairs + count * 8] and +4 */
+/* A mix bin is a destination for sound, such as a speaker or an input
+   buffer. Each pair names a bin and sets the volume sent to it.
+   A pair takes 8 bytes. sound_mixbins_add writes [pairs + count * 8]
+   and +4. */
 typedef struct port_dsmixbinvolumepair
 {
 	DWORD dwMixBin;
@@ -133,7 +142,9 @@ typedef struct port_dscaps
    (a count and eight pairs) */
 typedef struct port_dsvoiceprops
 {
-	DWORD port_unknown00[0x5c / 4];
+	DWORD dwMixBinCount;
+	DSMIXBINVOLUMEPAIR aMixBinVolumePairs[8];
+	DWORD port_unused44[6];
 } DSVOICEPROPS;
 
 /* ---- filters, oscillators and envelopes ---- */
@@ -187,7 +198,7 @@ typedef struct port_dsenvelopedesc
 /* ---- 3d and reverb parameters ---- */
 
 #define DS3D_IMMEDIATE 0                        /* sound_driver_initialize: SetDistanceFactor's last push */
-#define DS3D_DEFERRED 1                         /* sound_driver_initialize: SetRolloffFactor's last push */
+#define DS3D_DEFERRED 1                         /* sound_driver_initialize: SetDopplerFactor's last push */
 
 /* an obstruction or occlusion level: 8 bytes */
 typedef struct port_dsi3dl2obstruction
@@ -309,7 +320,7 @@ typedef struct port_xmediapacket
 /* the decoder object the WMA codec holds: the build calls its release
    through slot 1 and its process through slot 4 (c_wma_codec) */
 #ifdef __cplusplus
-struct XMediaObject
+struct XWmaFileMediaObject
 {
 	virtual void port_slot0() = 0;
 	virtual void Release() = 0;
@@ -319,8 +330,10 @@ struct XMediaObject
 };
 #endif
 
-/* how the decoder reads the compressed data, as wma_codec_read_callback is
-   written (context, offset, byte count, where to put the data pointer) */
+/* wma_codec_read_callback gives the decoder a pointer to compressed
+   data at the requested offset and returns the number of bytes it
+   can read, up to byte_count. The context is the codec. The callback
+   writes the pointer to *data. */
 typedef DWORD (CALLBACK *port_wma_read_callback)(LPVOID context, DWORD offset, DWORD byte_count, PORT_ADDRESS(LPVOID) *data);
 
 /* ---- the calls (C linkage; argument counts as in the game's build) ---- */
@@ -338,7 +351,7 @@ HRESULT WINAPI IDirectSound_GetCaps(LPDIRECTSOUND sound, DSCAPS *caps);
 HRESULT WINAPI IDirectSound_GetSpeakerConfig(LPDIRECTSOUND sound, DWORD *config);
 HRESULT WINAPI IDirectSound_SetDistanceFactor(LPDIRECTSOUND sound, float factor, DWORD apply);
 HRESULT WINAPI IDirectSound_SetDopplerFactor(LPDIRECTSOUND sound, float factor, DWORD apply);
-void WINAPI IDirectSound_SetRolloffFactor(LPDIRECTSOUND sound, float factor, DWORD apply);
+HRESULT WINAPI IDirectSound_SetRolloffFactor(LPDIRECTSOUND sound, float factor, DWORD apply);
 void WINAPI IDirectSound_SetMixBinHeadroom(LPDIRECTSOUND sound, DWORD mixbin, DWORD headroom);
 void WINAPI IDirectSound_SetPosition(LPDIRECTSOUND sound, float x, float y, float z, DWORD apply);
 void WINAPI IDirectSound_SetOrientation(LPDIRECTSOUND sound, float forward_x, float forward_y, float forward_z,
@@ -358,7 +371,7 @@ void WINAPI IDirectSoundBuffer_GetStatus(LPDIRECTSOUNDBUFFER buffer, DWORD *stat
 void WINAPI IDirectSoundBuffer_GetVoiceProperties(LPDIRECTSOUNDBUFFER buffer, DSVOICEPROPS *properties);
 void WINAPI IDirectSoundBuffer_Lock(LPDIRECTSOUNDBUFFER buffer, DWORD offset, DWORD byte_count,
 	PORT_ADDRESS(LPVOID) *data1, DWORD *size1, PORT_ADDRESS(LPVOID) *data2, DWORD *size2, DWORD flags);
-void WINAPI IDirectSoundBuffer_Play(LPDIRECTSOUNDBUFFER buffer, DWORD value1, DWORD value2, DWORD flags);
+void WINAPI IDirectSoundBuffer_Play(LPDIRECTSOUNDBUFFER buffer, DWORD unused0, DWORD unused1, DWORD flags);
 void WINAPI IDirectSoundBuffer_StopEx(LPDIRECTSOUNDBUFFER buffer, __int64 time, DWORD flags);
 void WINAPI IDirectSoundBuffer_Pause(LPDIRECTSOUNDBUFFER buffer, DWORD pause);
 void WINAPI IDirectSoundBuffer_Release(LPDIRECTSOUNDBUFFER buffer);
@@ -394,8 +407,10 @@ HRESULT WINAPI XAudioDownloadEffectsImage(char const *name, DSEFFECTIMAGELOC con
 	PORT_ADDRESS(LPDSEFFECTIMAGEDESC) *description);
 void WINAPI XAudioSetEffectData(DWORD effect, LPCDSFX_HIGH_LEVEL_EFFECT_DESCRIPTION description, void *reserved);
 
-void WINAPI WmaCreateInMemoryDecoder(port_wma_read_callback callback, LPVOID context, DWORD value,
-	WAVEFORMATEX *format, PORT_ADDRESS(struct XMediaObject *) *decoder);
+/* the third argument of the game's two calls (k_wma_decoder_yield_rate). The port's decoder ignores it */
+#define PORT_WMA_YIELD_RATE 1
+void WINAPI WmaCreateInMemoryDecoderEx(port_wma_read_callback callback, LPVOID context, DWORD yield_rate,
+	WAVEFORMATEX *format, PORT_ADDRESS(struct XWmaFileMediaObject *) *decoder);
 
 #ifdef __cplusplus
 }
@@ -413,7 +428,7 @@ struct IDirectSound
 	HRESULT GetSpeakerConfig(DWORD *config) { return IDirectSound_GetSpeakerConfig(this, config); }
 	HRESULT SetDistanceFactor(float factor, DWORD apply) { return IDirectSound_SetDistanceFactor(this, factor, apply); }
 	HRESULT SetDopplerFactor(float factor, DWORD apply) { return IDirectSound_SetDopplerFactor(this, factor, apply); }
-	void SetRolloffFactor(float factor, DWORD apply) { IDirectSound_SetRolloffFactor(this, factor, apply); }
+	HRESULT SetRolloffFactor(float factor, DWORD apply) { return IDirectSound_SetRolloffFactor(this, factor, apply); }
 	void SetMixBinHeadroom(DWORD mixbin, DWORD headroom) { IDirectSound_SetMixBinHeadroom(this, mixbin, headroom); }
 	HRESULT CreateSoundBuffer(DSBUFFERDESC const *description, PORT_ADDRESS(LPDIRECTSOUNDBUFFER) *buffer, void *outer)
 	{
@@ -427,7 +442,7 @@ struct IDirectSoundBuffer
 {
 	void GetStatus(DWORD *status) { IDirectSoundBuffer_GetStatus(this, status); }
 	void GetVoiceProperties(DSVOICEPROPS *properties) { IDirectSoundBuffer_GetVoiceProperties(this, properties); }
-	void Play(DWORD value1, DWORD value2, DWORD flags) { IDirectSoundBuffer_Play(this, value1, value2, flags); }
+	void Play(DWORD unused0, DWORD unused1, DWORD flags) { IDirectSoundBuffer_Play(this, unused0, unused1, flags); }
 	void StopEx(__int64 time, DWORD flags) { IDirectSoundBuffer_StopEx(this, time, flags); }
 	void SetVolume(LONG volume) { IDirectSoundBuffer_SetVolume(this, volume); }
 	void SetMixBins(DSMIXBINS const *mixbins) { IDirectSoundBuffer_SetMixBins(this, mixbins); }

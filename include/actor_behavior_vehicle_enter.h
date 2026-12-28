@@ -36,12 +36,14 @@ extern s_slot_trigger_handler g_actor_behavior_vehicle_reentry;
 extern s_slot_trigger_handler g_actor_behavior_vehicle_seek;
 extern s_slot_joint_action_handler_unpadded g_actor_behavior_vehicle_enter;
 
-/* The outermost vehicle that carries the vehicle, or the vehicle itself. NONE if the object is not a
-   vehicle. */
+/* Returns the index of the outermost vehicle in the object's chain of vehicle parents.
+   The search stops at the first parent that is not a vehicle. It returns the vehicle itself
+   if no vehicle carries it, or NONE if the starting object is not a vehicle. */
 long __fastcall vehicle_get_outermost(long object_index);
 
-/* Given a vehicle, returns the first steering seat's index in the combined list for the outermost vehicle
-   and its attached variant units. This index can differ from the seat's index on its owner.
+/* Returns the index of the first steering seat in the combined list for the outermost vehicle
+   and the units its model variant attaches to it. Pass a vehicle as object_index.
+   The combined index can differ from the seat's index on its owner.
    If supplied, seat_object_index receives the owner. Both indices are NONE if no steering seat is found. */
 short __fastcall vehicle_find_driver_seat(long object_index, long *seat_object_index);
 
@@ -56,7 +58,7 @@ long __fastcall vehicle_get_steering_unit(long object_index);
 bool __fastcall actor_vehicle_seat_is_reserved(
 	long actor_index, long object_index, short seat_index, bool ignore_reserved);
 
-/* True if the seat is empty, fits the actor's unit and passes the reservation checks above. */
+/* Returns true if the seat is empty, fits the actor's unit and passes the reservation checks above. */
 bool __fastcall actor_can_take_seat(
 	long actor_index, long object_index, short seat_index, bool ignore_reserved);
 
@@ -65,18 +67,18 @@ bool __fastcall actor_can_take_seat(
 long __fastcall vehicle_find_player_rider(long object_index, long *rider_index);
 
 /* Returns true if the vehicle is an unattached fixed gun that can face the specified target.
-   prop_ref_index must not be NONE. Unless the gun ignores yaw, the last weapon seat sets the
-   yaw limits, excluding the minimum and including the maximum. A missing weapon seat or
-   undefined horizontal bearing passes. */
+   Pass the actor's record of the target as prop_ref_index. NONE gives false.
+   Unless the gun ignores yaw, the last weapon seat sets the yaw limits, excluding the minimum
+   and including the maximum. A missing weapon seat or undefined horizontal bearing passes. */
 bool __fastcall vehicle_gun_can_face_prop(long object_index, long prop_ref_index);
 
 /* Returns true if the actor can take the seat and has an entry animation for it.
    On success the optional result gives the approach and score. The distance is horizontal to the
-   nearer of the entry point and marker, or 3D to the entry point if vertical. The score is
+   nearer of the entry point and marker, or 3D to the entry point if use_3d_distance is set. The score is
    10 / (distance + 1), plus 200 for a weapon and 50 for AI steering unless that bonus is disabled. */
 bool __fastcall actor_score_seat_approach(
 	long actor_index, long object_index, short seat_index, bool ignore_steering_bonus, bool ignore_reserved,
-	bool vertical, s_seat_approach_result *out);
+	bool use_3d_distance, s_seat_approach_result *out);
 
 /* Updates squad membership, clears the last seat and crouch request and sets the exit timer
    to ten seconds on entry. Does nothing while AI is inactive.

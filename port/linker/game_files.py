@@ -2,10 +2,9 @@
 
 import collections
 import concurrent.futures
-import os
 
 from .commands import port_c_note
-from .common import ROOT, run, say, stem_of
+from .common import from_root, run, say, stem_of
 from .compiler_errors import first_error
 from .compiles import Compiles, kept_or_built
 from .leftovers import delete_leftovers, game_names, port_names
@@ -18,16 +17,19 @@ from .source_index import SOURCE_RECORD, SourceIndex
 
 
 def game_compile(objdir, syntax_cmd, compile_cmd, reuse):
-    """The two questions kept_or_built asks for a game file: what an earlier link left for it, or None; its compile now. Each
-    gives {"file", "status": built, codegen (the probe takes the file and the object's compile fails) or probe (the probe
-    refuses it too)}, with the object or the errors. With reuse an object is kept while its command is the same and it was
-    made of the texts and compilers that are there now (made_of), and so is the answer of a compiler that refused the file
-    for its source. A file's time says nothing: one unpacked from an archive is older than the object of its other text."""
+    """Return two functions for kept_or_built. keep_one looks up an earlier result or returns None.
+    build_one compiles the file. Each result is a dictionary with the file name, a status and the object or errors.
+    'built' means the object compiled. 'codegen' means compilation failed but the syntax probe passed.
+    'probe' means the syntax probe failed too.
+
+    With reuse, keep an object or a rejection due to the source if the command matches and made_of
+    finds the same source, headers and compilers. A timestamp cannot establish this. A file unpacked
+    from an archive can be older than an object compiled from different text."""
     tools_state(), headers_state()                # read before the first compile, on one thread
 
     def places(src):
         obj = objdir / (stem_of(src) + ".o")
-        return obj, objdir / (obj.stem + ".log"), compile_cmd + ["-c", "-o", os.path.relpath(obj, ROOT), src]
+        return obj, objdir / (obj.stem + ".log"), compile_cmd + ["-c", "-o", from_root(obj), src]
 
     def keep_one(src):
         obj, log, cmd = places(src)
@@ -44,7 +46,7 @@ def game_compile(objdir, syntax_cmd, compile_cmd, reuse):
             if same and fresh and refused is not None:
                 return {"file": src, "status": "probe", "log": refused, "reused": True}
             if same and fresh:
-                return {"file": src, "status": "built", "object": os.path.relpath(obj, ROOT), "reused": True}
+                return {"file": src, "status": "built", "object": from_root(obj), "reused": True}
         return None
 
     def build_one(src):
@@ -55,7 +57,7 @@ def game_compile(objdir, syntax_cmd, compile_cmd, reuse):
         text = " ".join(cmd) + "\n" + p.stderr
         res = {"file": src}
         if p.returncode == 0:
-            res.update(status="built", object=os.path.relpath(obj, ROOT))
+            res.update(status="built", object=from_root(obj))
         else:
             if obj.exists():
                 obj.unlink()
@@ -74,13 +76,16 @@ def game_compile(objdir, syntax_cmd, compile_cmd, reuse):
 
 
 def compile_files(link):
-    """Compiles the requested game files, and the port's own from the first new object in input order: the largest port
-    files take as long as many small game files. With nothing of an earlier link here the source's names are read in a process
-    beside the compilers, begun before the first thread."""
+    """Compile the requested game files and the port's own files.
+    Start the port build alongside the game compilers at the first newly built game object in input order.
+    The largest port files take as long as many small game files. If all available game objects come from
+    an earlier build, build the port files afterward. Skip them if there are no game objects.
+    Unless reuse is on and the saved source index matches the scanner, start a separate process to
+    read the source names before starting any compiler threads."""
     args, record = link.args, link.out / SOURCE_RECORD
     delete_leftovers(link.out / "obj", game_names(link.files))
     delete_leftovers(link.out / "obj" / "port", port_names())
-    reading = None if args.reuse and SourceIndex.record_counts(record) else SourceIndex.scan_beside(record)
+    reading = None if args.reuse and SourceIndex.record_matches_scanner(record) else SourceIndex.scan_beside(record)
     keep, build = game_compile(link.out / "obj", link.syntax_cmd, link.compile_cmd, args.reuse)
     port = None
     with concurrent.futures.ThreadPoolExecutor(1) as beside, Compiles(args.jobs) as compiles:

@@ -1,5 +1,8 @@
-/* An actor follows a route one waypoint at a time. A timed move along a direction can take
-   the place of the route until the actor gets stuck or passes a distance limit. */
+/* This header describes the actor data and operations for following a route one waypoint at a time.
+   s_actor_moving is a view of s_actor_view. Its path array starts at the point inside each
+   route entry, so path following can step directly between points.
+   A move along a direction can take the place of the route until its timer expires,
+   the actor gets stuck or the actor passes a distance limit. Negative ticks disable the timer. */
 
 #ifndef ACTOR_PATH_MOVEMENT_H
 #define ACTOR_PATH_MOVEMENT_H
@@ -64,7 +67,8 @@ struct s_actor_moving
 	bool has_reached_firing_position;
 	byte blind_flag;
 	bool is_flying;
-	byte unknown22a[0x238 - 0x22a];
+	byte unknown22a[0x22c - 0x22a];
+	point3f head_position;
 	point3f position;
 	byte unknown244[0x264 - 0x244];
 	bool is_airborne;
@@ -152,7 +156,7 @@ struct s_actor_moving
 	vector3f perch_normal;
 	s_actor_vehicle_turn vehicle_turn; /* Shares steering history with flight and strafing in s_actor_view. */
 	byte unknown67c[0x6c0 - 0x67c];
-	bool idle_animation_allowed;
+	bool can_play_idle_animation; /* Result of the last idle check, including temporary restrictions. */
 	byte unknown6c1[0x6d1 - 0x6c1];
 	bool can_look_freely;
 	byte unknown6d2[0x6fe - 0x6d2];
@@ -168,10 +172,12 @@ struct s_actor_moving
 
 CHECK_SIZE(s_actor_moving, sizeof(s_actor_view));
 CHECK_OFFSET(s_actor_moving, character_index, 0x54);
+CHECK_OFFSET(s_actor_moving, head_position, offsetof(s_actor_view, head_position));
 CHECK_OFFSET(s_actor_moving, path_direction, 0x5ec);
 CHECK_OFFSET(s_actor_moving, launch_horizontal_speed, offsetof(s_actor_view, launch_horizontal_speed));
 CHECK_OFFSET(s_actor_moving, launch_vertical_speed, offsetof(s_actor_view, launch_vertical_speed));
 CHECK_OFFSET(s_actor_moving, vehicle_turn, 0x654);
+CHECK_OFFSET(s_actor_moving, can_play_idle_animation, offsetof(s_actor_view, can_play_idle_animation));
 
 /* The arrival test reads the unit or vehicle through its object header. */
 struct s_moving_object
@@ -181,11 +187,13 @@ struct s_moving_object
 	vector3f velocity;
 };
 
+/* Returns the movement fields of the actor at this index. */
 inline s_actor_moving *actor_moving_get(long actor_index)
 {
 	return (s_actor_moving *)(g_actors->data + (actor_index & k_record_pool_index_mask) * sizeof(s_actor_moving));
 }
 
+/* Returns the object from its pool header without checking that the slot is in use. */
 inline s_moving_object *moving_object_get(long object_index)
 {
 	return (s_moving_object *)((s_object_header_view *)g_object_headers->data)[object_index & k_record_pool_index_mask].object;
@@ -197,28 +205,33 @@ real actor_get_arrival_radius(long actor_index);
 /* Start moving toward the current waypoint, measuring from the vehicle or unit in flight. */
 void actor_path_update_direction(long actor_index);
 
-/* True only when advancing to another stored waypoint. At the last point, stop and
-   record arrival or mark the route incomplete. */
+/* Advance to the next stored waypoint and return true if there is one.
+   At the last point, stop and record arrival or mark the route incomplete. */
 bool actor_path_advance(long actor_index);
 
 /* Replan a following or failed route when due. Check arrival before steering toward the next point. */
 void actor_update_path_following(long actor_index);
 
-/* Test for arrival inside the radius. Without a vehicle, a pass-through goal ignores it and requires
-   crossing the plane through the destination perpendicular to the final segment.
-   A vehicle moving away from a pass-through goal gets half a unit of extra radius. */
+/* Return true if the actor reaches its destination.
+   Normally the actor must be inside the arrival radius. For a pass-through goal
+   without a vehicle, the actor must be on the final segment and past the plane
+   through the destination perpendicular to that segment. The radius does not matter.
+   For a pass-through goal in a vehicle, add half a unit to the radius when the
+   unit is moving away from the destination. */
 bool actor_has_reached_destination(long actor_index, real radius);
 
 /* Return true if the actor reached the destination or ran out of steps on a route it was following.
    The landing request can still fail. */
 bool actor_path_finish_on_arrival(long actor_index);
 
-/* Move along normal until the signed distance from the plane through point exceeds distance,
-   the timer expires or the actor gets stuck. Negative ticks disable the timer. Always returns true. */
+/* Start a move along normal and always return true.
+   The move ends when the signed distance from the plane through point exceeds distance,
+   the timer expires or the actor gets stuck. Negative ticks disable the timer. */
 bool actor_start_directional_move(
 	long actor_index, point3f const *point, vector3f const *normal, real distance, short ticks);
 
-/* Write the active direction and count down one tick. Return false for an absent or finished move. */
+/* Return true and write the direction to normal while the move is active.
+   Count down one tick if the timer is positive. Return false for an absent or finished move. */
 bool actor_get_movement_override(long actor_index, vector3f *normal);
 
 /* Return true if the actor has a valid path and its route status is k_route_following.

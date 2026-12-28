@@ -162,7 +162,8 @@ enum
 	k_text_no_shadow_flag = 1 << 2
 };
 
-/* The animations that a list's skin has for its rows. */
+/* A list's skin supplies its scroll arrows and the animations for its rows.
+   These indices select a row animation from the skin. */
 enum e_list_item_animation
 {
 	_list_item_gets_focus = 0,
@@ -264,10 +265,11 @@ struct s_screen_focus
 /* Window channels queue these requests. The load procedure builds the screen for the selected controllers. */
 struct s_screen_parameters
 {
-	/* e_screen_open_flags */
+	/* e_screen_open_flags during normal use. An unloaded screen awaiting reload has
+	   k_screen_reload_type from window_channels.h here instead. */
 	union
 	{
-		word type;
+		word open_flags;
 		struct
 		{
 			word is_return : 1;
@@ -313,7 +315,9 @@ struct s_widget_bounds
 	short right;
 };
 
-/* The definition of a text in a pane or a widget group. */
+/* Defines a label in a pane or a widget group. In a pane, string_handle selects a screen string.
+   A group also uses string_handle as an e_widget_role to identify item text and placeholders.
+   See widget_group_apply_item in widget_groups.cpp. */
 struct s_text_block
 {
 	dword flags;
@@ -563,12 +567,14 @@ public:
 	c_ui_text_base();
 	virtual ~c_ui_text_base() {}
 
-	/* Subclasses store the supplied string and return the address of their text buffer.
+	/* set_text stores the supplied string in the subclass's buffer.
+	   widget_get_text_buffer returns the address of that buffer.
 	   Both slots are pure virtual in the original table. */
 	virtual void set_text(word *string) {}
 	virtual word *widget_get_text_buffer() { return 0; }
 
-	/* Changing the string restarts the cursor if the text is appearing one character at a time. */
+	/* Measures the string without its terminator and restarts the cursor if the text
+	   appears one character at a time. */
 	void update_length();
 
 	/* Sets the string and how it is drawn. justification is an e_text_justification. */
@@ -639,20 +645,23 @@ public:
 	/* Advances the animations of this widget and its descendants to the current time. */
 	virtual void update_tree();
 
-	/* The window passes the address of its rectangle to each widget it draws. */
+	/* Draws the widget in the window. The window passes the address of its rectangle.
+	   The base implementation draws nothing. */
 	virtual void render(long screen_rect_address) {}
 
-	/* The event pointer carries an s_ui_transition_state. Every widget in the subtree
-	   receives the same animation. */
-	virtual void set_subtree_animation(s_widget_event *event);
+	/* Applies the same animation to this widget and all its descendants.
+	   The event pointer carries an s_ui_transition_state. */
+	virtual void set_subtree_animation(s_widget_event *transition);
 
 	/* Returns the delay in milliseconds before the opening animation starts. */
 	virtual long get_intro_delay() { return 0; }
 
-	/* Focus starts at widget and follows the first child that can take it at each level. */
+	/* Requests focus for widget, then for the first child that can take focus at each level.
+	   The search continues even if the window rejects a request. */
 	virtual void focus_first_child(c_ui_widget *widget);
 
-	/* The next and previous steps skip siblings that cannot take focus and wrap at either end. */
+	/* Move focus to the next or previous sibling that can take it, wrapping at either end.
+	   This widget or one of its siblings must be able to take focus. Otherwise the search never ends. */
 	virtual void focus_next_sibling();
 	virtual void focus_previous_sibling();
 
@@ -660,16 +669,20 @@ public:
 	   Without a parent, returns false. */
 	virtual bool handle_event(s_widget_event *event);
 
-	/* The channel lookup requires a screen. The slot lookup defaults to the shared window without one. */
+	/* Return the channel and window slot of the widget's screen.
+	   get_screen_channel requires a screen. Without one, get_screen_window_slot
+	   returns the shared window slot. */
 	virtual long get_screen_channel();
 	virtual long get_screen_window_slot();
 
-	/* Call on_focus on gaining focus and on_focus_lost when focus leaves the subtree. */
+	/* Handle a request for focus or the loss of focus from a subtree.
+	   set_focus calls on_focus on the requested widget even if the window rejects the request.
+	   It calls on_focus_lost on the old widget and each ancestor whose subtree loses focus. */
 	virtual void on_focus() {}
 	virtual void on_focus_lost() {}
 	virtual c_ui_text_base *widget_get_text_buffer() = 0;
 
-	/* Drawing requires both is_drawable and is_visible to be set and the animation delay to have elapsed. */
+	/* Returns true if is_drawable and is_visible are both set and the animation delay has elapsed. */
 	virtual bool can_render();
 
 	static void *operator new(unsigned int size)
@@ -682,34 +695,46 @@ public:
 	   Some children, such as a screen's title, are part of their parent. */
 	void delete_children();
 
-	/* Advance to the supplied time in milliseconds. A finished opening starts idle playback.
-	   A finished closing queues the root screen for removal. */
+	/* Advance the widget's animation to the supplied time in milliseconds.
+	   A screen starts idle playback when it finishes opening.
+	   Only a root screen queues itself for removal when it finishes closing. */
 	void update(dword time);
 	/* Copy the transition and start its delay now, with no offset and unit scale. */
 	void set_animation(s_ui_transition_state *definition);
 
-	/* The index counts children of the requested type. If no child matches, a recursive
-	   search uses the original index in each subtree. */
+	/* Returns the child at the given zero-based index among children of the requested type.
+	   If there are too few and recursive is true, searches each child's subtree with the
+	   original index. Returns NULL if no match is found. */
 	c_ui_widget *find_child(long type, short index, bool recursive);
 
-	/* Walk to the root. A detached screen returns itself and a detached control returns NULL. */
+	/* Returns the topmost parent as a screen without checking its type.
+	   A detached screen returns itself and a detached control returns NULL. */
 	c_ui_screen *get_screen();
+
+	/* Returns true if this widget has a parent or is itself a screen.
+	   Like get_screen, this test assumes the topmost parent is a screen. */
 	bool has_screen();
 
 	/* Returns true when this widget or one of its descendants has the window's focus. */
 	bool has_focus_in_subtree();
 
-	/* Gives this widget focus or returns it to its parent. The previous widget and
-	   any ancestors that lose focus receive a call to on_focus_lost. */
+	/* Requests focus for this widget when focus is true, or for its parent when false.
+	   A request for this widget calls on_focus even if the window rejects the request.
+	   When focus is false, nothing changes if focus is already outside this subtree.
+	   Otherwise a widget without a parent clears the window's focus.
+	   Calls on_focus_lost starting at the previously focused widget and working up the tree.
+	   Stops before the first widget that still has focus in its subtree. */
 	void set_focus(bool focus);
 
-	/* Only types from screen through tab bar can take focus. */
-	bool has_valid_type();
+	/* Returns true if the widget's type is in the range from screen through tab bar, inclusive. */
+	bool type_can_take_focus();
 
 	/* The z offset of the current animation. */
 	real get_depth();
 
-	/* Both rectangles include the animation offset. Only get_bounds drops the fractional part. */
+	/* Write the widget's bounds after applying the animation offset.
+	   get_bounds drops the fractional part of the offset before adding it.
+	   get_real_bounds keeps the full offset. */
 	void get_bounds(s_widget_bounds *result);
 	void get_real_bounds(box2f *result);
 
@@ -719,7 +744,8 @@ public:
 	/* Unlink a direct child and clear its ID without freeing it. */
 	void remove_child(c_ui_widget *widget);
 
-	/* These lookups count only direct children of the requested type, starting at zero. */
+	/* Return the label, image or group at the given index, or NULL if there is none.
+	   Each lookup counts only direct children of the requested type, starting at zero. */
 	c_ui_widget *find_text(long index);
 	c_ui_widget *find_bitmap(long index);
 	c_ui_widget *find_group(short index);
@@ -749,7 +775,8 @@ public:
 	/* Start this transition down the tree. A row shares its own keyframes with all its children. */
 	void start_animation(long type);
 
-	/* Direct children only. get_child returns NULL for an out-of-range index. */
+	/* child_count returns the number of direct children. get_child returns the direct
+	   child at a zero-based index or NULL if the index is out of range. */
 	long child_count();
 	c_ui_widget *get_child(long index);
 
@@ -774,7 +801,8 @@ public:
 		}
 	}
 
-	/* A widget with no siblings is its own neighbor in both directions. */
+	/* Return the next or previous sibling, wrapping between the last and first.
+	   A widget with no siblings is its own neighbor in both directions. */
 	__forceinline c_ui_widget *next_wrapped()
 	{
 		return next ? next : first_sibling();
@@ -811,7 +839,8 @@ class c_label_widget_base : public c_ui_widget
 public:
 	c_label_widget_base(word user_flags);
 
-	/* A controller index of NONE leaves all controller bits clear. */
+	/* Creates a label with only the selected controller's bit set.
+	   A controller index of NONE leaves all controller bits clear. */
 	c_label_widget_base(long controller_index);
 
 	virtual c_ui_text_base *widget_get_text_buffer() = 0;
@@ -858,8 +887,9 @@ class c_menu_push_button : public c_ui_widget
 public:
 	c_menu_push_button(short button_index, word user_flags);
 
-	/* Focus on this button or a child selects the title color (red by default).
-	   Otherwise use the button color (white by default). */
+	/* Sets the button's text color and updates the widget tree.
+	   Focus on this button or a descendant selects the title color (red by default).
+	   Otherwise the text uses the button color (white by default). */
 	virtual void update_tree();
 	virtual void render(long screen_rect_address);
 	virtual long get_intro_delay();
@@ -914,11 +944,11 @@ public:
 	   Other events go to the parent and give the parent's result. */
 	virtual bool handle_event(s_widget_event *event);
 
-	/* A screen under a tab bar must also be its selected tab to draw. */
+	/* Returns true if the widget can draw and, under a tab bar, is the selected tab. */
 	virtual bool can_render();
 
-	/* The window calls before_load before giving the screen focus, then passes the load
-	   request to load to build the contents. */
+	/* before_load prepares the screen before the window gives it focus.
+	   load then builds the screen's contents from the request the window passes in. */
 	virtual void before_load() {}
 	virtual void load(void *parameters) {}
 
@@ -928,30 +958,39 @@ public:
 	virtual long get_channel();
 	virtual long get_window_slot() { return window_slot; }
 
-	/* The window calls these before and after drawing the widgets in depth order. */
+	/* Let the screen draw before and after the window draws the widgets in depth order.
+	   Both calls receive the address of the view rectangle in window. */
 	virtual void before_render(void *window) {}
 	virtual void after_render(void *window) {}
 
-	/* Screen history uses save_focus to save the focused widget and list record. On return,
-	   restore_focus selects that record or falls back to the widget ID if no record was saved. */
+	/* save_focus records the focused widget ID and list record for screen history.
+	   restore_focus tries to select the saved record in the first list among the screen's
+	   direct children. The screen must have such a list if a record was saved.
+	   If the record is gone, focus stays where it is. Only a request without a saved
+	   record uses the widget ID. */
 	virtual void save_focus(s_screen_focus *focus);
 	virtual void restore_focus(s_screen_focus *focus);
 
-	/* History keeps the procedure that allocates and constructs the screen so it can rebuild it. */
+	/* Returns the procedure that allocates and constructs the screen, or NULL in the base class.
+	   Screen history keeps this procedure so it can rebuild the screen. */
 	virtual screen_load_proc get_load_proc() { return 0; }
 
 	/* Return true if the screen definition tells the tint pass to ignore the windows behind this one. */
 	virtual bool skips_underlying_windows();
 
-	/* The definition of the pane on display and of the first pane. Both give NULL without the pane, the first
-	   one also before a pane has been selected. */
+	/* get_current_pane returns the definition of the pane on display.
+	   get_first_pane returns the first pane's definition.
+	   Both return NULL if the requested pane is missing. get_current_pane also returns
+	   NULL before a pane is selected. */
 	s_screen_pane *get_current_pane();
 	s_screen_pane *get_first_pane();
 
-	/* The title and subtitle use the first pane's animation index, or 0 if there is no pane. */
+	/* Returns the first pane's animation index or 0 if there is no pane.
+	   The title and subtitle use this index. */
 	short get_first_pane_animation_index();
 
-	/* Accept a defined screen ID only before on_loaded. Return true if accepted. */
+	/* Returns true if the screen accepts the new ID.
+	   The ID must have a definition and on_loaded must not have started. */
 	bool set_screen_id(long id);
 
 	/* Returns the entry at index in the screen definition's value block at block_index.
@@ -965,7 +1004,9 @@ public:
 	/* Queues the screen as the next one to open, or frees it if the request fits no window. */
 	void screen_queue_in_window(s_screen_parameters *parameters);
 
-	/* The delegate selects a pane relative to first_pane_index and rebuilds its widgets. */
+	/* Selects the pane at the given offset from first_pane_index and rebuilds its images,
+	   emblems, groups, labels and models. The controls, title and subtitle stay in place.
+	   The list calls this method through the screen's delegate. */
 	void select_pane(short *pane_offset);
 
 	long screen_id;
@@ -1000,7 +1041,7 @@ class c_ui_item_list;
 
 /* A container holds the child screens when several panes are built together.
    Each entry supplies buttons or a list for one pane. A count of NONE rebuilds the controls
-   using the counts in the pane definitions. */
+   using the counts in the pane definitions. A rebuild can attach both buttons and a list. */
 struct s_screen_layout
 {
 	c_ui_widget *container;
@@ -1008,16 +1049,18 @@ struct s_screen_layout
 	struct
 	{
 		long button_count;
-		c_ui_widget **widget;
+		c_ui_widget **buttons;
 		c_ui_item_list *list;
 		long unknownc;
-	} lists[k_screen_layout_pane_limit];
+	} panes[k_screen_layout_pane_limit];
 };
 
 /* A menu list (_ui_widget_list) reuses its row widgets as the player scrolls through the records.
-   In ui_widget_base.h, c_widget views a 24-slot list with the slots rotated by eight.
-   Its slots 0 through 7 correspond to 16 through 23 here, and 8 through 23 to 0 through 15.
-   Some signatures differ, and slot 22 serves different purposes in different lists. */
+   In ui_widget_base.h, c_widget declares the virtual functions of a postgame list in a different order.
+   Its virtual table entries 0 through 7 correspond to entries 16 through 23 in the postgame list.
+   Entries 8 through 23 correspond to entries 0 through 15. Some signatures differ.
+   The base list ends at entry 21. The postgame list adds fill_row and handle_item at 22 and 23.
+   Other lists can use entry 22 for a different method, such as c_list_widget_with_items::get_items. */
 class c_ui_item_list : public c_ui_widget
 {
 public:
@@ -1025,8 +1068,10 @@ public:
 
 	virtual c_ui_text_base *widget_get_text_buffer() { return 0; }
 
-	/* Assigns IDs, fills the rows with the first records and gives the first row focus
-	   if focus is outside the list. */
+	/* Assigns IDs and fills the rows with the first records.
+	   If focus is outside the list, requests focus for the first row.
+	   If that row has a record, the list then notifies its focus handlers even if
+	   the window rejects the request. */
 	virtual void initialize();
 
 	/* Releases the record pool only if the list owns it. */
@@ -1046,7 +1091,8 @@ public:
 	   Other events go to the parent and give its result. */
 	virtual bool handle_event(s_widget_event *event);
 
-	/* Passes focus to the first row and notifies the list's focus handlers if that row has a record. */
+	/* Requests focus for the first row. If that row has a record, the list notifies
+	   its focus handlers even if the window rejects the request. */
 	virtual void on_focus();
 
 	/* Attach the row widgets and give them the list's controller mask. The accessors supply
@@ -1055,14 +1101,16 @@ public:
 	virtual void *get_item_data() = 0;
 	virtual long get_item_count() = 0;
 
-	/* Each row passes itself and the skin index here to display its current record. */
+	/* Fills the row from its current record. The row supplies itself and the list's skin index. */
 	virtual void bind_item_row(c_ui_widget *item, long skin_index) = 0;
 
-	/* A row counts as focused when any widget in it has focus. */
+	/* Returns true if item equals the focused row.
+	   A row counts as focused when it or any descendant has focus.
+	   A NULL item gives true when no row has focus. */
 	virtual bool focus_is_on_item(c_ui_widget *item);
 
-	/* The list's definition, which is the first list in the current pane, and the index of its skin. Without
-	   a definition these give NULL and skin zero. */
+	/* get_list_definition returns the first list definition in the current pane, or NULL if absent.
+	   get_skin_index returns that definition's skin index, or zero without a definition. */
 	s_list_definition *get_list_definition();
 	long get_skin_index();
 
@@ -1073,11 +1121,12 @@ public:
 	c_ui_widget *find_item(long datum);
 	c_ui_widget *get_focused_item();
 
-	/* The record of the row with focus, or NONE. */
+	/* Returns the record index of the focused row, or NONE if no row has focus or the row is empty. */
 	long get_focused_datum();
 
-	/* Keeps the focused row in place and fills its neighbors from the records on either
-	   side of datum. A dynamic screen uses the low 16 bits of datum as its pane offset. */
+	/* Assigns datum to the focused row without moving focus. Fills the neighboring rows
+	   from the records on either side of datum. Does nothing if no row has focus.
+	   A dynamic screen uses the low 16 bits of datum as its pane offset. */
 	void assign_items(long datum);
 
 	/* Select by full record index or by pool slot. Scroll to an offscreen record if needed.
@@ -1089,8 +1138,9 @@ public:
 	/* Count children other than empty rows. */
 	long count_filled_items();
 
-	/* The record with this index in the list's pool. Only the low half of the index is used, without checking
-	   the salt. NONE or no pool gives NULL. */
+	/* Returns a pointer to the record in the list's pool, or NULL for NONE or a missing pool.
+	   Only the low half of the index selects the slot. The lookup does not check the salt
+	   that distinguishes successive records in the same slot. */
 	void *list_widget_get_datum(long datum);
 
 	s_record_pool *data;
@@ -1126,7 +1176,10 @@ struct s_bitmap_block
 		{
 			dword excluded_from_bounds : 1;
 			dword has_focus_frames : 1;
-			dword unknown_bits : 30;
+			/* Bit 2 marks a progress bar (k_bitmap_is_progress_bar_flag).
+			   The remaining 29 bits have no identified use here. */
+			dword is_progress_bar : 1;
+			dword unknown_bits : 29;
 		};
 	};
 	short animation_index; /* One-based, zero for no animation. */
@@ -1172,7 +1225,8 @@ public:
 	virtual void update_tree();
 	virtual void render(long screen_rect_address);
 
-	/* Images, models and emblems share this method in the original. All three
+	/* Returns the opening delay in milliseconds or 0 without a definition.
+	   Images, models and emblems share this method in the original. All three
 	   definitions store the opening delay at offset 6. */
 	virtual long get_intro_delay();
 
@@ -1296,8 +1350,8 @@ class c_ui_list_entry : public c_container_widget
 public:
 	c_ui_list_entry();
 
-	/* Asks the list to fill the row, then selects bitmap frame 0 for the focused row,
-	   1 for rows before it and 2 for rows after it. */
+	/* Asks the list to fill the row, then updates child images that have focus frames.
+	   Frame 0 marks the focused row, 1 marks rows before it and 2 marks rows after it. */
 	virtual void update_tree();
 
 	/* Returns the row's opening delay in milliseconds.
@@ -1310,13 +1364,16 @@ public:
 	   Other events go to the parent and give its result. */
 	virtual bool handle_event(s_widget_event *event);
 
-	/* Focus changes leave opening and closing animations alone. Otherwise the row plays
-	   the skin's focus animation. On losing focus, the first row gets an empty animation
+	/* Play the skin's animation for gaining or losing focus on the row and its children.
+	   Opening and closing animations continue unchanged. On gaining focus, the row
+	   then runs its focus handlers even if it is opening or closing.
+	   On losing focus outside a transition, the first row gets an empty animation
 	   if its last keyframe step or initial delay ended at most one millisecond ago. */
 	virtual void on_focus();
 	virtual void on_focus_lost();
 
-	/* Drawing also requires a record in this row. */
+	/* can_render returns true if the row has a record and passes the widget's drawing test.
+	   has_record returns true if datum_index is not NONE. */
 	virtual bool can_render();
 	virtual bool has_record();
 
@@ -1453,8 +1510,9 @@ void profile_edit_save();
    manager when the last window empties. */
 void window_manager_remove_screen(c_ui_screen *screen);
 
-/* Gives label text_index of a row the string that the table has for the row's record. The first match for the
-   record's item value counts. Returns false if the row, label, record or table entry is missing. */
+/* Sets the row's label at text_index from the first table entry matching the record's item value
+   and returns true when it calls the label setter. Returns false if the row, label, record or
+   table entry is missing. */
 bool list_item_set_table_text(c_ui_item_list *list, c_ui_widget *item, s_list_item_text *table,
 	long text_index, long count);
 
@@ -1465,7 +1523,8 @@ inline c_ui_list_entry *widget_item(c_ui_widget *widget)
 	return (c_ui_list_entry *)widget;
 }
 
-/* Add a choice to the list. The caller provides a pool with a free slot. */
+/* Add a choice to the list. The caller provides a pool of s_list_item_datum records
+   with a free slot. */
 __forceinline void list_item_add(c_ui_item_list *list, short item)
 {
 	((s_list_item_datum *)list->data->data)

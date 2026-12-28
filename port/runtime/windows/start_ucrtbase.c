@@ -35,14 +35,14 @@ int __cdecl __stdio_common_vsprintf(unsigned long long options, char *buffer, un
 
 /* ---- the start ---- */
 
-/* The program is marked a console program, so the DLL writes its own error
-   messages to the standard error and not to a window. abort ends the program
-   with status 3, as msvcrt.dll's does: by itself this DLL reports a fault to
-   the system, which can show the system's error window. The arguments and the
-   environment are made here since Microsoft's DLL makes them only when asked
-   (Wine's makes them as it loads). */
-int __cdecl port_windows_c_library_start(int *argc, char ***argv, char ***environment);
-
+/* Sets up the C library and supplies the program's arguments and environment.
+   Returns 0 on success or -1 if either setup call fails.
+   Microsoft's DLL makes the arguments and environment only when asked.
+   Wine's DLL makes them as it loads.
+   Marking the program as a console program directs the DLL's own error
+   messages to standard error instead of a window. Disabling fault reports
+   makes abort exit with status 3, as it does in msvcrt.dll. Otherwise the
+   DLL reports a fault to the system, which may show an error window. */
 int __cdecl port_windows_c_library_start(int *argc, char ***argv, char ***environment)
 {
 	_set_app_type(PORT_UCRT_CONSOLE_APP);
@@ -56,8 +56,6 @@ int __cdecl port_windows_c_library_start(int *argc, char ***argv, char ***enviro
 }
 
 /* the standard output: the DLL's stream 1, the one printf writes to */
-port_c_file *__cdecl port_windows_c_library_stdout(void);
-
 port_c_file *__cdecl port_windows_c_library_stdout(void)
 {
 	return __acrt_iob_func(1);
@@ -86,13 +84,14 @@ int __cdecl printf(const char *format, ...)
 	va_list arguments;
 	int result;
 	va_start(arguments, format);
-	result = __stdio_common_vfprintf(0, __acrt_iob_func(1), format, 0, arguments);
+	result = __stdio_common_vfprintf(0, port_windows_c_library_stdout(), format, 0, arguments);
 	va_end(arguments);
 	return result;
 }
 
-/* under its symbol, so the compiler does not take it for the C library's
-   own declaration, which needs stdio.h's FILE */
+/* Reads formatted input from the supplied stream.
+   The linker sees _fscanf. The separate C name keeps the compiler from
+   treating this as the standard declaration, which needs stdio.h's FILE. */
 int __cdecl port_ucrt_fscanf(port_c_file *stream, const char *format, ...) __asm__("_fscanf");
 
 int __cdecl port_ucrt_fscanf(port_c_file *stream, const char *format, ...)
@@ -105,8 +104,9 @@ int __cdecl port_ucrt_fscanf(port_c_file *stream, const char *format, ...)
 	return result;
 }
 
-/* the size no limit: a whole text, as the DLL's own sprintf (inline in
-   Microsoft's newer headers) asks for one */
+/* Writes the complete formatted string to buffer.
+   The caller must provide enough space. The DLL gets no size limit,
+   just as it does in the inline sprintf in Microsoft's newer headers. */
 int __cdecl vsprintf(char *buffer, const char *format, va_list arguments)
 {
 	return __stdio_common_vsprintf(0, buffer, (unsigned int)-1, format, 0, arguments);

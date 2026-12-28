@@ -1,5 +1,7 @@
 /* Network games send creation data and later changes for items, projectiles, weapons and devices.
-   Each type tells the simulation which fields to send and how to apply them on the receiving machine. */
+   Start with c_item_type. It describes how to send an item's movement and rest state and apply them
+   on the receiving machine. The projectile, weapon and device classes inherit from it and specify
+   which fields and rules change for each type. */
 
 #ifndef ITEM_AND_DEVICE_ENTITIES_H
 #define ITEM_AND_DEVICE_ENTITIES_H
@@ -44,8 +46,11 @@ struct s_projectile_creation_data
 CHECK_SIZE(s_projectile_creation_data, 0x20);
 CHECK_OFFSET(s_projectile_creation_data, projectile, 0x10);
 
-/* The simulation sends an item's motion and rest state separately. Sizes are in bytes. State and
-   stream arguments passed as longs hold addresses. */
+/* The simulation sends an item's motion and rest state separately. Sizes are in bytes.
+   State and stream arguments passed as longs hold addresses. See simulation_object_state.h
+   for the state records. Items and projectiles use s_simulation_item_state. Weapons extend
+   it with s_simulation_weapon_state. Devices use s_simulation_device_state, which has
+   position and group target fields in place of the item's rest flag. */
 class c_item_type : public c_object_type_definition
 {
 public:
@@ -58,10 +63,11 @@ public:
 		return k_object_update_field_count + k_item_extra_field_count;
 	}
 
-	/* Reads the common creation fields. Returns false for invalid data or a stream overrun. */
+	/* Reads the common creation fields and returns true if the definition is known, any map item
+	   is in range and the read fits in the stream. It does not check the scenario placement index. */
 	virtual bool read_creation_data(long data_size, s_entity_info *info, s_bitstream *stream);
 
-	/* A joining machine must receive the item before synchronization can finish. */
+	/* Always returns true because a joining machine must receive the item before synchronization can finish. */
 	virtual bool object_required_for_join(long object_index) { return true; }
 
 	/* Returns true so the writer tries nearby positions if rounding moves the item outside the world.
@@ -87,8 +93,8 @@ public:
 	virtual bool write_update(long is_creation, long requested_flags, dword *written_flags,
 		long state_size, long state, long observers, long output_stream, long reserved_bits);
 
-	/* Reads an update into state and records its fields in read_flags. Fails on an invalid or incomplete
-	   update. */
+	/* Reads an update into state and returns true if the common fields are valid and the entire read fits
+	   in the stream. Records the fields present in read_flags. */
 	virtual bool read_update(long is_creation, dword *read_flags, long state_size, long state, s_bitstream *stream);
 
 	/* Copies requested changes from the object into state and returns the changed field mask. */
@@ -104,18 +110,22 @@ public:
 	/* Fills creation data from the live object. */
 	virtual void fill_creation_data(long object_index, long data_size, s_object_creation_data *creation_data);
 
-	/* Describes creation relevance for these observers in a buffer of size bytes. */
+	/* Writes a score showing how much the item matters to the players on the receiving machine.
+	   These players are the observers. A positive fixed creation weight gives a score of -1
+	   in place of the distance test. The buffer holds size bytes. */
 	virtual void describe_creation(s_creation_request *request, long observers, long size, char *buffer);
 
-	/* Writes the smallest pending update cost through bits. */
-	virtual void estimate_update_bits(long entity, long pending_update, long bits);
+	/* Writes an estimate of the smallest pending update in bits through bits_address.
+	   Adds one bit to the smallest pending common field. A pending rest change caps
+	   the estimate at 12 bits. If only rest changes, the estimate is just one bit. */
+	virtual void estimate_update_bits(long entity, long pending_update, long bits_address);
 };
 
 /* A projectile uses item motion and rest updates, with its firing player and target sent at creation. */
 class c_projectile_type : public c_item_type
 {
 public:
-	/* A joining machine can finish synchronization without receiving the projectile. */
+	/* Always returns false because a joining machine can finish synchronization without receiving the projectile. */
 	virtual bool object_required_for_join(long object_index) { return false; }
 
 	/* Writes the optional firing player and target. Only a target can have a guidance marker.
@@ -127,7 +137,7 @@ public:
 	   object. */
 	virtual long place_object(long data_size, s_entity_info *info, long *flags, long state_size, long state);
 
-	/* Projectiles apply motion before rest. */
+	/* Applies the received motion to the projectile before any change to its rest state. */
 	virtual void apply_fields_to_object(long object_index, long flags, long state_size, long state);
 	virtual bool write_update(long is_creation, long requested_flags, dword *written_flags,
 		long state_size, long state, long observers, long output_stream, long reserved_bits);
@@ -152,7 +162,9 @@ public:
 	virtual bool keeps_object(long object_index);
 	virtual void describe_creation(s_creation_request *request, long observers, long size, char *buffer);
 
-	/* Checks the firing player range and stream bounds when reading the creation fields. */
+	/* Reads the projectile's creation data and returns true if the definition is known,
+	   any map item and firing player are in range and the entire read fits in the stream.
+	   It does not check the scenario placement index. */
 	virtual bool read_creation_data(long data_size, s_entity_info *info, s_bitstream *stream);
 };
 
@@ -172,7 +184,7 @@ public:
 	}
 
 	/* Builds the initial weapon state and returns true if the definition is an object definition.
-	   The objective slot starts at NONE. */
+	   On success, the objective slot starts at NONE. */
 	virtual bool initialize_state(long data_size, long info, long state_size, s_entity_data *state);
 	virtual long place_object(long data_size, s_entity_info *info, long *flags, long state_size, long state);
 	virtual bool read_creation_data(long data_size, s_entity_info *info, s_bitstream *stream);
@@ -181,13 +193,19 @@ public:
 	   these fields and the smoothing data in both states, even if they differ. */
 	virtual bool compare_states(long first_state, long second_state, long unused);
 
-	/* Updates objective registration. Applies both round counts only if the first magazine can hold them. */
+	/* Applies the received item state, objective registration and ammunition changes in that order.
+	   An ammunition update always sets battery use. It sets both round counts only if the first
+	   magazine exists and can hold them. */
 	virtual void apply_fields_to_object(long object_index, long flags, long state_size, long state);
 
-	/* Writes a weapon update and returns true if the bits that mark which fields are present fit.
-	   Check written_flags for the fields sent. The two round counts and battery use travel together. */
+	/* Writes a weapon update and returns true if the bits that mark which fields are present
+	   fit with reserved_bits left over. Check written_flags for the fields sent.
+	   The two round counts and battery use travel together. */
 	virtual bool write_update(long is_creation, long requested_flags, dword *written_flags,
 		long state_size, long state, long observers, long output_stream, long reserved_bits);
+
+	/* Reads a weapon update and returns true if the item update is valid, the entire read
+	   fits in the stream and any objective slot is NONE or a number from 0 to 8. */
 	virtual bool read_update(long is_creation, dword *read_flags, long state_size, long state, s_bitstream *stream);
 	virtual long collect_object_changes(long object_index, long requested_flags, long state_size, long state);
 	virtual const char *get_name();
@@ -195,10 +213,12 @@ public:
 	virtual long get_creation_update_mask();
 	virtual void fill_creation_data(long object_index, long data_size, s_object_creation_data *creation_data);
 	virtual void describe_creation(s_creation_request *request, long observers, long size, char *buffer);
-	virtual void estimate_update_bits(long entity, long pending_update, long bits);
+	virtual void estimate_update_bits(long entity, long pending_update, long bits_address);
 };
 
-/* A device sends its position and group target independently as fractions from 0 to 1. It keeps no smoothed motion. */
+/* A device sends two fractions from 0 to 1 independently. One tells how far the device has moved
+   through its range. The other is the position its group asks it to reach. These are separate from
+   the object's world coordinates. A device keeps no smoothed motion. */
 class c_device_type : public c_item_type
 {
 public:
@@ -233,8 +253,9 @@ public:
 	/* Applies motion, then any received position and group target. */
 	virtual void apply_fields_to_object(long object_index, long flags, long state_size, long state);
 
-	/* Writes a device update and returns true if the bits that mark which fields are present fit.
-	   Check written_flags for the fields sent. Each position is a separate 14-bit fraction. */
+	/* Writes a device update and returns true if the bits that mark which fields are present
+	   fit with reserved_bits left over. Check written_flags for the fields sent.
+	   Each position is a separate 14-bit fraction. */
 	virtual bool write_update(long is_creation, long requested_flags, dword *written_flags,
 		long state_size, long state, long observers, long output_stream, long reserved_bits);
 	virtual bool read_update(long is_creation, dword *read_flags, long state_size, long state, s_bitstream *stream);
@@ -246,7 +267,7 @@ public:
 	/* Returns false and leaves the motion block untouched. */
 	virtual bool get_smoothing(long state_size, s_entity_data *source, long *block);
 	virtual void describe_creation(s_creation_request *request, long observers, long size, char *buffer);
-	virtual void estimate_update_bits(long entity, long pending_update, long bits);
+	virtual void estimate_update_bits(long entity, long pending_update, long bits_address);
 };
 
 #endif

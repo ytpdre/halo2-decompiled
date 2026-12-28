@@ -24,9 +24,11 @@ also gets a later time limit in case this script is stopped. An existing
 HALO2_PORT_WINDOWS_SECONDS or a value supplied by --set takes precedence.
 
 Other scripts can call run(words, seconds, out) for a Result.
-The command returns the low byte of the program's status on a normal
-exit (0 if unknown), 124 after a requested exit, 125 if processes remain,
-or 2 if the program could not start.
+The command returns 125 if processes remain. Otherwise it returns 124
+for "window" or "interrupt" and the low byte of the program's status
+for "itself" (0 if unknown). A program that exits before the runner
+confirms a window close request can count as "itself" even after the
+time limit. The command returns 2 if the program could not start.
 """
 import argparse
 import collections
@@ -55,7 +57,7 @@ SERVICES = {"services.exe", "winedevice.exe", "plugplay.exe", "svchost.exe", "rp
 # seconds excludes time spent asking the program to exit.
 # left lists remaining processes as (id, name) pairs.
 Result = collections.namedtuple("Result", "how status seconds left")
-Process = collections.namedtuple("Process", "id began name files")
+Process = collections.namedtuple("Process", "id name files")
 
 
 def processes(mark):
@@ -68,17 +70,16 @@ def processes(mark):
         try:
             if ("%s=%s" % (MARK, mark)).encode() not in (place / "environ").read_bytes().split(b"\0"):
                 continue
-            # the time it began: a process id is used again, this pair is not
-            began = (place / "stat").read_text(errors="replace").rpartition(")")[2].split()[19]
             words = (place / "cmdline").read_bytes().split(b"\0")
             maps = (place / "maps").read_text(errors="replace")
-        except (OSError, IndexError):
+        except OSError:
             continue        # it has ended, or is another user's
         name = re.split(r"[\\/]", words[0].decode(errors="replace"))[-1] if words[0] else ""
         if not name or name.lower() in SERVICES:
             continue
-        files = {row.split(None, 5)[5] for row in maps.splitlines() if len(row.split(None, 5)) == 6}
-        found.append(Process(int(entry), began, name, files))
+        rows = (row.split(None, 5) for row in maps.splitlines())
+        files = {fields[5] for fields in rows if len(fields) == 6}
+        found.append(Process(int(entry), name, files))
     return found
 
 
@@ -150,14 +151,20 @@ def run(words, seconds, out, folder=None, settings=None, patience=PATIENCE, size
     desktop = [wine, "explorer", "/desktop=%s,%s,null" % (mark, size)]
 
     def ended(limit):
-        """Whether the run is over within LIMIT seconds. Wine's command can return before the batch file has started the
-        program, so the run is over once the file has written the program's status, or nothing of the run is left."""
+        """Return True if the launcher and all port programs exit within LIMIT seconds
+        and the batch file writes the status or no marked processes remain.
+        Wine's launcher can exit before the batch file starts the program.
+        Once the status file exists, helpers alone do not keep this wait going.
+        """
         end = time.monotonic() + limit
-        while own(mark, images) or launcher.poll() is None or processes(mark) and not status_file.exists():
+        while True:
+            found = processes(mark)
+            if not of_the_port(found, images) and launcher.poll() is not None:
+                if not found or status_file.exists():
+                    return True
             if time.monotonic() >= end:
                 return False
             time.sleep(0.1)
-        return True
 
     how, began = "itself", time.monotonic()
     with open(out / "wine.txt", "wb") as said:
@@ -192,7 +199,13 @@ def run(words, seconds, out, folder=None, settings=None, patience=PATIENCE, size
 
 
 def finish(desktop, env, mark, images, ended, patience, out, said):
-    """asks the program to end; what it took, or "left" """
+    """Ask the program to exit and return how the wait ends.
+
+    Return "itself" if the run ends before a window close request is
+    confirmed, or "window" if it ends during the wait after confirmation.
+    Otherwise send Ctrl+C to any remaining port programs. Return
+    "interrupt" if the run ends during that wait or "left" if it does not.
+    """
     def ask(name, command):
         """Run a Wine command on this desktop and return its output.
         Give it a separate mark so processes() ignores it. The launcher

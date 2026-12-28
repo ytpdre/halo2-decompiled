@@ -14,12 +14,12 @@ in play or a crash or hang in these runs.
 | third | whole, from start-up | whole, from start-up | its last fight, and before volume 26 |
 | fourth | whole, in the same sitting | whole, in the same sitting | the open ground past volume 53 |
 | fifth | whole, in two saved games | whole, in the same sitting | the walk in the open from 70 to 0, and the last fight |
-| sixth | whole, in five saved games | begun | over edges more than in fights: under the roof, the two shafts of the lowest floor, the platforms a vehicle lands on |
-| seventh | its start to the core's top | whole, in two parts | the lift of volume 17, which has no rail; the gaps at the core's top |
-| eighth | | whole | |
+| sixth | whole, in five saved games | whole, in the same sitting; by itself with each C library | for `run.py` over edges: under the roof, the two shafts of the lowest floor, the platforms a vehicle lands on; for the driver the ramp hall at volume 58, and the landing |
+| seventh | its start to the core's top | whole, by itself with each C library, with `ucrtbase` in one sitting | the lift of volume 17, which has no rail; the hall under the ledge; the gaps at the core's top; for the driver the last fight |
+| eighth | | whole | the terrace of volumes 48 to 53, where one group comes after another and the game makes no checkpoint |
 | ninth | | whole | volume 82, the first ship, the last hall |
-| tenth | | whole | volume 35's checkpoint, volumes 39 and 40 |
-| eleventh | | whole | volume 42 |
+| tenth | | whole | volume 35's checkpoint, volumes 39 and 40, the way to volume 51 for a unit with few rounds |
+| eleventh | | whole | the curved floor from volume 66 to 72 for a unit that fights there, volume 42 |
 | twelfth | | whole, in three parts | its round room, its last hall for a unit that stands and fights |
 | thirteenth | | whole | volume 20, and the slope behind volume 33 for a unit that fights there |
 | fourteenth | | whole | the bridge to its first room, the ring behind its first door |
@@ -29,9 +29,10 @@ in play or a crash or hang in these runs.
 once. Such a run shows what the program does there, and not that the driver can win.
 
 **More than one player on one screen,** by the driver, nobody helped. Two have won the third, fourth and fifth level in
-one sitting. Three and four have gone into the third. The others only walk after the first one and never fire. A player
-who falls comes back beside another while no enemy is near that one, and with nobody to do something about the enemies
-that is what ends a sitting.
+one sitting, and in another went on from the fifth to the vehicle in the sixth's last hall. Three and four have gone
+into the third. The others only walk after the first one and never fire. A player who falls comes back beside another
+one when no enemy threatens that one. If the first player is down for ten seconds, the follower walks back over the last
+80 points of its trail. If the enemies can still see it there, both fall or the sitting ends there.
 
 **Games of two people.** Both split screen and network play were tried. In one sitting a game ended by
 its score, one by its time limit and one from the pause screen. In the network runs both programs showed
@@ -49,6 +50,10 @@ free piece of addresses. A longer sitting there needs `--graphics software`.
 **Drawn both ways.** With `--env HALO2_PORT_GRAPHICS_CHECK=1` the graphics path and the software path draw the same
 frame and are compared. In play from the third level to the last 1,370 frames were compared, and 114 of two players on
 one screen: none was different.
+
+**On normal** the driver plays the first two levels without a life lost. In the third it lost eight on the way to the
+hall before volume 31, where the game makes a checkpoint in sight of two enemies that fly. No life after that one lasted
+a minute, whether the unit ran on, as it does on easy, or stopped to fight.
 
 **On heroic** the driver plays the first two levels without a life lost. In the third, three to five enemies behind a
 corner on the way from volume 16 to 46 took every life. On legendary the eighth to the last level were played with help,
@@ -72,6 +77,10 @@ libraries it skipped the films and wrote one line to the log. The Wine setup use
    away and stepping aside there, not from every push that goes too far; the `hole` line turns every push, but knows
    only the holes it is given. The gallery between 71 and 74 is the level's hardest fight: enemies fire along it from
    both ends, and the shield does not fill there.
+   The driver goes down by another way, the long ramp and the lift. There it fell once, off the lane at the ramp's foot,
+   where it stood beside a weapon while its friends came by. Its worst place is the landing, which some twenty enemies
+   hold: it gets out of its vehicle among them and runs for the door, which it reaches about every second time. A unit
+   that comes down with no shield left does not.
 5. **The harness's own search** cannot find the stairs from the third level's platform.
    `ways/level-way.txt` supplies the route up.
 6. **The parts of the sixth level's way that no check without a game can judge:** the roof, whose structure is another

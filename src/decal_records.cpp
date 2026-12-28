@@ -1,7 +1,10 @@
 // @flags /O2 /arch:SSE /Gr
-/* Keeps decal records in lists by layer and cluster. The vertex cache can evict old blocks to make room,
-   except those of permanent and cache-protected decals. Start at decal_create for placement,
-   decals_frame_update for fading and decal_delete_group for removal. */
+/* Keeps decal records in lists by layer and cluster. A decal and its copies in other clusters
+   form a group. They share one block of vertices. When the cache deletes the block, its
+   deletion callback removes the whole group.
+   The cache can evict old blocks to make room unless the group head is permanent or
+   cache-protected. Start at decal_create for placement, decals_frame_update for fading
+   and decal_delete_group for removal. */
 
 #include "data_array.h"
 #include "decal_vertex_block_owners.h"
@@ -95,8 +98,9 @@ void decals_initialize_for_new_map(void)
 	record_pool_release_all(decals);
 }
 
-// Deletes the map's decals and closes the record pool. Clears both kinds of protection before flushing
-// the vertex cache so each block's deletion callback can free its decal group.
+// Deletes the map's decals and closes the record pool. Clears both kinds of protection before
+// flushing the vertex cache. The flush deletes even busy blocks. Each block's deletion callback
+// frees the decal group that owns it, if any.
 // @retail 0x17d330
 void decals_end_map(void)
 {
@@ -295,9 +299,11 @@ PRIVATE __forceinline s_decal_datum *decal_iterator_next(s_record_pool_iterator 
 }
 
 // Tries to reduce the protected count and returns true when it is at or below k_decal_protected_target.
-// Each protected temporary group gets one roll per pass and loses protection regardless of the roll
-// if its head has no cluster. The count includes every copy. Returns false if the last pass still
-// leaves too many.
+// Each protected temporary group gets one roll when the search reaches its head. A group
+// whose head has no cluster loses protection regardless of the roll. The search stops
+// as soon as the count reaches the target. Each protected copy counts separately.
+// decal_create can leave an increment behind when it clears a copy's protection flag.
+// Returns false if the last pass still leaves too many.
 // @retail 0x17ce60
 bool decals_reduce_kept_count(void)
 {
@@ -351,7 +357,8 @@ bool decals_reduce_kept_count(void)
 	return false;
 }
 
-// Creates a decal in its layer and cluster and records its vertex cache block.
+// Allocates a decal record, links it into its layer and cluster and records its vertex cache block.
+// The caller fills in the position, creation time, lifetime, fade time and drawing data.
 // NONE for first_index starts a group. A new temporary group may get cache protection at random.
 // With an existing group, first_index names the head and the caller must link the new member into the chain.
 // Returns the decal index or NONE if the pool is full or the protected count exceeds the limit
@@ -488,8 +495,9 @@ bool decal_update_lifetime(long decal_index)
 	return result;
 }
 
-// Updates the first decal. If the group survives, its copies receive the first decal's opacity from
-// before this update, so their fade lags by one update.
+// Updates the group's lifetime and fade if decal_index names the group head. Does nothing for a copy.
+// If the group survives, its copies receive the head's opacity from before this update, so their
+// fade lags by one update.
 // @retail 0x17cc60
 void decal_group_update_fade(long decal_index)
 {

@@ -1,7 +1,8 @@
 // @flags /O2 /arch:SSE /Gr
 // Cloths are object widgets that hang from markers and move with the object, pulled by gravity and the wind.
 // Start at cloths_update for the simulation and cloth_draw_transparent_layers for drawing.
-// cloth_pool.cpp has their pool.
+// cloth_pool.cpp has their pool. Object lighting also uses vector3f_limit_steepness
+// to keep a direction away from vertical.
 
 #include "square_root_estimate.h"
 #include "tag_groups.h"
@@ -119,7 +120,8 @@ struct s_surface_rest_vertex
 	real u, v;
 };
 
-// Each link holds two vertices a fixed distance apart.
+// Each link gives the target distance between two vertices.
+// Each solver pass moves the free endpoints toward that distance.
 struct s_surface_link
 {
 	long unknown00;
@@ -153,19 +155,22 @@ CHECK_OFFSET(s_surface_definition, material_index, 0xc);
 CHECK_OFFSET(s_surface_definition, vertices, 0x50);
 CHECK_SIZE(s_surface_link, 0x10);
 
+// Returns the live cloth from the pool. Its tag holds the shared rest shape and material.
 static inline s_surface_record *surface_record(long index)
 {
 	return (s_surface_record *)(g_cloths->data + (index & k_record_pool_index_mask) * (long)sizeof(s_surface_record));
 }
 
+// Returns the cloth tag that all instances of this cloth share.
 static inline s_surface_definition *surface_definition(s_surface_record *record)
 {
 	return (s_surface_definition *)g_tag_instances[record->tag_index & k_tag_index_mask].bytes;
 }
 
+// Returns the header of the cloth owner or one of its parents.
 static inline s_object_header_datum *surface_object_header(long index)
 {
-	return (s_object_header_datum *)(g_object_headers->data + (index & k_record_pool_index_mask) * (long)sizeof(s_object_header_datum));
+	return (s_object_header_datum *)(g_object_headers->data + (index & k_object_pool_index_mask) * (long)sizeof(s_object_header_datum));
 }
 
 // Scales the horizontal part of a vector to length 1 and returns its old length, or 0 if it is almost zero.
@@ -217,7 +222,8 @@ void __stdcall cloths_update(real elapsed)
 	}
 }
 
-// Creates a cloth on an object, or returns -1 if a named marker is missing. An empty name allows the first node.
+// Creates a cloth and returns its index or NONE for a missing tag, object, pool slot or attachment.
+// An empty marker name allows the first node.
 // @retail 0x116980
 long __stdcall cloth_new(long tag_index, long object_index)
 {
@@ -258,7 +264,8 @@ void cloth_delete_if_owner_dead(long index)
 	}
 }
 
-// Tells whether to draw a cloth. It is not drawn in the first person view of the player whose unit wears it.
+// Returns true if the cloth should appear in this view. It hides the cloth in first person
+// if the root object is a biped controlled by the player viewing it.
 // @retail 0x117100
 bool cloth_is_visible(long index)
 {
@@ -274,7 +281,8 @@ bool cloth_is_visible(long index)
 	if (header->type == _object_kind_biped && g_render_view_storage.view_context.local_user != NONE &&
 		camera_get_view_type(g_render_view_storage.view_context.local_user) == _camera_view_first_person)
 	{
-		s_unit_record *unit = (s_unit_record *)header->object;
+		// The root is a biped, so its header points to a unit record.
+		s_unit_record *unit = ((s_unit_header *)header)->unit;
 		if (player_get_index(g_render_view_storage.view_context.local_user) == unit->controlling_player)
 			result = false;
 	}
@@ -334,8 +342,8 @@ bool cloth_choose_attachments(long index)
 }
 
 // Returns true if it finds an attachment and places the new cloth on its object.
-// It starts with the rest shape and lets the cloth settle for five steps.
-// A missing named marker makes placement fail.
+// It places the rest shape at the center of the object's bounds and calls the link solver
+// five times to settle the cloth. A missing named marker makes placement fail.
 // @retail 0x1173e0
 bool cloth_place_on_object(long object_index, long index)
 {
@@ -572,9 +580,10 @@ void cloth_get_wind(long index, vector3f *wind)
 	wind->k = (real)(g_cloth_wind_direction.k * strength);
 }
 
-// Moves the loose vertices of a cloth by their own speed, less the damping, by gravity and by the wind.
-// tangent_drag takes away that share of the wind that blows along the surface. When the root object's speed
-// reaches 1.5 world units per second, the vertices lose their own movement, so only the links pull the cloth along.
+// Moves the loose vertices by their damped motion, gravity and wind.
+// tangent_drag removes that fraction of the wind that blows along the surface.
+// At a root speed of 1.5 world units per second or more, this step clears the vertices' own motion
+// and skips gravity and wind. The link solver and cloth_follow_object can still move the cloth.
 // @retail 0x118140
 void cloth_move_vertices(long index)
 {
@@ -659,6 +668,7 @@ void __stdcall cloth_reset_to_rest_shape(long index)
 
 byte *g_render_globals_definition;
 
+// Returns the tag bytes for a material, template, pass or shader in the cloth draw.
 static inline byte *surface_tag(long index)
 {
 	return g_tag_instances[index & k_tag_index_mask].bytes;
@@ -709,7 +719,11 @@ void __stdcall cloth_draw_pass(long tag_index, long unused, long group, long sta
 	long binormal = vertex_input_index(attributes, _vertex_input_type_binormal);
 	long uv = vertex_input_index(attributes, _vertex_input_type_texture_coordinates);
 
-	// Reverse the winding test, tangent and normal for the back of the strip.
+	// Draw both sides of the strip. The order of a triangle's vertices on screen
+	// determines which side faces the viewer. Skip counterclockwise triangles
+	// on the first pass and clockwise triangles on the second.
+	// The tangent and binormal give the shader two directions along the surface.
+	// For the back, reverse the tangent and the normal but keep the binormal.
 	DWORD old_cull;
 	D3DDevice_GetRenderState(D3DRS_CULLMODE, &old_cull);
 	select_immediate_descriptor(_cloth_vertex_format);

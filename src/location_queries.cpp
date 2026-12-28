@@ -1,7 +1,7 @@
 // @flags /O2 /arch:SSE /Gr
-/* The structure of a level is divided into clusters. These queries use the cluster of a location to check
-   visibility, hearing conditions and submersion. Two others place points inside the structure and find named
-   scenario objects. */
+/* These queries check visibility, hearing conditions and submersion in a level's clusters.
+   A cluster is a division of the level's structure. Two other queries raise points toward the inside
+   of the structure and look up names in the scenario's object name table. */
 
 #include "sound_permutation_timing.h"
 #include "sound_portal_paths.h"
@@ -27,6 +27,7 @@ enum
 
 // Raises the point in place if necessary and returns true only if it was already inside the structure.
 // Tries up to 150 steps of 0.05 world units to find a leaf, a piece of the space inside the structure.
+// Each search starts at node zero, the root of the tree.
 // @retail 0x11bf90
 long point_raise_into_structure(long object_index, point3f *point)
 {
@@ -61,8 +62,9 @@ bool location_is_hard_to_see_in(s_location const *location)
 	return result;
 }
 
-// Return the name table position of the first case-sensitive match, or NONE.
-// The entry's index identifies the placement within its object type.
+// Returns the position of the first case-sensitive match in the scenario's object name table, or NONE.
+// The matching entry's placement_index identifies the placement within its object type.
+// A name can match even when its placement_index is NONE.
 // @retail 0x11c0b0
 short scenario_find_object_name(char const *name, s_scenario_name_table *table)
 {
@@ -76,8 +78,9 @@ short scenario_find_object_name(char const *name, s_scenario_name_table *table)
 	return NONE;
 }
 
-// Returns whether the location's cluster is visible to a local player. Effects that can differ between machines
-// use this test.
+// Returns true if the local visibility mask includes the location's cluster.
+// The mask covers local players or the menu camera and can also include the scripted camera.
+// Effects that can differ between machines use this test.
 __declspec(noinline)
 // @retail 0x11c050
 bool location_is_locally_visible(s_location const *location)
@@ -87,8 +90,9 @@ bool location_is_locally_visible(s_location const *location)
 	return bit_vector_test(g_current_game->locally_visible_clusters, cluster_index);
 }
 
-// Returns whether the location's cluster is visible to any player in the game. Deterministic effects, which are
-// the same on every machine, use this test.
+// Returns true if the shared visibility mask includes the location's cluster.
+// The mask covers all players or the menu camera and can also include the scripted camera.
+// Deterministic effects, which are the same on every machine, use this test.
 __declspec(noinline)
 // @retail 0x11c080
 bool location_is_visible_to_players(s_location const *location)
@@ -98,7 +102,8 @@ bool location_is_visible_to_players(s_location const *location)
 	return bit_vector_test(g_current_game->visible_clusters, cluster_index);
 }
 
-/* Actors and effects also use location_point_in_zone_inline directly to match the original's code. */
+/* Returns true if the point is submerged in its cluster's fog zone.
+   Actors and effects also use location_point_in_zone_inline directly to match the original's code. */
 __declspec(noinline) bool location_point_is_submerged(
 	s_location const *location, point3f const *point, short *material_type);
 

@@ -9,7 +9,7 @@ counts as its kind, and one with a flag set is no player's, however many rounds 
 import math
 import struct
 
-from winplay.player.common import CUT_BLADE, OBJECT_PARENT
+from winplay.player.common import CUT_BLADE, OBJECT_MACHINE, OBJECT_PARENT
 
 WEAPON_USED = 0x184             # the part used of a weapon's charge
 CHARGE_ROUNDS = 80              # the rounds a whole charge counts as
@@ -20,7 +20,8 @@ TRIGGER_BEHAVIOR = 6            # what a trigger does while it is held
 # A stowed item has no parent but still belongs to the unit: the game hides it and keeps its carried flag set.
 # One may also be taken from a machine and from a crate (src/player_interaction.cpp)
 ITEM_FLAGS, ITEM_KEPT = 0x12c, 1
-ITEM_HOLDERS = (7, 11)
+OBJECT_CRATE = 11
+ITEM_HOLDERS = (OBJECT_MACHINE, OBJECT_CRATE)
 
 
 def definition_field(watcher, kind, offset, form):
@@ -37,14 +38,16 @@ def weapon_kind(watcher, obj):
 
 
 def weapon_kinds(watcher, obj):
-    """The kinds the weapon at OBJ counts as: its own, and the one that names."""
+    """Return the weapon's own definition handle and the handle of any other kind its definition names.
+    Omit missing or unreadable handles."""
     kind = weapon_kind(watcher, obj)
     like = definition_field(watcher, kind, DEFINITION_LIKE, "<i")
     return [k for k in (kind, like and like[0]) if k not in (None, -1)]
 
 
 def weapon_charge(watcher, obj):
-    """The charge left in the weapon at OBJ, counted as rounds; None for one with a magazine."""
+    """Return the charge left in the weapon at OBJ as a number of rounds.
+    Return None if the weapon has a magazine, a required reading is unavailable or the fraction used is outside 0 to 1."""
     magazines = definition_field(watcher, weapon_kind(watcher, obj), DEFINITION_MAGAZINES, "<i")
     raw = watcher.read_at(obj + WEAPON_USED, 4) if magazines == (0,) else None
     used = -1.0 if raw is None else struct.unpack("<f", raw)[0]
@@ -74,8 +77,9 @@ def lies_free(watcher, obj):
 
 
 def blade_kinds(lying, places):
-    """The kinds of the weapons LYING [(kind, index, place)] that a "blade" line's PLACES mean: those that lie at two of them
-    at least, or at the one there is. What an enemy dropped beside a place is of another kind, and lies at one."""
+    """Return weapon kinds found near at least two places on a "blade" line, or near its only place.
+    LYING contains (kind, index, place) triples. Each weapon counts toward every place within CUT_BLADE.
+    With several places, this excludes a different kind of weapon an enemy drops near just one of them."""
     at = {}
     for kind, _, q in lying:
         at.setdefault(kind, set()).update(n for n, p in enumerate(places) if math.dist(q, p) <= CUT_BLADE)

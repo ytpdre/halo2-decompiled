@@ -30,7 +30,7 @@ enum e_selected_player_action
 	_player_action_make_leader,
 	_player_action_send_feedback,
 	_player_action_invite_to_squad,
-	_player_action_send_game_invite,
+	_player_action_cancel_game_invite,
 	_player_action_send_friend_request,
 	_player_action_cancel_friend_request,
 	_player_action_invite_to_clan,
@@ -55,9 +55,11 @@ public:
 	virtual void initialize();
 	/* Build the actions once the friends list is ready and lower window channels are clear. */
 	virtual void update_tree();
-	/* the original shares the code of c_legalese_acceptance_list here */
+	/* Returns the row widgets that the list reuses as it scrolls.
+	   The original shares this code with c_legalese_acceptance_list. */
 	virtual void *get_item_data() { return items; }
-	/* the original shares the code of c_profile_select_list here */
+	/* Returns the number of reusable rows. The number of available actions can differ.
+	   The original shares this code with c_profile_select_list. */
 	virtual long get_item_count() { return NUMBEROF(items); }
 	/* Sets the row's label from the action number in its record. The list skips unavailable
 	   actions, so the row number alone cannot select the text. */

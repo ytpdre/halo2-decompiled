@@ -82,9 +82,10 @@ static void stand_in_log(int number, const char *what, int recording, unsigned l
 }
 
 /* ---- the streams' clock ----
-   It is the PC's until a test takes it over. From then on it stands still, and
-   only stand_in_go_on moves it, which returns when each stream has handled all
-   that is due. So the blocks come at the same moments on a busy PC. */
+   The streams follow the PC's clock until a test takes control.
+   Then only stand_in_go_on advances the clock. It waits for exactly
+   the requested number of streams to finish everything due or for
+   a minute to pass. This lets a test time its blocks even on a busy PC. */
 
 #define STAND_IN_STREAMS 4
 
@@ -139,7 +140,7 @@ void stand_in_clock(int tests)
 	pthread_mutex_unlock(&stand_in_clock_lock);
 }
 
-static int stand_in_all_wait(int streams)
+static int stand_in_waiting_count_matches(int streams)
 {
 	int i, waiting = 0;
 	for (i = 0; i < STAND_IN_STREAMS; i++)
@@ -155,8 +156,10 @@ static int stand_in_all_wait(int streams)
 	return waiting == streams;
 }
 
-/* moves the test's clock on, and waits until so many streams are open and each has
-   handled what is due: 0, or -1 when they have not after a minute */
+/* Advances the test clock by milliseconds. Returns 0 when exactly the
+   requested number of streams report that they have handled everything due.
+   Other open streams may still be working. Returns -1 after a minute if
+   the count never matches. */
 int stand_in_go_on(int milliseconds, int streams)
 {
 	const struct timespec moment = { 0, 300000 };
@@ -164,7 +167,7 @@ int stand_in_go_on(int milliseconds, int streams)
 	pthread_mutex_lock(&stand_in_clock_lock);
 	stand_in_moment += (long long)milliseconds * 1000000;
 	pthread_mutex_unlock(&stand_in_clock_lock);
-	while (!stand_in_all_wait(streams))
+	while (!stand_in_waiting_count_matches(streams))
 	{
 		if (stand_in_pc_time() > most)
 			return -1;

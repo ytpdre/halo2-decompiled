@@ -1,5 +1,7 @@
 """Choose the next trigger volume for the player to visit.
 
+Start with Choosing.choose(). It gathers the possible waits, filters them and tries them in order.
+
 A wait is a (script, volume) pair. The script may need the player inside or outside the volume, or it may
 need a change of level structure that the volume triggers.
 
@@ -76,7 +78,7 @@ class Choosing:
             return []                   # (the scripts have not been read)
         got = [Wanted(1, script, vol, None) for script, vol in waits]
         # (a row that leads away from the index waited for comes after the others)
-        got += [Wanted((0 if first else 2) + 0.5 * row["away"], script, vol, row)
+        got += [Wanted((0 if first else 2) + 0.5 * row["priority_penalty"], script, vol, row)
                 for script, vol, row, first in self.structure_waits(threads, second)]
         if self.hop is not None and self.hop.get("passed at") is not None and second - self.hop["passed at"] < ROW_AFTER:
             got = [w for w in got if w.row is None or w.rank < 2]
@@ -89,7 +91,8 @@ class Choosing:
         late = [w for w in wanted if w.row is None and self.too_early(w.script, w.volume, second)]
         wanted = [w for w in wanted if w not in late]
         if late and self.goals():
-            wanted = [w for w in wanted if w.rank < min(v.rank for v in late)]
+            first_deferred_rank = min(v.rank for v in late)
+            wanted = [w for w in wanted if w.rank < first_deferred_rank]
         elif late:
             wanted = [w for w in wanted if w.row is None or w.rank < 2 or not any(
                 self.way_through(w.volume, v.volume, r["unit centre"]) for v in late)]
@@ -105,7 +108,10 @@ class Choosing:
         return Choice(0 if near or self.goals() else 1, w.rank, far is None, far or 0.0, w.script, w.volume, box, w.row)
 
     def left_alone_again(self, wanted, second, r):
-        """With no other wait near, one left alone that the way file has a way to is gone for once more."""
+        """Return a list with the first skipped wait eligible for another try, or None.
+        The wait needs a route in the way file. With goals, the caller tries this only when
+        there are no choices. Without goals, no choice may have a nearby route or a box
+        within WAY_ELSE of the unit."""
         for w in wanted:
             wait = (w.script, w.volume)
             if wait not in self.left or wait in self.passed or self.again.get(wait, 0) >= WAY_AGAIN or \
@@ -127,8 +133,12 @@ class Choosing:
         near = [c.volume for c in choices if c.no_way == 0]
 
         def through(c):
-            return sum(v in self.linked_way(c.volume, self.ways)[1][1:] for v in near) \
-                if c.no_way == 0 and not self.goals() else 0
+            if c.no_way or self.goals():
+                return 0
+            _, linked = self.linked_way(c.volume, self.ways)
+            preceding = set(linked[1:])
+            return sum(v in preceding for v in near)
+
         choices = sorted(choices, key=lambda c: (c.no_way, through(c), c.rank, c.no_box, c.far))
         if choices and choices[0].no_way == 0:
             first = choices[0]
@@ -207,7 +217,7 @@ class Choosing:
                     "inside at": None, "passed at": None, "nearest": None, "extents": size,
                     "distance": round(flat(r["unit centre"], self.centre), 2)}
         self.hops.append(self.hop)
-        self.state, self.chained, self.nothing = "scene", None, None
+        self.state, self.chained, self.without_target_since = "scene", None, None
         if c.no_way and c.rank >= 1:
             self.hop["no way near"] = True
         box_text = "its box %s, %.2f away, flat" % (" by ".join("%.2f" % e for e in extents), self.hop["distance"])
@@ -225,7 +235,10 @@ class Choosing:
             self.hop["out"] = True
 
     def nothing_to_go_for(self, view, pad, now, second, r, threads, tests, choices, late):
-        """No wait can be gone for: the way walked on, a squad's end stood for, or the unit kept where it is safe."""
+        """Choose what to do when the player cannot start another wait.
+        Leave rejected choices for the next turn. Otherwise continue the current route if possible.
+        While an "after" rule delays a wait, hunt nearby enemies or look for them.
+        With no delayed wait, seek safety, try the route again or wait for a squad to die."""
         if choices:
             return
         if self.kept is not None and "through" in self.kept and self.follow_through(view, pad, now, second, r):

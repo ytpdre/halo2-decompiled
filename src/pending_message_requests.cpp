@@ -1,8 +1,9 @@
 // @flags /O2 /arch:SSE /Gr
-/* The requests for files in online storage: they queue a message to send or receive the file
-   (pending_message_queue.cpp), check what arrived, tell the owner of the file, and try again after
-   a failure. pending_message_request_receive and pending_message_request_send start a transfer, and
-   pending_message_request_finish decides what follows it. */
+/* Handles requests to send and receive files in online storage. Requests queue a message
+   (pending_message_queue.cpp), check what arrived, tell the file's owner and retry after a failure.
+   Some downloads borrow memory from the texture cache, which can reclaim it during a transfer.
+   Start at pending_message_request_receive or pending_message_request_send.
+   pending_message_request_finish decides what follows a transfer. */
 
 #include "base_definitions.h"
 #include "pending_messages.h"
@@ -68,9 +69,10 @@ done:
 	return result;
 }
 
-/* Returns true if the message is queued or its task can report progress. Writes the fraction
-   transferred from 0 to 1, with 0 while queued. Returns false and writes 0 if the task cannot
-   report progress. Returns false and leaves progress untouched if the request has no message. */
+/* Returns true if the message is waiting for its task to start or the task can report progress.
+   Writes 0 while waiting and the fraction transferred from 0 to 1 once the task reports progress.
+   Returns false and writes 0 if the task cannot report progress. Returns false and leaves
+   progress untouched if the request has no message. */
 // @retail 0x80f30
 bool pending_message_request_get_progress(s_pending_request *request, real *progress)
 {
@@ -87,9 +89,10 @@ bool pending_message_request_get_progress(s_pending_request *request, real *prog
 	return result;
 }
 
-/* Returns true if the request already has usable data or queues a download for the given controller
-   and owner. A busy request returns false. An idle request can skip the download if it has a storage
-   kind and nondefault data. A download needs room in both the message table and the receiving queue. */
+/* Returns true if the request queues a download for the given controller and owner or its flags
+   allow it to skip the download. A busy request returns false. An idle request skips the download
+   if it has a storage kind and its flags indicate nondefault data. The data flag can outlast a
+   borrowed buffer. A download needs room in both the message table and the receiving queue. */
 // @retail 0x80f70
 bool pending_message_request_receive(s_pending_request *request, long controller_index, s_online_file_owner owner, long retry_flags)
 {
@@ -173,10 +176,10 @@ void pending_message_request_finish(s_pending_request *request, long result)
 	{
 		transfer_succeeded = true;
 		if (request->last_operation == _pending_request_state_sending)
-			request->flags &= ~(_pending_request_service_error_5_flag | _pending_request_unread_flag);
+			request->flags &= ~(_pending_request_service_error_5_flag | _pending_request_clear_on_success_flag);
 		else if (request->last_operation == _pending_request_state_receiving)
 			request->flags = (request->flags & ~(_pending_request_service_error_5_flag | _pending_request_has_defaults_flag |
-				_pending_request_unread_flag)) | _pending_request_has_data_flag;
+				_pending_request_clear_on_success_flag)) | _pending_request_has_data_flag;
 	}
 	else if (request->last_operation == _pending_request_state_receiving && result == _pending_message_result_service_error_5)
 		request->flags |= _pending_request_service_error_5_flag;
@@ -246,8 +249,9 @@ retry:
 	}
 }
 
-// Cancels any pending transfer and returns the request's block to the texture cache.
-// The cache calls this function to reclaim the memory. Cancellation can queue a retry.
+// Returns the request's block to the texture cache when the cache reclaims the memory.
+// If the request has a storage kind, it cancels any pending transfer first.
+// Cancellation can queue a retry.
 // @retail 0x812d0
 void __stdcall pending_message_request_release_memory(void *allocation, s_pending_request *request)
 {
@@ -271,7 +275,7 @@ bool pending_message_request_allocate(s_pending_request *request, void **output,
 	if ((dword)capacity >= sizeof(s_online_file_header) && !request->data)
 	{
 		void *allocation = (void *)texture_cache_borrow_with_timeout(capacity, (long)request, 0,
-			(long)pending_message_request_release_memory, k_texture_cache_borrow_attempts,
+			(long)pending_message_request_release_memory, k_texture_cache_borrow_maximum_updates,
 			k_texture_cache_borrow_timeout_seconds);
 		request->data = allocation;
 		if (allocation)

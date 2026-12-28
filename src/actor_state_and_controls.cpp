@@ -2,6 +2,7 @@
 // Manage an actor's timers, requests to its unit, alert state, activation and squad orders.
 // Start at actor_update_timers for the tick counters, actor_can_activate for the placement
 // checks in the loaded part of the level and actor_apply_squad_orders for changes of orders.
+// See actor_on_actor_removed for how running behaviors learn that another actor is gone.
 
 #include "unit_request_dispatch.h"
 #include "base_definitions.h"
@@ -118,8 +119,10 @@ inline void actor_set_boost(long actor_index, bool enabled)
 	}
 }
 
-// Sets the actor's alert state and resets its decay timer unless the request exceeds fast notice.
-// The two lowest states erase remembered props. The hazard state ends their searches but keeps the memories.
+// Set the actor's alert state and reset its decay timer. Ignore requests above state 3.
+// State 3 is fast notice, the lowest alert state at which the actor notices props at its fastest rate.
+// A prop represents an object or swarm the actor knows about. The two lowest states erase
+// remembered props. The hazard state ends searches for them but keeps the memories.
 // @retail 0x1e4500
 void actor_set_alert_state(long actor_index, short alert_state)
 {
@@ -163,7 +166,9 @@ bool actor_request_grenade_throw(long actor_index)
 	return result;
 }
 
-// Clears a removed support ally and notifies running behaviors, passing slots to the first four levels.
+// Clear the support ally if it was removed and notify the actor's running behaviors.
+// Each of the first four behaviors receives its slot, the record that holds its state.
+// Callbacks at deeper levels receive NULL instead.
 // @retail 0x1e1740
 void actor_on_actor_removed(long actor_index, long removed_actor_index)
 {
@@ -278,7 +283,8 @@ bool actor_change_activation(long actor_index, bool active)
 	return result;
 }
 
-// Checks whether the actor can activate and the root of its unit or a swarm member is in an active cluster.
+// Return true if the actor can activate and the root of its unit or a swarm member is in an active cluster.
+// A cluster is a region of the level. Each set bit in clusters marks one region as active.
 // The creature that permits activation and the one in an active cluster can be different.
 // @retail 0x1e12b0
 bool actor_is_in_active_clusters(long actor_index, const dword *clusters)
@@ -323,6 +329,7 @@ bool actor_is_in_active_clusters(long actor_index, const dword *clusters)
 }
 
 // Applies the squad's orders for camouflage, close approach, vehicle avoidance and alertness.
+// Close approach lets the actor close in on its target and adjust its distance at close range.
 // The actor releases its firing positions regardless of the order. If its unit is in a vehicle and the actor
 // avoids vehicles without a command script, it requests an exit. Clearing the order leaves alertness unchanged.
 // @retail 0x1e4570

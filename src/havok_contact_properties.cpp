@@ -1,6 +1,7 @@
 // @flags /O2 /arch:SSE /Gr
 // Contact calculations use the motion of a point on a component's main body
-// and the material properties of the shape or entity it touches.
+// and the material properties of the shape or entity it touches. A swept shape
+// covers the space its child crosses during a physics step.
 
 #include "object_kinds.h"
 #include "havok_shape_type_names.h"
@@ -16,22 +17,19 @@
 #include "havok_bsp_surface_shapes.h"
 #include "object_tag_definitions.h"
 #include "value_limits.h"
+#include "object_datum.h"
 
+// body_depleted belongs to a word. These material lookups read only the low byte, vitality_flags.
 #define k_object_body_depleted_bit 2
-
-enum
-{
-	k_shape_user_data_minimum_number = 1,
-	k_shape_user_data_maximum_number = 16
-};
 
 // Returns true when it samples the velocity of a world point moving with the component's main body.
 // Writes the body's transform and the change since the previous velocity sample. Saves the current sample.
 // Returns false and leaves the outputs alone without a component or a main body.
 // The returned rotation is always the identity on success, even after computing the relative rotation.
+// The walking code supplies its movement frame as the reference and saves the body's pose as the platform frame.
 // @retail 0x182020
 bool havok_component_sample_point_motion(long component_index, vector3f *previous_velocity, point3f const *point,
-	transform4x3f const *transform, transform4x3f *matrix, vector3f *velocity,
+	transform4x3f const *reference_transform, transform4x3f *body_transform_out, vector3f *velocity,
 	vector3f *delta_velocity, matrix3x3 *rotation)
 {
 	bool result = false;
@@ -60,7 +58,7 @@ bool havok_component_sample_point_motion(long component_index, vector3f *previou
 			vector3f velocity_sample;
 			component->rigid_body_matrix_get(body_index, &body_matrix);
 			matrix4x3_invert(&body_matrix, &inverse);
-			matrix4x3_concatenate(transform, &inverse, &relative);
+			matrix4x3_concatenate(reference_transform, &inverse, &relative);
 			matrix4x3_invert(&relative, &relative);
 			*rotation = relative.rotation;
 			havok_component_rigid_body_point_velocity_get(&velocity_sample, body_index, component, point);
@@ -70,7 +68,7 @@ bool havok_component_sample_point_motion(long component_index, vector3f *previou
 			delta_velocity->j = velocity_sample.j - previous_velocity->j;
 			delta_velocity->k = velocity_sample.k - previous_velocity->k;
 			*previous_velocity = velocity_sample;
-			*matrix = body_matrix;
+			*body_transform_out = body_matrix;
 			result = true;
 		}
 	}
@@ -87,33 +85,13 @@ public:
 };
 #undef c_material_contact_shape_view
 
-struct s_material_globals_view
+// Returns the header for the object that owns the component.
+static inline s_object_header_datum *material_object_header_get(long object_index)
 {
-	byte unknown00[0x150];
-	long count;
-	s_global_material *materials;
-};
-
-struct s_material_object
-{
-	long definition_index;
-	byte unknown04[0x10a - 4];
-	byte flags;
-};
-
-struct s_material_object_header
-{
-	byte unknown00[3];
-	byte type;
-	long unknown04;
-	s_material_object *object;
-};
-
-static inline s_material_object_header *material_object_header_get(long object_index)
-{
-	return &((s_material_object_header *)g_object_headers->data)[object_index & k_record_pool_index_mask];
+	return &((s_object_header_datum *)g_object_headers->data)[object_index & k_record_pool_index_mask];
 }
 
+// The two contact coefficients follow the fields exposed by hkEntity. Restitution controls bounce.
 struct s_entity_material_view
 {
 	byte unknown00[0x4c];
@@ -141,10 +119,11 @@ void havok_get_contact_material(c_material_shape *shape, hkEntity const *entity,
 		s_global_material *properties = 0;
 		if (material_index != NONE && material_index >= 0)
 		{
-			s_material_globals_view *globals = (s_material_globals_view *)g_globals_tag;
-			if (material_index < globals->count)
+			s_tag_header_globals *globals = g_globals_tag;
+			if (material_index < globals->material_count)
 			{
-				properties = &globals->materials[material_index];
+				// The globals tag stores the material table as bytes.
+				properties = &((s_global_material *)globals->materials)[material_index];
 			}
 		}
 		/* Repeat the surface lookup for the returned index. The lookup writes the second of two shorts to match the
@@ -159,11 +138,12 @@ void havok_get_contact_material(c_material_shape *shape, hkEntity const *entity,
 
 	// Other shapes carry a material pointer when user data is neither zero nor a shape number.
 	if (shape->user_data().value &&
-		PIN(shape->user_data().value, k_shape_user_data_minimum_number, k_shape_user_data_maximum_number) !=
+		PIN(shape->user_data().value, c_contact_shape_view::k_shape_user_data_minimum_number,
+			c_contact_shape_view::k_shape_user_data_maximum_number) !=
 			shape->user_data().value)
 	{
 		s_shape_material *properties = shape->user_data().material;
-		*material = properties->material;
+		*material = properties->surface_material_index;
 		*friction = properties->friction;
 		*restitution = properties->restitution;
 		return;
@@ -185,9 +165,9 @@ void havok_get_contact_material(c_material_shape *shape, hkEntity const *entity,
 		long object_kind = material_object_header_get(component->object_index)->type;
 		if (object_kind == _object_kind_biped)
 		{
-			s_material_object *object = material_object_header_get(component->object_index)->object;
+			s_object_common_datum *object = material_object_header_get(component->object_index)->object;
 			s_biped_definition *definition = (s_biped_definition *)g_tag_instances[object->definition_index & k_tag_index_mask].bytes;
-			bool is_body_depleted = (bool)((object->flags >> k_object_body_depleted_bit) & 1);
+			bool is_body_depleted = (bool)((object->vitality_flags >> k_object_body_depleted_bit) & 1);
 			*friction = ((s_entity_material_view const *)entity)->friction;
 			*restitution = ((s_entity_material_view const *)entity)->restitution;
 			short *selected_material = is_body_depleted ?
@@ -198,9 +178,9 @@ void havok_get_contact_material(c_material_shape *shape, hkEntity const *entity,
 		}
 		else if (object_kind == _object_kind_creature)
 		{
-			s_material_object *object = material_object_header_get(component->object_index)->object;
+			s_object_common_datum *object = material_object_header_get(component->object_index)->object;
 			s_creature_definition *definition = (s_creature_definition *)g_tag_instances[object->definition_index & k_tag_index_mask].bytes;
-			bool is_body_depleted = (bool)((object->flags >> k_object_body_depleted_bit) & 1);
+			bool is_body_depleted = (bool)((object->vitality_flags >> k_object_body_depleted_bit) & 1);
 			*friction = ((s_entity_material_view const *)entity)->friction;
 			*restitution = ((s_entity_material_view const *)entity)->restitution;
 			short *selected_material = is_body_depleted ?

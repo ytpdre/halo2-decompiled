@@ -1,5 +1,5 @@
-/* The list of moving objects that carry what stands on them, such as platforms, with their motion in the
-   current tick, and the velocity of a point on such an object. */
+/* Stores the last two motion samples for objects that carry riders, such as moving platforms.
+   Some ticks skip sampling. carrier_point_velocity computes the velocity of a point on a carrier. */
 
 #ifndef OBJECT_CARRIER_LIST_H
 #define OBJECT_CARRIER_LIST_H
@@ -84,7 +84,7 @@ void __fastcall object_carrier_list_insert(long object_index);
 
 /* Removes a carrier and fills the gap with the last object index. The motion samples stay in their slots.
    Wakes active weapons, equipment, garbage and bipeds it carries or carried last tick, except those
-   marked for deletion. */
+   marked for deletion. Ends ragdoll motion for any of these bipeds that are in that state. */
 void __stdcall object_carrier_list_erase(long object_index);
 
 #endif

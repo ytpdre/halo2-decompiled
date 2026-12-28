@@ -1,9 +1,14 @@
-/* port/runtime/gamepad_windows_test_ends.h: part of the Windows gamepad test
-   (gamepad_windows_test.cpp): the program ends with a gamepad's motors
-   running, by a crash, the time limit or the console's events. The
-   start-up (windows/start.c) stops the motors itself each time, and the
-   stand-in library hears the zero speeds: the test writes "done ok"
-   from the library's call. */
+/* port/runtime/gamepad_windows_test_ends.h tests that the Windows startup
+   code (windows/start.c) stops running gamepad motors as the program ends.
+   It is part of gamepad_windows_test.cpp.
+
+   Start at run_way_out for a crash, a stack overflow or the time limit.
+   The overflow tests also check the reserved stack space and which thread
+   stops the motors. Start at run_console_event for two presses of Ctrl+C
+   or a console window closing.
+
+   The test writes "done ok" from the stand-in library's callback when
+   it receives zero speeds and the checks pass. */
 
 /* ---- a crash, a stack overflow, the time limit ---- */
 
@@ -58,21 +63,23 @@ static void __cdecl way_out_heard(unsigned long number, unsigned short left, uns
 			"neither the main thread nor the one that overflowed",
 			g_overflowed_thread != 0 && me != g_overflowed_thread && me != g_main_thread);
 	}
-	printf("done %s\n", test_failures ? "with failures" : "ok");
+	test_done();
 	_flushall();
 }
 
-/* the room the start-up keeps at the bottom of a thread's stack for a
-   stack overflow's report (windows/start_crash.h, "room for a stack overflow's report"): the
-   system's stack guarantee, and the page that far above the stack's
-   bottom (the reservation holding it) a guard page, where that page is
-   committed (Wine commits a thread's whole stack; Windows reserves it,
-   and the guarantee does it alone). The host's own calls, names the game
-   does not use */
+/* These host calls use names the game does not use. */
 extern "C" __declspec(dllimport) int __stdcall SetThreadStackGuarantee(unsigned long *size);
 extern "C" __declspec(dllimport) long __stdcall NtQueryVirtualMemory(void *process, const void *address, int information,
 	void *data, unsigned long size, unsigned long *written);
 #define STACK_ROOM 0x4000ul
+
+/* Checks that the current thread has 16 KB of stack space for reporting
+   a stack overflow. See "room for a stack overflow's report" in
+   windows/start_crash.h.
+   First check the system's stack guarantee. Then find the bottom of the
+   stack reservation and check the page 16 KB above it. If the system
+   commits that page, it must be a guard page. Wine commits the whole
+   stack. Windows reserves it, so the guarantee alone can suffice. */
 
 static void check_stack_room(const char *guarantee_what, const char *guard_what)
 {
@@ -142,7 +149,7 @@ static int run_way_out(const char *mode, void *library)
 	*hook = way_out_heard;
 	_flushall();
 	if (crash)
-		*(volatile int *)16 = 1;
+		*(volatile int *)16 = 1; /* Deliberately fault in the unmapped first page. */
 	if (test_same(mode, "overflow"))
 	{
 		g_overflowed_thread = g_main_thread;
@@ -170,9 +177,12 @@ static bool g_twice;
 static volatile long g_exit_begun;
 static volatile long g_heard;
 
-/* the stand-in library calls this after each motor speed it is sent once
-   the motors run. Its first call is the start-up's stop; any later one is
-   the runtime's own stop at exit (after the closing) */
+/* Checks when the startup code first stops the motors. A second Ctrl+C
+   must stop them after the test's exit handler starts. Closing the console
+   must stop them before it starts.
+   Once the motors run, the library calls this function after each speed
+   command. Ignore later calls because the runtime also stops the motors
+   at exit after the console closes. */
 static void __cdecl event_heard(unsigned long number, unsigned short left, unsigned short right)
 {
 	if (g_heard)
@@ -184,7 +194,7 @@ static void __cdecl event_heard(unsigned long number, unsigned short left, unsig
 	TEST_CHECK("port_windows_gamepads_motors_off", g_twice
 		? "the stop comes after the first press's exit-time functions have begun (from the second press)"
 		: "the stop comes before the exit-time functions begin", g_twice ? g_exit_begun != 0 : g_exit_begun == 0);
-	printf("done %s\n", test_failures ? "with failures" : "ok");
+	test_done();
 	_flushall();
 }
 

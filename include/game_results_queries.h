@@ -59,7 +59,7 @@ enum e_game_medal
 	_medal_chain_6,
 	_medal_chain_7,
 
-	/* the way of a kill */
+	/* Medals for particular kinds of kills and for boarding a vehicle. */
 	_medal_sniper_kill,                    /* damage reporting code 0xd or 0xe */
 	_medal_collision,
 	_medal_melee,
@@ -96,10 +96,11 @@ enum e_game_medal
 long __fastcall game_results_get_player_category_statistic(long player, long statistic, long category);
 long __fastcall game_results_get_player_medal_count(long player, long medal);
 
-/* Statistic 0 counts kills against this opponent and 1 counts deaths. */
+/* Returns the player's kills against this opponent (statistic 0) or deaths at this opponent's hands
+   (statistic 1). */
 long __fastcall game_results_get_player_versus_statistic(long player, long opponent, long statistic);
 
-/* Returns the match engine, or the inactive engine until results are final. */
+/* Returns the match engine, or the inactive engine until the results are valid and final. */
 long __fastcall game_results_get_game_type();
 
 /* Store a player's or team's score and standing. Both setters require an active slot and recording
@@ -122,7 +123,8 @@ long __fastcall game_results_get_player_standing(long player);
    First place is 0. */
 long __fastcall game_results_get_team_standing(long team);
 
-/* The name points to wide characters and the identifier to an s_id_triplet in the final results.
+/* Return pointers to the player's name and identifier in the final results.
+   The name is a wide string. The identifier is an s_id_triplet.
    Until results are valid and final, or for a missing player, these return an empty string and null. */
 void *__fastcall game_results_get_player_name(long player);
 void *__fastcall game_results_get_player_identifier(long player);

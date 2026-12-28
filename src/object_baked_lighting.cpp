@@ -1,7 +1,9 @@
 // @flags /O2 /arch:SSE /Gr
-/* Finds the baked lighting, computed when the map was made, that the structure stores for objects placed by the
-   scenario. Start at objects_match_baked_lighting for it. Also tells whether a new object is still kept awake,
-   sets an object's shield with its recharge delay and holds small helpers for flags, bit vectors and angles. */
+/* Finds the lighting computed when the map was made for objects placed by the scenario.
+   Start at objects_match_baked_lighting. object_get_lightmap_models checks whether an object's models
+   have the data used to look up lighting at a collision hit.
+   Also tells whether a new object is still kept awake, sets an object's shield and recharge delay,
+   and provides helpers for flags, animation node masks and angles. */
 
 #include "object_kinds.h"
 #include "base_definitions.h"
@@ -41,8 +43,10 @@ real g_angle_wrap_period = g_real_math_two_pi;
 // Half a turn in radians. The original sets it at start-up from g_math_real_pi.
 real g_angle_wrap_limit = g_math_real_pi;
 
-// Stores in an object the index of the structure's lighting entry with the same placement identifier, or NONE.
-// Placements of source _placement_source_with_origin_bsp also compare the structure where the object originated.
+// Stores the index of the first matching lighting entry in the loaded structure. The object type,
+// placement source and placement ID must match. For _placement_source_with_origin_bsp, the structure
+// where the object originated must also match. Stores NONE if the definition does not use baked
+// lighting or no entry matches.
 // @retail 0xbfd20
 void object_match_baked_lighting(long object_index)
 {
@@ -97,7 +101,8 @@ void word_flag_set(word *flags, long bit, bool value)
 		*flags &= (word)~(1 << bit);
 }
 
-/* The original never inlines this bit test. */
+/* Returns true if the given bit is set in the array of dwords.
+   The original never inlines this bit test. */
 __declspec(noinline) bool bit_vector_has_bit(const dword *flags, long bit);
 
 // Tells whether a bit is set in an array of dwords.
@@ -220,9 +225,12 @@ void objects_match_baked_lighting(void)
 		object_match_baked_lighting(state.iterator.object_index);
 }
 
-// Gets the object's render and collision model indices and reports whether the lightmap lookup can proceed.
-// If both models exist, it gives both indices even when the render model lacks light transfer data or
-// section triangles.
+// Gets the object's render and collision model indices and returns true if both models exist and
+// the render model has at least one light transfer entry and one section triangle table.
+// The game uses the vertex lighting weights and triangle tables to look up the lighting at a
+// triangle hit by a collision trace.
+// If either model is missing, both outputs stay unchanged. If both exist, the function writes both
+// indices even when it returns false.
 // @retail 0xbf9a0
 bool object_get_lightmap_models(long object_index, long *render_index, long *collision_model_index)
 {

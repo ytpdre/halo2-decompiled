@@ -5,10 +5,11 @@
     python3 port/compat/type_reports.py build/port/TAG/image-run.elf LOG [LOG ...]    # LOG: a run's standard error
 
 The runtime (runtime/checks.h) reports failed assumptions and selected compiler checks as the game runs.
-Most calls through a pointer of another type are harmless, since the two types differ in names alone. This keeps the
-ones that hand over another number of parameters, another width or by another convention, and names the functions, which
-the log has as addresses. --list shows every such call. Several logs have to be of one program. It needs nm and
-llvm-undname."""
+For calls through a pointer of another type, report_calls looks up function names from the logged
+addresses and groups differences in calling convention, parameter count and widths.
+A match here does not prove the types differ only in name. Unlisted types count as four bytes
+and a caller may discard the result. --list shows every such call.
+Several logs have to be of one program. It needs nm and llvm-undname."""
 
 import argparse
 import bisect
@@ -84,8 +85,9 @@ def declared_type(text):
 
 
 def call_differences(function, pointer_text):
-    """What a call through a pointer hands over otherwise than the function takes it, or None where one of the two types
-    cannot be read."""
+    """Compare the function's declared type with the pointer type used for the call.
+    Return a list of differences in calling convention, parameter count or widths.
+    An empty list means the checks find no difference. None means either type cannot be read."""
     own, pointer = declared_type(function), narrow_parameters.function_type(pointer_text)
     if not own or not pointer:
         return None
@@ -103,32 +105,36 @@ def call_differences(function, pointer_text):
 
 
 def report_calls(log, functions, every):
+    """Group distinct calls by location, target and pointer type. Either type may be unreadable."""
     calls = sorted({(m.group(1), int(m.group(2)), int(m.group(3), 16), m.group(4)) for m in CALL.finditer(log)})
     functions.read_names(address for _, _, address, _ in calls)
-    rows, harmless, unread = collections.defaultdict(list), 0, 0
+    rows = collections.defaultdict(list)
+    by_site_and_type = collections.defaultdict(set)
+    no_detected_difference = unreadable_types = 0
     for where, line, address, through in calls:
-        differences = call_differences(functions.name(address), through)
+        function = functions.name(address)
+        if every:
+            by_site_and_type[where, line, through].add(function)
+        differences = call_differences(function, through)
         if differences is None:
-            unread += 1
+            unreadable_types += 1
         elif differences:
-            rows[where, line, "; ".join(differences)].append(functions.name(address))
+            rows[where, line, "; ".join(differences)].append(function)
         else:
-            harmless += 1
+            no_detected_difference += 1
     yield ("calls through a pointer of another type: %d pairs of place and function; %d differ in names only, %d not "
            "named, %d differ in what is handed over (%d rows):"
-           % (len(calls), harmless, unread, sum(map(len, rows.values())), len(rows)))
+           % (len(calls), no_detected_difference, unreadable_types, sum(map(len, rows.values())), len(rows)))
     for (where, line, what), called in sorted(rows.items()):
         yield "  %s:%d %s: %s%s" % (where, line, what, called[0], " and %d more" % (len(called) - 1) if called[1:] else "")
     if every:
-        places = collections.defaultdict(set)
-        for where, line, address, through in calls:
-            places[where, line, through].add(functions.name(address))
-        yield "every place of such a call: %d" % len(places)
-        for (where, line, through), called in sorted(places.items()):
+        yield "every place of such a call: %d" % len(by_site_and_type)
+        for (where, line, through), called in sorted(by_site_and_type.items()):
             yield "  %s:%d through %s: %s" % (where, line, through, "; ".join(sorted(called)))
 
 
 def report_bools(log):
+    """Count distinct reports. One location can produce several values or test results."""
     reads = sorted({(m.group(1), int(m.group(2)), m.group(3), bool(m.group(4))) for m in BOOL.finditer(log)})
     yield "bools read that hold neither 0 nor 1: %d places" % len(reads)
     for where, line, value, false_here in reads:
@@ -150,9 +156,12 @@ def report_stack(log, functions):
     functions.read_names(functions.around(address) for address in writes if address)
     for address in writes:
         start = functions.around(address) if address else None
-        yield "  the host library's report, without an address" if address is None else \
-            "  at 0x%08x, outside the program's named code" % address if start is None else \
-            "  in %s (+0x%x)" % (functions.name(start), address - start)
+        if address is None:
+            yield "  the host library's report, without an address"
+        elif start is None:
+            yield "  at 0x%08x, outside the program's named code" % address
+        else:
+            yield "  in %s (+0x%x)" % (functions.name(start), address - start)
 
 
 def main():

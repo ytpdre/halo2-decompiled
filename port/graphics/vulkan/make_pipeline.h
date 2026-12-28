@@ -112,15 +112,16 @@ static int port_vk_make_pipeline_with(VkShaderModule vertex, VkShaderModule frag
 	return port_vk_make_asked(&info, out);
 }
 
-/* a pipeline on the colour pass with no blend, writing the colour parts
-   the mask names */
+/* Creates a pipeline for the color pass without blending. The mask selects
+   the color channels to write. Returns 1 with the pipeline in *out or
+   0 with *out set to VK_NULL_HANDLE. */
 static int port_vk_make_pipeline(VkShaderModule vertex, VkShaderModule fragment, VkPipelineLayout layout,
 	uint32_t vectors, VkFlags write, VkPipeline *out)
 {
 	VkPipelineColorBlendAttachmentState blend_state;
 	int made;
 	memset(&blend_state, 0, sizeof(blend_state));
-	blend_state.colorWriteMask = write & 15;
+	blend_state.colorWriteMask = write;
 	/* the pipelines' time (graphics_time.c) */
 	port_time_enter(PORT_TIME_PIPELINE);
 	made = port_vk_make_pipeline_with(vertex, fragment, layout, vectors, &blend_state, NULL,
@@ -136,8 +137,8 @@ static VkPipeline port_vk_pipeline(VkFlags write)
 	write &= 15;
 	if (port_vk_pipelines[write])
 		return port_vk_pipelines[write];
-	if (!port_vk_make_pipeline(port_vk_vertex_shader, port_vk_fragment_shader, port_vk_pipeline_layout, 2, write,
-			&port_vk_pipelines[write]))
-		port_vk_go_off("the host device did not make the drawing pipeline");
+	if (!port_vk_make_pipeline(port_vk_vertex_shader, port_vk_fragment_shader, port_vk_pipeline_layout,
+			PORT_VULKAN_CORNER_FLOATS / 4, write, &port_vk_pipelines[write]))
+		port_vk_save_images_and_disable("the host device did not make the drawing pipeline");
 	return port_vk_pipelines[write];
 }

@@ -1,5 +1,6 @@
-/* A unit keeps track of actions between ticks, from the grenade in its hand to the timing of a
-   melee blow or a rider leaving a seat. */
+/* Define the handlers that start, update, finish and interrupt a unit's actions.
+   s_unit_actions keeps the state they need between ticks, from the grenade in the unit's hand
+   to the timing of a melee blow or a rider leaving a seat. */
 
 #ifndef UNIT_REQUEST_TICKS_H
 #define UNIT_REQUEST_TICKS_H
@@ -62,7 +63,7 @@ struct s_unit_actions
 	char grenade_state; /* e_grenade_throw_state */
 	bool grenade_cancelled;
 	char grenade_throw_count; /* Elapsed since the throw began. */
-	char grenade_release_ticks; /* Animation event tick, or zero if absent. Release waits until at least tick 3. */
+	char grenade_release_ticks; /* Animation event tick, or zero if absent. An uninterrupted animated throw releases no earlier than tick 3. */
 	long grenade_projectile_index; /* NONE without a projectile in hand. */
 	short grenade_type;
 
@@ -100,9 +101,10 @@ CHECK_OFFSET(s_unit_actions, pose_mode, 0x36);
 
 #define UNIT_ACTIONS_GET(unit) ((s_unit_actions *)((byte *)(unit) + (unit)->actions_offset))
 
-/* Advance the unit's active requests by one tick. Visits them in number order, checking each bit after earlier
-   handlers have run. A false update clears its bit without calling finished. Return true if any update asked
-   for another tick. Active requests without an update handler stay set and do not count. */
+/* Advance the unit's active requests by one tick and return true if any update asks for another tick.
+   Visit requests in number order and check each bit after earlier handlers have run.
+   A false update clears its bit without calling finished. Active requests without an update handler
+   stay set and do not count. */
 bool __stdcall unit_action_advance_active_requests(long unit_index);
 
 #endif

@@ -26,7 +26,9 @@ from winplay.player.searching import LEVEL_FINE_CELL
 from winplay.player.saves import SAVE_ASK
 from winplay.title_times import TITLE_MARGIN
 
+WATCH_SYNTAX = "NAME[+OFFSET|->OFFSET|@OFFSET|#OFFSET|%OFFSET|!OFFSET...][:KIND]"
 NAME_RE = re.compile(r"^[\w.-]+$")
+TIME_LIMIT_SECONDS = 1_000_000  # exclusive upper bound for script times and sampling intervals
 ANSWER_WATCH_EVERY = 0.5        # seconds between two reads for the answers, unless --watch-every differs from its default
 ANSWER_FRAME_EVERY = 60.0       # and between two kept frames, when none is asked for
 PLAN_SOURCE = os.path.join(ROOT, "port", "online", "menu_fight.py")
@@ -84,8 +86,8 @@ def pad_options(ap):
     ap.add_argument("--title-margin", type=float, default=TITLE_MARGIN, metavar="SECONDS",
                     help="with auto: the first press begins so long after the latest of those times (default: %(default)g)")
     ap.add_argument("--script-hold", type=float, default=0.0, metavar="SECONDS",
-                    help="every press held at least so long: the game reads the gamepad once a frame, and a busy machine draws "
-                         "a menu frame every few seconds")
+                    help="minimum hold for first-script presses with no pad number and a numeric or omitted hold. "
+                         "The game reads the gamepad once a frame, and a busy machine draws a menu frame every few seconds")
     ap.add_argument("--difficulty", choices=DIFFICULTIES,
                     help="the campaign's difficulty: the taps for it are added to the run's copy of the script")
     ap.add_argument("--then", metavar="SCRIPT",
@@ -141,7 +143,7 @@ def kept_options(ap):
     ap.add_argument("--every", type=float, metavar="SECONDS", help="keep the newest frame every so many seconds")
     ap.add_argument("--at", default="", metavar="SECONDS", help="run seconds at which to keep it, a comma list")
     ap.add_argument("--png", action="store_true", help="a PNG copy beside each kept frame")
-    ap.add_argument("--watch", action="append", default=[], metavar="NAME[+OFFSET|->OFFSET...][:KIND]|camera",
+    ap.add_argument("--watch", action="append", default=[], metavar="|".join([WATCH_SYNTAX, *sorted(WATCH_ALIASES)]),
                     help="read a value of the going game into watch.tsv (repeatable; kinds: %s; u32 when none is given)" %
                          ", ".join(sorted(WATCH_KINDS)))
     ap.add_argument("--watch-every", type=float, default=WATCH_EVERY, metavar="SECONDS",
@@ -171,7 +173,8 @@ def other_options(ap):
 
 
 def test_options(ap):
-    """What only the checks set: stand-ins for the programs and folders the harness uses."""
+    """Add options hidden from --help. They set the pace of the answers and override the paths
+    to programs, source files and output folders. The checks use them to supply substitutes."""
     ap.add_argument("--answer-pace", type=float, default=1.0, help=argparse.SUPPRESS)
     ap.add_argument("--script-source", default=SCRIPT_SOURCE, help=argparse.SUPPRESS)
     ap.add_argument("--link", default=LINK, help=argparse.SUPPRESS)
@@ -195,8 +198,16 @@ def numbers(text, kind=int):
     return [kind(x) for x in text.split(",") if x.strip()]
 
 
+def executable_paths(path):
+    """Return both Wine spellings and the host path to hide in reports, longest first."""
+    windows = wine_path(path)
+    return [windows, windows.replace("/", "\\"), path]
+
+
 def check_files(args):
-    """The player's files and the image named are there; their paths are made whole."""
+    """Check the Wine prefix and the requested files. Make the data, executable and image paths absolute.
+    A dry run still checks the maps folder but skips the executable and image existence checks.
+    Keep the executable's path in HIDDEN so reports can hide it."""
     problem = prefix_problem(args.prefix)
     if problem:
         refuse(problem)
@@ -210,7 +221,7 @@ def check_files(args):
         args.xbe = os.path.abspath(args.xbe)
         if not args.dry_run and not os.path.isfile(args.xbe):
             refuse("--xbe names no file")
-        HIDDEN[:] = [wine_path(args.xbe), wine_path(args.xbe).replace("/", "\\"), args.xbe]
+        HIDDEN[:] = executable_paths(args.xbe)
     if args.xbe_beside and not (args.xbe and args.data):
         refuse("--xbe-beside needs the data and --xbe (the file to put beside it)")
     if args.image:
@@ -232,9 +243,9 @@ def check_numbers(args):
             args.script_delay = float(args.script_delay)
         except ValueError:
             args.script_delay = -1.0
-        if not 0 <= args.script_delay < 1e6:
+        if not 0 <= args.script_delay < TIME_LIMIT_SECONDS:
             refuse("--script-delay is auto, or 0 or more seconds")
-    if not 0 <= args.script_hold < 1e6:
+    if not 0 <= args.script_hold < TIME_LIMIT_SECONDS:
         refuse("--script-hold is 0 or more seconds")
     if args.seconds < 1:
         refuse("the time limit is a second or more (the program ends itself at it)")
@@ -263,8 +274,7 @@ def check_scripts(args, play):
                 os.path.isdir(os.path.join(saves_folder(args.out, args.saves_from), d)) for d in SAVES_DRIVES):
             refuse("--saves-from %s: no such kept saves (--keep-saves makes them)" % args.saves_from)
         args.script = args.script or "resume"       # (port/play's: the menus to a kept save)
-    script = timed_script(play, play.find_script(args.script))
-    steps, problems = play.read_script(script) if script else ([], [])
+    script, steps, problems = timed_script(play, play.find_script(args.script))
     if problems:
         refuse("%s: %s" % (os.path.relpath(script, ROOT), line_problems(problems)))
     if args.difficulty:
@@ -281,7 +291,7 @@ def check_scripts(args, play):
         args.then_steps, problems = play.read_script(args.then)
         if problems or not args.then_steps:
             refuse("%s: %s" % (os.path.relpath(args.then, ROOT), line_problems(problems) or "no steps"))
-        if args.then_at is not None and not 0 <= args.then_at < 1e6:
+        if args.then_at is not None and not 0 <= args.then_at < TIME_LIMIT_SECONDS:
             refuse("--then-at is 0 or more seconds")
     elif args.then_at is not None or args.then_repeat:
         refuse("--then-at and --then-repeat need --then")
@@ -292,7 +302,7 @@ def check_scripts(args, play):
 
 
 def needs(args):
-    """The options that ask for another one, each with the reason."""
+    """Check option dependencies and answer ranges in the order errors are reported."""
     for wanted, there, words in (
             (args.answer_device, args.answer_view, "--answer-device needs --answer-view (the device test comes after the "
              "look tests and the walk)"),
@@ -308,6 +318,16 @@ def needs(args):
         if wanted and not there:
             refuse(words)
 
+    # Report range and gamepad errors before missing volume or script watches.
+    check_ranges(args)
+    if args.answer_view and args.pad != "follow":
+        refuse("--answer-view needs --pad follow (the harness chooses the presses as the run goes)")
+    if args.answer_view and args.then:
+        refuse("--answer-view takes the second script's place: no --then with it")
+    if args.answer_level and not (args.answer_volume and args.scripts):
+        refuse("--answer-level needs --answer-volume (it takes over once that answer has seen another level) and --scripts "
+               "(it reads the level's waits from the script threads)")
+
 
 def check_ranges(args):
     """The numbers of the answers' options."""
@@ -316,28 +336,27 @@ def check_ranges(args):
              "--level-cell is 0 (no search) or a cell's width from 0.25 to 8"),
             (args.level_fine == 0 or 0.2 <= args.level_fine <= 2,
              "--level-fine is 0 (no finer search) or a cell's width from 0.2 to 2"),
-            (not args.scripts or 0.2 <= args.scripts < 1e6, "--scripts is 0.2 seconds or more")):
+            (not args.scripts or 0.2 <= args.scripts < TIME_LIMIT_SECONDS, "--scripts is 0.2 seconds or more")):
         if not good:
             refuse(words)
 
 
-def check_answers(args):
-    """The answers fit together and with the gamepad; what they read joins the watched values."""
+def frames_requested(settings):
+    """Return True if the run requested frames by number, interval or time."""
+    return bool(settings.get("frames") or settings.get("every") or settings.get("at"))
+
+
+def add_answer_watches(args):
+    """Add the answers' watches and set their default sampling intervals."""
     if not args.answer_view:
         return
-    if args.pad != "follow":
-        refuse("--answer-view needs --pad follow (the harness chooses the presses as the run goes)")
-    if args.then:
-        refuse("--answer-view takes the second script's place: no --then with it")
-    if args.answer_level and not (args.answer_volume and args.scripts):
-        refuse("--answer-level needs --answer-volume (it takes over once that answer has seen another level) and --scripts "
-               "(it reads the level's waits from the script threads)")
+    args.watch = args.watch.copy()
     for spec in answers_watch(args):
         if spec not in args.watch:
-            args.watch = args.watch + [spec]
+            args.watch.append(spec)
     if args.watch_every == WATCH_EVERY:
         args.watch_every = ANSWER_WATCH_EVERY
-    if not (args.frames or args.every or args.at):
+    if not frames_requested(vars(args)):
         args.every = ANSWER_FRAME_EVERY         # (the frames' notes give the answers the game's pace)
 
 
@@ -382,9 +401,9 @@ def check_watch(args):
         return
     bad = watch_specs(args.watch)[1]
     if bad:
-        refuse("--watch %s: a spec is NAME[+OFFSET|->OFFSET|@OFFSET|#OFFSET|%%OFFSET|!OFFSET...][:KIND] (KIND: %s) or one "
-               "of: %s" % (", ".join(bad), ", ".join(sorted(WATCH_KINDS)), ", ".join(sorted(WATCH_ALIASES))))
-    if not 0.1 <= args.watch_every < 1e6:
+        refuse("--watch %s: a spec is %s (KIND: %s) or one of: %s" % (
+            ", ".join(bad), WATCH_SYNTAX, ", ".join(sorted(WATCH_KINDS)), ", ".join(sorted(WATCH_ALIASES))))
+    if not 0.1 <= args.watch_every < TIME_LIMIT_SECONDS:
         refuse("--watch-every is 0.1 seconds or more")
 
 
@@ -394,8 +413,7 @@ def check(args, play):
     check_numbers(args)
     script = check_scripts(args, play)
     needs(args)
-    check_ranges(args)
-    check_answers(args)
+    add_answer_watches(args)
     check_ways(args)
     check_watch(args)
     return script

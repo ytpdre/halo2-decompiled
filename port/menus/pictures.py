@@ -9,8 +9,12 @@ row should have the focus, and the text, list rows and buttons should line up.
     python3 port/menus/pictures.py LINUX WINDOWS              # a table, one line per pair
     python3 port/menus/pictures.py LINUX WINDOWS --sheets DIR # and the pairs side by side, to look at
 
-The backdrop moves, so compare the writing alone. Look for bright strokes
-at least three rows high against darker pixels on either side.
+Start at main. pairs_by_screen picks up to three matching pairs per screen
+by default. It takes one from each script path before taking a second
+from any path. The table and the sheets use the same pairs.
+
+compare scores the writing alone because the backdrop moves. It looks for
+bright strokes at least three rows high against darker pixels on either side.
 
 'missing' is the fraction of writing pixels in the first picture with no
 writing within REACH pixels in the second. 'extra' measures the reverse.
@@ -43,21 +47,27 @@ BAND, LEAST = 12, 30
 PAIRS_A_SCREEN = 3
 
 
+def bitmap_rows(data):
+    """Return the width, height and four-byte pixel rows of a BMP, top first."""
+    offset, = struct.unpack_from("<I", data, 10)
+    width, height = struct.unpack_from("<ii", data, 18)
+    stride = width * 4
+    pixels = memoryview(data)
+    rows = [pixels[offset + y * stride:offset + (y + 1) * stride] for y in range(abs(height))]
+    if height > 0:
+        rows.reverse()
+    return width, abs(height), rows
+
+
 def read_grey(path):
     """A 32-bit BMP's width, height and rows of brightness, top first."""
     with open(path, "rb") as f:
         data = f.read()
     if data[:2] != b"BM" or struct.unpack_from("<H", data, 28)[0] != 32:
         raise ValueError("%s is no 32-bit picture" % path)
-    offset, = struct.unpack_from("<I", data, 10)
-    width, height = struct.unpack_from("<ii", data, 18)
-    rows = []
-    for y in range(abs(height)):
-        row = data[offset + y * width * 4:offset + (y + 1) * width * 4]
-        rows.append([max(p) for p in zip(row[0::4], row[1::4], row[2::4])])
-    if height > 0:
-        rows.reverse()
-    return width, abs(height), rows
+    width, height, rows = bitmap_rows(data)
+    grey = [[max(p) for p in zip(row[0::4], row[1::4], row[2::4])] for row in rows]
+    return width, height, grey
 
 
 def writing(rows):
@@ -79,8 +89,11 @@ def tall(marks):
     """Keep strokes that span three consecutive rows, allowing a pixel of
     sideways movement. This filters out the backdrop's thin horizontal dashes."""
     wide = [0, 0] + [bits | bits << 1 | bits >> 1 for bits in marks] + [0, 0]
-    return [bits & (wide[y] & wide[y + 1] | wide[y + 1] & wide[y + 3] | wide[y + 3] & wide[y + 4])
-            for y, bits in enumerate(marks)]
+    out = []
+    for y, bits in enumerate(marks):
+        two_above, above, _, below, two_below = wide[y:y + 5]
+        out.append(bits & ((two_above & above) | (above & below) | (below & two_below)))
+    return out
 
 
 def spread(marks):
@@ -113,16 +126,20 @@ def worst_band(marks, gone):
     return worst
 
 
+def missing_fraction(marks, other_spread):
+    """Measure the worst band of writing with no nearby match in the other picture."""
+    gone = [row & ~other for row, other in zip(marks, other_spread)]
+    return worst_band(marks, gone)
+
+
 def compare(pair):
     """Compares the writing in two BMP files.
     Returns their writing pixel counts, followed by the worst fractions
     of missing and extra writing in any sampled band."""
-    marks = [writing(read_grey(path)[2]) for path in pair]
-    wide = [spread(m) for m in marks]
-    count = [ones(m) for m in marks]
-    missing, extra = (worst_band(m, [a & ~b for a, b in zip(m, w)]) for m, w in ((marks[0], wide[1]),
-                                                                                   (marks[1], wide[0])))
-    return count[0], count[1], missing, extra
+    first, second = (writing(read_grey(path)[2]) for path in pair)
+    missing = missing_fraction(first, spread(second))
+    extra = missing_fraction(second, spread(first))
+    return ones(first), ones(second), missing, extra
 
 
 def names_in(folder):
@@ -152,20 +169,18 @@ def pairs_by_screen(first, second, most=PAIRS_A_SCREEN):
                     paths.add(key[0])
                     picked.append(key)
         chosen[screen] = [("%s line %d" % key[:2], a[key], b[key]) for key in sorted(picked)]
-    alone = [sorted(set(k[2] for k in x) - set(k[2] for k in y)) for x, y in ((a, b), (b, a))]
+    first_screens = {screen for _, _, screen in a}
+    second_screens = {screen for _, _, screen in b}
+    alone = [sorted(first_screens - second_screens), sorted(second_screens - first_screens)]
     return chosen, alone
 
 
 def read_rows(path):
     """The picture's rows of red, green and blue bytes at half its size."""
     with open(path, "rb") as f:
-        data = f.read()
-    offset, = struct.unpack_from("<I", data, 10)
-    width, height = struct.unpack_from("<ii", data, 18)
+        width, _, pixels = bitmap_rows(f.read())
     rows = []
-    for y in range(0, abs(height), 2):
-        at = offset + (abs(height) - 1 - y if height > 0 else y) * width * 4
-        row = data[at:at + width * 4]
+    for row in pixels[::2]:
         out = bytearray(width // 2 * 3)
         out[0::3], out[1::3], out[2::3] = row[2::8], row[1::8], row[0::8]
         rows.append(bytes(out))
@@ -173,13 +188,17 @@ def read_rows(path):
 
 
 def write_png(path, rows):
+    """Write rows of RGB bytes as a non-interlaced PNG."""
+    bit_depth, rgb_color_type = 8, 2
+    deflate_compression, standard_filters, no_interlace = 0, 0, 0
     raw = b"".join(b"\0" + r for r in rows)
 
     def chunk(kind, body):
         return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
     with open(path, "wb") as f:
         f.write(b"\x89PNG\r\n\x1a\n" +
-                chunk(b"IHDR", struct.pack(">IIBBBBB", len(rows[0]) // 3, len(rows), 8, 2, 0, 0, 0)) +
+                chunk(b"IHDR", struct.pack(">IIBBBBB", len(rows[0]) // 3, len(rows), bit_depth, rgb_color_type,
+                                          deflate_compression, standard_filters, no_interlace)) +
                 chunk(b"IDAT", zlib.compress(raw, 6)) +
                 chunk(b"IEND", b""))
 
@@ -201,8 +220,8 @@ def main(argv=None):
     ap.add_argument("second", help="the other run's (Windows)")
     ap.add_argument("--most", type=int, default=PAIRS_A_SCREEN, help="pairs compared for each screen (%d)" %
                     PAIRS_A_SCREEN)
-    ap.add_argument("--apart", type=float, default=0.5, help="the part of a line missing or extra from which a "
-                    "screen is called different (0.5)")
+    ap.add_argument("--apart", type=float, default=0.5, help="mark a pair different if the fraction of missing or "
+                    "extra writing in the worst sampled band reaches this value (0.5)")
     ap.add_argument("--sheets", metavar="FOLDER", help="write the pairs side by side, four a sheet, as PNG")
     ap.add_argument("--jobs", type=int, default=4)
     args = ap.parse_args(argv)

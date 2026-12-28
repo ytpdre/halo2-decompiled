@@ -6,7 +6,8 @@
 // the ticks since. In a distributed game the machines exchange entities, events and controls.
 // Start at simulation_view_open_channel for the connection, handle_establishment for the handshake,
 // simulation_view_start_sending_state for the saved game and simulation_view_send_update for ticks. Game results
-// leave the host in simulation_view_baseline_send and reach the client in baseline_update.
+// leave the host in simulation_view_baseline_send and reach the client in baseline_update. Each end keeps
+// a snapshot of the last results (the baseline) so the host can send just the changes.
 
 #include "base_definitions.h"
 #include <xtl.h>
@@ -90,9 +91,9 @@ union u_view_tick_message
 struct s_view_distribution
 {
 	s_replication_entity_table entities;
-	s_replication_event_queue events;
+	s_replication_event_queue event_queue;
 };
-CHECK_OFFSET(s_view_distribution, events, 0x2048);
+CHECK_OFFSET(s_view_distribution, event_queue, 0x2048);
 
 /* Takes a channel (e_packet_channel) out of the packets of a view and gives back the bits reserved for it. */
 static __forceinline void view_clear_child(c_replication_packet_client *packet_client, long index)
@@ -120,6 +121,7 @@ void simulation_view_close_channel(c_simulation_view *view)
 {
 	if (view->state != _view_inactive)
 		view->set_state(_view_inactive, NONE);
+	// The open and close paths spell out link_connection_get to match the original's code.
 	((s_link_connection *)g_link_connections)[view->connection_index].callback = 0;
 	((s_connection_callback *)view->connection_callback)->initialized = 0;
 	if (view->type == _view_distributed_authority || view->type == _view_distributed_client)
@@ -135,9 +137,9 @@ void simulation_view_close_channel(c_simulation_view *view)
 
 		// Reload the slot after releasing the entities, then detach the event sender.
 		index = view->world_index;
-		replication_event_channel_clear((c_replication_event_channel *)distribution->events.senders[index]);
-		distribution->events.sender_mask &= ~(1 << index);
-		distribution->events.senders[index] = 0;
+		replication_event_channel_clear(distribution->event_queue.senders[index]);
+		distribution->event_queue.sender_mask &= ~(1 << index);
+		distribution->event_queue.senders[index] = 0;
 		view_clear_updates(&VIEW_STORAGE(view)->control_channel);
 		c_replication_event_channel *sender = &VIEW_STORAGE(view)->event_channel;
 		// Clear the embedded channel too, even when it was the registered sender.
@@ -352,7 +354,7 @@ void simulation_view_baseline_set_active(s_simulation_view_baseline *baseline, b
 }
 
 /* Tells whether the view has a connection and is established, as c_simulation_view::established does.
-   Global optimization is off for this copy to match the original's code. */
+   The view stores the bool as a byte. Global optimization is off for this copy to match the original's code. */
 #pragma optimize("g", off)
 static __forceinline bool simulation_view_is_established(const c_simulation_view *view)
 {
@@ -528,7 +530,7 @@ bool c_simulation_view::handle_player_update(bool is_out_of_sync, long action_se
 		{
 			last_acknowledged_update = acknowledged_update;
 			last_action_sequence = action_sequence;
-			simulation_world_store_remote_actions(world, (s_machine_address *)&address, user_mask, states);
+			simulation_world_store_remote_actions(world, &address, user_mask, states);
 		}
 		result = true;
 	}
@@ -612,8 +614,10 @@ void simulation_view_baseline_send(s_simulation_view_baseline *baseline)
 	baseline->time = view_time_get();
 }
 
-// Sends the host's changed results at the start, when they become final and every
-// results_update_time milliseconds. If the channel has too little room, marks the message as waiting.
+// Checks for changes to the host's results and sends them if the channel has room.
+// Checks at the start, when the results become final or when more than results_update_time
+// milliseconds have passed since the last check. If the channel has too little room,
+// marks the message as waiting without restarting the timer.
 // @retail 0x86bc0
 void simulation_view_baseline_update(s_simulation_view_baseline *baseline)
 {
@@ -637,8 +641,8 @@ void simulation_view_baseline_update(s_simulation_view_baseline *baseline)
 	}
 }
 
-// Fails a view that replicates entities when it ran out of memory or its game results have a gap, and
-// otherwise sends the game results when it is time.
+// Checks a distributed view and sends game results when they are due.
+// An allocation failure for entities or events or a gap in the results fails the view and stops the send.
 // @retail 0x859d0
 void c_simulation_view::update_baseline(void)
 {
@@ -676,6 +680,8 @@ void c_simulation_view::send_player_update(dword user_mask, const s_simulation_p
 			is_out_of_sync = world->is_out_of_sync;
 		message.is_out_of_sync = is_out_of_sync;
 		message.user_mask = user_mask;
+		// Copy each action into the message as the words of one s_simulation_player_state.
+		// The message encoder then writes the individual fields of the s_player_action.
 		for (long i = 0; i < MAXIMUM_PLAYERS_PER_MACHINE; i++)
 		{
 			if (user_mask & (1 << i))
@@ -685,12 +691,16 @@ void c_simulation_view::send_player_update(dword user_mask, const s_simulation_p
 	}
 }
 
-// Returns true if the view is established and updates its player mask.
-// Keeps slots in both incoming masks whose keys match the world and watcher.
+// Updates the view's player mask and returns true if the view is established.
+// The first incoming mask includes occupied slots, even those reserved for players who left.
+// The second selects players still in the game.
+// The watcher (s_simulation_world_owner) tracks the players in the network session.
+// The world keeps its own player list. Keep a slot only if it appears in both incoming masks,
+// the supplied key identifies the same player in both lists and the watcher still lists that player as active.
 // Every confirmed player is required from the start of transfer, or from synchronization for a synchronous client.
 // Missing confirmed players fail the view but still return true.
 // @retail 0x85d00
-bool c_simulation_view::update_player_mask(dword player_mask, dword valid_mask, const t_player_key *keys)
+bool c_simulation_view::update_player_mask(dword occupied_mask, dword active_mask, const t_player_key *keys)
 {
 	bool result = false;
 	if (established())
@@ -698,7 +708,7 @@ bool c_simulation_view::update_player_mask(dword player_mask, dword valid_mask, 
 		dword mask = 0;
 		for (long i = 0; i < MAXIMUM_PLAYERS_PER_SESSION; i++)
 		{
-			if ((player_mask & (1 << i)) && (valid_mask & (1 << i)) && simulation_world_player_valid(i, world, &keys[i]))
+			if ((occupied_mask & (1 << i)) && (active_mask & (1 << i)) && simulation_world_player_valid(i, world, &keys[i]))
 				mask |= 1 << i;
 		}
 		bool require_confirmed_players = type == _view_synchronous_client ? state >= _view_synchronized : state >= _view_start_transfer;
@@ -801,15 +811,17 @@ bool c_simulation_view::baseline_update(long id, long sequence, const s_game_res
 }
 
 void link_connection_callback_initialize(s_connection_callback *callback, c_connection_client *const *clients,
-	void *context, void (__stdcall *function)(void *), long count, const dword *types, bool active);
+	void *context, void (__stdcall *function)(void *), long count, const dword *client_flags, bool active);
 
 /* Makes a channel one of the three that fill the view's packets, and reserves the bits that it needs. */
 static __forceinline void view_add_child(c_replication_packet_client *packet_client, long index, c_view_replicator *child)
 {
-	packet_client->children[index] = child;
+	// The entity channel declares its virtual methods in c_view_replicator order without inheriting from it.
+	packet_client->children[index] = (c_view_replicator *)child;
 	long reserved_bits = child->get_terminator_bits();
 	packet_client->total_reserved_bits += reserved_bits;
 	packet_client->channel_reserved_bits[index] = reserved_bits;
+	// This form stands to match the original's code.
 	// All three channels keep child_index immediately after their virtual table pointer.
 	*(long *)((byte *)child + (long)offsetof(c_replication_event_channel, child_index)) = index;
 }
@@ -824,6 +836,7 @@ void simulation_view_open_channel(c_simulation_view *view, s_network_observer *o
 	// Attach to the observer channel and record its connection and current sequence.
 	network_observer_attach_channel(observer, _simulation_channel_owner, address);
 	long connection_index = observer->channels[channel_index].connection_index;
+	// As in simulation_view_close_channel, the lookup stays inline to match the original's code.
 	s_link_connection *connection = &((s_link_connection *)g_link_connections)[connection_index];
 	view->connection_index = connection_index;
 	view->observer = observer;
@@ -831,7 +844,8 @@ void simulation_view_open_channel(c_simulation_view *view, s_network_observer *o
 	view->local_sequence = connection->local_sequence;
 	view->failure_reason = _view_failure_none;
 
-	// Share packet space and one set of observers among the three replication channels.
+	// Share packet space among the three replication channels. All three use the same set of
+	// observers (the remote players' viewpoints) to rank updates for the packet.
 	if (view->type == _view_distributed_authority || view->type == _view_distributed_client)
 	{
 		s_view_distribution *distribution = (s_view_distribution *)view->world->distribution;
@@ -849,7 +863,7 @@ void simulation_view_open_channel(c_simulation_view *view, s_network_observer *o
 		VIEW_STORAGE(view)->relevance_source.remote_view = (s_replication_relevance_view *)view;
 		VIEW_STORAGE(view)->packet_client.source = &VIEW_STORAGE(view)->relevance_source;
 
-		// Register this view with the event queue so it can receive events.
+		// Register the channel that sends queued events to the remote machine.
 		c_replication_event_channel *sender = &VIEW_STORAGE(view)->event_channel;
 		sender->view_index = view->world_index;
 		sender->requests = 0;
@@ -859,7 +873,7 @@ void simulation_view_open_channel(c_simulation_view *view, s_network_observer *o
 		sender->pending = 0;
 		sender->delivered_event_count = 0;
 		sender->in_flight_event_count = 0;
-		s_replication_event_queue *owner = &distribution->events;
+		s_replication_event_queue *owner = &distribution->event_queue;
 		sender->owner = owner;
 		view_add_child(&VIEW_STORAGE(view)->packet_client, _packet_channel_events,
 			&VIEW_STORAGE(view)->event_channel);
@@ -889,17 +903,18 @@ void simulation_view_open_channel(c_simulation_view *view, s_network_observer *o
 	}
 
 	// Only distributed games add a packet client. Both kinds need the close callback.
-	dword types[k_connection_callback_handler_capacity];
+	dword client_flags[k_connection_callback_handler_capacity];
 	c_connection_client *clients[k_connection_callback_handler_capacity];
 	long count = 0;
 	if (view->type == _view_distributed_authority || view->type == _view_distributed_client)
 	{
-		types[0] = k_view_handler_flags;
+		// This form stands to match the original's code.
+		client_flags[0] = k_view_handler_flags;
 		clients[0] = (c_connection_client *)&VIEW_STORAGE(view)->packet_client;
 		count = 1;
 	}
 	link_connection_callback_initialize((s_connection_callback *)view->connection_callback, clients, view,
-		(void (__stdcall *)(void *))simulation_view_connection_closed, count, types,
+		(void (__stdcall *)(void *))simulation_view_connection_closed, count, client_flags,
 		controller_world_is_authority(view->world));
 	connection->callback = (s_connection_callback *)view->connection_callback;
 	view->is_synchronized = false;
@@ -939,7 +954,7 @@ static inline void view_buffer_read(c_simulation_view *view, long count, void *d
 }
 
 // Compresses the saved game into destination and returns true if all chunks fit in the client's join queue.
-// The final empty chunk tells the client the total compressed size.
+// The final empty chunk must fit too. Its offset tells the client the total compressed size.
 // Returns false if the save cannot be compressed into capacity bytes or the queue is full.
 // @retail 0x86800
 bool simulation_view_queue_game_state(dword capacity, c_simulation_view *view, dword source_size, byte *destination)
@@ -957,6 +972,8 @@ bool simulation_view_queue_game_state(dword capacity, c_simulation_view *view, d
 			remaining = compressed_size;
 		}
 	}
+
+	// The client processes the compressed save in order, followed by a header with no payload.
 	while (result)
 	{
 		if (remaining > 0)
@@ -1005,7 +1022,8 @@ static __forceinline byte *view_allocate_buffer(long size, long owner, long rele
 		k_join_cache_pumps, k_join_buffer_timeout_seconds);
 }
 
-/* Returns true if the client's join queue holds the next tick number followed by the compressed saved game.
+/* Builds the host's join queue for this client and returns true if it queues the next tick number
+   followed by the compressed saved game.
    The view keeps the queue on success and gives it back to the texture cache on failure.
    The buffer for compression goes back in either case. The ring setup and the first header write
    are separate expressions to match the original's code. */
@@ -1064,7 +1082,7 @@ bool simulation_view_start_sending_state(c_simulation_view *view)
 
 // Returns true if both the header and the encoded tick enter the queue behind the saved game.
 // The client uses these ticks to catch up after loading the save.
-// Returns false if encoding fails or the queue fills up. A full queue can leave a header without its tick.
+// The encoder always reports success, even on overflow. A full queue can leave a header without its tick.
 // @retail 0x869a0
 bool simulation_view_queue_update(c_simulation_view *view, void *block)
 {

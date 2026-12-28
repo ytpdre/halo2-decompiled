@@ -1,9 +1,11 @@
 // @flags /O2 /Ob1 /arch:SSE /Gr
 /* The control state of the local players (g_player_control_globals), including their units, cameras,
    aim, zoom, stick response and the flags by which scripts see and block their actions.
+   Yaw turns the view left or right. Pitch tilts it up or down.
    Start at player_control_apply_look_delta, at the end, for how the game turns and limits the view. */
 
 #include "data_array.h"
+#include "angles.h"
 #include "base_definitions.h"
 #include "player_datum.h"
 #include "globals.h"
@@ -29,7 +31,6 @@
 #define k_pitch_limit_step 0.012271847f
 #define k_minimum_zoomed_angle 0.03141593f
 #define k_maximum_zoomed_angle 3.1101768f
-#define k_view_right_angle 1.5707964f
 #define k_inverse_right_angle 0.63661975f
 #define k_minimum_vehicle_up_z 0.2f
 #define k_camera_auto_level_rate 0.08f
@@ -40,6 +41,7 @@
 // s_player_control_globals_view shows only the view and zoom fields of an entry.
 CHECK_SIZE(s_player_control_action_state, sizeof(s_player_control_view));
 
+// Returns the full action state stored in the local user's view entry.
 static inline s_player_control_action_state *player_control_local_state(long user_index)
 {
 	return (s_player_control_action_state *)&g_player_control_globals->entries[user_index];
@@ -70,12 +72,14 @@ static inline s_player_datum *player_control_lookup_player(s_record_pool *pool, 
 	return result;
 }
 
+// Converts a direction to yaw and pitch in radians.
 static inline void player_control_direction_to_angles(s_view_angles *angles, vector3f const *vector)
 {
 	angles->yaw = (real)atan2(vector->j, vector->i);
 	angles->pitch = (real)atan2(vector->k, sqrt(vector->i * vector->i + vector->j * vector->j));
 }
 
+// Sets the view direction with yaw measured from zero to one full turn.
 static __forceinline void player_control_entry_set_facing(s_player_control_action_state *entry, vector3f const *forward)
 {
 	player_control_direction_to_angles(&entry->facing, forward);
@@ -92,6 +96,7 @@ void player_control_point_view(long user_index, vector3f const *forward)
 	player_control_entry_set_facing(player_control_local_state(user_index), forward);
 }
 
+// Clears both aim scores and all references to the target.
 static inline void player_control_aim_reset(s_aim_target *aim)
 {
 	aim->primary_score = 0.0f;
@@ -102,9 +107,10 @@ static inline void player_control_aim_reset(s_aim_target *aim)
 	aim->flags = 0;
 }
 
+// Clears the interaction alone. The melee target follows it in the same record.
 static inline void player_control_target_reset(s_player_action_target *target)
 {
-	memset(target, 0, sizeof(target->reference));
+	memset(&target->reference, 0, sizeof(target->reference));
 	target->reference.index = NONE;
 }
 
@@ -116,8 +122,9 @@ static inline void player_control_target_new(s_player_action_target *target)
 	target->melee_target_index = NONE;
 }
 
-// Gives a local player another unit to control, or none. The control state starts anew: no targets and pitch
-// limits of 85.5 degrees, with the view and the equipment choices taken from the unit.
+// Assigns a unit or NONE to a local player. Skips a NONE user and, after initialization,
+// an unchanged assignment. A new assignment clears the targets and sets the pitch limits
+// to 85.5 degrees up and down. If there is a unit, it supplies the view and equipment choices.
 // @retail 0x1872d0
 void player_control_set_unit(long user_index, long unit_index)
 {
@@ -203,8 +210,9 @@ struct s_player_control_fov
 	real effective_angle;
 };
 
-// Returns the field of view of a local player at its zoom level, in radians. A zoomed angle that is not
-// between 1.8 and 178.2 degrees is ignored. Without a unit the result is the camera's default.
+// Returns the local player's field of view in radians at the requested zoom level.
+// A zoomed angle must lie strictly between 1.8 and 178.2 degrees. Otherwise the unit's
+// base angle applies. Without a unit the result is the camera's default.
 // @retail 0x187130
 real player_control_zoomed_view_angle(long user_index)
 {
@@ -346,7 +354,7 @@ void player_control_on_object_deleted(long datum_index)
 	}
 }
 
-// Read the button states separately when updating the script locks.
+// Script locks test whether Confirm and Cancel are down and whether Use was pressed.
 struct s_menu_request_flags
 {
 	dword : 4;
@@ -355,10 +363,10 @@ struct s_menu_request_flags
 	dword : 26;
 };
 
-struct s_primary_interaction_flags
+struct s_use_interaction_flags
 {
 	word : 2;
-	word primary_pressed : 1;
+	word use_pressed : 1;
 	word : 13;
 };
 
@@ -380,7 +388,7 @@ struct s_player_input_sample_view
 	union
 	{
 		word interaction_flags;
-		s_primary_interaction_flags interaction_bits;
+		s_use_interaction_flags interaction_bits;
 	};
 	byte unknown22[2];
 	real uninverted_pitch;
@@ -393,7 +401,7 @@ CHECK_OFFSET(s_player_input_sample_view, interaction_flags, offsetof(s_player_in
 // The part of s_player_control_gamepad_state with the frame counts of the Start and Back buttons.
 struct s_player_menu_buttons
 {
-	byte unknown00[_gamepad_action_start];
+	byte button_frame_counts_before_start[_gamepad_action_start];
 	byte start_frames_down;
 	byte back_frames_down;
 };
@@ -402,10 +410,10 @@ CHECK_OFFSET(s_player_menu_buttons, back_frames_down, _gamepad_action_back);
 
 #define FLAG(bit) (1 << (bit))
 
-// Records each request in action_mask, where scripts look for it, then takes out of the sample what scripts
-// suppress. Once suppression ends, each lock clears when its tested bit is off (interaction press, confirm
-// down or cancel down). Scripts can also force the sign of vertical input and block turns in any of the
-// four directions.
+// Records requests in action_mask for scripts to read, then removes suppressed input from the sample.
+// After suppression ends, the Use lock clears when the press bit is off. The Confirm and Cancel locks
+// clear when their respective buttons are up. Scripts can also force the direction of vertical input
+// and block turns in any of the four directions. This function leaves the direction locks in place.
 // @retail 0x187b30
 void player_control_update_action_flags(s_player_input_sample_view *action, s_player_menu_buttons const *menu_buttons)
 {
@@ -518,7 +526,7 @@ void player_control_update_action_flags(s_player_input_sample_view *action, s_pl
 	}
 	else if (TEST_FIELD_BIT(g_player_control_globals->input_lock_flags.has_requested_interaction))
 	{
-		if (TEST_FIELD_BIT(action->interaction_bits.primary_pressed))
+		if (TEST_FIELD_BIT(action->interaction_bits.use_pressed))
 			globals->input_lock_flags.has_requested_interaction = true;
 		else
 			globals->input_lock_flags.has_requested_interaction = false;
@@ -583,7 +591,8 @@ void player_control_update_action_flags(s_player_input_sample_view *action, s_pl
 	}
 }
 
-// Signed turn from the reference heading to the requested heading, wrapping by at most one turn.
+// Returns the signed turn from the reference heading to the requested heading.
+// Adjusts the difference by at most one full turn.
 PRIVATE inline real control_turn_difference(real heading, real reference)
 {
 	real difference = heading - reference;
@@ -600,6 +609,7 @@ PRIVATE inline real control_pitch_pin(real pitch, real minimum, real maximum)
 	return minimum > pitch ? minimum : (pitch > maximum ? maximum : pitch);
 }
 
+// Writes the unit vector pointing along the view.
 PRIVATE inline void player_control_angles_to_direction(vector3f *direction, real yaw, real pitch)
 {
 	direction->i = (real)(cos(yaw) * cos(pitch));
@@ -613,10 +623,11 @@ PRIVATE inline void player_control_ease_pitch_limit(real target, real *limit)
 	*limit += control_pitch_pin(target - *limit, -k_pitch_limit_step, k_pitch_limit_step);
 }
 
-// Turns a local player's view by the given angles. A seat limits yaw relative to its marker, and each pitch
-// limit moves by at most 1/512 turn per call. Motion pulls pitch toward the camera's resting pitch
-// (pitch_auto_level) if it has one, or toward level if recentering is enabled. The pull grows with speed
-// and angular error.
+// Turns a local player's view by the given angles. A seat limits yaw relative to its marker,
+// a named position and orientation on the vehicle. Each pitch limit moves by at most 1/512 turn per call.
+// Motion pulls pitch toward the camera's resting pitch (pitch_auto_level) after any adjustment
+// for vehicle tilt. If the adjusted pitch is zero, the view returns to level only when recentering
+// is enabled. The pull grows with speed and angular error.
 // @retail 0x187510
 void __stdcall player_control_apply_look_delta(long user_index, real yaw_delta, real pitch_delta)
 {
@@ -671,7 +682,7 @@ void __stdcall player_control_apply_look_delta(long user_index, real yaw_delta, 
 	// A camera can supply tighter pitch limits and a resting angle.
 	if (camera.camera)
 	{
-		s_unit_definition_camera *definition = (s_unit_definition_camera *)camera.camera;
+		s_unit_definition_camera *definition = camera.camera;
 		s_unit_record *unit = UNIT_RECORD_AT(camera.unit_index);
 		real target = definition->pitch_auto_level;
 		if (definition->vertical_aim_bounds.hi != 0.0f || definition->vertical_aim_bounds.lo != 0.0f)
@@ -684,7 +695,7 @@ void __stdcall player_control_apply_look_delta(long user_index, real yaw_delta, 
 			{
 				vector3f direction;
 				player_control_angles_to_direction(&direction, entry->facing.yaw, 0.0f);
-				real angle = k_view_right_angle - vector3f_angle_between(&direction, &unit->up);
+				real angle = k_half_pi - vector3f_angle_between(&direction, &unit->up);
 				minimum -= angle;
 				maximum -= angle;
 				target -= angle;
@@ -735,7 +746,7 @@ bool player_control_is_look_inverted(void)
 		if (controller_index != NONE)
 		{
 			s_gamepad_preferences preferences;
-			preferences = ((s_gamepad_preferences *)g_input_gamepad_globals)[controller_index];
+			preferences = ((s_player_gamepad_storage *)g_input_gamepad_globals)->preferences[controller_index];
 			result = preferences.is_look_inverted;
 		}
 	}
@@ -759,7 +770,7 @@ real player_control_get_look_pitch(void)
 			long unit_index = PLAYER_DATUM_AT(player_index)->unit_index;
 			if (unit_index != NONE)
 			{
-				vector3f look_vector = ((s_unit_record *)OBJECT_DATUM_AT(unit_index))->look_vector;
+				vector3f look_vector = UNIT_RECORD_AT(unit_index)->look_vector;
 				real const &i = look_vector.i;
 				real const &j = look_vector.j;
 				real const &k = look_vector.k;

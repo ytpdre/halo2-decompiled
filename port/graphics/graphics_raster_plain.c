@@ -1,5 +1,8 @@
-/* port/graphics/graphics_raster_plain.c: a triangle's pixels on a band, one after
-   another: the plain way, a step at a time as graphics_raster.c states the rules.
+/* port/graphics/graphics_raster_plain.c draws a triangle's pixels in one
+   band, one column at a time, following the rules in graphics_raster.c.
+   Start at port_raster_triangle_plain. It prepares the triangle, finds
+   each row's columns, tests each pixel, computes its inputs and sends
+   it to the pixel stage or writes its color directly.
 
    A draw goes this way where its pixels cannot go side by side
    (graphics_raster_lanes.h): with no pixel stage or no plan, with a stencil that
@@ -23,6 +26,13 @@ static DWORD port_byte(float value)
 	if (value >= 1.0f)
 		return 255;
 	return (DWORD)lrintf(value * 255.0f);
+}
+
+/* Pack red, green, blue and alpha into a word with alpha in the high byte. */
+static inline __attribute__((always_inline)) DWORD port_word(float const value[4])
+{
+	return (port_byte(value[3]) << 24) | (port_byte(value[0]) << 16) | (port_byte(value[1]) << 8) |
+		port_byte(value[2]);
 }
 
 /* the stencil test, then the depth test, of a pixel against the depth
@@ -56,15 +66,18 @@ static void port_close_call(long column, long row, unsigned bit)
 		port_close_map[(size_t)row * PORT_CLOSE_SIDE + (size_t)column] |= (unsigned char)bit;
 }
 
-/* port_byte's bytes, four parts at once and without the library call
-   (lrintf is one on the 32-bit host), where both units round to the
-   nearest, ties to even (port_pixel_rounds_nearest), as the colour word
-   (alpha, red, green, blue from the top byte). Each part goes through the
-   same single-precision steps in its own lane (less the nudge, times 255,
-   plus 2^23): between 0 and 1 the sum is 2^23 plus the nearest whole
-   number as lrintf gives it, below 2^23 + 256, so the sum's low byte is
-   that number. A part not above 0 (or NaN) is 0, a part of 1 or
-   more 255, as in port_byte (port_ivec: graphics_stages.h). */
+/* Pack four color parts at once into the same word as port_word,
+   with alpha, red, green and blue from the high byte down.
+   Use this only when port_pixel_rounds_nearest confirms that both
+   units round to the nearest whole number with ties to even.
+   This avoids calling lrintf, a library call on the 32-bit host.
+
+   Each lane subtracts the nudge, multiplies by 255 and adds 2^23
+   in single precision. For a value between 0 and 1 after the nudge,
+   the sum is 2^23 plus the whole number that lrintf gives. The sum
+   is below 2^23 + 256, so its low byte holds that number.
+   As in port_byte, a value at or below 0 or a NaN gives 0.
+   A value at or above 1 gives 255. See graphics_stages.h for port_ivec. */
 static inline DWORD port_word_nearest(float const value[4])
 {
 	port_vec v = port_vload(value) - port_vsplat(PORT_RASTER_NUDGE);
@@ -96,9 +109,13 @@ static inline __attribute__((always_inline)) int port_raster_pixel_out(struct po
 		/* with neither the alpha test nor the blend on, and the plan's check
 		   off, the plan's finish keeps the pixel and changes nothing
 		   (port_plan_finish_run), so it is not called */
-		if (!(plan ? (!pixel->alpha_test && !pixel->blend && !checking) ||
-				port_pixel_plan_finish(plan, band, pixel, value, pixels[column]) :
-				port_pixel_finish(pixel, value, pixels[column])))
+		if (plan)
+		{
+			if ((pixel->alpha_test || pixel->blend || checking) &&
+				!port_pixel_plan_finish(plan, band, pixel, value, pixels[column]))
+				return 0;
+		}
+		else if (!port_pixel_finish(pixel, value, pixels[column]))
 			return 0;
 		if (port_close_map && pixel->blend)
 			port_close_call(column, row, PORT_CLOSE_BLEND);
@@ -112,18 +129,14 @@ static inline __attribute__((always_inline)) int port_raster_pixel_out(struct po
 				*depth_word = port_pixel_stencil_word(pixel, pixel->stencil_pass, *depth_word);
 		}
 	}
-	/* the parts are red, green, blue, alpha; the word is alpha, red,
-	   green, blue from the top byte */
 	if (nearest)
 	{
 		word = port_word_nearest(value);
 		if (checking)
-			port_pixel_plan_bytes(band, word == ((port_byte(value[3]) << 24) |
-				(port_byte(value[0]) << 16) | (port_byte(value[1]) << 8) | port_byte(value[2])));
+			port_pixel_plan_bytes(band, word == port_word(value));
 	}
 	else
-		word = (port_byte(value[3]) << 24) | (port_byte(value[0]) << 16) | (port_byte(value[1]) << 8) |
-			port_byte(value[2]);
+		word = port_word(value);
 	pixels[column] = (pixels[column] & ~mask) | (word & mask);
 	return 1;
 }
@@ -177,22 +190,27 @@ static inline __attribute__((always_inline)) int port_raster_tests_word(struct p
 	return 0;
 }
 
-/* the check: both ways, the plain one's word and answer kept */
+/* Run the plain stencil and depth tests and return 1 if both pass.
+   Mode 0 runs only these tests. Check mode also runs the inline tests
+   on a copy and compares both the result and the updated word.
+   The caller keeps the plain tests' word and result. */
 static __attribute__((noinline)) int port_raster_tests_other(struct port_pixel_state const *pixel, DWORD *word,
 	DWORD depth, unsigned bits, int mode)
 {
 	DWORD copy = *word;
-	int now, then;
+	int fast_failure, plain_passed;
 	if (mode == 0)
 		return port_depth_stencil_test(pixel, word, depth);
-	now = port_raster_tests_word(pixel, &copy, depth, bits);
-	then = port_depth_stencil_test(pixel, word, depth);
+	fast_failure = port_raster_tests_word(pixel, &copy, depth, bits);
+	plain_passed = port_depth_stencil_test(pixel, word, depth);
 	port_band_counted(PORT_BAND_PIXEL_TESTS, 1, 0);
-	port_band_counted(PORT_BAND_PIXEL_TESTS_DIFFERENT, (now == 0) != then || copy != *word, 1);
-	return then;
+	port_band_counted(PORT_BAND_PIXEL_TESTS_DIFFERENT, (fast_failure == 0) != plain_passed || copy != *word, 1);
+	return plain_passed;
 }
 
-/* port_depth_stencil_test, with its counts, in the band's MODE */
+/* Run the stencil and depth tests in the band's MODE and count failures.
+   Return 1 if both tests pass. The inline test returns a failure code,
+   so its zero result means success. */
 static inline __attribute__((always_inline)) int port_raster_tests(struct port_pixel_state const *pixel, DWORD *word,
 	DWORD depth, unsigned bits, int mode)
 {
@@ -224,8 +242,9 @@ static void port_raster_part_planes_one(struct port_triangle const *triangle, fl
 	}
 }
 
-/* one part after another (MODE 0), and the check (2): both forms, compared bit
-   for bit, that one's numbers kept */
+/* Compute the slopes one part at a time and keep them in DPDX and DPDY.
+   Mode 0 stops there. Check mode (2) also computes four parts at a time
+   and compares both sets of slopes bit for bit. */
 static __attribute__((noinline)) void port_raster_part_planes_other(int mode, struct port_triangle const *triangle,
 	float dx01, float dy01, float dx20, float dy20, float inverse, float dpdx[PORT_PIXEL_PARTS],
 	float dpdy[PORT_PIXEL_PARTS])
@@ -314,6 +333,8 @@ static void port_raster_plain_parts(struct port_raster_walk const *k, struct por
 	p->waiting = p->lod_per_pixel && k->span;
 }
 
+/* Prepare the edge steps and colour planes before the first row. The wide
+   walk can defer its planes until a pixel passes the early tests. */
 static void port_raster_plain_begin(struct port_raster_walk const *k, struct port_raster_plain *p, int first)
 {
 	struct port_raster_wide const *w = &k->w;
@@ -341,17 +362,21 @@ static void port_raster_plain_begin(struct port_raster_walk const *k, struct por
 		port_raster_plain_parts(k, p, first);
 }
 
-/* a row's columns that the edges may keep, from FROM to TO (counted from the
-   box's left), and each edge's value a step before FROM; 0 when it has none.
+/* Find the range of columns the edges may keep in this row. Return 0
+   for an empty range. Otherwise FROM and TO are inclusive offsets from
+   the left of the box. EDGE holds each edge's value one column before FROM.
 
-   An edge's value falls by its step a column, so it is 0 or more up to (a step
-   above 0) or from (a step below 0) its value at the left over its step columns
-   on; that quotient, in double and widened by a column, holds every column that
-   the tests keep. In mode 0 each column in it goes through them. In the band
-   walk's shorter forms its ends are then trimmed to the first and the last
-   column that are kept, and all between them are. NARROW: every value along the
-   row fits 32 bits, so a weight converts it as one (the same number rounded the
-   same way, without the 64-bit conversion's trip through memory). */
+   Each column subtracts the edge's step from its value. Divide the value
+   at the left of the box by the step to find where the edge crosses zero.
+   A positive step limits the right end of the range. A negative step
+   limits the left end. Compute the crossing in double precision and allow
+   one extra column on that side to keep every column that can pass.
+
+   Mode 0 tests each candidate column. The other modes trim both ends
+   to the first and last columns that pass. All columns between them pass.
+   NARROW means every edge value in the candidate range fits in 32 bits.
+   Converting from 32 bits gives the same rounded weight and avoids the
+   trip through memory that a 64-bit conversion takes. */
 static int port_raster_plain_row(struct port_raster_walk const *k, struct port_raster_plain const *p, long row,
 	long long edge[3], long *from, long *to, int *narrow)
 {
@@ -366,12 +391,15 @@ static int port_raster_plain_row(struct port_raster_walk const *k, struct port_r
 	}
 	for (i = 0; i < 3; i++)
 	{
+		/* Keep the crossing and its extra column within a 32-bit long,
+		   even when the edge meets this row far outside the target. */
+		double const crossing_limit = 1e9;
 		double q;
 		long column;
 		if (p->edge_step[i] == 0)
 			continue;
 		q = (double)(edge[i] - p->edge_step[i]) / (double)p->edge_step[i];
-		q = q > 1e9 ? 1e9 : q < -1e9 ? -1e9 : q;
+		q = q > crossing_limit ? crossing_limit : q < -crossing_limit ? -crossing_limit : q;
 		column = (long)q;
 		if (p->edge_step[i] > 0 && column + 1 < last)
 			last = column + 1;
@@ -448,7 +476,7 @@ static inline int port_raster_plain_tests(struct port_raster_walk const *k, long
 	if (pixel->depth)
 	{
 		float d = w->depth0 + w->dddx * ((float)column - w->fx) + w->dddy * ((float)row - w->fy);
-		if (pixel->depth == 2)
+		if (pixel->depth == D3DZB_USEW)
 		{
 			d = d > 0.0f ? 1.0f / d : 0.0f;
 			if (port_close_map && fabsf(d - pixel->depth_near_test) <= 1.0f)
@@ -466,10 +494,13 @@ static inline int port_raster_plain_tests(struct port_raster_walk const *k, long
 			if (pixel->depth_offset)
 				d += pixel->depth_offset_units;
 		}
-		/* below 16777215.5 the conversion through a signed whole number cuts
-		   the same; a depth that is NaN is the lowest one, as a group's
-		   are (port_whole_of says why) */
-		*depth = d <= 0.0f ? 0 : d >= 16777215.0f ? 16777215u : d == d ? (DWORD)(int)(d + 0.5f) : 0x80000000u;
+		/* Below 16777215.5, conversion through a signed integer truncates
+		   the same way. For NaN, use the lowest signed integer's bits,
+		   as the lane code does (port_whole_of explains why). The depth
+		   test reads those bits as unsigned 0x80000000, above every
+		   24-bit depth in the buffer. */
+		*depth = d <= 0.0f ? 0 : d >= (float)PORT_DEPTH_MAX ? PORT_DEPTH_MAX :
+			d == d ? (DWORD)(int)(d + 0.5f) : 0x80000000u;
 	}
 	*word = (DWORD *)(pixel->depth_bits + (size_t)row * pixel->depth_pitch) + column;
 	if (port_close_map && pixel->depth && (*depth == (**word >> 8) + 1 || *depth + 1 == (**word >> 8)))
@@ -534,9 +565,12 @@ static unsigned long port_raster_plain_span_out(struct port_raster_walk *k, stru
 		k->span_depth, k->nearest, k->checking);
 }
 
-/* a pixel through the pixel stage: at once, or into the span, where its
-   textures are read now, at its own level of detail, or, waiting, with the
-   span's other pixels'; how many were written */
+/* Draw one pixel immediately or add it to the current span.
+   Return the number of pixels written during this call. A queued pixel
+   returns 0 unless it fills the span. Then the count covers the span.
+   When WAITING is set, the span computes each pixel's level of detail
+   and reads its textures together with the other pixels' textures.
+   Otherwise the pixel's texture reads take place as it joins the span. */
 static inline unsigned long port_raster_plain_pixel(struct port_raster_walk *k, struct port_raster_plain *p, long column,
 	long row, DWORD *pixels, DWORD *depth_word, DWORD depth)
 {
@@ -578,21 +612,16 @@ unsigned long port_raster_triangle_plain(struct port_raster_walk *k, int first)
 	struct port_raster_wide const *w = &k->w;
 	struct port_raster_plain p;
 	unsigned long written = 0;
+	/* The band walk has already advanced top to this band's first row. */
+	long const skipped = w->bands > 1 ? (long)(w->bands - 1) * PORT_RASTER_BAND_ROWS : 0;
 	long row;
 	port_raster_plain_begin(k, &p, first);
-	for (row = w->top; row <= w->bottom; row++)
+	for (row = w->top; row <= w->bottom; row += (row + 1) % PORT_RASTER_BAND_ROWS ? 1 : 1 + skipped)
 	{
 		DWORD *pixels = (DWORD *)(w->target->bits + (size_t)row * w->target->pitch);
-		unsigned long const block = (unsigned long)row / PORT_RASTER_BAND_ROWS;
 		long long edge[3];
 		long from, to, column;
 		int narrow, i;
-		/* from a row of another band on to this one's next */
-		if (w->bands > 1 && block % w->bands != w->band)
-		{
-			row = (long)((block + (w->band + w->bands - block % w->bands) % w->bands) * PORT_RASTER_BAND_ROWS) - 1;
-			continue;
-		}
 		if (!port_raster_plain_row(k, &p, row, edge, &from, &to, &narrow))
 			continue;
 		for (column = w->left + from; column <= w->left + to; column++)

@@ -1,7 +1,9 @@
 // @flags /O2 /arch:SSE /Gr
-/* Plans a grenade throw for actor_update_weapon_fire. A clear trajectory gives the actor one
-   second to attempt the throw. Each successful recheck renews that time before the request. Whether a throw is safe
-   and possible at all is decided in actor_plan_grenade_throw. */
+/* Plans grenade throws and checks whether a grenade or weapon shot could hurt a friend.
+   Start at actor_plan_grenade_throw to see what makes a throw safe and possible.
+   A clear trajectory gives the actor one second to attempt the throw. Each successful
+   recheck renews that time before actor_update_weapon_fire requests the throw.
+   A prop reference identifies an object or swarm known to the actor. */
 
 #include "base_definitions.h"
 #include "actor_datum.h"
@@ -22,6 +24,7 @@
 #include "string_handles.h"
 #include "unit_animation_access.h"
 #include "view_projection_and_weather.h"
+#include "tag_links.h"
 #include "unit_animation_control.h"
 
 // Return true if the actor finds a clear grenade trajectory from its head and saves the throw.
@@ -37,9 +40,9 @@ bool __stdcall actor_prepare_grenade_throw(s_path_node_position const *target_po
 		(s_character_grenade_settings *)actor_get_current_grenade_settings(actor_index);
 	point3f target_position;
 
-	if (target_point->output_index != NONE)
+	if (target_point->binding_index != NONE)
 	{
-		if (!path_node_point_to_world(target_point->output_index, &target_point->point, &target_position))
+		if (!path_node_point_to_world(target_point->binding_index, &target_point->point, &target_position))
 			target_position = target_point->point;
 	}
 	else
@@ -92,7 +95,8 @@ PRIVATE __forceinline s_clump *clump_datum_walk_next(s_clump_datum_walk *iterato
 		{
 			datum = pool->data + pool->size * index;
 			iterator->iterator.index = index;
-			iterator->iterator.datum_index = (((s_record_pool_slot *)datum)->salt << k_record_pool_salt_shift) | index;
+			// The salt distinguishes successive clumps that reuse the same pool index.
+			iterator->iterator.datum_index = (((s_clump *)datum)->salt << k_record_pool_salt_shift) | index;
 		}
 		else
 		{
@@ -108,10 +112,11 @@ PRIVATE __forceinline s_clump *clump_datum_walk_next(s_clump_datum_walk *iterato
 	return clump;
 }
 
-// Return true if a nonhostile unit, including the actor itself, is inside the larger of the two radii.
-// Count enemies inside enemy_radius if the caller requests a count.
-// Only clumps centered less than 6 units beyond the larger radius qualify.
-// If the player team is not an enemy, any player unit inside that radius also counts as a friend.
+// Return true if a nonhostile clump member or a friendly player unit is inside the larger radius.
+// The actor itself can count. Only clumps centered less than 6 units beyond the larger radius qualify.
+// If requested, count hostile clump members inside enemy_radius even when a friend is nearby.
+// The separate player check counts any player unit inside the larger radius as a friend
+// unless the player team is an enemy. It never adds to the enemy count.
 // @retail 0x255d60
 bool actor_has_friend_near_point(
 	long actor_index, point3f const *point, real enemy_radius, real friend_radius, short *enemy_count)
@@ -214,8 +219,8 @@ bool actor_plan_grenade_throw(
 	bool result = false;
 	long target_vehicle_index = NONE;
 	point3f world_point;
-	if (target_point->output_index == NONE ||
-		!path_node_point_to_world(target_point->output_index, &target_point->point, &world_point))
+	if (target_point->binding_index == NONE ||
+		!path_node_point_to_world(target_point->binding_index, &target_point->point, &world_point))
 	{
 		world_point = target_point->point;
 	}
@@ -223,6 +228,7 @@ bool actor_plan_grenade_throw(
 	// Require either a throw overlay for the stored animation state or a throw action.
 	long thrower_unit_index = actor->unit_index;
 	s_object_common_datum *unit = (s_object_common_datum *)object_get(thrower_unit_index);
+	// Each unit stores the offset to its animation state in the common object record.
 	s_animation_state *animation = (s_animation_state *)((byte *)unit + unit->animation_state_offset);
 	long animation_mode = animation->stored_names.mode;
 	if (animation_mode == NONE)
@@ -230,7 +236,7 @@ bool actor_plan_grenade_throw(
 		animation_mode = _animation_mode_default;
 	}
 	c_animation_in_graph throw_animation =
-		((s_graph_tag *)g_tag_instances[animation->graph_tag_index & 0xffff].bytes)->overlay_get(
+		((s_graph_tag *)g_tag_instances[animation->graph_tag_index & k_tag_index_mask].bytes)->overlay_get(
 			animation_mode, animation->stored_names.weapon_class, animation->stored_names.weapon_type,
 			_animation_throw_grenade, NULL, NULL, NULL);
 	if ((throw_animation.index != NONE ||

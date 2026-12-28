@@ -7,8 +7,9 @@
 #include "base_definitions.h"
 #include "layout_checks.h"
 
-/* Where a request keeps its file. Both fixed buffer kinds follow the same transfer rules. A borrowed buffer is
-   capacity bytes from the texture cache, which can reclaim them during a transfer and so cancel it. */
+/* Describes where a request keeps its file. Both fixed buffer kinds follow the same transfer rules.
+   The reason for distinguishing them is unknown. A borrowed buffer holds capacity bytes from the
+   texture cache, which can reclaim them during a transfer and so cancel it. */
 enum e_pending_request_kind
 {
 	_pending_request_kind_none,
@@ -32,7 +33,7 @@ enum e_pending_request_flag
 	_pending_request_has_data_flag = 0x2,         /* includes defaults and can outlast a borrowed buffer */
 	_pending_request_service_error_5_flag = 0x4,  /* set on download error 5 until an accepted success */
 	_pending_request_has_defaults_flag = 0x8,     /* the owner supplied a fallback */
-	_pending_request_unread_flag = 0x10           /* a success clears it, but nothing sets it */
+	_pending_request_clear_on_success_flag = 0x10 /* Its purpose and setter are unknown. Rejection restores it. */
 };
 
 /* The two decisions are independent. An incomplete transfer can already be back in the queue
@@ -43,7 +44,10 @@ enum e_pending_request_retry_flag
 	_pending_request_no_retry_flag = 0x2          /* after the callback, neither fall back nor retry */
 };
 
-/* The request records the transfer result before the owner can accept or reject the file. */
+/* The request records the transfer result before the owner can accept or reject the file.
+   Service errors 2 through 5 name groups of errors in e_online_storage_status in online_storage.h.
+   The group meanings are unknown. The queue matches the groups by name because the two
+   enums assign them different values. */
 enum e_pending_message_result
 {
 	_pending_message_result_succeeded = 1,
@@ -79,15 +83,18 @@ typedef bool (__stdcall *pending_request_handler)(s_pending_request *request);
 /* A download to memory must match this header before the owner can use the file. */
 struct s_online_file_header
 {
-	dword crc;      /* checked over all bytes following this word */
+	dword crc;      /* checked over all bytes after the first four */
 	dword version;
 	dword size;     /* total bytes including this header */
 	dword unknown0c;
 };
 
-/* Each file has a definition shared across attempts. The sent and received callbacks run even on failure.
-   Returning false rejects the result. After rejection or failure, set_defaults can return true to
-   accept a fallback and skip the usual retry. */
+/* Each file has a definition shared across attempts. The request calls sent after an upload
+   or received after a download if the callback is present, even if the transfer fails.
+   Either callback can reject the result by returning false. Accepting a failure still leaves
+   the request eligible for a fallback or retry. After rejection or failure, a true result
+   from set_defaults marks defaults as available and skips the retry that follows the callback.
+   The callback need not write any data. The daily message can use its saved file. */
 struct s_online_file_definition
 {
 	long owner;                            /* an e_online_storage_owner */
@@ -141,8 +148,8 @@ extern s_pending_message g_pending_messages[k_maximum_pending_messages];
 
 /* Queues an upload of size bytes from data. This call and the next return a message index and require
    space in the table and the corresponding queue.
-   For a fixed buffer the upload replaces the first word with a checksum over all size bytes,
-   computed with the first four bytes set to 0xff. */
+   For a fixed buffer the upload replaces the first four bytes with a checksum over all size bytes.
+   It sets those four bytes to 0xff before computing the checksum. */
 long pending_message_add(long size, s_pending_request *request, void *data);
 
 /* Queues a download into data with room for size bytes. A borrowed buffer can start with NULL and zero.

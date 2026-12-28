@@ -1,14 +1,13 @@
 """--run: the program run once, with what the options ask of it, and its report."""
 
 import os
-import shutil
 from pathlib import Path
 
 from .common import SAID_MOST, SHORT_LINE, find_tool, say
 from .objects import STRONG_TYPES, WEAK_TYPES
 from .progress import progress_fields
 from .run_endings import INTERRUPT_STATUS
-from .run_files import run_root
+from .run_files import fresh_folder, run_root
 from .run_image import InterruptNotes, Run
 from .run_report import Report
 from .run_settings import off_the_network, pad_script, runtime_pad_script
@@ -32,11 +31,12 @@ def gamepad_script(args, folder):
 
 
 def run_settings(args, root, script, picture):
-    """What the program gets in its environment. The PC's own gamepads stay out of a scripted run unless it is asked for them."""
+    """Return the environment changes for this run.
+    A scripted run disables the PC's gamepads unless HALO2_PORT_GAMEPADS says otherwise."""
     env = dict(off_the_network(os.environ), HALO2_PORT_ROOT=str(root))
     if script is not None:
         env["HALO2_PORT_GAMEPAD_SCRIPT"] = str(script)
-        env.setdefault("HALO2_PORT_GAMEPADS", os.environ.get("HALO2_PORT_GAMEPADS", "0"))
+        env["HALO2_PORT_GAMEPADS"] = os.environ.get("HALO2_PORT_GAMEPADS", "0")
     if picture is not None:
         env["HALO2_PORT_FRAME_FILE"] = str(picture)
         if args.frame > 0:
@@ -73,13 +73,6 @@ def sampler_of(link, sources, picture):
     return Sampler(link.program_file, args.sample, link.unlink, sources, picture, args.watch, script_bodies(args),
                    args.sample_module_loaded, out / SAMPLE_MODULE_LOG, watch_file_of(args), out / WATCH_ADDED_FILE) \
         if args.sample else None
-
-
-def fresh_folder(folder):
-    """Delete the folder and its contents, then make it anew."""
-    if folder.exists():
-        shutil.rmtree(folder)
-    folder.mkdir()
 
 
 def run_program(link):

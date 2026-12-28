@@ -15,12 +15,14 @@
 #include "collision_bsp2d.h"
 #include "collision_shape_tests.h"
 #include "structure_geometry.h"
+#include "port_differences.h"
 
 #define k_bsp_leaf_two_sided_flag 1
 
 #define k_bsp_trace_entering_solid_flag 1
 #define k_bsp_trace_leaving_solid_flag 2
 #define k_bsp_trace_skip_two_sided_flag 4
+/* Shot and sight traces skip surfaces with bit 1 set. Decals cannot attach to them. */
 #define k_bsp_trace_skip_surface_bit_1_flag 8
 #define k_bsp_trace_skip_breakable_flag 0x10
 
@@ -56,7 +58,9 @@ CHECK_OFFSET(s_bsp_surface_geometry, bsp2d.nodes, 0x24);
 CHECK_OFFSET(s_bsp_surface_geometry, surfaces, 0x2c);
 CHECK_SIZE(s_bsp_surface_geometry, 0x40);
 
-// Copies the positions of a surface's vertices, in order around it, and returns their number.
+// Copies vertex positions in order around the surface and returns the number copied.
+// The caller must provide room for every vertex. The PC build stops after eight vertices.
+// The console build can write a ninth vertex past the caller's eight slots.
 // @retail 0x1ddda0
 short collision_bsp_get_surface_vertices(s_bsp3d const *bsp, long surface_index, point3f *points)
 {
@@ -69,10 +73,7 @@ short collision_bsp_get_surface_vertices(s_bsp3d const *bsp, long surface_index,
 	long edge_index = start_edge_index;
 	do
 	{
-#if GAME_BUILD /* The caller has room for 8 corners. The console's code writes a ninth one past them. */
-		if (point_count >= k_prism_vertex_limit)
-			break;
-#endif
+		PORT_BREAK_IF(point_count >= k_prism_vertex_limit); // the caller has room for 8 corners
 		s_collision_bsp_edge const *edge = &geometry->edges[edge_index];
 		bool is_reversed = edge->reverse_surface_index == surface_index;
 		points[point_count++] = geometry->vertices[edge->endpoints[is_reversed]].position;
@@ -81,9 +82,10 @@ short collision_bsp_get_surface_vertices(s_bsp3d const *bsp, long surface_index,
 	return point_count;
 }
 
-// Tests whether a projected point lies inside a surface. projection_axis and is_positive_side tell how it was
-// projected (g_projection_axis_order_table). With a mask of the intact surfaces, a broken one contains no
-// point.
+// Returns true if the projected point lies inside the surface or on its boundary.
+// projection_axis and is_positive_side select the coordinate order in g_projection_axis_order_table.
+// A breakable surface contains no point if its breakable_index is below breakable_surface_count
+// and the corresponding bit in the supplied mask is clear.
 // @retail 0x1debd0
 bool collision_bsp_is_inside_surface(dword const *intact_surface_mask, s_bsp3d const *bsp, short breakable_surface_count, long surface_index,
 	short projection_axis, bool is_positive_side, point2f const *projected_point)
@@ -162,7 +164,8 @@ PRIVATE inline bool plane3f_axis_positive(plane3f const *plane, short axis)
 // requires the crossing to lie within the outline and checks the intact bits covered by a supplied mask.
 // @retail 0x1dea00
 long collision_bsp_find_leaf_surface(s_bsp3d const *bsp, long leaf_index, point3f const *origin,
-	vector3f const *direction, short breakable_surface_count, dword const *intact_surface_mask, long crossed_plane_index, real fraction, bool must_be_inside)
+	vector3f const *segment_offset, short breakable_surface_count, dword const *intact_surface_mask,
+	long crossed_plane_index, real fraction, bool must_be_inside)
 {
 	s_bsp_leaf_planes const *geometry = (s_bsp_leaf_planes const *)bsp;
 	s_bsp_collision_leaf const *leaf = &geometry->leaf_cells[leaf_index];
@@ -179,9 +182,9 @@ long collision_bsp_find_leaf_surface(s_bsp3d const *bsp, long leaf_index, point3
 			bool is_positive_side = plane3f_axis_positive(plane, projection_axis) !=
 				((packed_plane_index & k_bsp3d_plane_is_reversed_flag) != 0);
 			point3f crossing_point;
-			crossing_point.x = direction->i * fraction + origin->x;
-			crossing_point.y = direction->j * fraction + origin->y;
-			crossing_point.z = direction->k * fraction + origin->z;
+			crossing_point.x = segment_offset->i * fraction + origin->x;
+			crossing_point.y = segment_offset->j * fraction + origin->y;
+			crossing_point.z = segment_offset->k * fraction + origin->z;
 			point2f projected_point = {
 				crossing_point.n[g_projection_axis_order_table[projection_axis * (long)k_prism_projection_side_count + is_positive_side][0]],
 				crossing_point.n[g_projection_axis_order_table[projection_axis * (long)k_prism_projection_side_count + is_positive_side][1]]
@@ -210,7 +213,7 @@ struct s_bsp_collision_node
 // The load starts one byte before the child so that the shift drops the extra byte and extends the sign.
 PRIVATE __forceinline long bsp3d_node_get_child(s_bsp_collision_node const *node, long side)
 {
-	return *(long const *)&node->children[side * 3 - 1] >> 8;
+	return *(long const *)&node->children[side * (k_bsp3d_child_storage_size / 2) - 1] >> 8;
 }
 
 struct s_bsp_collision_tree
@@ -242,7 +245,8 @@ PRIVATE __forceinline real vector3f_dot_product(vector3f const *a, vector3f cons
 // Visits the near side first and stops at the first accepted hit.
 // A child index of NONE represents solid space. Bit 0 tests entry into solid space from a leaf.
 // Bit 1 tests the reverse crossing. Bit 2 skips crossings between two leaves marked for two-sided
-// surfaces. Bit 3 skips surfaces with flag bit 1. Bit 4 skips breakable surfaces.
+// surfaces. Bit 3 skips surfaces with flag bit 1, as shot and sight queries do. These surfaces
+// also reject decals. Bit 4 skips breakable surfaces.
 // @retail 0x1de6d0
 bool __stdcall collision_bsp_trace_node(s_bsp_trace_context *context, long node_index, real start_fraction, real end_fraction)
 {
@@ -252,7 +256,7 @@ bool __stdcall collision_bsp_trace_node(s_bsp_trace_context *context, long node_
 		s_bsp_collision_node const *node = &context->geometry->nodes[node_index & k_bsp3d_leaf_index_mask];
 		plane3f const *split_plane = &context->geometry->planes[node->plane_index];
 		real origin_distance = split_plane->k * context->origin->z + split_plane->j * context->origin->y + split_plane->i * context->origin->x - split_plane->d;
-		real distance_change = vector3f_dot_product(&split_plane->n, context->direction);
+		real distance_change = vector3f_dot_product(&split_plane->n, context->segment_offset);
 		real start_distance = distance_change * start_fraction + origin_distance;
 		real end_distance = distance_change * end_fraction + origin_distance;
 		bool starts_in_front = start_distance >= 0.0f;
@@ -276,6 +280,7 @@ bool __stdcall collision_bsp_trace_node(s_bsp_trace_context *context, long node_
 	}
 
 	// Classify the reached leaf and choose which side owns the crossed boundary surface, if any.
+	// Inside means inside an open leaf. Outside means solid space, where the child index is NONE.
 	long current_leaf_index = NONE;
 	byte current_leaf_state = _bsp_trace_leaf_outside;
 	bool must_be_inside = false;
@@ -309,7 +314,7 @@ bool __stdcall collision_bsp_trace_node(s_bsp_trace_context *context, long node_
 	if (tested_leaf_index != NONE)
 	{
 		long hit_surface_index = collision_bsp_find_leaf_surface((s_bsp3d const *)context->geometry,
-			tested_leaf_index, context->origin, context->direction,
+			tested_leaf_index, context->origin, context->segment_offset,
 			context->breakable_surface_count, context->breakable_surface_mask,
 			context->crossing_plane_index, start_fraction, must_be_inside);
 		if (hit_surface_index != NONE)
@@ -364,6 +369,8 @@ struct s_bsp_sphere_query
 	point2f projected_center;
 };
 
+// Record a vertex, edge or surface in its hit list. Each list stores an index only once
+// and drops new entries when full.
 PRIVATE inline void collision_bsp_record_vertex(s_bsp_sphere_hits *hits, long vertex_index)
 {
 	for (short i = 0; i < hits->vertices.count; ++i)
@@ -553,7 +560,7 @@ bool collision_bsp_trace_segment(dword test_flags, s_collision_surface_list *bsp
 	// The mask arrives as bytes. The surface test indexes it in 32-bit words.
 	context.breakable_surface_mask = (dword const *)intact_surface_mask;
 	context.origin = segment_start;
-	context.direction = segment_offset;
+	context.segment_offset = segment_offset;
 	context.hit_output = result;
 	result->fraction = maximum_fraction < 0.0f ? 0.0f : maximum_fraction;
 	result->leaf_count = 0;
@@ -564,7 +571,8 @@ bool collision_bsp_trace_segment(dword test_flags, s_collision_surface_list *bsp
 	return collision_bsp_trace_node(&context, 0, 0.0f, end_fraction);
 }
 
-/* Checks both the plane cut by the sphere and the side taken on the way to this leaf. */
+/* Returns true if the sphere cuts this plane and the walk takes the side named by
+   packed_plane_index on the way to this leaf. The index includes the side in bit 15. */
 PRIVATE __forceinline bool collision_bsp_query_has_plane(s_bsp_sphere_query const *query, long packed_plane_index)
 {
 	for (short i = 0; i < query->straddled_plane_count; ++i)
@@ -667,8 +675,9 @@ void __stdcall collision_bsp_walk_sphere(s_bsp_sphere_query *query, long node_in
 	}
 }
 
-// Returns true if the sphere touches a BSP surface, edge or vertex.
-// Lists the surfaces, edges and vertices it touches and the leaves it reaches, at most 256 of each.
+// Returns true if the sphere query records a surface, edge or vertex.
+// The sphere must cross a splitting plane for the walk to test its surfaces. A tangent alone does not count.
+// Lists the surfaces, edges and vertices it hits and the leaves it reaches, at most 256 of each.
 // A clear bit in the mask marks a broken surface. Pass zero for breakable_count with a null mask.
 // @retail 0x1dde10
 bool collision_bsp_sphere_gather_hits(s_bsp3d const *bsp, short breakable_count, dword const *intact_surface_mask,

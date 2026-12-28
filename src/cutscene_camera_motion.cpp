@@ -1,7 +1,10 @@
 // @flags /O2 /arch:SSE /Gr
 /* Scripts place the camera at a scenario point, pan between points, play an animation or look through
-   a unit's eyes. This file starts the first three modes and turns all four into camera observer commands.
-   It also finds the camera's cluster and requests resources for camera points and animation frames.
+   a unit's eyes. This file starts the first three modes and turns all four into commands for the camera
+   observer. The observer moves the camera toward the commanded view over the specified blend time.
+   The camera's cluster is the part of the level used to decide what it can see. This file finds it
+   and requests resources for camera points and animation frames.
+   Camera animations have 30 frames a second, and scripts give the time of a move in ticks of the same length.
    camera_scripting_view.cpp supplies the first-person unit and field of view controls.
    Start at camera_scripting_on_director_update, at the end. */
 
@@ -13,7 +16,9 @@
 #include "real_math_types.h"
 #include "vector_products.h"
 #include "animation_graph_lookups.h"
+#include "game_time_conversion.h"
 #include "animation_state.h"
+#include "unit_animation_access.h"
 
 #include "cutscene_camera_motion.h"
 #include "cutscene_points.h"
@@ -44,11 +49,19 @@
 #include "cutscene_state.h"
 #include "value_limits.h"
 
-/* Camera animations have 30 frames a second, and scripts give the time of a move in ticks of the same length. */
-#define k_camera_frames_per_second 30.0f
+#define k_camera_pan_minimum_twice_distance 0.001f
+#define k_camera_point_initial_step_seconds 0.0001f
 
 #include "slot_handler.h"
 
+enum
+{
+	_camera_point_yaw = 0,
+	_camera_point_pitch = 1,
+	_camera_point_roll = 2
+};
+
+// Rounds a duration in seconds to the nearest game tick at the current tick rate.
 static inline long camera_seconds_to_ticks_round(real seconds)
 {
 	return real_to_long((real)g_game_time_globals->ticks_per_second * seconds);
@@ -90,7 +103,7 @@ bool camera_velocity_profile_new(s_camera_velocity_profile *profile, real total_
 		end_rate -= 1.0f;
 		real twice_unscaled_distance = (start_rate - 1.0f) * ramp_up_span + (real)(total_ticks * 2) + ramp_down_span * end_rate;
 
-		if (twice_unscaled_distance > 0.001f)
+		if (twice_unscaled_distance > k_camera_pan_minimum_twice_distance)
 		{
 			real peak_rate = 2.0f / twice_unscaled_distance;
 
@@ -137,7 +150,7 @@ real camera_velocity_profile_evaluate(s_camera_velocity_profile const *profile, 
 		long acceleration_ticks;
 		long hold_ticks;
 		long deceleration_ticks;
-		real a, b, c;
+		real ramp_up_time, hold_time, ramp_down_time;
 
 		rates.i = profile->start_rate;
 		rates.j = profile->peak_rate;
@@ -147,16 +160,16 @@ real camera_velocity_profile_evaluate(s_camera_velocity_profile const *profile, 
 		accelerations.k = profile->deceleration;
 
 		acceleration_ticks = PIN(ticks, 0, profile->acceleration_ticks);
-		a = (real)acceleration_ticks;
+		ramp_up_time = (real)acceleration_ticks;
 		hold_ticks = PIN(ticks - profile->acceleration_ticks, 0,
 			profile->total_ticks - profile->deceleration_ticks - profile->acceleration_ticks);
-		b = (real)hold_ticks;
+		hold_time = (real)hold_ticks;
 		deceleration_ticks = PIN(ticks - (profile->total_ticks - profile->deceleration_ticks), 0,
 			profile->deceleration_ticks);
-		c = (real)deceleration_ticks;
+		ramp_down_time = (real)deceleration_ticks;
 		{
-			vector3f times = { a, b, c };
-			vector3f squares = { a * a, b * b, c * c };
+			vector3f times = { ramp_up_time, hold_time, ramp_down_time };
+			vector3f squares = { ramp_up_time * ramp_up_time, hold_time * hold_time, ramp_down_time * ramp_down_time };
 			result = dot3f(&squares, &accelerations) + dot3f(&times, &rates);
 		}
 		if (0.0f > result)
@@ -173,8 +186,8 @@ real camera_velocity_profile_evaluate(s_camera_velocity_profile const *profile, 
 }
 
 // Starts a named camera animation, 30 frames to the second. If a unit is given and plays a scripted
-// animation, the camera keeps to the time of that animation. A cutscene flag moves the animation to its
-// place.
+// animation, the camera keeps to the time of that animation. A cutscene flag supplies the position and facing of the
+// path in the level.
 // @retail 0x16bf70
 void camera_scripting_start_animation(long animation_graph_index, long animation_name, long unit_index, short cutscene_flag_index)
 {
@@ -199,7 +212,8 @@ void camera_scripting_start_animation(long animation_graph_index, long animation
 				camera->animation.graph_tag_index = animation_graph_index;
 				camera->animation.animation_name = animation_name;
 				camera->animation.start_time = g_game_time_globals->game_time;
-				camera->ticks = camera_seconds_to_ticks_round(((real)frame_count - 1.0f) * (1.0f / k_camera_frames_per_second));
+				camera->ticks = camera_seconds_to_ticks_round(
+					((real)frame_count - 1.0f) * (1.0f / k_animation_frames_per_second));
 				if (unit_index != NONE && object_try_get(unit_index, k_object_unit_mask) &&
 					unit_has_scripted_base_animation(unit_index))
 				{
@@ -226,7 +240,8 @@ void camera_scripting_point_request_resources(short camera_point_index)
 		s_cutscene_camera_point *point = &scenario->camera_points[camera_point_index];
 		transform4x3f matrix;
 
-		matrix4x3_from_euler_angles(point->orientation[0], point->orientation[1], point->orientation[2], &matrix);
+		matrix4x3_from_euler_angles(point->orientation[_camera_point_yaw], point->orientation[_camera_point_pitch],
+			point->orientation[_camera_point_roll], &matrix);
 		matrix.position = point->position;
 		camera_request_visible_resources(&matrix);
 	}
@@ -248,12 +263,13 @@ void camera_scripting_set_point(short camera_point_index, short ticks, long obje
 
 		camera->mode = _camera_scripting_mode_point;
 		camera->has_new_command = true;
-		seconds = (real)ticks * (1.0f / k_camera_frames_per_second);
+		seconds = (real)ticks * k_seconds_per_script_tick;
 		long point_type = point->type;
 		s_camera_point_state *state = &camera->point;
 		camera->point.type = (short)point_type;
 		state->point_index = camera_point_index;
 		camera->position = point->position;
+		// The three angles are yaw, pitch and roll in the order the vector helper expects.
 		angles_get_forward_and_up((vector3f const *)point->orientation, &camera->forward, &camera->up);
 		camera->ticks = camera_seconds_to_ticks_round(seconds);
 		if (object_index != NONE)
@@ -261,6 +277,8 @@ void camera_scripting_set_point(short camera_point_index, short ticks, long obje
 			transform4x3f matrix;
 
 			point_type = camera->point.type;
+			// For movement alone or sideways movement, the position is an offset.
+			// It turns once at placement. Sideways mode then follows only motion along the saved right axis.
 			switch (point_type)
 			{
 			case _camera_point_moves_and_turns:
@@ -284,13 +302,13 @@ void camera_scripting_set_point(short camera_point_index, short ticks, long obje
 				matrix4x3_turn_and_scale_vector(&matrix, &camera->up, &camera->up);
 				matrix4x3_turn_and_scale_vector(&matrix, (vector3f *)&camera->position, (vector3f *)&camera->position);
 			{
-				/* right directly follows offset in s_camera_point_state. Written this way to match the
-				   original's code. */
-				vector3f *offset = &camera->point.offset;
+				/* The next vector after initial_object_position is camera->point.right.
+				   The pointer step matches the original's code. */
+				vector3f *initial_object_position = &camera->point.initial_object_position;
 				vector3f *right;
 
-				offset->xyz = matrix.position;
-				right = offset + 1;
+				initial_object_position->xyz = matrix.position;
+				right = initial_object_position + 1;
 				vector3f const *up = &camera->up;
 				vector3f const *forward = &camera->forward;
 				camera_cross3f(forward, up, right);
@@ -304,7 +322,7 @@ void camera_scripting_set_point(short camera_point_index, short ticks, long obje
 		camera->object_index = object_index;
 		camera_modes_update(0);
 		// A small step lets the observer advance as soon as it accepts the command.
-		camera_observer_update_all(0.0001f);
+		camera_observer_update_all(k_camera_point_initial_step_seconds);
 	}
 }
 
@@ -326,13 +344,14 @@ void camera_scripting_pan_to_point(short camera_point_index, short ticks)
 		camera->has_new_command = true;
 		pan = &camera->pan;
 		pan->position = point->position;
-		matrix4x3_from_euler_angles(point->orientation[0], point->orientation[1], point->orientation[2], &matrix);
+		matrix4x3_from_euler_angles(point->orientation[_camera_point_yaw], point->orientation[_camera_point_pitch],
+			point->orientation[_camera_point_roll], &matrix);
 		rotation.forward = matrix.forward;
 		rotation.up = matrix.up;
 		rotation.left = matrix.left;
 		quaternion_from_matrix3x3(&rotation, &pan->rotation);
 		pan->start_time = g_game_time_globals->game_time;
-		camera_velocity_profile_new(&pan->profile, (real)ticks * (1.0f / k_camera_frames_per_second), 0.0f, 0.0f, 1.0f, 1.0f);
+		camera_velocity_profile_new(&pan->profile, (real)ticks * k_seconds_per_script_tick, 0.0f, 0.0f, 1.0f, 1.0f);
 	}
 	else
 	{
@@ -340,10 +359,12 @@ void camera_scripting_pan_to_point(short camera_point_index, short ticks)
 	}
 }
 
-// Cuts to the first point and pans to the second. Times are in thirtieths of a second and rates are
-// relative to peak speed. The camera duration counter stays at zero during the pan.
-// An invalid profile falls back to a constant speed for positive ticks.
+// Cuts to the first point and pans to the second. The cut sets the camera duration counter to zero.
+// With positive ticks and an invalid first point index, the pan starts from the stored position
+// and orientation and leaves the counter unchanged. Times are in thirtieths of a second.
+// Rates are relative to peak speed. An invalid profile falls back to constant speed for positive ticks.
 // With zero or negative ticks the fallback passes the duration to point mode at the second point.
+// If that point is valid, point mode sets the counter from the supplied duration.
 // @retail 0x16c5f0
 void camera_scripting_pan_between_points(short camera_point_index, short target_point_index, short ticks, short acceleration_ticks,
 	real start_rate, short deceleration_ticks, real end_rate)
@@ -355,9 +376,9 @@ void camera_scripting_pan_between_points(short camera_point_index, short target_
 	/* Written this way to match the original's code. */
 	*(volatile short *)&camera->mode = _camera_scripting_mode_pan;
 	*(volatile bool *)&camera->has_new_command = true;
-	if (camera_velocity_profile_new(&camera->pan.profile, (real)ticks * (1.0f / k_camera_frames_per_second),
-		(real)acceleration_ticks * (1.0f / k_camera_frames_per_second),
-		(real)deceleration_ticks * (1.0f / k_camera_frames_per_second), start_rate, end_rate))
+	if (camera_velocity_profile_new(&camera->pan.profile, (real)ticks * k_seconds_per_script_tick,
+		(real)acceleration_ticks * k_seconds_per_script_tick,
+		(real)deceleration_ticks * k_seconds_per_script_tick, start_rate, end_rate))
 	{
 		s_cutscene_camera_point *point = &g_scenario->camera_points[target_point_index];
 		transform4x3f matrix;
@@ -367,7 +388,8 @@ void camera_scripting_pan_between_points(short camera_point_index, short target_
 		s_camera_pan_state *pan = &camera->pan;
 
 		pan->position = point->position;
-		matrix4x3_from_euler_angles(point->orientation[0], point->orientation[1], point->orientation[2], &matrix);
+		matrix4x3_from_euler_angles(point->orientation[_camera_point_yaw], point->orientation[_camera_point_pitch],
+			point->orientation[_camera_point_roll], &matrix);
 		quaternion_from_matrix3x3(&matrix.rotation, &pan->rotation);
 		pan->start_time = g_game_time_globals->game_time;
 	}
@@ -377,9 +399,10 @@ void camera_scripting_pan_between_points(short camera_point_index, short target_
 	}
 }
 
+// Returns a tag's data for the animation resource lookup.
 static inline void *camera_tag_get(long tag_index)
 {
-	return g_tag_instances[tag_index & 0xffff].bytes;
+	return g_tag_instances[tag_index & k_tag_index_mask].bytes;
 }
 
 // Requests resources visible at a camera animation frame, counted at 30 frames per second.
@@ -402,7 +425,7 @@ void camera_scripting_frame_request_resources(long animation_graph_index, long a
 			/* Read through a pointer to match the original's code. */
 			long const *object_index_reference = &object_index;
 
-			state.animation_matrix_get(animation_id, (real)frame * (1.0f / k_camera_frames_per_second), 0, &matrix);
+			state.animation_matrix_get(animation_id, (real)frame * (1.0f / k_animation_frames_per_second), 0, &matrix);
 			if (*object_index_reference != NONE)
 			{
 				s_object_common_datum *object = OBJECT_DATUM_AT(*object_index_reference);
@@ -411,6 +434,7 @@ void camera_scripting_frame_request_resources(long animation_graph_index, long a
 				s_render_model_tag_view *render_model = (s_render_model_tag_view *)camera_tag_get(model->render_model_index);
 				s_render_model_node *nodes = render_model->nodes;
 
+				// The first node's matrix and the inverse of its model pose place the camera on the object.
 				matrix4x3_concatenate((transform4x3f *)((byte *)object + object->node_matrices_offset),
 					&nodes->inverse, &transform);
 				matrix4x3_concatenate(&transform, &matrix, &matrix);
@@ -441,7 +465,7 @@ static inline real camera_unit_animation_seconds(c_animation_channel const *unit
 
 	if (unit_animation->graph_tag_index != NONE && unit_animation->animation_id.index != NONE)
 	{
-		result = unit_animation->frame_position * (1.0f / k_camera_frames_per_second);
+		result = unit_animation->frame_position * (1.0f / k_animation_frames_per_second);
 	}
 	return result;
 }
@@ -471,8 +495,7 @@ bool camera_scripting_animation_matrix_get(transform4x3f *matrix, real *seconds_
 			unit_has_scripted_base_animation(unit_index))
 		{
 			s_object_common_datum *unit = OBJECT_DATUM_AT(unit_index);
-			// This is channels[_animation_channel_base] of the unit's s_animation_state, which begins with it.
-			c_animation_channel *unit_animation = (c_animation_channel *)((byte *)unit + unit->animation_state_offset);
+			c_animation_channel *unit_animation = &UNIT_ANIMATION_STATE(unit)->channels[_animation_channel_base];
 
 			seconds = camera_unit_animation_seconds(unit_animation);
 		}
@@ -486,6 +509,7 @@ bool camera_scripting_animation_matrix_get(transform4x3f *matrix, real *seconds_
 		{
 			animation_matrix.position = *g_real_math_origin3d;
 		}
+		// The cutscene flag turns the path and places it in the level.
 		if (camera_animation->cutscene_flag_index != NONE)
 		{
 			s_cutscene_flag *flag = &g_scenario->cutscene_flags[camera_animation->cutscene_flag_index];
@@ -508,9 +532,10 @@ bool camera_scripting_animation_matrix_get(transform4x3f *matrix, real *seconds_
 	return result;
 }
 
+// Returns the cluster containing the point, or NONE outside the level.
 static __forceinline long camera_cluster_from_point(point3f *point)
 {
-	long leaf_index = bsp3d_find_leaf(g_structure_bsp3d, 0, point);
+	long leaf_index = bsp3d_find_leaf(g_structure_bsp3d, 0 /* root */, point);
 	long result;
 
 	if (leaf_index != NONE)
@@ -551,7 +576,7 @@ long camera_scripting_cluster_get(void)
 
 			if (camera_scripting_animation_matrix_get(&matrix, &seconds))
 			{
-				result = structure_leaf_cluster_get(bsp3d_find_leaf(g_structure_bsp3d, 0, &matrix.position));
+				result = structure_leaf_cluster_get(bsp3d_find_leaf(g_structure_bsp3d, 0 /* root */, &matrix.position));
 			}
 		}
 		break;
@@ -565,7 +590,7 @@ long camera_scripting_cluster_get(void)
 				vector3f forward;
 
 				camera_get_first_person_view(object_index, &position, &forward);
-				result = structure_leaf_cluster_get(bsp3d_find_leaf(g_structure_bsp3d, 0, &position));
+				result = structure_leaf_cluster_get(bsp3d_find_leaf(g_structure_bsp3d, 0 /* root */, &position));
 			}
 		}
 		break;
@@ -573,6 +598,7 @@ long camera_scripting_cluster_get(void)
 	return result;
 }
 
+// Converts game ticks to seconds at the current tick rate.
 PRIVATE inline real game_ticks_to_seconds(long ticks)
 {
 	real seconds = (real)ticks * g_game_time_globals->seconds_per_tick;
@@ -580,18 +606,21 @@ PRIVATE inline real game_ticks_to_seconds(long ticks)
 	return seconds;
 }
 
-// Builds the observer command for the scripted view. A missing point object, first-person unit or
-// named animation leaves the view unset. Point transitions divide the blend time by game speed, using
-// zero time at zero speed. Only a playing cutscene can override the default field of view.
+// Builds the observer command for the scripted view. If a point still follows an object and that
+// object is missing, the command leaves the view unset. The same applies to a missing first-person
+// unit or named animation. Point transitions divide the blend time by game speed and use zero time
+// at zero speed. Only a playing cutscene can override the default field of view.
 // @retail 0x16c840
-void __stdcall camera_scripting_on_director_update(long unused_camera_state, long unused, s_observer_command *command)
+void __stdcall camera_scripting_on_director_update(
+	long unused_camera_state, long unused_camera_input, s_observer_command *command)
 {
 	real time_scale = g_game_time_globals->scale;
 	s_camera_scripting_storage *camera;
 	real field_of_view;
 
 	/* Discard blend time left from the previous command. Point mode can still supply a new
-	   blend time below. A pause holds the blend and its timers. First-person mode clears both flags. */
+	   blend time below. A pause holds the blend and its timers. First-person mode clears both
+	   flags if it finds the unit. */
 	command->flags = k_camera_command_resets_blend_flag;
 	if (g_game_time_globals->active && g_game_time_globals->is_paused)
 	{
@@ -635,13 +664,13 @@ void __stdcall camera_scripting_on_director_update(long unused_camera_state, lon
 						length_squared = dot3f(&plane.n, &camera->point.right);
 						if (length_squared != 0.0f)
 						{
-							t = 0.0f - plane_distance_to_point(&plane, (point3f *)&camera->point.offset) / length_squared;
+							t = 0.0f - plane_distance_to_point(&plane, &camera->point.initial_object_position.xyz) / length_squared;
 						}
 						else
 						{
 							t = 0.0f;
 						}
-						vector3f_add_scaled(&camera->point.offset, &camera->point.right, t,
+						vector3f_add_scaled(&camera->point.initial_object_position, &camera->point.right, t,
 							(vector3f *)&command->object_matrix.position);
 					}
 					break;

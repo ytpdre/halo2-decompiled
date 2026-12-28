@@ -5,11 +5,13 @@
     python3 port/compat/network_limits_test.py join_data             # these alone
 
 A machine in a network game cannot trust what another one sends: a count, a size or an index in a message may lie
-past the end of what it stands for. The console's program relies on it in a few places. The port checks there, under
-GAME_BUILD, and refuses the message as the game refuses a damaged one. limits.py says how the tests run.
+past the end of what it stands for, and a message may speak for a machine that did not send it. The console's program
+relies on it in a few places. The port checks there, under GAME_BUILD, and refuses the message as the game refuses a
+damaged one. limits.py says how the tests run.
 
-network_limits/decoders.tsv names every function that reads from a message, with what bounds each number in it. The
-test fails when the source has one that the list lacks."""
+network_limits/decoders.tsv lists functions that call the message readers named by READS.
+It records what bounds each number they read. The test fails if a file and function pair
+appears only in the source or only in the list."""
 
 import re
 import sys
@@ -23,8 +25,9 @@ HEAD = re.compile(r"([\w:~]+)\s*\(")
 
 
 def decoders(source):
-    """The names of the functions in a source file that call one of the readers. A function's head begins without an
-    indent and ends at the brace that opens its body, which has none either."""
+    """Return the names of functions that call a message reader, each name once.
+    Both braces of the function body must start in column one.
+    Look for the function name in the lines collected before the opening brace."""
     found, head, inside = [], "", False
     for line in source.splitlines():
         if line.startswith("{"):
@@ -39,7 +42,9 @@ def decoders(source):
 
 
 def missing_and_extra():
-    """What the list lacks, and what it has too many of."""
+    """Return two sorted lists of (file, function) pairs.
+    The first contains pairs found only in the source.
+    The second contains pairs found only in decoders.tsv."""
     listed = {tuple(line.split("\t")[:2]) for line in Path(FOLDER, "decoders.tsv").read_text().splitlines() if line[:1] != "#"}
     files = sorted([*limits.game_tests.ROOT.glob("src/*.cpp"), *limits.game_tests.ROOT.glob("include/*.h")])
     there = {(path.name, name) for path in files for name in decoders(path.read_text(encoding="utf-8", errors="replace"))}

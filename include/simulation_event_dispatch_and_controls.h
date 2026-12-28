@@ -119,8 +119,8 @@ public:
 		long key, s_bitstream *stream, long reserved_bits) {}
 	virtual void write_terminator(long key, s_replication_stream_cursor *stream);
 
-	/* Returns an e_replication_read_error. The output count includes completed blocks even
-	   on failure so the packet client can free them. */
+	/* Reads this channel's part of the packet into blocks and returns an e_replication_read_error.
+	   The output count includes completed blocks even on failure so the packet client can free them. */
 	virtual long read_blocks(dword key, s_bitstream *stream, long max_blocks,
 		s_replication_receive_block *blocks, long *count_out) { return 0; }
 	virtual void apply_block(s_replication_receive_block *block) {}
@@ -182,7 +182,8 @@ public:
 	/* Clears the pending and received masks and the send times for a new view. */
 	void reset(c_control_relevance_source *new_source);
 
-	/* Copies the most recent control once. Returns false without touching packet if none is waiting. */
+	/* Returns true if it copies the latest control for this slot and clears its received bit.
+	   Returns false without touching packet if none is waiting. */
 	bool take_received_control(long index, s_simulation_control_packet *packet);
 
 	/* Copies the motion for this control slot, replacing any motion still waiting to be sent. */
@@ -211,7 +212,9 @@ struct s_simulation_event_header
 };
 
 /* The dispatcher calls the event types defined in event_definitions.h through these slots.
-   A definition names up to two entities. Payload sizes are decoded bytes and estimates are bits. */
+   A definition names up to two entities. Payload sizes are decoded bytes and estimates are bits.
+   In apply, entities holds the address of the array of entity handles, or zero if there are none.
+   The definitions return a bool from apply. The dispatcher ignores it, so its view of apply returns void. */
 class c_simulation_event_definition
 {
 public:
@@ -220,14 +223,16 @@ public:
 	virtual long payload_size() { return 0; }
 	virtual long entity_count() { return 0; }
 
-	/* An event that can still be sent during deletion holds its entities until it leaves the queue. */
+	/* Returns true if the event can still be sent while its entities await deletion.
+	   Such an event holds its entities until it leaves the queue. */
 	virtual bool allows_pending_deletion() { return false; }
 	virtual bool applies_to_recipient(s_simulation_event_header *event,
 		s_replication_observer_set *observers) { return false; }
 	virtual void estimate_bits(s_simulation_event_header *event,
 		s_replication_observer_set *observers, long *estimated_bits) {}
 
-	/* Weights the priority range using the configured distance in world units, passed as real bits. */
+	/* Returns the fraction the dispatcher uses to choose a priority between the configured
+	   minimum and maximum. maximum_distance_bits holds the bits of a real value in world units. */
 	virtual real relevance(s_simulation_event_header *event, s_replication_observer_set *observers,
 		long maximum_distance_bits) { return 0.0f; }
 
@@ -249,12 +254,14 @@ struct s_simulation_event_definitions
 };
 
 /* The world's event dispatcher links the shared queue to the game definitions and entity database.
-   The queue calls these slots through c_replication_event_dispatch. */
+   The queue calls these slots through c_replication_event_dispatch. In decode_event and apply_event,
+   entity_references holds the address of an array of two entity handles. An absent handle is NONE. */
 class c_simulation_event_dispatcher
 {
 public:
-	/* Returns an e_replication_read_error. Appends one item for a nonempty payload and none
-	   for an empty one. The caller provides room for one item. maximum_count is not checked. */
+	/* Decodes the event payload and returns an e_replication_read_error.
+	   Appends one item for a nonempty payload and none for an empty one.
+	   The caller provides room for one item. maximum_count is not checked. */
 	virtual long decode_event(long event_type, long entity_references, long maximum_count,
 		long *count, s_replication_payload_item *items, void *stream);
 
@@ -274,7 +281,8 @@ public:
 	virtual void rate_event(s_simulation_event_header *event, s_replication_observer_set *observers,
 		real *priority, long *estimated_bits);
 
-	/* Uses the event type's maximum distance to describe its relevance to the observers. */
+	/* Asks the definition to describe the event. It supplies the event type's maximum distance
+	   so the definition can include the event's relevance to the observers. */
 	virtual void describe_event(s_simulation_event_header *event, long observers, long buffer_size, long buffer);
 
 	byte world_binding[0xc];  /* Initialization flag, world and queue in s_event_distribution. */
@@ -357,7 +365,8 @@ public:
 	c_replication_event_channel() : is_initialized(0) {}
 	~c_replication_event_channel();
 
-	/* True only for events still waiting to be sent. */
+	/* Returns true if any event still waits to be sent to this machine.
+	   Events already in flight do not count. */
 	virtual bool has_pending_work();
 
 	/* Drops expired events and offers those with positive priority that are not already in flight. */
@@ -391,9 +400,10 @@ public:
 	long in_flight_event_count;
 };
 
-/* The connection's built-in client adds one bit to each packet. Its functions stand in the same order as those of
-   c_connection_client in link_connection.cpp. The connection registers this client only for packets, so it is not told
-   whether they arrive. */
+/* The connection's built-in client adds one bit to each packet to say whether all connection clients take part.
+   A connection client is a part of the game that contributes data to the connection's packets.
+   The functions below follow the order of c_connection_client in link_connection.cpp.
+   The connection registers this client only for packets, so it is not told whether they arrive. */
 class c_link_connection_own_client
 {
 public:
@@ -426,12 +436,14 @@ public:
 	/* Returns the combined terminator sizes regardless of available space. */
 	virtual long reserve_bits(long capacity, long available);
 
-	/* Returns true if a candidate estimate exceeded the remaining budget. Smaller items can
-	   still fit. A sequence of NONE writes only the terminators. */
+	/* Writes the three channels into the packet and returns true if a candidate's estimated
+	   size exceeds the remaining budget. Smaller items can still fit.
+	   A sequence of NONE writes only the terminators. */
 	virtual bool write_packet(long sequence, s_bitstream *out, long client_bits, long reserved_bits);
 
-	/* Applies only a complete packet outside skip mode. Releases remaining payloads even on
-	   failure and returns an e_replication_read_error. */
+	/* Reads all channels and applies their changes only if the whole packet succeeds.
+	   In skip mode it advances the stream without changing the simulation.
+	   It releases remaining payloads even on failure and returns an e_replication_read_error. */
 	virtual long read_packet(dword *sequence, s_bitstream *stream);
 	virtual void message_delivered(void *packet_key);
 	virtual void message_retired(long sequence, long was_delivered);
@@ -593,7 +605,7 @@ s_replication_event_node *replication_node_free(s_replication_event_node *node, 
 
 /* Returns the world slot for this machine and user slot (0 to 3), or NULL. The gamepad index is separate. */
 s_replication_world_player *__stdcall simulation_world_find_player_by_user(
-	void *table, s_machine_address *address, long user_index);
+	void *world_address, s_machine_address *address, long user_index);
 
 /* Returns the unit for a player or actor control slot, or NONE for an empty slot or missing unit. */
 long simulation_world_get_controlled_unit(void *world, long index);
@@ -603,26 +615,32 @@ long simulation_world_get_controlled_unit(void *world, long index);
 void __stdcall simulation_object_get_update_interval(long object_index,
 	struct s_relevance_observers const *observers, real *relevance, long *interval_milliseconds);
 
-/* Writes an entity creation and returns true if the message fits and the change is recorded
-   for acknowledgment. All the entity writers below take a channel slot index.
+/* Writes an entity creation and returns true if the owner writes all requested fields allowed
+   at creation and the message leaves reserved_bits free. The channel then tries to record
+   the creation for acknowledgment. Failure to allocate that record sets has_allocation_error
+   without changing the return value. All the entity writers below take a channel slot index.
    On failure they return false and rewind the whole message, preserving reserved_bits. */
 bool replication_entity_write_creation(
 	c_replication_entity_channel *self, s_bitstream *stream, long index, long observers, long reserved_bits);
 
-/* Sends only the handle after the message type. */
+/* Writes a deletion and returns true if the message fits while leaving the reserved bits free.
+   Only the entity handle follows the message type. */
 bool replication_entity_write_deletion(
 	c_replication_entity_channel *self, long index, s_bitstream *stream, long reserved_bits);
 
-/* Writes one creation message for a chain of linked entities and returns true if the whole message fits.
+/* Writes one creation message for a chain of linked entities and returns true if the owner writes every
+   creation and its allowed pending fields and the message leaves the reserved bits free.
    The head slot identifies the first entity. All creations and their initial updates must fit together. */
 bool replication_entity_write_chain_creation(
 	c_replication_entity_channel *self, s_bitstream *stream, long index, long observers, long reserved_bits);
 
-/* Sends the handles in the order the receiver must match before deleting the chain. */
+/* Writes a chain deletion and returns true if the message fits while leaving the reserved bits free.
+   The receiver must match the handles in the order sent before deleting the chain. */
 bool replication_entity_write_chain_deletion(
 	c_replication_entity_channel *self, long index, s_bitstream *stream, long reserved_bits);
 
-/* Records only the pending fields the entity definition actually wrote. */
+/* Writes an entity update and returns true if the entity definition successfully writes at least
+   one field and the reserved bits remain free. Records only the pending fields actually written. */
 bool replication_entity_write_update(
 	c_replication_entity_channel *self, long index, s_bitstream *stream, long observers, long reserved_bits);
 

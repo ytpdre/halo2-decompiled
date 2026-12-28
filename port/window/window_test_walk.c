@@ -4,10 +4,15 @@
    of different scales, the second of which is plugged in and out, a keyboard, a
    mouse, and another program to go to.
 
-   After every step the rules that a player counts on are checked. A key that is
-   held plays and one that is up does not. The pointer is held only while the
-   window has the focus. The window has the size the player gave it and lies on a
-   display, and full screen covers its display.
+   Start at main. Each turn, step chooses a player action, later runs the game
+   for eleven frames, and rules checks the result. The first part of the file
+   supplies the simulated PC and the gamepad that the game reads.
+
+   The game should see the keys the player presses while the window has focus.
+   Losing focus or starting a move or resize clears the expected input, even
+   for keys still down. The pointer is held only while the window has focus.
+   The window keeps the size the player gives it and lies on a display.
+   Full screen covers its display.
 
        made_up_walk SEED STEPS [v]
 
@@ -52,6 +57,7 @@ static int made_up_close(void *library);
 #include "window_test_system_made_up.h"
 
 typedef struct port_system_rect rect_t;
+#define TEST_BITS_PER_PIXEL 32
 #define USUAL 96u         /* the pixels to the inch of a display of the usual density */
 #define THE_DISPLAYS 0x20 /* the first display's handle; the second one's comes next */
 /* keys as the system tells them: more virtual keys and scan codes, and the keys that there are
@@ -66,6 +72,9 @@ typedef struct port_system_rect rect_t;
 #define LEFT_CONTROL 0xa2
 
 /* ---- the made-up PC ---- */
+
+/* The simulated PC puts a minimised window off screen. */
+static const rect_t minimised_rect = {-32000, -32000, -31840, -31972};
 
 static struct display
 {
@@ -108,6 +117,8 @@ static intptr_t handle(uint32_t message, uintptr_t wparam, intptr_t lparam)
 	return pc.procedure(THE_WINDOW, message, wparam, lparam);
 }
 
+/* Handle each waiting message outside the queue lock. The walk has no
+   session shutdown to coordinate with a sender. */
 static void run_sent(void)
 {
 	while (queue.sent)
@@ -124,9 +135,13 @@ static void run_sent(void)
 	}
 }
 
-/* A message whose answer is waited for: 1 when it came in time. The caller's own time is not
-   looked at: a busy host is no fault of the window's. A message given up is not freed, as the
-   window's thread may still come to it. */
+enum { WALK_SEND_WAIT_SECONDS = 20 };
+
+/* Return 1 if the window answered in time. The walk allows a busy host
+   20 seconds from before it queues the message. The stuck-thread test
+   in window_test_system.c starts its caller-dependent timeout under the
+   queue lock. On timeout the window thread may still need the message,
+   so leave it allocated. */
 static intptr_t PORT_SYSTEM_CALL my_send(void *window, uint32_t message, uintptr_t wparam, intptr_t lparam, uint32_t how,
 	uint32_t milliseconds, uintptr_t *result)
 {
@@ -139,7 +154,7 @@ static intptr_t PORT_SYSTEM_CALL my_send(void *window, uint32_t message, uintptr
 		return 1;
 	}
 	clock_gettime(CLOCK_REALTIME, &until);
-	until.tv_sec += 20;
+	until.tv_sec += WALK_SEND_WAIT_SECONDS;
 	one = calloc(1, sizeof(*one));
 	one->message = message;
 	one->wparam = wparam;
@@ -162,16 +177,17 @@ static intptr_t PORT_SYSTEM_CALL my_send(void *window, uint32_t message, uintptr
 	return !late;
 }
 
-/* a message of the player's or of the system's: the window's answer to it */
-static intptr_t tell(uint32_t message, uintptr_t wparam, intptr_t lparam)
+/* Send a player or system message and wait for the window to handle it
+   or for the wait to expire. */
+static void tell(uint32_t message, uintptr_t wparam, intptr_t lparam)
 {
-	uintptr_t answer = 0;
-	my_send(THE_WINDOW, message, wparam, lparam, 0, 2000, &answer);
-	return (intptr_t)answer;
+	uintptr_t answer;
+	my_send(THE_WINDOW, message, wparam, lparam, 0, 0, &answer);
 }
 
-/* the display that has the most of a rectangle. Where none has any of it: the nearest one, or -1
-   when that is not asked for */
+/* Return the index of the connected display that contains the most of the rectangle.
+   If none overlaps it, return -1 unless nearest is set. In that case choose the
+   display whose center is closest to the rectangle's center horizontally. */
 static int display_of(const rect_t *rect, int nearest)
 {
 	int i, best = -1;
@@ -228,9 +244,12 @@ static void frame_of(unsigned density, int *side, int *top)
 	*top = (int)(FRAME_TOP * density / USUAL);
 }
 
-/* The window has come to a place: what the system tells it. On a display of another density it
-   first hears of that, with the place that keeps its size to the eye. The window may move there
-   at once and so bring this about again, three times at the most. */
+/* Send a move message and, if size_too is set, a size message.
+   If the display density changes and the window is not minimized, first
+   send the new density and a suggested rectangle. Unless the window is
+   maximized, scale the rectangle to keep the same apparent size.
+   The window can move there at once and trigger another density change.
+   Allow at most three nested density messages. */
 static void placed(int size_too)
 {
 	int now, kind;
@@ -270,6 +289,13 @@ static void on_a_display(rect_t *rect)
 	rect->bottom = height;
 }
 
+/* Apply the restore rectangle on a connected display. The caller holds pc_lock. */
+static void apply_restore_rect(void)
+{
+	on_a_display(&pc.normal);
+	pc.at = pc.normal;
+}
+
 static void maximise(void)
 {
 	const struct display *display;
@@ -290,8 +316,7 @@ static void restore(void)
 {
 	hold();
 	pc.style &= ~MAXIMISED;
-	on_a_display(&pc.normal);
-	pc.at = pc.normal;
+	apply_restore_rect();
 	let();
 	placed(1);
 }
@@ -410,8 +435,8 @@ static int PORT_SYSTEM_CALL my_to_screen(void *window, struct port_system_point 
 	int side, top;
 	hold();
 	frame_of(pc.density, &side, &top);
-	point->x += pc.minimised ? -32000 : pc.at.left + (titled() ? side : 0);
-	point->y += pc.minimised ? -32000 : pc.at.top + (titled() ? top : 0);
+	point->x += pc.minimised ? minimised_rect.left : pc.at.left + (titled() ? side : 0);
+	point->y += pc.minimised ? minimised_rect.top : pc.at.top + (titled() ? top : 0);
 	let();
 	return 1;
 }
@@ -443,9 +468,8 @@ static int32_t PORT_SYSTEM_CALL my_set_long(void *window, int index, int32_t val
 }
 static int PORT_SYSTEM_CALL my_window_rect(void *window, rect_t *rect)
 {
-	static const rect_t away = {-32000, -32000, -31840, -31972}; /* where a minimised window is said to be */
 	hold();
-	*rect = window != THE_WINDOW ? displays[0].whole : pc.minimised ? away : pc.at;
+	*rect = window != THE_WINDOW ? displays[0].whole : pc.minimised ? minimised_rect : pc.at;
 	let();
 	return 1;
 }
@@ -468,7 +492,9 @@ static int PORT_SYSTEM_CALL my_monitor_info(void *monitor, struct port_system_mo
 }
 static int PORT_SYSTEM_CALL my_metric(int index)
 {
-	return index == 0 ? displays[0].whole.right : index == 1 ? displays[0].whole.bottom : 0;
+	enum { METRIC_DISPLAY_WIDTH = 0, METRIC_DISPLAY_HEIGHT = 1 };
+	return index == METRIC_DISPLAY_WIDTH ? displays[0].whole.right :
+		index == METRIC_DISPLAY_HEIGHT ? displays[0].whole.bottom : 0;
 }
 /* the main display less its task bar, and the three helps for the keyboard: a help is its size,
    then its flags (the odd numbers set it) */
@@ -538,8 +564,7 @@ static int PORT_SYSTEM_CALL my_set_placement(void *window, const struct port_sys
 {
 	hold();
 	pc.normal = placement->normal;
-	on_a_display(&pc.normal);
-	pc.at = pc.normal;
+	apply_restore_rect();
 	let();
 	if (placement->show == SHOWN_MAXIMISED)
 		maximise();
@@ -598,10 +623,6 @@ static struct
 	int left_y;
 	unsigned buttons;
 } pad;
-#define PAD_A 0             /* of the eight analog buttons */
-#define PAD_RIGHT_TRIGGER 7
-#define PAD_START 0x10      /* bits of the others */
-#define PAD_LEFT_STICK 0x40 /* the left stick pressed */
 static int pad_read = 1; /* since the last state was given */
 static void (PORT_HOST_CALL *before_read)(int port);
 static pthread_mutex_t pad_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -715,6 +736,13 @@ static void go(int back)
 	tell(back ? PORT_SYSTEM_SET_FOCUS : PORT_SYSTEM_KILL_FOCUS, 0, 0);
 }
 
+/* Pack one press or release into the second parameter of a Windows key message. */
+static intptr_t key_message_parameter(unsigned scan, int pressed)
+{
+	const unsigned repeat_count = 1, previously_down = 1u << 30, release = 1u << 31;
+	return (intptr_t)((scan << 16) | repeat_count | (pressed ? 0 : previously_down | release));
+}
+
 /* A key pressed or let go, as the system hands it on: to its own shortcut (control with escape),
    or to the window with the focus. That one hears nothing of the first of two shift keys that is
    let go. */
@@ -734,12 +762,12 @@ static void press(int which, int on)
 	want[which] = on && pc.focus && !pc.looping;
 	if (!pc.focus || (!on && other >= 0 && down[other]))
 		return;
-	tell(on ? PORT_SYSTEM_KEY_DOWN : PORT_SYSTEM_KEY_UP, key[which].key,
-		(intptr_t)((key[which].scan << 16) | 1u | (on ? 0u : 0xc0000000u)));
+	tell(on ? PORT_SYSTEM_KEY_DOWN : PORT_SYSTEM_KEY_UP, key[which].key, key_message_parameter(key[which].scan, on));
 }
 
-/* eleven frames of the game, each with its read; after each a thread of the window's own handles
-   its messages and its timer's */
+/* Present eleven frames and simulate a gamepad read after each one.
+   If the window has its own thread, post a timer message after each read
+   and wait until that thread has emptied its queue. */
 static void later(void)
 {
 	static unsigned char pixels[640 * 480 * 4];
@@ -778,23 +806,16 @@ static int broken(const char *rule)
 	return 0;
 }
 
-/* the game has what is held, and nothing else. (Its stick goes to 32767, and the walk key pushes
-   it a part of the way) */
+#include "window_test_walk_pad.h"
+
+/* Return 1 if the gamepad matches the input the game should see.
+   Losing focus or starting a move or resize clears the expected input,
+   even for keys still down. The stick goes to 32767. The walk key
+   pushes it only part of the way. */
 static int input_rules(void)
 {
-	if ((pad.left_y > 0) != want[WALK_ON])
-		return broken(want[WALK_ON] ? "W is held and the game does not walk" : "W is up and the game walks on");
-	if (want[WALK_ON] && (pad.left_y < 32000) != want[SLOW])
-		return broken(want[SLOW] ? "the walk key is held and the game runs" : "the walk key is up and the game walks slowly");
-	if ((pad.analog[PAD_A] == 255) != want[JUMP])
-		return broken("space and the game's A differ");
-	if (((pad.buttons & PAD_LEFT_STICK) != 0) != want[CROUCH])
-		return broken("control and the left stick's press differ");
-	if (((pad.buttons & PAD_START) != 0) != want[START])
-		return broken("escape and the game's start differ");
-	if ((pad.analog[PAD_RIGHT_TRIGGER] == 255) != want_shot)
-		return broken(want_shot ? "the left button is held and nothing shoots" : "the left button is up and the game shoots on");
-	return 1;
+	return check_walk_pad(want, want_shot, want[SLOW] ?
+		"the walk key is held and the game runs" : "the walk key is up and the game walks slowly");
 }
 
 /* With the focus the pointer is hidden and held in the window's inside (not looked at while the
@@ -926,14 +947,19 @@ static void size_by_border(void)
 	high = (int)((int64_t)inside.bottom * USUAL / pc.density);
 }
 
-/* The second display gone: the system brings what was on it over to the first, and cuts the
-   pointer's room to the desktop there is. */
+/* Disconnect the second display and move the window to the first if
+   no part of it overlaps that display. Also move a window maximized
+   on the second display, even if its frame overlaps the first.
+   Limit the pointer to the remaining desktop. */
 static void unplug(void)
 {
+	/* A maximised frame on the second display can extend onto the first.
+	   This cutoff lies between the two maximised windows' left edges. */
+	enum { MAXIMISED_LEFT_CUTOFF = 1000 };
 	int moved;
 	hold();
 	displays[1].there = 0;
-	moved = display_of(&pc.at, 0) < 0 || (pc.style & MAXIMISED && pc.at.left > 1000);
+	moved = display_of(&pc.at, 0) < 0 || (pc.style & MAXIMISED && pc.at.left > MAXIMISED_LEFT_CUTOFF);
 	if (moved && titled() && pc.style & MAXIMISED)
 	{
 		pc.normal.right = pc.normal.left + (pc.normal.right - pc.normal.left) * (int)USUAL / (int)pc.density;
@@ -985,10 +1011,7 @@ static void show_minimised_window(void)
 	hold();
 	pc.minimised = 0;
 	if (titled() && !(pc.style & MAXIMISED))
-	{
-		on_a_display(&pc.normal);
-		pc.at = pc.normal;
-	}
+		apply_restore_rect();
 	let();
 	placed(1);
 	go(1);
@@ -1000,8 +1023,8 @@ static void press_fullscreen_key(void)
 	did("the full-screen key");
 	if (!pc.focus || pc.minimised)
 		return;
-	tell(PORT_SYSTEM_KEY_DOWN, F11, F11_SCAN << 16 | 1);
-	tell(PORT_SYSTEM_KEY_UP, F11, (intptr_t)(0xc0000001u | F11_SCAN << 16));
+	tell(PORT_SYSTEM_KEY_DOWN, F11, key_message_parameter(F11_SCAN, 1));
+	tell(PORT_SYSTEM_KEY_UP, F11, key_message_parameter(F11_SCAN, 0));
 }
 
 /* Maximise or restore the window when its title bar is available. */
@@ -1031,7 +1054,7 @@ static void try_display_change(void)
 		plug_in();
 	if (!pc.minimised)
 		placed(0); /* perhaps on the other display now, with its density */
-	tell(PORT_SYSTEM_DISPLAY_CHANGE, 32, 0);
+	tell(PORT_SYSTEM_DISPLAY_CHANGE, TEST_BITS_PER_PIXEL, 0);
 }
 
 /* Press or release the left mouse button if the window can take the click. */

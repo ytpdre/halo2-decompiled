@@ -1,20 +1,18 @@
-/* port/graphics/host/vulkan_watch_commands.c: the watch checks passes, barriers, clears and copies as the
-   backend records them. It stops commands that would send the host driver a handle to a destroyed object. */
+/* port/graphics/host/vulkan_watch_commands.c checks passes, barriers, clears and copies as the
+   backend records them. It stops commands that would send the host driver a handle to a destroyed object.
+   Start with vkCmdPipelineBarrier to follow a command from its checks to the driver.
+   For a render pass, follow the attachment layouts and dependencies from vkCreateRenderPass
+   through vkCmdBeginRenderPass and vkCmdEndRenderPass. */
 
 #include "vulkan_watch.h"
 
-/* values and masks that ../vulkan_api.h has no name for */
+/* A subpass reads its colour, depth or stencil in draw order. */
 enum
 {
-	LAYOUT_DEPTH_READ_ONLY = 4, LAYOUT_PREINITIALIZED = 8,
-	STAGE_BOTTOM_OF_PIPE = 0x2000, STAGE_ALL_COMMANDS = 0x10000,
-	READS_IN_ORDER = 0x70,               /* a subpass that reads its colour, depth or stencil in the order drawn */
-	REFUSED = -3                         /* VK_ERROR_INITIALIZATION_FAILED: the answer to a call that does not go on */
+	STENCIL_READ_IN_ORDER = 0x40,
+	READS_IN_ORDER = VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT |
+		VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_DEPTH_ACCESS_BIT_EXT | STENCIL_READ_IN_ORDER
 };
-/* the images of a pass that are followed (struct object has places for so many) */
-enum { ATTACHMENTS = 3 };
-/* the two parts of a depth and stencil image */
-enum { BOTH_PARTS = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT };
 /* all that a pass does with its images */
 #define ATTACHMENT_ACCESSES (VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | \
 	VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | \
@@ -69,12 +67,12 @@ EXPORT VkResult vkCreateRenderPass(VkDevice d, const VkRenderPassCreateInfo *i, 
 	{
 		VkAttachmentDescription const *at = &i->pAttachments[k];
 		int const colour = s->colorAttachmentCount && s->pColorAttachments[0].attachment == k;
-		int const deep = s->pDepthStencilAttachment && s->pDepthStencilAttachment->attachment == k;
+		int const depth_stencil = s->pDepthStencilAttachment && s->pDepthStencilAttachment->attachment == k;
 		VkFlags const uses = format_uses(at->format, 0);
 		if (at->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && at->initialLayout == VK_IMAGE_LAYOUT_UNDEFINED)
 			report("a pass keeps what an image in no layout holds");
 		if ((colour && !(uses & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) ||
-			(deep && !(uses & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)))
+			(depth_stencil && !(uses & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)))
 			report("a pass draws into a format this card does not draw into (%u)", at->format);
 		if (at->finalLayout == VK_IMAGE_LAYOUT_UNDEFINED || at->finalLayout == LAYOUT_PREINITIALIZED)
 			report("a pass leaves an image in no layout");
@@ -93,11 +91,11 @@ EXPORT VkResult vkCreateRenderPass(VkDevice d, const VkRenderPassCreateInfo *i, 
 	for (k = 0; k < i->attachmentCount && k < ATTACHMENTS; k++)
 		o->attachments[k] = i->pAttachments[k];
 	o->colour = s->colorAttachmentCount ? (int)s->pColorAttachments[0].attachment : -1;
-	o->deep = s->pDepthStencilAttachment ? (int)s->pDepthStencilAttachment->attachment : -1;
+	o->depth_stencil_attachment = s->pDepthStencilAttachment ? (int)s->pDepthStencilAttachment->attachment : -1;
 	if (o->colour >= 0)
-		o->inside[o->colour] = s->pColorAttachments[0].layout;
-	if (o->deep >= 0)
-		o->inside[o->deep] = s->pDepthStencilAttachment->layout;
+		o->subpass_layouts[o->colour] = s->pColorAttachments[0].layout;
+	if (o->depth_stencil_attachment >= 0)
+		o->subpass_layouts[o->depth_stencil_attachment] = s->pDepthStencilAttachment->layout;
 	o->input_count = (int)s->inputAttachmentCount;
 	for (k = 0; k < i->dependencyCount; k++)
 	{
@@ -137,7 +135,7 @@ EXPORT VkResult vkCreateFramebuffer(VkDevice d, const VkFramebufferCreateInfo *i
 	for (k = 0; k < i->attachmentCount; k++)
 	{
 		struct object *v = object_find(VIEW, i->pAttachments[k]);
-		if (!v || !object_still(IMAGE, v->of, v->of_serial))
+		if (!v || !object_still(IMAGE, v->image_handle, v->image_serial))
 		{
 			report("a framebuffer made: %s that is gone", v ? "a view of an image" : "a view");
 			gone = 1;
@@ -159,7 +157,7 @@ EXPORT VkResult vkCreateFramebuffer(VkDevice d, const VkFramebufferCreateInfo *i
 		report("a framebuffer of another count of images than its pass has");
 	for (k = 0; k < i->attachmentCount && k < ATTACHMENTS; k++)
 	{
-		struct object *v = object_find(VIEW, i->pAttachments[k]), *image = v ? object_find(IMAGE, v->of) : NULL;
+		struct object *v = object_find(VIEW, i->pAttachments[k]), *image = v ? object_find(IMAGE, v->image_handle) : NULL;
 		o->views[k] = i->pAttachments[k];
 		o->view_serials[k] = v ? v->serial : 0;
 		if (image && pass && (int)k < pass->attachment_count)
@@ -167,7 +165,7 @@ EXPORT VkResult vkCreateFramebuffer(VkDevice d, const VkFramebufferCreateInfo *i
 			if (image->format != pass->attachments[k].format)
 				report("a framebuffer's image is not of its pass's format");
 			if (((int)k == pass->colour && !(image->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) ||
-				((int)k == pass->deep && !(image->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) ||
+				((int)k == pass->depth_stencil_attachment && !(image->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) ||
 				(pass->input_count && (int)k == pass->colour && !(image->usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)))
 				report("a framebuffer's image was not made for what its pass does with it (uses %x)", image->usage);
 		}
@@ -191,7 +189,7 @@ struct object *image_of_view(uint64_t view)
 {
 	struct object *v = object_find(VIEW, view);
 	object_use(v);
-	return v ? object_still(IMAGE, v->of, v->of_serial) : NULL;
+	return v ? object_still(IMAGE, v->image_handle, v->image_serial) : NULL;
 }
 
 /* ---- barriers ---- */
@@ -219,8 +217,9 @@ static void check_barrier_layout(struct object const *image, uint32_t layout)
 		report("a barrier to layout %u of an image that was not made for it (uses %x)", layout, image->usage);
 }
 
-/* Check one image barrier and return 0 if the image is gone.
-   A change from an undefined layout discards the image's contents even before we check the next barrier. */
+/* Check one image barrier. Return 1 if the image still exists and 0 if it is gone.
+   Other errors do not stop the command. A change from an undefined layout discards
+   the image's contents before we check the next barrier. */
 static int check_image_barrier(VkFlags src, VkFlags dst, VkImageMemoryBarrier const *barrier)
 {
 	VkImageSubresourceRange const *range = &barrier->subresourceRange;
@@ -246,7 +245,8 @@ static int check_image_barrier(VkFlags src, VkFlags dst, VkImageMemoryBarrier co
 	return 1;
 }
 
-/* Check every barrier against its stages and return 0 if any buffer or image is gone. */
+/* Check every barrier against its stages. Return 1 if no buffer or image is gone
+   and 0 otherwise. Other errors do not stop the command. */
 static int check_barriers(VkFlags src, VkFlags dst, struct pipeline_barriers const *barriers)
 {
 	uint32_t k;
@@ -300,7 +300,7 @@ static void apply_image_barrier(VkFlags src, VkFlags dst, VkImageMemoryBarrier c
 		return;
 	object_use(image);
 	if (barrier->oldLayout != VK_IMAGE_LAYOUT_UNDEFINED && barrier->oldLayout != image->layout)
-		report("a barrier from layout %u where the %s is in %u", barrier->oldLayout, image_name(image), image->layout);
+		report("a barrier from layout %u where the %s is in %u", barrier->oldLayout, resource_description(image), image->layout);
 	if (barrier->oldLayout != barrier->newLayout)
 		image_change_layout(image, src, barrier->srcAccessMask, dst, barrier->dstAccessMask, barrier->newLayout,
 			"a layout change");
@@ -328,6 +328,17 @@ EXPORT void vkCmdPipelineBarrier(VkCommandBuffer c, VkFlags src, VkFlags dst, Vk
 	LEAVE;
 }
 
+/* Apply the pass dependency to an attachment. An implicit dependency only orders a layout change. */
+static inline __attribute__((always_inline)) void apply_attachment_dependency(struct object *image,
+	uint32_t from, uint32_t to, VkSubpassDependency const *specified, VkSubpassDependency const *implicit, char const *what)
+{
+	VkSubpassDependency const *d = specified ? specified : implicit;
+	if (from != to)
+		image_change_layout(image, d->srcStageMask, d->srcAccessMask, d->dstStageMask, d->dstAccessMask, to, what);
+	else if (specified)
+		access_order(image, d->srcStageMask, d->srcAccessMask, d->dstStageMask, d->dstAccessMask, 1);
+}
+
 EXPORT void vkCmdBeginRenderPass(VkCommandBuffer c, const VkRenderPassBeginInfo *b, uint32_t contents)
 {
 	int k, gone;
@@ -341,7 +352,7 @@ EXPORT void vkCmdBeginRenderPass(VkCommandBuffer c, const VkRenderPassBeginInfo 
 	for (k = 0; framebuffer_now && k < framebuffer_now->view_count && k < ATTACHMENTS; k++)
 	{
 		struct object *v = object_still(VIEW, framebuffer_now->views[k], framebuffer_now->view_serials[k]);
-		if (!v || !object_still(IMAGE, v->of, v->of_serial))
+		if (!v || !object_still(IMAGE, v->image_handle, v->image_serial))
 		{
 			report("a pass begun: its framebuffer's %s is gone", v ? "image" : "view");
 			gone = 1;
@@ -364,24 +375,18 @@ EXPORT void vkCmdBeginRenderPass(VkCommandBuffer c, const VkRenderPassBeginInfo 
 	{
 		struct object *o = image_of_view(framebuffer_now->views[k]);
 		VkAttachmentDescription const *at = &pass_now->attachments[k];
-		/* (the order the specification gives a pass that names none) */
-		VkSubpassDependency d = { VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, STAGE_ALL_COMMANDS, 0,
-			ATTACHMENT_ACCESSES, 0 };
+		VkSubpassDependency const implicit = { VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+			STAGE_ALL_COMMANDS, 0, ATTACHMENT_ACCESSES, 0 };
 		if (!o)
 			continue;
 		object_use(o);
 		if (o->layout != at->initialLayout && at->initialLayout)
-			report("a pass that starts from layout %u where the %s is in %u", at->initialLayout, image_name(o),
+			report("a pass that starts from layout %u where the %s is in %u", at->initialLayout, resource_description(o),
 				o->layout);
 		if (!at->initialLayout)
 			o->written = 0;                  /* (what it held is given up) */
-		if (pass_now->has_in)
-			d = pass_now->in;
-		if (at->initialLayout != pass_now->inside[k])
-			image_change_layout(o, d.srcStageMask, d.srcAccessMask, d.dstStageMask, d.dstAccessMask,
-				pass_now->inside[k], "the pass's own layout change at its start");
-		else if (pass_now->has_in)
-			access_order(o, d.srcStageMask, d.srcAccessMask, d.dstStageMask, d.dstAccessMask, 1);
+		apply_attachment_dependency(o, at->initialLayout, pass_now->subpass_layouts[k],
+			pass_now->has_in ? &pass_now->in : NULL, &implicit, "the pass's own layout change at its start");
 
 		/* The load belongs to this pass. The next attachment's initial layout change is outside it. */
 		in_pass = 1;
@@ -411,21 +416,15 @@ EXPORT void vkCmdEndRenderPass(VkCommandBuffer c)
 	{
 		struct object *o = image_of_view(framebuffer_now->views[k]);
 		VkAttachmentDescription const *at = &pass_now->attachments[k];
-		/* (the order the specification gives a pass that names none) */
-		VkSubpassDependency d = { 0, VK_SUBPASS_EXTERNAL, STAGE_ALL_COMMANDS, STAGE_BOTTOM_OF_PIPE, ATTACHMENT_ACCESSES, 0,
-			0 };
+		VkSubpassDependency const implicit = { 0, VK_SUBPASS_EXTERNAL, STAGE_ALL_COMMANDS,
+			STAGE_BOTTOM_OF_PIPE, ATTACHMENT_ACCESSES, 0, 0 };
 		if (!o)
 			continue;
 		access_check(o, k == pass_now->colour ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT :
 			VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, k == pass_now->colour ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT :
 			VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, 1, 0, ~0ull, "a pass's store");
-		if (pass_now->has_out)
-			d = pass_now->out;
-		if (at->finalLayout != pass_now->inside[k])
-			image_change_layout(o, d.srcStageMask, d.srcAccessMask, d.dstStageMask, d.dstAccessMask, at->finalLayout,
-				"the pass's own layout change at its end");
-		else if (pass_now->has_out)
-			access_order(o, d.srcStageMask, d.srcAccessMask, d.dstStageMask, d.dstAccessMask, 1);
+		apply_attachment_dependency(o, pass_now->subpass_layouts[k], at->finalLayout,
+			pass_now->has_out ? &pass_now->out : NULL, &implicit, "the pass's own layout change at its end");
 	}
 	in_pass = 0;
 	real_vkCmdEndRenderPass(c);
@@ -451,11 +450,10 @@ EXPORT void vkCmdClearAttachments(VkCommandBuffer c, uint32_t n, const VkClearAt
 		if ((a[k].aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) && pass_now->colour >= 0)
 			access_check(image_of_view(framebuffer_now->views[pass_now->colour]),
 				VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, 1, 0, ~0ull, "a clear");
-		if ((a[k].aspectMask & BOTH_PARTS) && pass_now->deep >= 0)
-			access_check(image_of_view(framebuffer_now->views[pass_now->deep]),
-				VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-				VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, 1, 0, ~0ull, "a clear");
-		if (((a[k].aspectMask & BOTH_PARTS) && pass_now->deep < 0) ||
+		if ((a[k].aspectMask & BOTH_PARTS) && pass_now->depth_stencil_attachment >= 0)
+			access_check(image_of_view(framebuffer_now->views[pass_now->depth_stencil_attachment]),
+				STAGE_DEPTH_TESTS, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, 1, 0, ~0ull, "a clear");
+		if (((a[k].aspectMask & BOTH_PARTS) && pass_now->depth_stencil_attachment < 0) ||
 			((a[k].aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) && pass_now->colour < 0))
 			report("a clear of a part the pass does not have");
 	}
@@ -474,7 +472,7 @@ static void check_copy_in_image(struct object *i, VkImageSubresourceLayers const
 	h = h ? h : 1;
 	if (part->mipLevel >= i->levels || part->baseArrayLayer + part->layerCount > i->layers ||
 		!pixels_within(from->x, extent->width, w) || !pixels_within(from->y, extent->height, h))
-		report("a copy past its image's edge (%s)", image_name(i));
+		report("a copy past its image's edge (%s)", resource_description(i));
 }
 
 /* Check one buffer-image copy region. Return the buffer range [start, end), including gaps between rows and layers. */
@@ -482,7 +480,8 @@ static void check_copy_region(struct object *b, struct object *i, VkBufferImageC
 	uint64_t *end)
 {
 	uint32_t texel = i->format == VK_FORMAT_R32G32B32A32_SFLOAT || i->format == VK_FORMAT_R32G32B32A32_SINT ? 16 :
-		r->imageSubresource.aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT ? 1 : 4;
+		r->imageSubresource.aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT || i->format == VK_FORMAT_R8_UNORM ? 1 : 4;
+	uint32_t const alignment = texel < 4 ? 4 : texel;
 	uint32_t row = r->bufferRowLength ? r->bufferRowLength : r->imageExtent.width;
 	uint32_t rows = r->bufferImageHeight ? r->bufferImageHeight : r->imageExtent.height;
 	uint32_t layers = r->imageSubresource.layerCount;
@@ -494,24 +493,34 @@ static void check_copy_region(struct object *b, struct object *i, VkBufferImageC
 	*start = r->bufferOffset;
 	*end = r->bufferOffset + ((uint64_t)row * rows * (layers - 1) + (uint64_t)row * (r->imageExtent.height - 1) +
 		r->imageExtent.width) * texel;
-	if (r->bufferOffset % (texel < 4 ? 4 : texel))
-		report("a copy at a place in its buffer that is no multiple of the pixel's %u bytes", texel < 4 ? 4 : texel);
+	if (r->bufferOffset % alignment)
+		report("a copy at a place in its buffer that is no multiple of the pixel's %u bytes", alignment);
 	if (*end > b->size)
 		report("a copy past its buffer's end");
 	check_copy_in_image(i, &r->imageSubresource, &r->imageOffset, &r->imageExtent);
 }
 
+/* Find both ends of a buffer-image copy. Report the first missing object and return 0 if either is gone. */
+static int find_copy_objects(VkBuffer b, VkImage i, struct object **buffer, struct object **image)
+{
+	*buffer = object_find(BUFFER, b);
+	*image = object_find(IMAGE, i);
+	if (*buffer && *image)
+		return 1;
+	report("a copy: %s that is gone", *buffer ? "an image" : "a buffer");
+	return 0;
+}
+
 EXPORT void vkCmdCopyBufferToImage(VkCommandBuffer c, VkBuffer b, VkImage i, uint32_t layout, uint32_t n,
 	const VkBufferImageCopy *r)
 {
-	struct object *bo = object_find(BUFFER, b), *io = object_find(IMAGE, i);
+	struct object *bo, *io;
 	uint32_t k;
 	uint64_t s, e;
 	ENTER_BUFFER(vkCmdCopyBufferToImage);
 	check_outside_pass("a copy");
-	if (!bo || !io)
+	if (!find_copy_objects(b, i, &bo, &io))
 	{
-		report("a copy: a%s that is gone", bo ? "n image" : " buffer");
 		LEAVE;
 		return;
 	}
@@ -531,17 +540,23 @@ EXPORT void vkCmdCopyBufferToImage(VkCommandBuffer c, VkBuffer b, VkImage i, uin
 	LEAVE;
 }
 
+/* Report a copy from an image whose contents are undefined. */
+static void check_copy_source_written(struct object const *image)
+{
+	if (!image->written)
+		report("a copy out of an image that nothing was written to, or whose content a change of layout gave up");
+}
+
 EXPORT void vkCmdCopyImageToBuffer(VkCommandBuffer c, VkImage i, uint32_t layout, VkBuffer b, uint32_t n,
 	const VkBufferImageCopy *r)
 {
-	struct object *bo = object_find(BUFFER, b), *io = object_find(IMAGE, i);
+	struct object *bo, *io;
 	uint32_t k;
 	uint64_t s, e;
 	ENTER_BUFFER(vkCmdCopyImageToBuffer);
 	check_outside_pass("a copy");
-	if (!bo || !io)
+	if (!find_copy_objects(b, i, &bo, &io))
 	{
-		report("a copy: a%s that is gone", bo ? "n image" : " buffer");
 		LEAVE;
 		return;
 	}
@@ -549,8 +564,7 @@ EXPORT void vkCmdCopyImageToBuffer(VkCommandBuffer c, VkImage i, uint32_t layout
 		report("a copy into a buffer or out of an image that was not made for it");
 	if (layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL && layout != VK_IMAGE_LAYOUT_GENERAL)
 		report("a copy out of an image in a layout that is not for it (%u)", layout);
-	if (!io->written)
-		report("a copy out of an image that nothing was written to, or whose content a change of layout gave up");
+	check_copy_source_written(io);
 	if (io->layout != layout)
 		report("a copy out of an image in another layout");
 	access_check(io, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT, 0, 0, ~0ull, "a copy out of it");
@@ -578,8 +592,7 @@ EXPORT void vkCmdCopyImage(VkCommandBuffer c, VkImage a, uint32_t la, VkImage b,
 	}
 	if (!(ao->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || !(bo->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT))
 		report("a copy between images that were not made for it");
-	if (!ao->written)
-		report("a copy out of an image that nothing was written to, or whose content a change of layout gave up");
+	check_copy_source_written(ao);
 	if (ao->format != bo->format && (ao->depth || bo->depth))
 		report("a copy between a depth image and one of another format");
 	if (ao->layout != la || bo->layout != lb)

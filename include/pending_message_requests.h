@@ -15,15 +15,17 @@ struct s_pending_request;
 long __fastcall pending_message_request_validate(
 	s_pending_request *request, const s_online_file_header *payload, dword size);
 
-/* Returns true if the message is queued or its task can report progress. Writes the fraction
-   transferred from 0 to 1, with 0 while queued. Returns false and writes 0 if the task cannot
-   report progress. Returns false and leaves progress untouched if the request has no message. */
+/* Returns true if the message is waiting for its task to start or the task can report progress.
+   Writes 0 while waiting and the fraction transferred from 0 to 1 once the task reports progress.
+   Returns false and writes 0 if the task cannot report progress. Returns false and leaves
+   progress untouched if the request has no message. */
 bool __fastcall pending_message_request_get_progress(s_pending_request *request, real *progress);
 
-/* Returns true if the request already has usable data or queues a download for the controller
-   and file owner. A busy request returns false. An idle request saves the e_pending_request_retry_flag
-   bits and skips the download if it has storage and nondefault data. Otherwise the caller must
-   leave room in both the message table and the receiving queue. */
+/* Returns true if the request queues a download for the controller and file owner or its flags
+   allow it to skip the download. A busy request returns false. An idle request saves the
+   e_pending_request_retry_flag bits. It skips the download if it has a storage kind and its
+   flags indicate nondefault data. The data flag can outlast a borrowed buffer. Otherwise the
+   caller must leave room in both the message table and the receiving queue. */
 bool __fastcall pending_message_request_receive(
 	s_pending_request *request, long controller_index, s_online_file_owner owner, long retry_flags);
 
@@ -33,8 +35,9 @@ bool __fastcall pending_message_request_receive(
    if the owner supplies no defaults. */
 void __fastcall pending_message_request_finish(s_pending_request *request, long result);
 
-/* Cancels any pending transfer and returns the request's block to the texture cache.
-   The cache calls this function to reclaim the buffer. The callback ignores allocation. */
+/* Returns the request's block to the texture cache when the cache reclaims the buffer.
+   If the request has a storage kind, it cancels any pending transfer first.
+   Cancellation can queue a retry. The callback ignores allocation. */
 void __stdcall pending_message_request_release_memory(void *allocation, s_pending_request *request);
 
 /* Returns true if it borrows request->capacity bytes from the texture cache. Returns false if the

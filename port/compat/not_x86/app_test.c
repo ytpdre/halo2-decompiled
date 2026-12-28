@@ -1,7 +1,10 @@
 /* Tests the game library from a host that loads it as an app does.
-   It checks pause, restart and what remains of the host's state after shutdown. */
+   Start at main for the order of the pause, restart and shutdown checks.
+   The host also checks that the game leaves its memory and other state intact.
+   check_java_range tests how the game borrows and returns Java heap pages. */
 #define _GNU_SOURCE
 #include "app.h"
+#include "app_space.h"
 #include <dirent.h>
 #include <dlfcn.h>
 #include <pthread.h>
@@ -37,7 +40,7 @@ static struct
 	size_t count;
 	const char *frame, *sound; /* the files that the settings name */
 	unsigned frames;
-	int moved;
+	int force_image_below_2gb;
 } wanted;
 
 static const int signals[] = {SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT, SIGTERM, SIGINT, SIGHUP, SIGPIPE};
@@ -61,8 +64,9 @@ static void *host_thread(void *block)
 	return NULL;
 }
 
-/* Inspect the actual mappings too: a counter alone could miss one
-   that never made the list in the first place. */
+/* Counts mappings that start below 4 GB. Rejects any mapping that is
+   both writable and executable. Read the actual mappings because the
+   game's counter could miss one that never made its list. */
 static unsigned low_maps(void)
 {
 	FILE *maps = fopen("/proc/self/maps", "r");
@@ -93,28 +97,39 @@ static int descriptors(void)
 }
 
 /* Simulate Android's Java heap with a named memory file. Map it on
-   both sides of the 16 KB page the host holds at PLACE_END. */
-#define PLACE_END 0x84000000ul
-#define RANGE_TAIL (PLACE_END + 16384)
+   both sides of the 16 KB page the host holds at PORT_GAME_PLACE_END. */
+#define TEST_PAGE_BYTES 16384
+#define RANGE_TAIL (PORT_GAME_PLACE_END + TEST_PAGE_BYTES)
 #define JAVA_HEAP_NAME "dalvik-free list large object space"
 static unsigned char *java_range(uintptr_t start, const char *name)
 {
 	int file = memfd_create(name, MFD_CLOEXEC);
 	const int mode = PROT_READ | PROT_WRITE, flags = MAP_PRIVATE | MAP_FIXED_NOREPLACE;
-	CHECK(file >= 0 && !ftruncate(file, PLACE_END - start));
-	unsigned char *range = mmap((void *)start, PLACE_END - start, mode, flags, file, 0);
+	CHECK(file >= 0 && !ftruncate(file, PORT_GAME_PLACE_END - start));
+	unsigned char *range = mmap((void *)start, PORT_GAME_PLACE_END - start, mode, flags, file, 0);
 	CHECK(range == (void *)start);
-	CHECK(mmap((void *)RANGE_TAIL, 16384, mode, flags, file, 0) == (void *)RANGE_TAIL);
+	CHECK(mmap((void *)RANGE_TAIL, TEST_PAGE_BYTES, mode, flags, file, 0) == (void *)RANGE_TAIL);
 	close(file);
 	*range = 42;
 	return range;
 }
 
+/* Releases both parts of the test heap, leaving the host page between them alone. */
+static void release_java_range(unsigned char *range)
+{
+	CHECK(!munmap(range, PORT_GAME_PLACE_END - (uintptr_t)range));
+	CHECK(!munmap((void *)RANGE_TAIL, TEST_PAGE_BYTES));
+}
+
 /* Checks which pages of a simulated Java heap the game can borrow and how it returns them.
-   Zero runs means startup must fail. Each stop must preserve the host's values
-   and leave the borrowed pages zeroed and writable. */
+   Zero runs means startup must fail. The first case has a page in use.
+   The second puts the game's address inside the first 64 MB that Java keeps.
+   The third has the wrong heap name. The fourth allows two successful starts.
+   Each stop must preserve the host's values and leave the borrowed pages
+   zeroed and writable. */
 static void check_java_range(void)
 {
+	unsigned *const borrowed_write_probe = (unsigned *)0x83000000;
 	static const struct { uintptr_t start, used; int runs; const char *name; } cases[] = {
 		{0x78000000, 0x81000000, 0, JAVA_HEAP_NAME},
 		{0x7e000000, 0, 0, JAVA_HEAP_NAME},
@@ -133,7 +148,7 @@ static void check_java_range(void)
 			   Returning borrowed pages replaces them with anonymous memory. */
 			if (run)
 			{
-				CHECK(!munmap(range, PLACE_END - cases[i].start) && !munmap((void *)RANGE_TAIL, 16384));
+				release_java_range(range);
 				range = java_range(cases[i].start, cases[i].name);
 			}
 			CHECK(!game.start(wanted.settings, wanted.count));
@@ -143,11 +158,12 @@ static void check_java_range(void)
 			CHECK(!game.stop());
 			CHECK(game.status().result == (cases[i].runs ? 0 : 2) && !game.status().mappings);
 			CHECK(*range == 42 && (!used || *used == 43));
-			for (uintptr_t at = 0x80060000; at < PLACE_END; at += 16384)
+			for (uintptr_t at = PORT_GAME_PLACE; at < PORT_GAME_PLACE_END; at += TEST_PAGE_BYTES)
 				CHECK(at == cases[i].used || !*(unsigned *)at);
-			*(unsigned *)0x83000000 = 1;
+			/* A returned page must be writable again. */
+			*borrowed_write_probe = 1;
 		}
-		CHECK(!munmap(range, PLACE_END - cases[i].start) && !munmap((void *)RANGE_TAIL, 16384));
+		release_java_range(range);
 	}
 	puts("PASS the game's place borrowed from a Java range and given back, twice");
 }
@@ -165,6 +181,7 @@ static struct
 	int files;
 } host;
 
+enum { HOST_LOW_WORD = 0x12345678, HOST_ADJACENT_WORD = 17 };
 #define HEAP_BYTES 0x40000000
 #define CODE_START 0x6f000000
 #define CODE_BYTES 0x6000000
@@ -216,26 +233,54 @@ static void remember_calls(void)
 		CHECK(mallopt(M_TRIM_THRESHOLD, -1));
 }
 
-/* The two starting addresses seen for a 1 GB Java heap. Hold code
-   and scattered pages too, including the image's first choice. */
-static void hold_memory(void)
+/* Visit the extra pages that make every upper gap too narrow for the image.
+   The caller handles SCATTERED separately in both layouts. */
+static void visit_gap_pages(void (*visit)(uintptr_t))
 {
-	host.low = hold(0x200000, 16384, PROT_READ | PROT_WRITE);
-	*host.low = 0x12345678;
-	host.heap = wanted.moved ? 0x02000000 : 0x12c00000;
-	hold(host.heap, HEAP_BYTES, PROT_NONE);
-	hold(CODE_START, CODE_BYTES, PROT_NONE);
-	host.beside = hold(PLACE_END, 16384, PROT_READ | PROT_WRITE);
-	hold(SCATTERED, 16384, PROT_NONE);
-	/* In one layout no upper gap is wide enough for the image. */
-	if (wanted.moved)
+	if (wanted.force_image_below_2gb)
 		for (uintptr_t at = FIRST_GAP; at <= LAST_GAP; at += GAP_STEP)
 			if (at != SCATTERED)
-				hold(at, 16384, PROT_NONE);
+				visit(at);
+}
+
+/* Reserve one inaccessible page in a gap. */
+static void hold_gap_page(uintptr_t at)
+{
+	hold(at, TEST_PAGE_BYTES, PROT_NONE);
+}
+
+/* Give back one page reserved by hold_gap_page. */
+static void release_gap_page(uintptr_t at)
+{
+	munmap((void *)at, TEST_PAGE_BYTES);
+}
+
+/* Reserve the host's memory before loading the game and save the counts
+   of low mappings and open descriptors for the shutdown checks.
+   Use one of two starting addresses seen for a 1 GB Java heap.
+   Reserve space for code and scattered pages, including the image's
+   first choice. One layout leaves no room for the image above 2 GB. */
+static void hold_memory(void)
+{
+	host.low = hold(0x200000, TEST_PAGE_BYTES, PROT_READ | PROT_WRITE);
+	*host.low = HOST_LOW_WORD;
+	host.heap = wanted.force_image_below_2gb ? 0x02000000 : 0x12c00000;
+	hold(host.heap, HEAP_BYTES, PROT_NONE);
+	hold(CODE_START, CODE_BYTES, PROT_NONE);
+	host.beside = hold(PORT_GAME_PLACE_END, TEST_PAGE_BYTES, PROT_READ | PROT_WRITE);
+	hold_gap_page(SCATTERED);
+	visit_gap_pages(hold_gap_page);
 	printf("PASS reserved Java heap at %#lx, code and scattered pages before dlopen\n", host.heap);
-	*host.beside = 17;
+	*host.beside = HOST_ADJACENT_WORD;
 	host.maps = low_maps();
 	host.files = descriptors();
+}
+
+/* Check that the host kept its low word and recovered its mapping and descriptor counts. */
+static void check_host_resources(void)
+{
+	CHECK(low_maps() == host.maps && *host.low == HOST_LOW_WORD);
+	CHECK(descriptors() == host.files);
 }
 
 static void check_host(void)
@@ -244,21 +289,18 @@ static void check_host(void)
 	CHECK(!strcmp(host.block, "host"));
 	free(host.block);
 	CHECK(!strcmp(getenv("HALO2_PORT_ROOT"), "host only"));
-	CHECK(low_maps() == host.maps && *host.low == 0x12345678 && descriptors() == host.files);
-	CHECK(*host.beside == 17);
+	check_host_resources();
+	CHECK(*host.beside == HOST_ADJACENT_WORD);
 }
 
 static void let_memory_go(void)
 {
-	if (wanted.moved)
-		for (uintptr_t at = FIRST_GAP; at <= LAST_GAP; at += GAP_STEP)
-			if (at != SCATTERED)
-				munmap((void *)at, 16384);
+	visit_gap_pages(release_gap_page);
 	munmap((void *)host.heap, HEAP_BYTES);
 	munmap((void *)CODE_START, CODE_BYTES);
-	munmap((void *)SCATTERED, 16384);
-	munmap(host.beside, 16384);
-	munmap(host.low, 16384);
+	release_gap_page(SCATTERED);
+	munmap(host.beside, TEST_PAGE_BYTES);
+	munmap(host.low, TEST_PAGE_BYTES);
 }
 
 /* ---- the game's side ---- */
@@ -305,7 +347,7 @@ static void read_words(int count, char **words)
 			wanted.frames = frames;
 		}
 		if (!strcmp(words[i], "HALO2_PORT_TEST_OCCUPY"))
-			wanted.moved = !strcmp(value, "1");
+			wanted.force_image_below_2gb = !strcmp(value, "1");
 	}
 }
 
@@ -336,14 +378,15 @@ static void first_start(void)
 /* a paused game writes no picture and no sound, and its clock stands */
 static void check_pause(void)
 {
+	enum { BMP_HEADER_BYTES = 54, WAV_HEADER_BYTES = 44 };
 	struct stat picture, audio, after;
 	CHECK(!game.pause());
 	const struct port_progress p = game.status();
 	CHECK(p.state == PORT_PAUSED);
 	if (wanted.frame)
-		CHECK(!stat(wanted.frame, &picture) && picture.st_size > 54);
+		CHECK(!stat(wanted.frame, &picture) && picture.st_size > BMP_HEADER_BYTES);
 	if (wanted.sound)
-		CHECK(!stat(wanted.sound, &audio) && audio.st_size > 44);
+		CHECK(!stat(wanted.sound, &audio) && audio.st_size > WAV_HEADER_BYTES);
 	usleep(400000);
 	if (wanted.frame)
 		CHECK(!stat(wanted.frame, &after) && !memcmp(&picture.st_mtim, &after.st_mtim, sizeof(after.st_mtim)));
@@ -384,8 +427,7 @@ static void check_stop(void)
 		p.result, p.stacks, p.mappings, low_maps(), host.maps, descriptors(), host.files);
 	CHECK(p.state == PORT_ENDED && !p.result && !p.stacks && !p.mappings);
 	CHECK(strstr(log, "ended with status 0"));
-	CHECK(low_maps() == host.maps && *host.low == 0x12345678);
-	CHECK(descriptors() == host.files);
+	check_host_resources();
 	puts("PASS ended, low mappings, stacks and files released");
 
 	/* Disable output to the first run's picture and sound files. */
@@ -424,12 +466,13 @@ static void check_end_by_itself(void)
    The diagnostic must name the file, while the low map must omit its name and permissions. */
 static void check_taken_page(void)
 {
-	char log[4096];
+	const uintptr_t graphics_page = 0x83144000;
+	char log[4096], expected[sizeof("ffffffff+")];
 	int file = memfd_create("occupied-by-host", MFD_CLOEXEC);
-	CHECK(file >= 0 && !ftruncate(file, 16384));
-	unsigned *fixed = mmap((void *)0x83144000, 16384, PROT_READ | PROT_WRITE, MAP_PRIVATE, file, 0);
+	CHECK(file >= 0 && !ftruncate(file, TEST_PAGE_BYTES));
+	unsigned *fixed = mmap((void *)graphics_page, TEST_PAGE_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE, file, 0);
 	close(file);
-	CHECK(fixed == (void *)0x83144000);
+	CHECK(fixed == (void *)graphics_page);
 	*fixed = 42;
 	CHECK(!game.start(wanted.settings, wanted.count));
 	wait_for_end();
@@ -437,9 +480,10 @@ static void check_taken_page(void)
 	game.last(log, sizeof(log));
 	CHECK(game.status().result == 2 && strstr(log, "fixed place") && *fixed == 42);
 	char *map = strstr(log, "low map");
-	CHECK(strstr(log, "occupied-by-host") && map && strstr(map, "83144000+"));
+	snprintf(expected, sizeof(expected), "%lx+", (unsigned long)graphics_page);
+	CHECK(strstr(log, "occupied-by-host") && map && strstr(map, expected));
 	CHECK(!strstr(map, "occupied-by-host") && !strstr(map, "rw-"));
-	munmap(fixed, 16384);
+	munmap(fixed, TEST_PAGE_BYTES);
 	puts("PASS occupied graphics page preserved, no exec");
 }
 

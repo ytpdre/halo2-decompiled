@@ -1,6 +1,12 @@
-/* port/window/window_test_counts.h: part of window_test.cpp. Check the
-   window's refresh wait, timing counters, frame rates, per-frame summaries
-   and title against the test's own measurements and the library's reports. */
+/* port/window/window_test_counts.h checks the window's reports against
+   the measurements in window_test.cpp and the library's reports.
+
+   Start with mode_vsync for the wait for the display's refresh.
+   mode_cost times frames and gamepad reads.
+   mode_events checks where the window counts events and their handling time.
+   mode_rate measures the time for each group of frames.
+   mode_title checks the frame rate in the title, even while the window is hidden.
+   mode_summary supplies pictures whose lit pixels and checksums test.py checks. */
 
 /* ---- the wait for the display's refresh (HALO2_PORT_WINDOW_VSYNC,
    docs/picture.md "Waiting for the display's refresh") ----
@@ -11,14 +17,10 @@
    The off-screen accelerated renderer accepts the request but never
    displays its buffer, so there is no delay to measure.
    test.py compares the rate printed here with the window's opening line. */
-static void mode_vsync()
+
+/* Present the first frame and check the renderer and display rate. Return the number shown. */
+static int check_vsync_renderer(port_window_status &status, const char *expect, bool waits)
 {
-	enum { FRAMES = 30 };
-	struct port_window_status status;
-	const char *expect = host_getenv("WINDOW_TEST_RENDERER");
-	const char *refresh = host_getenv("WINDOW_TEST_REFRESH");
-	const char *timed = host_getenv("WINDOW_TEST_REFRESH_TIMED");
-	bool waits = refresh && test_same(refresh, "waits");
 	start_input();
 	int shown = present(320, 240, 31);
 	port_window_read_status(&status);
@@ -27,22 +29,24 @@ static void mode_vsync()
 		status.refresh_wait, status.refresh_hertz, status.backend);
 	TEST_CHECK("vsync", "the first frame opens the window and is shown", shown == 1 &&
 		status.state == PORT_WINDOW_OPEN && status.frames == 1);
-	bool as_expected = expect && (test_same(expect, "none") ? name == 0 :
-		test_same(expect, "accelerated") ? (name != 0 && !test_same(name, "software")) :
-		(name != 0 && test_same(name, expect)));
-	TEST_CHECK("vsync", "the way to draw is the one the setting and the driver give", as_expected);
+	renderer_matches_setting("vsync", expect, name);
 	TEST_CHECK("vsync", waits ? "the window's drawing waits for the display's refresh" :
 		"the window's drawing does not wait for the display's refresh", status.refresh_wait == (waits ? 1 : 0));
-	/* the rate the library gives for the window's display, asked here
-	   apart from the window's code (0 where it knows none). The tests'
-	   drivers have one display, whose mode nothing changes */
-	library_mode display;
-	test_fill(&display, 0, sizeof(display));
+	/* Ask the library independently. Unlike the size checks, ignore the
+	   result on failure and report an unknown refresh rate as zero. */
+	library_mode display = {};
 	int rate = g_desktop_mode && g_desktop_mode(0, &display) == 0 && display.rate > 0 &&
 		display.rate < 1000 ? display.rate : 0;
 	printf("NOTE vsync: the library gives the window's display a refresh rate of %d Hz (0: none)\n", rate);
 	TEST_CHECK("vsync", "the refresh rate the window tells is the library's for the window's display, and only "
 		"with the wait", status.refresh_hertz == (waits ? rate : 0));
+	return shown;
+}
+
+/* Time the next 30 frames and compare the wait with the window's counters. */
+static void check_vsync_wait(port_window_status &status, int shown, bool waits, bool timed)
+{
+	enum { FRAMES = 30 };
 	unsigned long first_show = status.show_microseconds, first_wait = status.wait_microseconds;
 	double began = host_seconds(HOST_CLOCK_STEADY);
 	for (int i = 0; i < FRAMES; i++)
@@ -57,7 +61,7 @@ static void mode_vsync()
 	{
 		TEST_CHECK("vsync", "the hand-overs' time is counted apart, as a part of the showing's",
 			waited > 0 && waited <= showing && status.wait_microseconds <= status.show_microseconds);
-		if (timed && test_same(timed, "1"))
+		if (timed)
 		{
 			/* at the display's rate (60 Hz when the library knows none), 30
 			   frames span at least about 29 refreshes: a fifth of that is
@@ -70,7 +74,11 @@ static void mode_vsync()
 	}
 	else
 		TEST_CHECK("vsync", "no time counted as waiting", status.wait_microseconds == 0);
-	/* hidden: nothing drawn, so no hand-over and no wait */
+}
+
+/* Check that hiding the window suspends the wait and showing it restores the previous setting. */
+static void check_vsync_visibility(port_window_status &status, bool waits)
+{
 	if (g_hide && g_show)
 	{
 		unsigned long before = status.wait_microseconds, undrawn = status.undrawn;
@@ -82,7 +90,7 @@ static void mode_vsync()
 			status.wait_microseconds == before);
 		g_show(test_window());
 		port_window_library_keep_drawn(1);
-		shown = present(320, 240, 80);
+		int shown = present(320, 240, 80);
 		port_window_read_status(&status);
 		TEST_CHECK("vsync", "shown again: drawn right, and the wait as before", shown == 1 &&
 			status.refresh_wait == (waits ? 1 : 0) && (waits ? status.wait_microseconds > before :
@@ -92,55 +100,91 @@ static void mode_vsync()
 		TEST_CHECK("vsync", "the library's calls to hide and show a window are there", false);
 }
 
-/* Checks the window's timing counters against independent measurements of
-   frame presentation and gamepad reads. The NOTE lines report speed, which
-   depends on how busy the host is. */
-static void mode_cost()
+/* Check the refresh setting at opening, over successive frames and across a change of visibility. */
+static void mode_vsync()
 {
-	enum { FRAMES = 240, READS = 2000 };
-	static double took[FRAMES];
+	struct port_window_status status;
+	const char *expect = host_getenv("WINDOW_TEST_RENDERER");
+	const char *refresh = host_getenv("WINDOW_TEST_REFRESH");
+	const char *timed = host_getenv("WINDOW_TEST_REFRESH_TIMED");
+	bool waits = refresh && test_same(refresh, "waits");
+	int shown = check_vsync_renderer(status, expect, waits);
+	check_vsync_wait(status, shown, waits, timed && test_same(timed, "1"));
+	check_vsync_visibility(status, waits);
+}
+
+/* Flip one pixel's blue byte in the first row so each frame differs from the last. */
+static inline __attribute__((always_inline)) void change_frame_pixel(int frame)
+{
+	g_frame[(frame % 640) * 4] ^= 0xff;
+}
+
+enum { COST_FRAMES = 240 };
+struct frame_cost
+{
 	struct port_window_status before, after;
+	double took[COST_FRAMES];
+	double wall, cpu, show, events, copy, draw, handover;
+	int frames_over_elapsed_time, frames_at_least_half_accounted_for;
+};
+
+/* Open the window first, then time each frame against the window's counters. */
+static void measure_frame_cost(frame_cost &cost)
+{
+	port_window_status &before = cost.before, &after = cost.after;
 	start_input();
 	make_frame(640, 480, 640 * 4, 3);
 	int shown = port_window_present(g_frame, 640, 480, 640 * 4, PORT_WINDOW_FORMAT_LINEAR_A);
 	port_window_read_status(&before);
 	TEST_CHECK("cost", "the first frame opens the window; the opening's time is counted apart from the frames'",
 		shown == 1 && before.frames == 1 && before.open_microseconds > 0);
-	double wall = 0, cpu = 0, accounted = 0;
-	/* each frame's account beside the time its call took: a busy host holds a few of them up outside the parts that
-	   the window counts */
-	int outside = 0, mostly = 0;
-	for (int i = 0; i < FRAMES; i++)
+	double accounted = 0;
+	/* A busy host can delay the call outside the parts timed by the window. Compare
+	   each frame's counters with the elapsed time for its call. */
+	for (int i = 0; i < COST_FRAMES; i++)
 	{
-		g_frame[(i * 4) % (640 * 4)] ^= 0xff; /* each frame differs from the last */
+		change_frame_pixel(i);
 		double wall_before = host_seconds(HOST_CLOCK_STEADY), cpu_before = host_seconds(HOST_CLOCK_THREAD_CPU);
 		port_window_present(g_frame, 640, 480, 640 * 4, PORT_WINDOW_FORMAT_LINEAR_A);
 		double cpu_after = host_seconds(HOST_CLOCK_THREAD_CPU), wall_after = host_seconds(HOST_CLOCK_STEADY);
-		took[i] = wall_after - wall_before;
-		wall += took[i];
-		cpu += cpu_after - cpu_before;
+		cost.took[i] = wall_after - wall_before;
+		cost.wall += cost.took[i];
+		cost.cpu += cpu_after - cpu_before;
 		port_window_read_status(&after);
 		double account = (after.show_microseconds + after.events_microseconds) * 1e-6 -
 			(before.show_microseconds + before.events_microseconds) * 1e-6;
-		outside += account - accounted > took[i] + 5e-6;
-		mostly += account - accounted >= took[i] * 0.5;
+		cost.frames_over_elapsed_time += account - accounted > cost.took[i] + 5e-6;
+		cost.frames_at_least_half_accounted_for += account - accounted >= cost.took[i] * 0.5;
 		accounted = account;
 	}
-	double show = (after.show_microseconds - before.show_microseconds) * 1e-6;
-	double events = (after.events_microseconds - before.events_microseconds) * 1e-6;
-	TEST_CHECK("cost", "every frame was shown", after.frames == before.frames + FRAMES);
+	cost.show = (after.show_microseconds - before.show_microseconds) * 1e-6;
+	cost.events = (after.events_microseconds - before.events_microseconds) * 1e-6;
+	/* Separate the copy, drawing and hand-over to the display. */
+	cost.copy = (after.copy_microseconds - before.copy_microseconds) * 1e-6;
+	cost.draw = (after.draw_microseconds - before.draw_microseconds) * 1e-6;
+	cost.handover = (after.handover_microseconds - before.handover_microseconds) * 1e-6;
+}
+
+/* Check the total time, its parts and the per-frame bounds. */
+static void check_frame_cost(const frame_cost &cost)
+{
+	const port_window_status &after = cost.after;
+	TEST_CHECK("cost", "every frame was shown", after.frames == cost.before.frames + COST_FRAMES);
 	TEST_CHECK("cost", "the window's account of its frames' time (showing and events) lies inside the time the calls "
-		"took, and is most of it in most of the calls", !outside && mostly > FRAMES / 2);
+		"took, and is most of it in most of the calls",
+		cost.frames_over_elapsed_time == 0 && cost.frames_at_least_half_accounted_for > COST_FRAMES / 2);
 	TEST_CHECK("cost", "the longest frame of the account is no shorter than the mean one",
-		after.worst_frame_microseconds + 1 >= (unsigned long)((show + events) / FRAMES * 1e6));
-	/* the showing's parts (the frame's copy, the drawing, the
-	   hand-over) lie inside the showing, the copy is never nothing */
-	double copy = (after.copy_microseconds - before.copy_microseconds) * 1e-6;
-	double draw = (after.draw_microseconds - before.draw_microseconds) * 1e-6;
-	double handover = (after.handover_microseconds - before.handover_microseconds) * 1e-6;
+		after.worst_frame_microseconds + 1 >= (unsigned long)((cost.show + cost.events) / COST_FRAMES * 1e6));
 	TEST_CHECK("cost", "the showing's parts (the frame's copy, the drawing, the hand-over) lie inside the showing, and "
-		"the copy took time", copy > 0 && copy + draw + handover <= show + 0.001);
-	for (int i = 1; i < FRAMES; i++) /* in order, for the middle one */
+		"the copy took time", cost.copy > 0 && cost.copy + cost.draw + cost.handover <= cost.show + 0.001);
+}
+
+/* Sort the elapsed times for the median and report both sets of measurements. */
+static void report_frame_cost(frame_cost &cost)
+{
+	const port_window_status &after = cost.after;
+	double *took = cost.took;
+	for (int i = 1; i < COST_FRAMES; i++) /* in order, for the middle one */
 		for (int k = i; k > 0 && took[k] < took[k - 1]; k--)
 		{
 			double swap = took[k];
@@ -149,18 +193,24 @@ static void mode_cost()
 		}
 	printf("NOTE cost: 640 x 480 at scale %u, %s: a frame takes %lu us in the middle (least %lu, mean %lu, longest %lu; "
 		"the thread's own CPU time, mean %lu us); by the window's account showing %lu us and events %lu us a frame; "
-		"the opening took %lu us\n", after.scale, after.backend, (unsigned long)(took[FRAMES / 2] * 1e6),
-		(unsigned long)(took[0] * 1e6), (unsigned long)(wall / FRAMES * 1e6), (unsigned long)(took[FRAMES - 1] * 1e6),
-		(unsigned long)(cpu / FRAMES * 1e6), (unsigned long)(show / FRAMES * 1e6),
-		(unsigned long)(events / FRAMES * 1e6), before.open_microseconds);
+		"the opening took %lu us\n", after.scale, after.backend, (unsigned long)(took[COST_FRAMES / 2] * 1e6),
+		(unsigned long)(took[0] * 1e6), (unsigned long)(cost.wall / COST_FRAMES * 1e6),
+		(unsigned long)(took[COST_FRAMES - 1] * 1e6),
+		(unsigned long)(cost.cpu / COST_FRAMES * 1e6), (unsigned long)(cost.show / COST_FRAMES * 1e6),
+		(unsigned long)(cost.events / COST_FRAMES * 1e6), cost.before.open_microseconds);
 	printf("NOTE cost: 640 x 480 at scale %u, %s: of the showing, the frame's copy %.1f us, the drawing %.1f us and the "
-		"hand-over %.1f us a frame\n", after.scale, after.backend, copy / FRAMES * 1e6, draw / FRAMES * 1e6,
-		handover / FRAMES * 1e6);
+		"hand-over %.1f us a frame\n", after.scale, after.backend, cost.copy / COST_FRAMES * 1e6,
+		cost.draw / COST_FRAMES * 1e6, cost.handover / COST_FRAMES * 1e6);
+}
 
-	/* the game's reads of the port, each through the window's call */
+/* Time the game's reads of the keyboard port through the window's call. */
+static void measure_gamepad_read_cost(DWORD port)
+{
+	enum { READS = 2000 };
+	struct port_window_status before, after;
 	DWORD insertions = 0, removals = 0;
 	XGetDeviceChanges(XDEVICE_TYPE_GAMEPAD, &insertions, &removals);
-	g_pad = XInputOpen(XDEVICE_TYPE_GAMEPAD, (DWORD)after.port, XDEVICE_NO_SLOT, 0);
+	g_pad = XInputOpen(XDEVICE_TYPE_GAMEPAD, port, XDEVICE_NO_SLOT, 0);
 	TEST_CHECK("cost", "the game opens the keyboard's port", g_pad != 0);
 	if (!g_pad)
 		return;
@@ -179,11 +229,23 @@ static void mode_cost()
 		(unsigned long)(reads_inside / READS * 1e9), (int)READS);
 }
 
+/* Checks the window's timing counters against independent measurements of
+   frame presentation and gamepad reads. The NOTE lines report speed, which
+   depends on how busy the host is. */
+static void mode_cost()
+{
+	frame_cost cost = {};
+	measure_frame_cost(cost);
+	check_frame_cost(cost);
+	report_frame_cost(cost);
+	measure_gamepad_read_cost((DWORD)cost.after.port);
+}
+
 /* For one event source, put the time spent on each part between status
    snapshots a and b into parts, in seconds. Use the nanosecond counters
    because handling a few events can leave the whole microseconds unchanged.
-   With whole microseconds, the original check for time spent handling
-   events at a read fails in about one run in twenty. */
+   Whole microseconds can miss the time spent handling events at a read
+   in about one run in twenty. */
 static void events_parts(const struct port_window_status &a, const struct port_window_status &b, int source,
 	double *parts)
 {
@@ -191,8 +253,9 @@ static void events_parts(const struct port_window_status &a, const struct port_w
 		parts[i] = (unsigned long)(b.event_part_nanoseconds[source][i] - a.event_part_nanoseconds[source][i]) * 1e-9;
 }
 
-/* the same parts in whole microseconds agree with them: within a
-   microsecond each, both being cut from the same sums */
+/* Return true if the nanosecond and microsecond counters give elapsed
+   times within one microsecond of each other for every event source
+   and part. Both counters come from the same sums. */
 static bool events_parts_agree(const struct port_window_status &a, const struct port_window_status &b)
 {
 	for (int source = 0; source < PORT_WINDOW_SOURCES; source++)
@@ -222,10 +285,21 @@ static double events_sum(const double *parts)
 	return sum;
 }
 
-static unsigned long events_kind(const struct port_window_status &a, const struct port_window_status &b, int source,
-	int kind)
+/* Count messages of one kind at this source between the two snapshots. */
+static unsigned long count_messages_of_kind(const port_window_status &a, const port_window_status &b,
+	int source, int kind)
 {
 	return b.messages[source][kind] - a.messages[source][kind];
+}
+
+/* Count all messages taken at this source between the two snapshots. */
+static unsigned long count_event_messages(const struct port_window_status &a, const struct port_window_status &b,
+	int source)
+{
+	unsigned long count = 0;
+	for (int kind = 0; kind < PORT_WINDOW_MESSAGE_KINDS; kind++)
+		count += count_messages_of_kind(a, b, source, kind);
+	return count;
 }
 
 /* the game's rhythm, a frame and then a read, with nothing waiting */
@@ -262,12 +336,19 @@ static void events_in_rhythm()
 		"queue asked %.1f, found empty %.1f, messages handled %.1f, the window kept %.1f, the gamepad state %.1f, the "
 		"title %.1f); the reads' %.1f us a read (asked %.1f, empty %.1f, handled %.1f, kept %.1f, state %.1f); "
 		"messages %lu at the frames, %lu at the reads\n", b.backend, (int)FRAMES, events / FRAMES * 1e6,
-		frame_parts[0] / FRAMES * 1e6, frame_parts[1] / FRAMES * 1e6, frame_parts[2] / FRAMES * 1e6,
-		frame_parts[3] / FRAMES * 1e6, frame_parts[4] / FRAMES * 1e6, frame_parts[5] / FRAMES * 1e6,
-		reads / FRAMES * 1e6, read_parts[0] / FRAMES * 1e6, read_parts[1] / FRAMES * 1e6, read_parts[2] / FRAMES * 1e6,
-		read_parts[3] / FRAMES * 1e6, read_parts[4] / FRAMES * 1e6,
-		events_kind(a, b, 0, 0) + events_kind(a, b, 0, 1) + events_kind(a, b, 0, 2),
-		events_kind(a, b, 1, 0) + events_kind(a, b, 1, 1) + events_kind(a, b, 1, 2));
+		frame_parts[PORT_WINDOW_EVENT_ASK] / FRAMES * 1e6,
+		frame_parts[PORT_WINDOW_EVENT_EMPTY] / FRAMES * 1e6,
+		frame_parts[PORT_WINDOW_EVENT_HANDLE] / FRAMES * 1e6,
+		frame_parts[PORT_WINDOW_EVENT_KEEP] / FRAMES * 1e6,
+		frame_parts[PORT_WINDOW_EVENT_STATE] / FRAMES * 1e6,
+		frame_parts[PORT_WINDOW_EVENT_TITLE] / FRAMES * 1e6,
+		reads / FRAMES * 1e6,
+		read_parts[PORT_WINDOW_EVENT_ASK] / FRAMES * 1e6,
+		read_parts[PORT_WINDOW_EVENT_EMPTY] / FRAMES * 1e6,
+		read_parts[PORT_WINDOW_EVENT_HANDLE] / FRAMES * 1e6,
+		read_parts[PORT_WINDOW_EVENT_KEEP] / FRAMES * 1e6,
+		read_parts[PORT_WINDOW_EVENT_STATE] / FRAMES * 1e6,
+		count_event_messages(a, b, PORT_WINDOW_AT_FRAME), count_event_messages(a, b, PORT_WINDOW_AT_READ));
 }
 
 /* each kind pushed, taken at a read: W, D and the left button down and
@@ -291,14 +372,14 @@ static void events_at_a_read()
 	port_window_read_status(&b);
 	events_parts(a, b, PORT_WINDOW_AT_READ, read_parts);
 	TEST_CHECK("events", "a read takes the waiting events: 4 input, 1 of the window's own, 1 other",
-		events_kind(a, b, PORT_WINDOW_AT_READ, PORT_WINDOW_MESSAGE_INPUT) == 4 &&
-		events_kind(a, b, PORT_WINDOW_AT_READ, PORT_WINDOW_MESSAGE_WINDOW) == 1 &&
-		events_kind(a, b, PORT_WINDOW_AT_READ, PORT_WINDOW_MESSAGE_OTHER) == 1 &&
-		events_kind(a, b, PORT_WINDOW_AT_FRAME, PORT_WINDOW_MESSAGE_INPUT) == 0);
+		count_messages_of_kind(a, b, PORT_WINDOW_AT_READ, PORT_WINDOW_MESSAGE_INPUT) == 4 &&
+		count_messages_of_kind(a, b, PORT_WINDOW_AT_READ, PORT_WINDOW_MESSAGE_WINDOW) == 1 &&
+		count_messages_of_kind(a, b, PORT_WINDOW_AT_READ, PORT_WINDOW_MESSAGE_OTHER) == 1 &&
+		count_messages_of_kind(a, b, PORT_WINDOW_AT_FRAME, PORT_WINDOW_MESSAGE_INPUT) == 0);
 	TEST_CHECK("events", "and the asks that gave them and their handling took time",
 		read_parts[PORT_WINDOW_EVENT_ASK] > 0 && read_parts[PORT_WINDOW_EVENT_HANDLE] > 0);
 	TEST_CHECK("events", "the read gives W, D and the left button as the input mode does: the left stick up and "
-		"right, the right trigger", sticks_are(32767, 32767, g_state.Gamepad.sThumbRX, g_state.Gamepad.sThumbRY) &&
+		"right, the right trigger", g_state.Gamepad.sThumbLX == 32767 && g_state.Gamepad.sThumbLY == 32767 &&
 		g_state.Gamepad.bAnalogButtons[7] == 255);
 }
 
@@ -313,12 +394,19 @@ static void events_at_a_frame()
 	present_test_frame();
 	port_window_read_status(&b);
 	TEST_CHECK("events", "a frame takes the waiting events: 3 input",
-		events_kind(a, b, PORT_WINDOW_AT_FRAME, PORT_WINDOW_MESSAGE_INPUT) == 3 &&
-		events_kind(a, b, PORT_WINDOW_AT_READ, PORT_WINDOW_MESSAGE_INPUT) == 0);
+		count_messages_of_kind(a, b, PORT_WINDOW_AT_FRAME, PORT_WINDOW_MESSAGE_INPUT) == 3 &&
+		count_messages_of_kind(a, b, PORT_WINDOW_AT_READ, PORT_WINDOW_MESSAGE_INPUT) == 0);
 	host_usleep(20000);
 	read_pad(g_pad);
 	TEST_CHECK("events", "the next read: nothing held", analog_is(0, 0, 0, 0, 0, 0, 0, 0) &&
 		g_state.Gamepad.wButtons == 0 && g_state.Gamepad.sThumbLX == 0 && g_state.Gamepad.sThumbLY == 0);
+}
+
+/* the window's title as the library reads it, 0 when it cannot */
+static const char *library_title(unsigned int window_id)
+{
+	void *window = g_window_from_id(window_id);
+	return g_get_title && window ? g_get_title(window) : 0;
 }
 
 /* a pause with answers every 20 ms (docs/picture.md "While the game loads"):
@@ -341,7 +429,7 @@ static void events_in_a_pause()
 			first = b;
 		}
 	} while (host_seconds(HOST_CLOCK_STEADY) - began < 9.0 && !(said && host_seconds(HOST_CLOCK_STEADY) - said > 1.5));
-	const char *kept = g_get_title ? g_get_title(g_window_from_id(b.window_id)) : NULL;
+	const char *kept = library_title(b.window_id);
 	printf("NOTE events: a pause with answers: %lu rates, then after %.1f s the title \"%s\", the library keeps \"%s\"\n",
 		b.title_updates - a.title_updates, said - began, b.title, kept ? kept : "(not read)");
 	TEST_CHECK("events", "in a pause of over two seconds the title says that the game loads, as the library reads it too, "
@@ -350,7 +438,7 @@ static void events_in_a_pause()
 	present_test_frame();
 	present_test_frame();
 	port_window_read_status(&b);
-	kept = g_get_title ? g_get_title(g_window_from_id(b.window_id)) : NULL;
+	kept = library_title(b.window_id);
 	TEST_CHECK("events", "with the next frames it is the window's own again", events_ends_with(b.title, "(native port)") &&
 		kept && test_same(kept, b.title));
 }
@@ -382,7 +470,7 @@ static void mode_rate()
 	int shown = 0;
 	for (int i = 0; i < FRAMES; i++)
 	{
-		g_frame[(i * 4) % (640 * 4)] ^= 0xff; /* each frame differs from the last */
+		change_frame_pixel(i);
 		shown += port_window_present(g_frame, 640, 480, 640 * 4, PORT_WINDOW_FORMAT_LINEAR_A);
 		double now = host_seconds(HOST_CLOCK_STEADY);
 		if (i == 0)
@@ -400,37 +488,7 @@ static void mode_rate()
 	TEST_CHECK("rate", "every frame was shown", shown == FRAMES && status.frames == FRAMES);
 }
 
-/* the window's title as the library reads it, 0 when it cannot */
-static const char *library_title()
-{
-	void *window = test_window();
-	return g_get_title && window ? g_get_title(window) : 0;
-}
-
-/* a title of the form "Halo 2 (native port), R frames a second", R with
-   one decimal: true, with R in rate; false for any other text */
-static bool title_rate(const char *title, double *rate)
-{
-	static const char head[] = "Halo 2 (native port), ";
-	unsigned long i = 0;
-	if (!title)
-		return false;
-	for (; head[i]; i++)
-		if (title[i] != head[i])
-			return false;
-	const char *at = title + i;
-	double value = 0;
-	int digits = 0;
-	for (; *at >= '0' && *at <= '9'; at++, digits++)
-		value = value * 10 + (*at - '0');
-	if (!digits || *at != '.' || at[1] < '0' || at[1] > '9')
-		return false;
-	value += (at[1] - '0') / 10.0;
-	if (!test_same(at + 2, " frames a second"))
-		return false;
-	*rate = value;
-	return true;
-}
+#include "window_test_rate.h"
 
 enum { TITLE_FRAMES = 260, TITLE_HIDE_AT = 150, TITLE_PAUSE_US = 10000 };
 
@@ -448,7 +506,7 @@ struct title_run
 static void record_title_update(title_run &run, const struct port_window_status &status, int i, const double *after)
 {
 	double rate = 0;
-	const char *read = library_title();
+	const char *read = library_title(status.window_id);
 	bool form = title_rate(status.title, &rate);
 	double window_rate = status.title_microseconds ? status.title_frames * 1e6 / status.title_microseconds : 0;
 	unsigned long expected = run.last < 0 ? (unsigned long)i + 1 : (unsigned long)(i - run.last);
@@ -494,7 +552,7 @@ static void measure_title_updates(title_run &run)
 			g_hide(test_window());
 			run.hidden = true;
 		}
-		g_frame[(i * 4) % (640 * 4)] ^= 0xff; /* each frame differs from the last */
+		change_frame_pixel(i);
 		run.shown += port_window_present(g_frame, 640, 480, 640 * 4, PORT_WINDOW_FORMAT_LINEAR_A);
 		after[i] = host_seconds(HOST_CLOCK_STEADY);
 		port_window_read_status(&status);
@@ -599,7 +657,7 @@ static void mode_title()
 	measure_title_updates(run);
 	struct port_window_status status;
 	port_window_read_status(&status);
-	const char *read = library_title();
+	const char *read = library_title(status.window_id);
 	printf("NOTE title: %d titles with a rate (%d while hidden), the longest stretch without a new one %.3f s by the "
 		"test's clock; the title at the end \"%s\" (the library reads \"%s\")\n", run.updates, run.hidden_updates,
 		run.longest, status.title, read ? read : "(nothing)");
@@ -633,9 +691,18 @@ static void summary_frame(unsigned int width, unsigned int height, unsigned int 
 		for (unsigned int x = 0; x < width; x++)
 		{
 			unsigned char *p = g_frame + y * pitch + x * 4;
-			p[0] = rule == 2 ? (unsigned char)(x * 3 + y) : (unsigned char)((rule == 1 || rule == 3) && x == 5 && y == 7);
-			p[1] = rule == 2 ? (unsigned char)(x ^ y) : (unsigned char)(rule == 3 && x == 6 && y == 7 ? 2 : 0);
-			p[2] = rule == 2 ? (unsigned char)(x * y) : (unsigned char)(rule == 3 && x == 7 && y == 7 ? 0x80 : 0);
+			if (rule == 2)
+			{
+				p[0] = (unsigned char)(x * 3 + y);
+				p[1] = (unsigned char)(x ^ y);
+				p[2] = (unsigned char)(x * y);
+			}
+			else
+			{
+				p[0] = (rule == 1 || rule == 3) && x == 5 && y == 7;
+				p[1] = rule == 3 && x == 6 && y == 7 ? 2 : 0;
+				p[2] = rule == 3 && x == 7 && y == 7 ? 0x80 : 0;
+			}
 			p[3] = fourth;
 		}
 }
@@ -644,7 +711,7 @@ static void mode_summary()
 {
 	static const struct
 	{
-		unsigned int width, height, room;
+		unsigned int width, height, row_padding_bytes;
 		int rule;
 		unsigned char fourth, filler;
 		unsigned int format;
@@ -661,7 +728,7 @@ static void mode_summary()
 	int shown = 0;
 	for (int i = 0; i < FRAMES; i++)
 	{
-		unsigned int pitch = frames[i].width * 4 + frames[i].room;
+		unsigned int pitch = frames[i].width * 4 + frames[i].row_padding_bytes;
 		summary_frame(frames[i].width, frames[i].height, pitch, frames[i].rule, frames[i].fourth, frames[i].filler);
 		shown += port_window_present(g_frame, frames[i].width, frames[i].height, pitch, frames[i].format);
 		printf("NOTE summary: frame %d rule %d size %u x %u pause %d us\n", i + 1, frames[i].rule, frames[i].width,

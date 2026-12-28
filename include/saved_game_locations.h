@@ -9,19 +9,23 @@ struct s_saved_game_file_location;
 /* Returns the current file index of a profile, or NONE if the old index cannot be matched to the current cache.
    The new cache must exist. A built-in profile keeps its slot. With retained locations, a disk profile matches
    by type and directory. It must have a retained entry or the search follows a null pointer. A match replaces
-   the old index in the list. A miss drops the entry. Without retained locations the generation must match. */
+   the old index in the list. A miss drops the entry. Each new cache gets a generation number.
+   Without retained locations the generation in the old index must match that of the current cache. */
 long __fastcall saved_game_refresh_profile_index(long file_index);
 
-/* Marks save memory active at every stage. Only the shared stage allocates a cache. */
+/* Marks save memory active at every stage. Only _game_memory_stage_shared allocates a cache.
+   The menus, multiplayer and distributed campaigns use this stage. In a distributed campaign,
+   the host decides what happens and the other consoles predict it. */
 void __stdcall saved_game_memory_initialize(long stage);
 
 /* Preserves the locations of signed-in profiles before releasing the file cache and marking memory
    inactive. */
 void __fastcall saved_game_memory_dispose(void);
 
-/* Copies the file's s_saved_game_file_location into location and returns true. The cache lookup uses the device
-   and slot, skips built-ins and ignores the generation. Without a cache, requires an exact retained index.
-   Returns false without changing location on a miss. */
+/* Returns true if it finds a matching entry and copies its location into location.
+   The cache lookup uses the device and slot, skips built-ins and ignores the generation.
+   Without a cache, the index must match a retained entry exactly. A built-in profile can match
+   even though the game saves no location for it. A miss returns false and leaves location unchanged. */
 bool __fastcall saved_game_file_get_location(long file_index, s_saved_game_file_location *location);
 
 /* Updates a file's location and returns true only for an update to the active cache.

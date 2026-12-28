@@ -6,6 +6,7 @@
    to decide whether to show subtitles. */
 
 #include "base_definitions.h"
+#include "layout_checks.h"
 #include "x87_round.h"
 #include "camera_storage.h"
 #include "game_state_memory.h"
@@ -67,14 +68,6 @@ void cutscene_state_stop(void)
 	g_cutscene_globals->requires_revert_check = false;
 }
 
-/* The titles of the loaded scenario. s_loaded_scenario keeps the same count as four bytes. Here it is a long. */
-struct s_scenario_titles_view
-{
-	byte unknown000[0x1f0];
-	long title_count;
-	s_cutscene_title_definition *titles;
-};
-
 // Puts a title of the scenario in a free slot, to appear after the given seconds. With four titles already
 // there, the new one is dropped.
 // @retail 0x13c1e0
@@ -122,7 +115,8 @@ void cutscene_update(void)
 	s_cutscene_globals *state = g_cutscene_globals;
 	if (state)
 	{
-		s_scenario_titles_view *scenario = (s_scenario_titles_view *)g_scenario;
+		// Both the count and the title array use this saved pointer. Reading g_scenario again changes the code.
+		s_loaded_scenario *scenario = g_scenario;
 		// The same fade controls bar height and opacity.
 		if (state->shows_letterbox || state->letterbox_fade > 0.0f)
 		{
@@ -148,16 +142,19 @@ void cutscene_update(void)
 			state->letterbox_fade = fade;
 		}
 
-		// Delayed titles count up from negative ticks.
+		// Delayed titles count up from negative ticks. The scenario stores the signed title count
+		// as four bytes. Only indices unchanged by clamping name a title.
 		s_title_state *title = state->titles;
 		long count = k_cutscene_title_slot_count;
 		do
 		{
 			short index = title->index;
-			long pinned = index < 0 ? 0 : (index > scenario->title_count - 1 ? scenario->title_count - 1 : index);
+			long pinned = index < 0 ? 0 :
+				(index > *(long const *)scenario->title_count - 1 ?
+					*(long const *)scenario->title_count - 1 : index);
 			if (pinned == index)
 			{
-				s_cutscene_title_definition *definition = &scenario->titles[index];
+				s_cutscene_title_definition *definition = &scenario->cutscene_titles[index];
 				title->ticks++;
 				// Free the slot when the title finishes fading out.
 				real duration = definition->fade_out_time + definition->fade_out_start_time;
@@ -184,8 +181,9 @@ bool cutscene_is_playing(void)
 	return result;
 }
 
-// Shows a subtitle of the scenario for the given seconds, if its string is present and nonempty. The 1.5 seconds added to the
-// time are those in which it fades out (display_text_get_alpha).
+// Sets the current subtitle for the given number of seconds plus 1.5 seconds for the fade out
+// (display_text_get_alpha). A missing scenario or an empty or missing string leaves the current
+// subtitle alone. cutscene_draw_subtitle checks whether to display it.
 // @retail 0x13cb50
 void cutscene_subtitle_show(long string_handle, real seconds)
 {
@@ -246,6 +244,8 @@ struct s_language_globals_view
 	long language;
 };
 
+// Returns the controller slot with its player profile, or NULL for NONE.
+// The shared slot record exposes the sign-in flags. This view also gives the full profile.
 static inline s_player_slot_view *subtitle_slot_get(long index)
 {
 	return index != NONE ? (s_player_slot_view *)&g_player_slots[index] : NULL;

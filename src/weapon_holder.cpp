@@ -18,7 +18,8 @@
 #include "items.h"
 
 // The state of one barrel: a view of s_weapon_barrel in weapons.cpp that reads state as an unsigned byte.
-// The timer counts ticks since the last shot attempt. Whole units of shots_due pay for extra shots on a firing tick.
+// The timer counts ticks spent waiting between shot attempts in a burst. It stops at 127.
+// Whole units of shots_due pay for extra shots on a firing tick.
 struct s_weapon_barrel_view
 {
 	signed char timer;
@@ -267,8 +268,8 @@ PRIVATE inline s_object *weapon_holder_get_object(long object_index)
 }
 
 // Tells whether the barrel's next shot is due this tick and saves up the extra shots of a barrel that fires more
-// than one per tick. can_end_burst tells whether releasing the trigger may end the burst, must_end_burst whether
-// it has to end even with the trigger held.
+// than one per tick. can_end_burst tells whether the burst may end when no shot is requested.
+// must_end_burst tells whether it must end even if another shot is requested.
 // @retail 0x102100
 bool weapon_barrel_shot_is_due(short barrel_index, long object_index, bool *can_end_burst, bool *must_end_burst)
 {
@@ -375,7 +376,7 @@ bool weapon_barrel_shot_is_due(short barrel_index, long object_index, bool *can_
 		}
 
 		// Above one shot per tick, add the full shots-per-tick rate. weapon_barrel_take_shot
-		// spends whole units on extra shots only if they fire.
+		// spends whole units on extra shots it accepts, even if the battery fails and no projectile fires.
 		if (shot_due && 1.0f > ticks_per_shot && ticks_per_shot > k_real_epsilon)
 			barrel->shots_due += 1.0f / ticks_per_shot;
 	}

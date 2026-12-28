@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""port/longrun/trouble.py: what a player and a PC do to the game that no evening had: the window closed on every screen, gamepads that go
-and come back, a PC that sleeps, a sound card that goes and comes back another one, a folder for the saves that is full or may not
-be written to.
+"""Test how the game handles interruptions and trouble with its devices and saves.
+Close the window on each screen, unplug and reconnect gamepads, put the PC to sleep and replace the sound card.
+Try a full save folder and one that blocks writes. End the game during a save and check which save survives.
 
     python3 port/longrun/trouble.py --image build/port/TAG/image-run.elf --data FOLDER --xbe FILE [--only NAME ...] [--out FOLDER]
     python3 port/longrun/trouble.py --image build/port/TAG/windows/image-ucrtbase.exe --wine-prefix FOLDER --data FOLDER --xbe FILE
@@ -33,6 +33,11 @@ from starts import command                                                      
 
 NAMES = reading.NAMES + (progress.STORE,) + scenes.NAMES                # the game's records that the player reads
 
+CLOSE_TIMEOUT_SECONDS = 600
+GAMEPAD_TIMEOUT_SECONDS = 2700
+INTERRUPTED_SAVE_TIMEOUT_SECONDS = 900
+OTHER_TROUBLE_TIMEOUT_SECONDS = 1500
+
 
 class Trouble(command.Case):
     def play(self):
@@ -48,11 +53,11 @@ class Trouble(command.Case):
                     break
         else:
             self.trouble({"card": Troubled.card, "sleep-stop": Troubled.sleeps, "sleep-night": Troubled.sleeps}.get(
-                self.name, Troubled.folder))
+                self.name, Troubled.test_blocked_folder))
 
     def close(self, place):
         """One start whose window is closed at PLACE."""
-        run = self.start(Troubled, lambda player: player.close_at(place, self.kept), 600, place)
+        run = self.start(Troubled, lambda player: player.close_at(place, self.kept), CLOSE_TIMEOUT_SECONDS, place)
         self.judge_end(run, place)
         run.faults += judge_left(saves(self.drives)[1])
         run.told.append("closed: gone after %4.1f s with %s" % (run.left_after, run.ended_with))
@@ -61,14 +66,14 @@ class Trouble(command.Case):
     def gamepads(self, begins):
         """One start in which gamepads come and go; BEGINS: who presses first."""
         steps = Troubled.keyboard_begins if begins == "keyboard first" else Troubled.gamepad_begins
-        run = self.start(Troubled, lambda player: steps(player, self.kept), 2700, begins)
+        run = self.start(Troubled, lambda player: steps(player, self.kept), GAMEPAD_TIMEOUT_SECONDS, begins)
         self.judge_end(run, "")
         self.tell_all(run, "%-18s " % begins)
 
     def kill(self, number, moment):
         """One start that is gone MOMENT ms after the new save file is seen, or left as usual (None)."""
         name = "%d %s" % (number, "left as usual" if moment is None else "killed at %d ms" % moment)
-        run = self.start(Troubled, lambda player: player.killed(self.kept, moment), 900, name)
+        run = self.start(Troubled, lambda player: player.killed(self.kept, moment), INTERRUPTED_SAVE_TIMEOUT_SECONDS, name)
         after, unfinished = saves(self.drives)
         if moment is None:
             self.judge_end(run, "")
@@ -84,8 +89,9 @@ class Trouble(command.Case):
         self.tell_all(run, "%-18s " % name)
 
     def trouble(self, steps):
-        """A case of one start."""
-        run = self.start(Troubled, lambda player: steps(player, self.kept), 1500)
+        """Run the player's steps once and check how the game ends.
+        For the sound card case, also check the card changes against the game's log."""
+        run = self.start(Troubled, lambda player: steps(player, self.kept), OTHER_TROUBLE_TIMEOUT_SECONDS)
         self.judge_end(run, "level" if self.name == "card" else "")
         if self.name == "card":
             run.faults += judge_cards(len(run.cards), run.lines())

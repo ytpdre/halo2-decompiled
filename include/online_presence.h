@@ -22,8 +22,10 @@ enum
 	k_presence_first_session_time = 127
 };
 
-/* The time byte uses one-minute steps until code 60 and ten-minute steps from three hours.
-   The first five-minute code equals the elapsed minutes at that boundary. */
+/* Activity and session times use the same scale. Session codes add 127 to the activity code.
+   The scale uses one-minute steps up to one hour, five-minute steps from one hour and
+   ten-minute steps from three hours. The first five-minute code equals the elapsed minutes
+   at that boundary. */
 #define k_presence_five_minute_start 60
 #define k_presence_ten_minute_start 84
 #define k_presence_time_saturated 126
@@ -52,7 +54,7 @@ struct s_online_presence_source
 	short session_minutes;  /* used only if positive and state_minutes is not */
 };
 
-/* The player slot saves this word for friends. The low four bits of the state byte hold
+/* The player slot saves this four-byte record for friends. The low four bits of the state byte hold
    the activity, followed by lobby privacy and multiplayer mode. */
 union s_online_presence
 {
@@ -98,9 +100,11 @@ bool __stdcall clan_name_cache_find_team(
 /* Starts watching other players for this controller. Returns the task index or NONE on failure. */
 long __fastcall online_presence_task_new(DWORD controller_index);
 
-/* Add the friends and clan members under separate group IDs, then submit both lists together.
+/* Adds a group of users for the task to watch. Use separate group IDs for friends and clan members.
    Add, submit and clear do nothing without a valid task and a connection. */
 void __fastcall online_presence_add(long task_index, DWORD group_id, DWORD user_count, XUID *users);
+
+/* Sends the request for all added groups to the online service. Submit both lists together. */
 void __fastcall online_presence_submit(long task_index);
 
 /* Reads the latest presence information for a group of users. Clears count entries first, even when

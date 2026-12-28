@@ -1,7 +1,10 @@
-/* port/graphics/graphics_draw.c: the immediate drawing calls: begin, the vertex data registers, end.
-   Each vertex goes through the loaded vertex program once it ends, or a block of them together
-   (graphics_program.c), and at the end the vertices go to the target layer as triangles
-   (graphics_target_draw.c). Each call says above it what its callers rely on: none reads a result. */
+/* port/graphics/graphics_draw.c handles immediate drawing. The game
+   begins a primitive, writes vertex registers and ends the primitive.
+   The loaded vertex program processes completed vertices one at a time
+   or in blocks (graphics_program.c). For a normal draw, the target layer
+   receives the primitive type and processed vertices and assembles the
+   triangles (graphics_target_draw.c). The game reads no result from
+   these calls. */
 
 #define _GNU_SOURCE
 #include <stdlib.h>
@@ -17,11 +20,13 @@
 struct port_vertex_out *port_draw_vertices;
 unsigned port_draw_room;
 static unsigned port_draw_count;
-/* the primitive begun is one of a frame left out
-   (graphics_frames.c) and is not drawn: 2 its vertices are not run
-   either, 1 they are, as the program writes constants a later draw may
-   read */
-static int port_draw_passed;
+/* A skipped draw must still run a vertex program that writes constants for later draws. */
+static enum
+{
+	PORT_DRAW_NORMAL,
+	PORT_DRAW_VERTICES_ONLY,
+	PORT_DRAW_SKIP
+} port_draw_mode;
 /* the most one primitive keeps (more is a game that never ends one) */
 #define PORT_DRAW_MOST (1u << 20)
 
@@ -35,7 +40,7 @@ int port_draw_room_for(unsigned count)
 	{
 		/* twice as many each time, for a primitive given a vertex at a
 		   time */
-		unsigned room = port_draw_room < 128 ? 256 : port_draw_room > PORT_DRAW_MOST / 2 ? PORT_DRAW_MOST :
+		unsigned room = port_draw_room == 0 ? 256 : port_draw_room > PORT_DRAW_MOST / 2 ? PORT_DRAW_MOST :
 			2 * port_draw_room;
 		struct port_vertex_out *more;
 		if (room < count)
@@ -75,7 +80,8 @@ void port_draw_held_run(void)
 		return;
 	port_draw_held_count = 0;
 	port_time_enter(PORT_TIME_VERTEX);
-	/* (the lanes past n up to the next four repeat lane 0) */
+	/* Immediate vertices occupy the last n consecutive slots. Stream draws can scatter
+	   results by index. Pad the last group of four with copies of lane 0 and discard their output. */
 	for (l = 0; l < lanes; l++)
 	{
 		inputs[l] = (float const (*)[4])port_draw_held[l < n ? l : 0];
@@ -103,28 +109,33 @@ void port_draw_begin(D3DPRIMITIVETYPE primitive)
 	port_graphics.primitive = primitive;
 	port_graphics.primitives_begun++;
 	port_visibility_drawing();
-	port_draw_passed = port_frames_fewer && port_target_passed(0) ? 1 + !port_program_writes_constants() : 0;
+	if (port_frames_fewer && port_target_passed(0))
+		port_draw_mode = port_program_writes_constants() ? PORT_DRAW_VERTICES_ONLY : PORT_DRAW_SKIP;
+	else
+		port_draw_mode = PORT_DRAW_NORMAL;
 }
 
 void port_draw_end(void)
 {
 	port_draw_held_run();
-	if (port_graphics.in_begin && !port_draw_passed)
+	if (port_graphics.in_begin && port_draw_mode == PORT_DRAW_NORMAL)
 		port_target_draw(port_graphics.primitive, port_draw_vertices, port_draw_count, port_draw_room, NULL,
 			port_draw_count);
 	port_draw_count = 0;
 	port_graphics.in_begin = 0;
 }
 
-/* D3DDevice_Begin(primitive) and D3DDevice_End(): ten and nine game files wrap
-   vertex data calls in them (immediate_primitive_begin's lines, the menus' quads);
-   begin and end pair up.
+/* D3DDevice_Begin starts a primitive. Its matching D3DDevice_End finishes
+   the pending vertices and submits a normal draw to the target layer.
+   Ten game files call Begin and nine call End. Examples include
+   immediate_primitive_begin's lines and the menus' quads.
 
-   The game may write words of its own between the two, which the graphics unit
-   takes in their place: immediate_draw_line_strip, the outline of a rectangle,
-   begins a strip of lines, writes its colour into the push buffer (register 9 as
-   four bytes) and gives the corners by vertex data calls. So a vertex data call and
-   the end read what the buffer holds first. */
+   The game can mix push buffer commands with vertex data calls between
+   Begin and End. Each vertex data call and End must process earlier
+   commands first. For example, immediate_draw_line_strip outlines a
+   rectangle by starting a line strip, writing four color bytes to
+   register 9 through the push buffer and supplying the corners through
+   vertex data calls. */
 
 PORT_GFX_CALL(D3DDevice_Begin);
 void WINAPI port_D3DDevice_Begin(D3DPRIMITIVETYPE primitive)
@@ -145,7 +156,7 @@ void WINAPI port_D3DDevice_End(void)
    block of them is there */
 void port_vertex_end(void)
 {
-	if (!port_graphics.in_begin || port_draw_passed == 2)
+	if (!port_graphics.in_begin || port_draw_mode == PORT_DRAW_SKIP)
 		return;
 	if (!port_program_ready())
 	{
@@ -213,10 +224,16 @@ void WINAPI port_D3DDevice_SetVertexData4f(int index, float a, float b, float c,
 	port_vertex_data(index, a, b, c, d);
 }
 
+/* Divide under the draw's current rounding mode. The texel table uses the mode at startup. */
+static inline __attribute__((always_inline)) void port_vertex_bytes(int index, BYTE a, BYTE b, BYTE c, BYTE d)
+{
+	port_vertex_data(index, (float)a / 255.0f, (float)b / 255.0f, (float)c / 255.0f, (float)d / 255.0f);
+}
+
 PORT_GFX_CALL(D3DDevice_SetVertexData4ub);
 void WINAPI port_D3DDevice_SetVertexData4ub(int index, BYTE a, BYTE b, BYTE c, BYTE d)
 {
-	port_vertex_data(index, (float)a / 255.0f, (float)b / 255.0f, (float)c / 255.0f, (float)d / 255.0f);
+	port_vertex_bytes(index, a, b, c, d);
 }
 
 /* a colour word: red, green, blue and alpha (the word has alpha in its
@@ -224,6 +241,5 @@ void WINAPI port_D3DDevice_SetVertexData4ub(int index, BYTE a, BYTE b, BYTE c, B
 PORT_GFX_CALL(D3DDevice_SetVertexDataColor);
 void WINAPI port_D3DDevice_SetVertexDataColor(int index, D3DCOLOR color)
 {
-	port_vertex_data(index, (float)((color >> 16) & 0xff) / 255.0f, (float)((color >> 8) & 0xff) / 255.0f,
-		(float)(color & 0xff) / 255.0f, (float)(color >> 24) / 255.0f);
+	port_vertex_bytes(index, (BYTE)(color >> 16), (BYTE)(color >> 8), (BYTE)color, (BYTE)(color >> 24));
 }

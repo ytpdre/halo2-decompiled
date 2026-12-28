@@ -34,17 +34,21 @@ struct port_raster_corners
    scan eight masks per cache line without reading the triangles.
 
    port_raster_list_bands uses the box's rows unless it can test coverage
-   more closely. A triangle with no covered pixels gets a bit only if
-   texture counts are enabled and a sampler is on. The band of the box's
-   first row then counts it. Setup counts triangles weighed through 1/w
-   separately, so even band 0 can skip triangles by their masks. */
+   more closely. When the test finds no covered pixels, the triangle gets
+   a bit only if texture counts are enabled and a sampler is on. The band
+   of the box's first row then counts it. Without a coverage test, a band
+   can visit a triangle that covers no pixels. Setup counts triangles
+   weighted by 1/w separately, so even band 0 can skip triangles by
+   their masks. */
 static inline __attribute__((always_inline)) unsigned long long *port_raster_list_masks(
 	struct port_raster_corners const *list, unsigned count)
 {
 	return (unsigned long long *)(void *)(list + count);
 }
 
-/* Test coverage for boxes up to eight columns by PORT_RASTER_COVERED_ROWS.
+/* Returns 1 if the corner differences allow the coverage test to use
+   32-bit edge values. The caller checks that the box spans at most
+   eight columns and PORT_RASTER_COVERED_ROWS rows.
    Each coordinate of corners 1 and 2 must differ from corner 0 by
    -4096 through 4095 steps. This keeps any two corners less than 8192
    steps apart on each axis, so the edge values fit in 32 bits. */
@@ -57,7 +61,10 @@ static inline __attribute__((always_inline)) int port_raster_covered_fits(struct
 	return fits;
 }
 
-/* HALO2_PORT_RASTER_BAND's number: 0, 1 or 2, the check */
+/* Returns the mode selected by HALO2_PORT_RASTER_BAND.
+   0 skips the shared triangle list and uses the plain calculations.
+   1 uses the list and the faster calculations.
+   2 checks the results against the plain calculations. */
 int port_corners_mode(void);
 
 /* The band check compares triangle setup, band membership, depth and
@@ -121,15 +128,19 @@ port_raster_covers port_raster_covers_of_form(void);
 
 /* ---- a triangle's rows on a band (graphics_raster.c) ---- */
 
-/* the last pixels of the band's triangles, too few for a span of their
-   own, that wait for the next triangle's of the same draw: PENDING of
-   them, their places, depths, inputs and levels of detail (a vector of
-   eight, or four, and as many past it, a number: 25 inputs, four levels
-   and three numbers for each stage that takes several reads
-   (graphics_plan.h's PORT_PIXEL_SPREAD), the column, the row and the
-   depth), and the box they lie in. Pixels apart from each other give the
-   same bytes in any order; a triangle with a pixel at the place of one
-   that waits sends those that wait out first. */
+/* Holds pixels that need more pixels from the same draw to fill a span.
+   PENDING is the number waiting on this band. The box encloses them.
+
+   Each row of numbers holds one value across pixels. There is room for
+   two groups of up to eight pixels so the next group can follow the
+   waiting pixels. A group has four or eight pixels. The rows hold
+   25 inputs, four levels of detail, three more values for each stage
+   that takes several reads (PORT_PIXEL_SPREAD in graphics_plan.h),
+   then the column, row and depth.
+
+   Pixels at different places give the same bytes in any order.
+   If a triangle can draw at the place of a waiting pixel, the waiting
+   pixels must go first. */
 #define PORT_RASTER_CARRY_LEVELS 25
 #define PORT_RASTER_CARRY_COLUMN (PORT_RASTER_CARRY_LEVELS + PORT_PIXEL_LEVELS)
 #define PORT_RASTER_CARRY_ROW (PORT_RASTER_CARRY_COLUMN + 1)
@@ -143,20 +154,35 @@ struct port_raster_carry
 	long left, right, top, bottom;
 };
 
+/* Among the groups of four parts that a pixel's inputs have (port_raster_wide.groups), a bit a group: the coordinates of the
+   four texture stages. Bit 0 is the second color. */
+#define PORT_COORDINATE_GROUPS 0x1eu
+
+/* whether a pass's triangle leaves groups of pixels as they are: none, some, by its texels
+   (port_wide8_even_unchanged), or all, by its corners' colors */
+enum port_raster_dark { PORT_DARK_NONE, PORT_DARK_SOME, PORT_DARK_ALL };
+
 /* a triangle's numbers for its rows, as port_raster_band set them up */
 struct port_raster_wide
 {
 	struct port_target const *target;
 	struct port_pixel_state *pixel;
 	struct port_pixel_plan *plan;
-	struct port_triangle const *triangle;
+	struct port_band_triangles const *triangles;
+	unsigned at;                      /* index of the current triangle in TRIANGLES */
+	struct port_triangle *triangle;   /* the walk's copy, initially just the corner positions */
+	int inputs_loaded;                /* 1 once port_raster_corner_inputs fills in the colors, texture coordinates and fog */
 	struct port_lod_planes *planes;   /* its levels worked out at each pixel, or none */
 	unsigned band, bands, reads, test_bits;
+	int stencil_tests;        /* whether the stencil can leave a pixel out, or change where the depth does. Most of
+	                             the game's draws with a stencil only mark the pixels they write: 0 for those */
 	DWORD mask;
+	float blend_constant[4];   /* the blend's own color, 0 to 1 */
 	long left, right, top, bottom;
 	long const *x, *y;
 	int const *order;
-	int perspective, group_count, fog_used;
+	int perspective, fog_used;
+	int group_count, weighed_count;   /* the groups of parts that are read, and those of them that the lanes weigh */
 	int const *groups;
 	float fx, fy, depth0, dddx, dddy;
 	/* what only a pixel's inputs, levels and colour need is worked out at
@@ -176,15 +202,14 @@ struct port_raster_wide
 	int points;
 	struct port_raster_carry *carry;
 	DWORD const *holes;   /* the stipple pattern's rows, or none */
+	int color_alone;     /* a pixel past its tests has nothing written but its color, to its own place */
 	int half;             /* 1, every second row worked out, and written to two (port_raster_half_of);
 	                         2, every second column of those too, each pixel written to four */
-	/* the groups of coordinates no pixel needs (a bit each: a stage of one
-	   color), and whether the stages can reuse texture reads, for the groups
-	   of eight that start from column EVEN_LEAST to EVEN_MOST
-	   (port_wide8_even_begin) */
-	unsigned skip;
+	/* whether the stages can reuse texture reads, for the groups of eight that
+	   start from column EVEN_LEAST to EVEN_MOST (port_wide8_even_begin) */
 	int even;
 	long even_least, even_most;
+	enum port_raster_dark even_dark;           /* whether groups of it may stay as they are */
 	/* every pixel of the triangle has one colour before its blend
 	   (port_raster_still_of): 1, not worked out yet; 2, STILL_OUT is it; 3,
 	   and the blend is a number and a share of the pixel's own byte
@@ -193,15 +218,24 @@ struct port_raster_wide
 	float still_out[4], still_adds[4], still_keeps[4];
 };
 
+/* the colors, coordinates and fog of the corners of the triangle the walk is at. They are written out only for a triangle
+   that comes to need them: of many no pixel passes its tests */
+static inline __attribute__((always_inline)) void port_raster_corner_inputs(struct port_raster_wide *w)
+{
+	if (!w->inputs_loaded)
+		port_band_triangle_inputs(w->triangle, w->triangles, w->at);
+	w->inputs_loaded = 1;
+}
+
 /* what a band's triangles share, and the triangle the walk is at */
 struct port_raster_walk
 {
 	struct port_raster_wide w;                 /* the numbers its rows need, side by side or not */
 	struct port_raster_carry carry;
-	struct port_triangle const *triangles;
+	struct port_triangle whole;                /* w.triangle's */
 	struct port_raster_corners const *list;    /* the draw's list of its triangles' corners, or none */
 	unsigned const *masks;                     /* the half of each triangle's mask of bands with this band's BIT */
-	unsigned count, bit;
+	unsigned bit;
 	unsigned after, sent;                      /* the band's next triangle, and the one whose rows were sent for (~0: none) */
 	DWORD x0, y0, x1, y1;                      /* the draw's rectangle */
 	long x[3], y[3];

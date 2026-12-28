@@ -7,31 +7,13 @@
    About half the draws blend and a quarter test alpha. Combining or reordering
    shader operations can change a last bit and, rarely, a pixel. */
 
-#include "test_drawing.h"
+#include "test_scenes.h"
+#include "graphics_pixel.h"
 
 enum { WIDTH = 640, HEIGHT = 480, FRAMES = 8, DRAWS = 24, SIDE = 64 };
 
 /* a corner at a window place with its w and its four texture coordinates */
 struct corner_of { float x, y, w, sets[4][4]; DWORD color; };
-
-static void corner(corner_of const &c)
-{
-	static int const registers[4] = { 8, 10, 11, 12 };
-	for (int i = 0; i < 4; i++)
-		D3DDevice_SetVertexData4f(registers[i], c.sets[i][0], c.sets[i][1], c.sets[i][2], c.sets[i][3]);
-	D3DDevice_SetVertexDataColor(9, c.color);
-	/* Undo the vertex program's window transform so the corner lands at (c.x, c.y). */
-	D3DDevice_SetVertexData4f(D3DVSDE_VERTEX, (c.x - 320.5f) * c.w / 320.0f,
-		(c.y - 240.5f) * c.w / -240.0f, 0.0f, c.w);
-}
-
-static void quad(corner_of const corners[4])
-{
-	D3DDevice_Begin(D3DPT_QUADLIST);
-	for (int i = 0; i < 4; i++)
-		corner(corners[i]);
-	D3DDevice_End();
-}
 
 static D3DTexture *colors[4];
 
@@ -48,25 +30,20 @@ static void fill_textures(void)
 				((DWORD *)locked.pBits)[swizzled(x, y, SIDE, SIDE)] = next();
 		D3DTexture_UnlockRect(colors[stage], 0);
 		D3DDevice_SetTexture(stage, colors[stage]);
-		D3DDevice_SetTextureStageState(stage, D3DTSS_ADDRESSU, D3DTADDRESS_WRAP);
-		D3DDevice_SetTextureStageState(stage, D3DTSS_ADDRESSV, D3DTADDRESS_WRAP);
-		D3DDevice_SetTextureStageState(stage, D3DTSS_MAGFILTER, D3DTEXF_LINEAR);
-		D3DDevice_SetTextureStageState(stage, D3DTSS_MINFILTER, D3DTEXF_LINEAR);
-		D3DDevice_SetTextureStageState(stage, D3DTSS_MIPFILTER, D3DTEXF_NONE);
-		D3DDevice_SetTextureStageState(stage, D3DTSS_MAXANISOTROPY, 1);
-		D3DDevice_SetTextureStageState(stage, D3DTSS_MIPMAPLODBIAS, 0);
-		D3DDevice_SetTextureStageState(stage, D3DTSS_MAXMIPLEVEL, 0);
-		D3DDevice_SetTextureStageState(stage, D3DTSS_COLORSIGN, 0);
-		D3DDevice_SetTextureStageState(stage, D3DTSS_ALPHAKILL, 0);
+		set_sampler_states(stage, D3DTEXF_LINEAR, 1, D3DTEXF_NONE, D3DTADDRESS_WRAP, D3DTADDRESS_WRAP);
 	}
 }
+
+/* The texture registers are consecutive. R0 and R1 hold temporary results. */
+enum { T0 = FIRST_TEXTURE_REGISTER, T1 = T0 + 1, R0 = 12, R1 = 13 };
 
 /* the registers a program reads: the two constants, the fog colour, the
    corners' two colours, the four texels and the two it keeps numbers in */
 static DWORD readable(void)
 {
-	static DWORD const registers[11] = { 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13 };
-	return registers[next() % 11];
+	enum { C0 = 1, C1 = 2, FOG = 3, V0 = VERTEX_COLOR_REGISTER, V1 = V0 + 1 };
+	static DWORD const registers[] = { C0, C1, FOG, V0, V1, T0, T1, T0 + 2, T0 + 3, R0, R1 };
+	return registers[next() % (sizeof(registers) / sizeof(registers[0]))];
 }
 
 /* Packs random register, channel and mapping choices for a combiner stage's inputs.
@@ -77,7 +54,7 @@ static DWORD inputs(void)
 {
 	DWORD word = 0;
 	for (int i = 0; i < 4; i++)
-		word = word << 8 | (next() % 8) << 5 | (next() % 4 == 0 ? 0x10 : 0) | (next() % 8 ? readable() : 0);
+		word = word << 8 | (next() % 8) << 5 | (next() % 4 == 0 ? ALPHA_INPUT : 0) | (next() % 8 ? readable() : 0);
 	return word;
 }
 
@@ -88,27 +65,26 @@ static DWORD inputs(void)
    to 17 select the scale and bias. */
 static DWORD outputs(bool color)
 {
-	static DWORD const kept[4] = { 12, 13, 12, 8 };
+	/* Choose R0 twice as often as either other destination. */
+	static DWORD const kept[4] = { R0, R1, R0, T0 };
 	static DWORD const scales[6] = { 0, 1, 2, 3, 4, 6 };
 	DWORD word = kept[next() % 4] << 8 | scales[next() % 6] << 15;
 	if (next() % 3 == 0)
-		word |= 13u << 4;
+		word |= R1 << 4;
 	if (next() % 3 == 0)
-		word |= 9u;
+		word |= T1;
 	if (next() % 6 == 0)
 		word |= 0x4000;
 	if (color && next() % 5 == 0)
-		word = (word & ~0xf00u) | 0x2000 | 13u << 4;
+		word = (word & ~0xf00u) | 0x2000 | R1 << 4;
 	return word;
 }
 
 static void random_program(void)
 {
 	static D3DPIXELSHADERDEF program;
-	unsigned char *bytes = (unsigned char *)&program;
 	DWORD const stages = 1 + next() % 4;
-	for (unsigned i = 0; i < sizeof(program); i++)
-		bytes[i] = 0;
+	memset(&program, 0, sizeof(program));
 	/* All four texture stages read 2D textures, however many combiner stages follow. */
 	for (DWORD stage = 0; stage < 4; stage++)
 		program.PSTextureModes |= 1u << (5 * stage);
@@ -133,7 +109,7 @@ static void random_program(void)
 	for (int i = 0; i < 4; i++)
 		program.PSFinalCombinerInputsABCD = program.PSFinalCombinerInputsABCD << 8 | (next() % 4 == 0 ? 0x20 : 0) |
 			(next() % 5 == 0 ? 14 + next() % 2 : i == 3 && next() % 2 ? 0 : readable());
-	program.PSFinalCombinerInputsEFG = readable() << 24 | readable() << 16 | (0x10 | readable()) << 8 |
+	program.PSFinalCombinerInputsEFG = readable() << 24 | readable() << 16 | (ALPHA_INPUT | readable()) << 8 |
 		(next() % 2 ? 0x80 : 0) | (next() % 4 == 0 ? 0x40 : 0) | (next() % 4 == 0 ? 0x20 : 0);
 	D3DDevice_SetPixelShaderProgram(&program);
 }
@@ -141,10 +117,11 @@ static void random_program(void)
 static void random_draw(void)
 {
 	/* Zero, one, then each of source colour, source alpha and target colour followed by its complement. */
-	static DWORD const factors[8] = { 0, D3DBLEND_ONE, 0x300, 0x301,
-		D3DBLEND_SRCALPHA, D3DBLEND_INVSRCALPHA, 0x306, 0x307 };
-	/* the sum, more often than the two differences */
-	static DWORD const operations[5] = { D3DBLENDOP_ADD, D3DBLENDOP_ADD, D3DBLENDOP_ADD, 0x800a, 0x800b };
+	static DWORD const factors[8] = { PORT_BLEND_ZERO, D3DBLEND_ONE, PORT_BLEND_SRC_COLOR, PORT_BLEND_INV_SRC_COLOR,
+		D3DBLEND_SRCALPHA, D3DBLEND_INVSRCALPHA, PORT_BLEND_DEST_COLOR, PORT_BLEND_INV_DEST_COLOR };
+	/* Sample addition three times as often as either subtraction. */
+	static DWORD const operations[5] = { D3DBLENDOP_ADD, D3DBLENDOP_ADD, D3DBLENDOP_ADD,
+		PORT_BLEND_OP_SUBTRACT, PORT_BLEND_OP_REVERSE_SUBTRACT };
 	corner_of corners[4];
 	float const x0 = between(0.0f, 300.0f), y0 = between(0.0f, 200.0f), x1 = x0 + between(150.0f, 340.0f),
 		y1 = y0 + between(120.0f, 280.0f);
@@ -160,25 +137,25 @@ static void random_draw(void)
 	for (int i = 0; i < 4; i++)
 	{
 		corner_of &c = corners[i];
-		c.x = i == 1 || i == 2 ? x1 : x0;
-		c.y = i < 2 ? y0 : y1;
+		bool const right = i == 1 || i == 2, low = i >= 2;
+		c.x = right ? x1 : x0;
+		c.y = low ? y1 : y0;
 		c.w = between(500.0f, 1500.0f);
 		c.color = next();
 		for (int set = 0; set < 4; set++)
 		{
-			c.sets[set][0] = (i == 1 || i == 2 ? 0.4f : 0.0f) + between(0.0f, 0.3f);
-			c.sets[set][1] = (i < 2 ? 0.0f : 0.4f) + between(0.0f, 0.3f);
+			c.sets[set][0] = (right ? 0.4f : 0.0f) + between(0.0f, 0.3f);
+			c.sets[set][1] = (low ? 0.4f : 0.0f) + between(0.0f, 0.3f);
 			c.sets[set][2] = 0.0f;
 			c.sets[set][3] = 1.0f;
 		}
 	}
-	quad(corners);
+	draw_textured_quad(corners);
 }
 
 int main()
 {
 	D3DPRESENT_PARAMETERS parameters = present_parameters(WIDTH, HEIGHT);
-	D3DVIEWPORT8 viewport = { 0, 0, WIDTH, HEIGHT, 0.0f, 1.0f };
 	void *device = NULL;
 	D3DSurface *back = NULL, *depth = NULL;
 	Direct3D_CreateDevice(0, D3DDEVTYPE_HAL, NULL, D3DCREATE_HARDWARE_VERTEXPROCESSING, &parameters,
@@ -193,12 +170,12 @@ int main()
 	fill_textures();
 	D3DDevice_SetRenderState(D3DRS_CULLMODE, 0);
 	D3DDevice_SetRenderState(D3DRS_ZENABLE, 0);
-	D3DDevice_SetRenderState(D3DRS_COLORWRITEENABLE, 0x1010101);
+	D3DDevice_SetRenderState(D3DRS_COLORWRITEENABLE, WRITE_ALL);
 	load_own_program(textures_program, 4);
 	set_window_constants(WIDTH, HEIGHT, DEPTH_STEPS);
 	D3DDevice_GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &back);
 	D3DDevice_SetRenderTarget(back, depth);
-	D3DDevice_SetViewport(&viewport);
+	set_viewport(0, 0, WIDTH, HEIGHT);
 	D3DDevice_Swap(0);
 	D3DResource_Release(back);
 	for (int frame = 0; frame < FRAMES; frame++)
@@ -206,7 +183,7 @@ int main()
 		DWORD sum;
 		D3DDevice_GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &back);
 		D3DDevice_SetRenderTarget(back, depth);
-		D3DDevice_Clear(0, NULL, 0xf0, 0xff406080, 1.0f, 0);
+		D3DDevice_Clear(0, NULL, CLEAR_COLOR, 0xff406080, 1.0f, 0);
 		seed = 0x9e3779b9u + frame * 6007u;
 		for (int i = 0; i < DRAWS; i++)
 			random_draw();

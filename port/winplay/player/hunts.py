@@ -7,6 +7,7 @@ from winplay.geometry import angles, bearing, box_parts, flat, off, volume_insid
 from winplay.player.common import (
     LEVEL_FIGHT_CLOSE, LEVEL_FIGHT_LEAST, LEVEL_HUNT_AFTER, LEVEL_HUNT_MOVED, LEVEL_SEARCH_READS, PLAN_HUNTS, STAND_FAR,
     STAND_FARTHER)
+from winplay.player.doors import OBJECT_BIPED
 from winplay.player.pushes import reads_for
 
 HUNT_FAR = 15.0                 # maximum distance for a direct approach
@@ -61,7 +62,11 @@ class Hunts:
                 if rule is None or self.globals_hold(rule["tests"]):
                     continue
                 before = [v for v in goals[rank] if not isinstance(v, str)]
-                if self.last_passed() in before if self.passed else any(self.in_box(v, self.unit_at) for v in before):
+                if self.passed:
+                    at_previous_goal = self.last_passed() in before
+                else:
+                    at_previous_goal = any(self.in_box(v, self.unit_at) for v in before)
+                if at_previous_goal:
                     return True
         return False
 
@@ -78,10 +83,10 @@ class Hunts:
         if self.flight_waited() or h is None or not self.fight_on or self.vital is None or u is None or \
                 second - h["since"] < LEVEL_HUNT_AFTER:
             return False
-        foes = [o for o in self.enemies() if (LEVEL_FIGHT_CLOSE < o["distance"] or not self.in_sight(o)) and
-                o["distance"] <= HUNT_FAR and self.hunt_left.get(o["index"], 0.0) <= second]
-        if any(o["distance"] <= LEVEL_FIGHT_CLOSE and self.in_sight(o) for o in self.enemies()):
+        enemies = self.enemies()
+        if any(o["distance"] <= LEVEL_FIGHT_CLOSE and self.in_sight(o) for o in enemies):
             return False
+        foes = [o for o in enemies if o["distance"] <= HUNT_FAR and self.hunt_left.get(o["index"], 0.0) <= second]
         if self.planned is not None or not foes:
             return self.plan_hunt(second, r)
         if not any(self.in_sight(o) for o in foes) and self.plan_hunt(second, r):
@@ -110,7 +115,8 @@ class Hunts:
         return True
 
     def note_hunt(self, h, o, second, r):
-        """What the push before did, of the hunt H for the enemy O."""
+        """Track progress toward enemy O in hunt H and record blocked pushes.
+        Start fresh progress counters when the target changes. Keep one report entry for the hunt."""
         if o["index"] != h["index"]:
             h["index"], h["blocked"], h["was"], h["best"], h["stale"] = o["index"], 0, None, o["distance"], 0
         elif o["distance"] <= h["best"] - HUNT_NEARER:
@@ -133,6 +139,10 @@ class Hunts:
         return h["blocked"] >= HUNT_BLOCKED or h["stale"] >= HUNT_STALE or \
             flat(ahead, h["at"]) > max(LEVEL_HUNT_LEASH, flat(u, h["at"]))
 
+    def hunt_distance_factor(self, second):
+        """Return the multiplier for search radius and route length based on time without contact."""
+        return STAND_FARTHER if self.nobody(second) >= STAND_FAR else 1.0
+
     def plan_hunt(self, second, r):
         """Ask for a way to the nearest eligible enemy on any floor, or collect the pending answer.
         Widen the search after STAND_FAR seconds without contact. Return True while planning or retrying."""
@@ -140,10 +150,10 @@ class Hunts:
             return False
         if self.planned is not None and isinstance(self.planned["key"], int):
             return self.take_plan(second, r) is None
-        far = PLAN_HUNT_FAR * (STAND_FARTHER if self.nobody(second) >= STAND_FAR else 1.0)
+        far = PLAN_HUNT_FAR * self.hunt_distance_factor(second)
         for o in self.others:
             i = o["index"]
-            if o["kind"] == 0 and not o["peace"] and o["body"] >= LEVEL_FIGHT_LEAST and o["distance"] <= far and \
+            if o["kind"] == OBJECT_BIPED and not o["peace"] and o["body"] >= LEVEL_FIGHT_LEAST and o["distance"] <= far and \
                     (LEVEL_FIGHT_CLOSE < o["distance"] or not self.in_sight(o)) and (
                         self.plan_tries.get(i, 0) < PLAN_HUNTS or
                         second - self.plan_hunted.get(i, second) >= PLAN_HUNT_AGAIN):

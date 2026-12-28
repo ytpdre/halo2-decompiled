@@ -19,13 +19,17 @@ struct s_blend_counter
 /* The blend reads the translation of s_animation_node_orientation as three reals. */
 struct s_blend_orientation;
 
-/* Round duration from seconds to at most 127 ticks and store one tick less. One tick or less
-   disables blending. Pass 1 to count toward full weight or 0 toward zero. A new blend starts
-   one tick along. Changing an existing blend rescales its progress. Repeating the same stored
-   duration and direction leaves it alone, even if finished. */
+/* Sets the duration and direction of a blend, with duration in seconds. Pass 1 for counts_up to
+   count toward full weight or 0 toward zero. Rounds duration to at most 127 ticks and stores one
+   tick less. One tick or less disables blending. A new blend starts one tick along. Changing an
+   existing blend rescales its progress. Repeating the same stored duration and direction leaves
+   the counter alone, even if finished. */
 void __fastcall animation_blend_counter_set(s_blend_counter *counter, char counts_up, real duration);
 
-/* Return true on every advance, including the final tick. Disabled or finished counters return false. */
+/* Returns true when it processes a tick of an enabled, unfinished blend, including the final tick.
+   Progress moves one tick toward the endpoint and stops there. The counter marks the blend
+   finished even if progress already starts at the endpoint. Disabled or finished counters
+   return false. */
 bool __fastcall animation_blend_counter_advance(s_blend_counter *counter);
 
 real __fastcall animation_blend_seconds_remaining(s_blend_counter const *counter);
@@ -34,7 +38,8 @@ real __fastcall animation_blend_seconds_remaining(s_blend_counter const *counter
 real __fastcall animation_blend_get_weight(s_blend_counter const *counter);
 
 /* Blends the nodes in the mask, or all of them without one, from previous_orientations toward orientations by the
-   counter's weight. Normalize the resulting quaternions. A disabled counter leaves orientations alone. */
+   counter's weight. It writes the result to orientations and normalizes the resulting quaternions.
+   A disabled counter leaves orientations alone. */
 void __fastcall animation_blend_node_orientations(
 	s_blend_counter const *counter, long node_count, dword const *node_mask,
 	s_blend_orientation const *previous_orientations,

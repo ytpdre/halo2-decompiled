@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
-"""port/link/loops.py: the loops of 32-bit x86 objects that can never end
-by themselves.
+"""port/link/loops.py finds paths through 32-bit x86 loops that can repeat
+forever under the model below. The walk estimates the effects of some
+instructions, so its findings need review.
 
 The game waits for another thread by reading a flag without telling the
 compiler that the flag can change. It also ends three functions with an
 endless loop on purpose. An optimising compiler may read a flag just once,
 or drop an endless loop and let execution run into the next function.
 
-This file looks for two kinds of loop in the compiled code.
+This file looks for two kinds of repeating path in the compiled code.
 
-  wait     A test in the loop depends on a value the loop reads from
-           outside the stack. Another thread can change that value.
-  endless  No test depends on such a read. This includes waits whose
-           flag the compiler reads only once, before the loop.
+  wait     A test on the repeating path depends on a value the path
+           reads from outside the stack. Another thread can change it.
+  endless  No test on the repeating path depends on such a read. This
+           includes waits whose flag the compiler reads only once,
+           before the loop.
+
+The result for a loop is endless if the walk finds any endless path
+from any entry. Otherwise it is wait if the walk finds a waiting path.
 
 The walk starts at each entry to a loop. Each register and memory word
 starts with a distinct unknown value, except for registers known to hold
@@ -26,9 +31,12 @@ list keeps changing, so the walk stops at a depth or step limit.
 The walk skips loops longer than MAX_LOOP instructions, ignoring no-ops.
 It stops at calls and indirect jumps.
 
-The analysis uses objdump's listing and needs no list of functions to
-check. port/link.py writes the results to loops.tsv and compares two
-builds with --compare. To run this file alone:
+Start at scan for a set of objects. object_loops reads objdump's listing
+and needs no list of functions to check. function_loops finds the loops
+and their entries. Walk.run follows the paths from one entry.
+
+port/link.py writes the results to loops.tsv and compares two builds
+with --compare. To run this file alone:
 
     python3 port/link/loops.py [--jobs N] [--list FILE] [--kept FILE] OBJECT-OR-FOLDER [...]
 
@@ -51,6 +59,7 @@ from pathlib import Path
 MAX_DEPTH = 6           # an unknown built from more steps than this is taken to grow
 MAX_STEPS = 1500        # instructions followed for one entry of one loop
 MAX_LOOP = 40           # a longer loop does work of its own and is left out (no-ops not counted)
+MAX_LISTING_INSTRUCTIONS = 16
 INSN_RE = re.compile(r"^\s*([0-9a-f]+):\t(\S+)\s*(.*)$")
 FUNC_RE = re.compile(r"^[0-9a-f]+ <(.*)>:$")
 MEM_RE = re.compile(r"^(?:%(\w\w):)?(-?(?:0x)?[0-9a-f]+)?(?:\((%\w+)?(?:,(%\w+)(?:,(\d))?)?\))?$")
@@ -61,6 +70,7 @@ for _r in "abcd":
         REG32[_n] = ("e%sx" % _r, _part)
 for _r in ("si", "di", "bp", "sp"):
     REG32["e" + _r], REG32[_r] = ("e" + _r, "full"), ("e" + _r, "word")
+FULL_REGISTER_COUNT = len({full for full, _ in REG32.values()})
 # each condition as (test, sense): je and jne are one test
 CONDITIONS = {"e": ("e", True), "z": ("e", True), "ne": ("e", False), "nz": ("e", False),
               "l": ("l", True), "nge": ("l", True), "ge": ("l", False), "nl": ("l", False),
@@ -76,16 +86,29 @@ class GiveUp(Exception):
     """The walk met a value that grows or an instruction it cannot follow."""
 
 
+# The walk represents values as tuples so it can compare states.
+NUMBER = "n"      # ("n", number) is a known number.
+INPUT = "in"      # ("in", name) is an unknown input, such as a register at entry.
+OPERATION = "op"  # ("op", depth, operation, ...) is a result built from other values.
+ADDRESS = "at"    # ("at", depth, segment, displacement, terms) is a memory address.
+# Each term is a pair of a register value and its scale.
+
+
 def number(v):
-    return v[1] if v[0] == "n" else None
+    return v[1] if v[0] == NUMBER else None
 
 
-def make(*parts):
-    """An unknown built from others: ("op", depth, name, parts...)."""
-    depth = 1 + max([p[1] for p in parts[1:] if isinstance(p, tuple) and p[0] == "op"] or [0])
+def expression_depth(inputs):
+    """Count one step beyond the deepest input operation and stop the walk if it grows too deep."""
+    depth = 1 + max((v[1] for v in inputs if isinstance(v, tuple) and v[0] == OPERATION), default=0)
     if depth > MAX_DEPTH:
         raise GiveUp()
-    return ("op", depth) + parts
+    return depth
+
+
+def make(operation, *inputs):
+    """Build a result from an operation and its inputs."""
+    return (OPERATION, expression_depth(inputs), operation) + inputs
 
 
 def split_operands(text):
@@ -118,33 +141,34 @@ class State:
 
     def reg(self, name):
         full, part = REG32.get(name, (name, "full"))
-        v = self.regs.get(full, ("in", full))
+        v = self.regs.get(full, (INPUT, full))
         if part == "full":
             return v
-        if v[0] == "op" and v[2] == "part" and v[3] == part:
+        if v[0] == OPERATION and v[2] == "part" and v[3] == part:
             return v[4]
-        if v[0] == "n":
-            return ("n", (v[1] >> 8 if part == "high" else v[1]) & PART_MASK[part])
+        if v[0] == NUMBER:
+            return (NUMBER, (v[1] >> 8 if part == "high" else v[1]) & PART_MASK[part])
         return make("read", part, v)
 
     def set_reg(self, name, value):
         full, part = REG32.get(name, (name, "full"))
         if part != "full":
-            old = self.regs.get(full, ("in", full))
-            if old[0] == "n" and value[0] == "n" and part != "high":
-                value = ("n", (old[1] & ~PART_MASK[part] & 0xffffffff) | (value[1] & PART_MASK[part]))
+            old = self.regs.get(full, (INPUT, full))
+            if old[0] == NUMBER and value[0] == NUMBER and part != "high":
+                value = (NUMBER, (old[1] & ~PART_MASK[part] & 0xffffffff) | (value[1] & PART_MASK[part]))
             else:
-                if old[0] == "op" and old[2] == "part" and old[3] == part:
+                if old[0] == OPERATION and old[2] == "part" and old[3] == part:
                     old = old[5]
                 value = make("part", part, value, old)
-        if value == ("in", full):
+        if value == (INPUT, full):
             self.regs.pop(full, None)
         else:
             self.regs[full] = value
 
 
 def address(state, text):
-    """A memory operand's place as a value, or None when the text is none."""
+    """Return the address of a memory operand using the current register values.
+    Return None for empty text or an operand that does not match MEM_RE."""
     m = MEM_RE.match(text)
     if not m or not text:
         return None
@@ -158,31 +182,34 @@ def address(state, text):
             else:
                 terms.append((v, k))
     total &= 0xffffffff
-    depth = 1 + max([v[1] for v, k in terms if v[0] == "op"] or [0])
-    if depth > MAX_DEPTH:
-        raise GiveUp()
-    return ("at", depth, seg or "", total, tuple(terms))
+    depth = expression_depth(v for v, _ in terms)
+    return (ADDRESS, depth, seg or "", total, tuple(terms))
+
+
+def operation_at(operation, place):
+    """Use the address calculation's depth for a load or lea at that address."""
+    return (OPERATION, place[1], operation, place[2:])
 
 
 def on_stack(place):
-    return any(v in (("in", "ebp"), ("in", "esp")) for v, k in place[4])
+    return any(v in ((INPUT, "ebp"), (INPUT, "esp")) for v, k in place[4])
 
 
 def read(state, text, reads=None, mask=0xffffffff):
     """An operand's value; a read of unwritten memory outside the stack goes to reads."""
     if text.startswith("$"):
         try:
-            return ("n", int(text[1:], 16) & mask)
+            return (NUMBER, int(text[1:], 16) & mask)
         except ValueError:
-            return ("in", text)
+            return (INPUT, text)
     if text.startswith("%") and ":" not in text:
         return state.reg(text[1:])
     place = address(state, text)
     if place is None:
-        return ("in", text)
+        return (INPUT, text)
     if place in state.mem:
         return state.mem[place]
-    value = make("load", place[2:]) if place[1] == 1 else ("op", place[1], "load", place[2:])
+    value = operation_at("load", place)
     if reads is not None and not on_stack(place):
         reads.add(value)
     return value
@@ -248,13 +275,13 @@ def step(state, m, ops, reads):
     elif two and m.startswith("lea"):
         write(state, ops[1], address_value(address(state, ops[0])))
     elif two and m.startswith(("xor", "sub", "pxor")) and ops[0] == ops[1]:
-        write(state, ops[1], ("n", 0))
-        state.flags = ("cmp", ("n", 0), ("n", 0), 0xffffffff)
+        write(state, ops[1], (NUMBER, 0))
+        state.flags = ("cmp", (NUMBER, 0), (NUMBER, 0), 0xffffffff)
     elif ops and base in ARITHMETIC:
-        by = ("n", 1) if len(ops) == 1 else read(state, ops[0], reads, mask)
+        by = (NUMBER, 1) if len(ops) == 1 else read(state, ops[0], reads, mask)
         result = arithmetic(base, read(state, ops[-1], reads, mask), by, mask)
         write(state, ops[-1], result)
-        state.flags = ("cmp", ("n", 0), result, mask)
+        state.flags = ("cmp", (NUMBER, 0), result, mask)
     else:
         step_unknown(state, m, ops, reads)
 
@@ -268,7 +295,7 @@ def moved(m, value):
         return make(m, value)
     low_mask = 0xff if m[4] == "b" else 0xffff
     low = number(value) & low_mask
-    return ("n", (signed(low, low_mask) if m[3] == "s" else low) & 0xffffffff)
+    return (NUMBER, (signed(low, low_mask) if m[3] == "s" else low) & 0xffffffff)
 
 
 def address_value(place):
@@ -277,29 +304,37 @@ def address_value(place):
         raise GiveUp()
     total, terms = place[3], place[4]
     if not terms:
-        return ("n", total)
+        return (NUMBER, total)
     if total == 0 and len(terms) == 1 and terms[0][1] == 1:
         return terms[0][0]
-    return make("lea", place[2:]) if place[1] == 1 else ("op", place[1], "lea", place[2:])
+    return operation_at("lea", place)
 
 
 def arithmetic(name, a, b, mask):
     if number(a) is not None and number(b) is not None:
-        return ("n", ARITHMETIC[name](number(a), number(b)) & mask)
-    if name in ("and", "or") and a[0] == "op" and a[2:4] == (name, b):
+        return (NUMBER, ARITHMETIC[name](number(a), number(b)) & mask)
+    if name in ("and", "or") and a[0] == OPERATION and a[2:4] == (name, b):
         return a                                        # the same bits set or kept again
     return make(name, b, a)
+
+
+SIGN_EXTENSIONS = ("cltd", "cwtl", "cdq")
+
+
+def multiplies_or_divides(m, ops):
+    """Whether the walk treats this multiply or divide as writing both eax and edx."""
+    return m.startswith(("mul", "div", "idiv")) or (m.startswith("imul") and len(ops) == 1)
 
 
 def step_unknown(state, m, ops, reads):
     """Model instructions that step does not handle individually.
     Build an unknown result from the inputs. The register "other" tracks
     changes to implicit state such as the x87 stack."""
-    other = state.regs.get("other", ("in", "other"))
+    other = state.regs.get("other", (INPUT, "other"))
     grown = make(m, *([read(state, o, reads) for o in ops] or [other]))
     if m.startswith("f") or not ops:                    # the x87 stack and instructions with no operands
         state.regs["other"] = make(m, grown, other)
-    if m.startswith(("mul", "div", "idiv")) or (m.startswith("imul") and len(ops) == 1) or m in ("cltd", "cwtl", "cdq"):
+    if multiplies_or_divides(m, ops) or m in SIGN_EXTENSIONS:
         held = make(m, grown, state.reg("eax"), state.reg("edx"))
         state.set_reg("eax", held)
         state.set_reg("edx", held)
@@ -333,27 +368,37 @@ def constants_before(code, loop):
             done.add(full)
             if len(ops) == 2 and ops[1][1:] == full:
                 if m in ("mov", "movl") and ops[0].startswith("$"):
-                    held[full] = ("n", int(ops[0][1:], 16) & 0xffffffff)
+                    held[full] = (NUMBER, int(ops[0][1:], 16) & 0xffffffff)
                 elif m in ("xor", "xorl", "sub") and ops[0] == ops[1]:
-                    held[full] = ("n", 0)
-        if len(done) >= 8:
+                    held[full] = (NUMBER, 0)
+        if len(done) >= FULL_REGISTER_COUNT:
             break
     return held
 
 
 def registers_written(m, ops):
-    """The whole registers an instruction may write (more than it does, for
-    the ones that write none of their operands)."""
+    """Estimate which whole registers to rule out as constants before a loop.
+    This can count an operand that the instruction only reads. It also
+    misses some implicit writes, such as the change to esp on a push."""
+    # For an instruction without operands, only the sign extensions rule out
+    # constants here. The walk can still change its implicit state.
     if m.startswith(("cmp", "test", "j", "nop", "push")) or not ops:
-        return {"eax", "edx"} if m in ("cltd", "cwtl", "cdq") else set()
+        return {"eax", "edx"} if m in SIGN_EXTENSIONS else set()
     out = set()
     if ops[-1].startswith("%") and ops[-1][1:] in REG32:
         out.add(REG32[ops[-1][1:]][0])
-    if m.startswith(("mul", "div", "idiv")) or (m.startswith("imul") and len(ops) == 1):
+    if multiplies_or_divides(m, ops):
         out |= {"eax", "edx"}
     if m.startswith("xchg") and ops[0][1:] in REG32:
         out.add(REG32[ops[0][1:]][0])
     return out
+
+
+def combine_findings(first, second):
+    """Prefer an endless path to a wait, and either to no finding."""
+    if first == "endless" or second == "endless":
+        return "endless"
+    return first or second
 
 
 class Walk:
@@ -401,8 +446,7 @@ class Walk:
             if before == key:
                 reads = set().union(*[reads for _, reads, _ in path[i:]])
                 waits = any(mentions(test, reads) for _, _, tests in path[i:] for test in tests)
-                if not waits or self.found is None:
-                    self.found = "wait" if waits else "endless"
+                self.found = combine_findings(self.found, "wait" if waits else "endless")
                 return None
         whole = (key, frozenset(state.went.items()))
         if whole in self.seen:
@@ -416,8 +460,6 @@ class Walk:
         _, reads, tests = path[-1]
         after = self.succ[at]
         if m.startswith("j") and m != "jmp":
-            if len(after) < 2:
-                raise GiveUp()
             return self.decide(state, condition(m, "j"), path, lambda state, yes: after[0] if yes else after[1])
         if m.startswith(("set", "cmov")):
             def taken(state, yes):
@@ -426,7 +468,7 @@ class Walk:
             self.decide(state, condition(m, "set" if m[0] == "s" else "cmov"), path, taken)
         elif m != "jmp":
             step(state, m, ops, reads)
-        return after[0] if after else -1
+        return after[0]
 
     def decide(self, state, cond, path, go):
         """Goes one way of a condition, and leaves the other for later where it may
@@ -447,13 +489,15 @@ class Walk:
 def take(state, mnemonic, ops, yes, reads):
     """A set or a conditional move whose condition is decided."""
     if mnemonic.startswith("set"):
-        write(state, ops[-1], ("n", int(yes)))
+        write(state, ops[-1], (NUMBER, int(yes)))
     elif yes:
         write(state, ops[1], read(state, ops[0], reads))
 
 
 def choose(state, cond):
-    """The ways a condition can go here: the test's truth values."""
+    """Return the possible truth values of the underlying test.
+    Use the flags or an earlier choice on this path when possible.
+    The caller applies the condition's sense, so je and jne get the same list."""
     known = outcome(state.flags, cond[0])
     if known is None:
         known = state.went.get((state.flags, cond[0]))
@@ -461,8 +505,11 @@ def choose(state, cond):
 
 
 def components(succ):
-    """The strongly connected parts of the flow with a cycle (Tarjan's, with
-    its own stack)."""
+    """Return groups of instructions that can all reach one another.
+    Each group is as large as possible. Include a single instruction
+    only if it leads back to itself. Use Tarjan's algorithm with an
+    explicit stack. Return the instruction indices in each group in
+    listing order."""
     n = len(succ)
     num, low, held, stack, out, count = [0] * n, [0] * n, [False] * n, [], [], 0
     for root in range(n):
@@ -509,6 +556,7 @@ def function_loops(name, code):
         if m.startswith("j"):
             t = re.match(r"^([0-9a-f]+)\b", ops[0]) if ops else None
             target = [index[int(t.group(1), 16)]] if t and int(t.group(1), 16) in index else []
+            # A conditional jump needs both edges. An instruction without successors cannot belong to a loop.
             succ.append(target if m == "jmp" else (target + after if target and after else []))
         elif m.startswith(("call", "ret", "int3", "hlt", "ud2", "iret")):
             succ.append([])
@@ -527,21 +575,20 @@ def function_loops(name, code):
         if sum(1 for i in loop if not code[i][1].startswith("nop")) > MAX_LOOP:
             continue
         inside = set(loop)
-        # Start at the function entry, an edge from outside the loop, or
-        # an instruction with no predecessor. Calls have no outgoing edge
-        # here, so also try the instruction after a call. If none qualify,
-        # start at the first instruction in the listing for this loop.
-        entries = [i for i in loop if i == 0 or any(b not in inside for b in before[i]) or not before[i] or
+        # Start at the function entry or wherever control enters the loop
+        # from outside. Calls have no outgoing edge here, so also try the
+        # instruction after a call. If none qualify, start at the first
+        # instruction in the listing for this loop.
+        entries = [i for i in loop if i == 0 or any(b not in inside for b in before[i]) or
                    code[i - 1][1].startswith("call")]
         kind, given_up = None, False
         for e in (entries or loop[:1]):
             walk = Walk(code, succ, joins, loop, e).run()
             given_up |= walk.gave_up
-            if walk.found == "endless" or (walk.found and kind is None):
-                kind = walk.found
+            kind = combine_findings(kind, walk.found)
         if kind:
-            rows.append((kind, name, code[loop[0]][0], len(loop),
-                         " | ".join((code[i][1] + " " + ",".join(code[i][2])).strip() for i in loop[:16])))
+            listing = [(code[i][1] + " " + ",".join(code[i][2])).strip() for i in loop[:MAX_LISTING_INSTRUCTIONS]]
+            rows.append((kind, name, code[loop[0]][0], len(loop), " | ".join(listing)))
         elif given_up:
             gave_up += 1
     return rows, gave_up
@@ -579,8 +626,10 @@ def object_loops(path, objdump="objdump"):
 
 
 def reader(objdump="objdump"):
-    """What reads the objects, as one word that changes with it: this file's
-    own bytes and the disassembler's file (its real place, size and time)."""
+    """Return the hash that identifies the reader in the cache.
+    Hash this script's bytes and the disassembler's resolved path.
+    Include the disassembler's file size and modification time when
+    available."""
     place = os.path.realpath(shutil.which(objdump) or objdump)
     try:
         st = os.stat(place)

@@ -1,7 +1,12 @@
-/* port: the host side of the native networking on a POSIX host
-   (online_host_system.h; online_host.c has the part that every host shares,
-   and online_host_windows.c is this file's twin for Windows). Host code.
-   Built only with PORT_ONLINE_NATIVE, and empty on Windows. */
+/* port: implements the native network calls on a POSIX host.
+   Start with port_net_socket to see how the game gets a socket.
+   port_net_host_send_frame and port_net_host_read_frame handle datagrams.
+   port_net_host_wait checks which sockets are ready. The last two sections
+   list network interfaces and supply random bytes.
+
+   online_host_system.h describes the host calls. online_host.c holds the
+   shared code and online_host_windows.c handles Windows. This is host code.
+   It builds only with PORT_ONLINE_NATIVE and is empty on Windows. */
 
 #if defined(PORT_ONLINE_NATIVE) && !defined(_WIN32)
 
@@ -12,8 +17,13 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#ifdef __APPLE__
+#include <net/if_dl.h> /* a card's hardware address */
+#else
 #include <netpacket/packet.h>
+#endif
 #include <poll.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -78,7 +88,8 @@ union port_net_host_address
 	struct sockaddr_storage storage;
 };
 
-/* the host's address for a plain one; 0 for a family it cannot take */
+/* Converts address to the host's format in host and returns its size
+   in bytes. Returns 0 for a null address or an unsupported family. */
 static socklen_t port_net_to_host(const struct port_net_address *address, union port_net_host_address *host)
 {
 	memset(host, 0, sizeof(*host));
@@ -189,8 +200,23 @@ int PORT_NET_CALL port_net_receive(int s, void *buffer, int length)
 	return read < 0 ? port_net_failed() : (int)read;
 }
 
-/* a datagram is the header and the game's bytes, gathered and scattered
-   in one call each, so neither is copied */
+/* Describe a datagram without copying its header or payload. Send uses
+   the destination's length and receive offers room for any source. */
+static void port_net_frame_message(struct msghdr *message, struct iovec parts[2],
+	union port_net_host_address *host, socklen_t host_length,
+	const struct port_net_frame *frame, const void *buffer, int length)
+{
+	parts[0].iov_base = (void *)frame;
+	parts[0].iov_len = PORT_NET_FRAME_SIZE;
+	parts[1].iov_base = (void *)buffer;
+	parts[1].iov_len = (size_t)length;
+	memset(message, 0, sizeof(*message));
+	message->msg_name = &host->any;
+	message->msg_namelen = host_length;
+	message->msg_iov = parts;
+	message->msg_iovlen = 2;
+}
+
 int port_net_host_send_frame(int s, const struct port_net_frame *frame, const void *buffer,
 	int length, const struct port_net_address *to)
 {
@@ -201,15 +227,7 @@ int port_net_host_send_frame(int s, const struct port_net_frame *frame, const vo
 	ssize_t sent;
 	if (!host_length)
 		return port_net_fail(PORT_NET_ERROR_OTHER);
-	parts[0].iov_base = (void *)frame;
-	parts[0].iov_len = PORT_NET_FRAME_SIZE;
-	parts[1].iov_base = (void *)buffer;
-	parts[1].iov_len = (size_t)length;
-	memset(&message, 0, sizeof(message));
-	message.msg_name = &host.any;
-	message.msg_namelen = host_length;
-	message.msg_iov = parts;
-	message.msg_iovlen = 2;
+	port_net_frame_message(&message, parts, &host, host_length, frame, buffer, length);
 	sent = sendmsg(s, &message, MSG_NOSIGNAL);
 	if (sent < 0)
 		return port_net_failed();
@@ -224,15 +242,7 @@ int port_net_host_read_frame(int s, struct port_net_frame *frame, void *buffer,
 	struct msghdr message;
 	ssize_t read;
 	memset(&host, 0, sizeof(host));
-	parts[0].iov_base = frame;
-	parts[0].iov_len = PORT_NET_FRAME_SIZE;
-	parts[1].iov_base = buffer;
-	parts[1].iov_len = (size_t)length;
-	memset(&message, 0, sizeof(message));
-	message.msg_name = &host.any;
-	message.msg_namelen = sizeof(host);
-	message.msg_iov = parts;
-	message.msg_iovlen = 2;
+	port_net_frame_message(&message, parts, &host, sizeof(host), frame, buffer, length);
 	read = recvmsg(s, &message, no_wait ? MSG_DONTWAIT : 0);
 	if (read < 0)
 		return port_net_failed();
@@ -338,8 +348,10 @@ int port_net_host_wait(int count, const int *sockets, const unsigned char *wante
 		socklen_t length = sizeof(pending);
 		if (events & POLLNVAL)
 			return port_net_record(PORT_NET_ERROR_OTHER, EBADF);
-		/* a connection attempt that failed: the host reports it as an
-		   error (and as writable); the game wants it in the error set only */
+		/* Report a failed connection attempt as an error if requested.
+		   The host can also mark the socket writable. Suppress that
+		   result so the game does not take the failure for success.
+		   Check read readiness separately. */
 		if ((events & POLLERR) || ((wanted[i] & PORT_NET_ERROR) && (events & POLLOUT) &&
 			getsockopt(sockets[i], SOL_SOCKET, SO_ERROR, &pending, &length) == 0 && pending))
 		{
@@ -364,8 +376,9 @@ int port_net_host_is_datagram(int s)
 
 /* ---- the interfaces ---- */
 
-/* a datagram socket pointed at the other address, which sends nothing, is
-   given the one it would send from */
+/* Finds the local IPv4 address the host uses to reach to. Returns 0
+   with that address in from, or -1 on failure. Connecting a datagram
+   socket lets the host choose the address without sending anything. */
 int port_net_host_way_to(const unsigned char *to, unsigned char *from)
 {
 	struct sockaddr_in host;
@@ -398,6 +411,37 @@ static const unsigned char *port_net_interface(const struct ifaddrs *entry)
 	return (const unsigned char *)&((const struct sockaddr_in *)entry->ifa_addr)->sin_addr;
 }
 
+/* Copies the IPv4 address in MASK, an interface's netmask, to BYTES. */
+static void port_net_copy_ipv4_mask(const struct sockaddr *mask, unsigned char *bytes)
+{
+	const struct sockaddr_in *ipv4 = (const struct sockaddr_in *)mask;
+#ifdef __APPLE__
+	/* macOS cuts a mask off after its last byte that is not 0, and the length says where */
+	int mask_bytes = ipv4->sin_len - (int)offsetof(struct sockaddr_in, sin_addr);
+	memset(bytes, 0, 4);
+	if (mask_bytes > 0)
+		memcpy(bytes, &ipv4->sin_addr, mask_bytes < 4 ? (size_t)mask_bytes : 4);
+#else
+	memcpy(bytes, &ipv4->sin_addr, 4);
+#endif
+}
+
+/* The six bytes of the hardware address in ENTRY, or NULL when it holds none. */
+static const unsigned char *port_net_hardware_address(const struct ifaddrs *entry)
+{
+#ifdef __APPLE__
+	const struct sockaddr_dl *hardware = (const struct sockaddr_dl *)entry->ifa_addr;
+	if (!hardware || hardware->sdl_family != AF_LINK || hardware->sdl_alen != 6)
+		return NULL;
+	return (const unsigned char *)LLADDR(hardware);
+#else
+	const struct sockaddr_ll *hardware = (const struct sockaddr_ll *)entry->ifa_addr;
+	if (!hardware || hardware->sll_family != AF_PACKET || hardware->sll_halen != 6)
+		return NULL;
+	return hardware->sll_addr;
+#endif
+}
+
 int port_net_host_cards(struct port_net_card *cards, int room)
 {
 	struct ifaddrs *list, *entry;
@@ -412,7 +456,7 @@ int port_net_host_cards(struct port_net_card *cards, int room)
 		memset(&cards[count], 0, sizeof(cards[count]));
 		memcpy(cards[count].address, own, 4);
 		if (entry->ifa_netmask && entry->ifa_netmask->sa_family == AF_INET)
-			memcpy(cards[count].mask, &((const struct sockaddr_in *)entry->ifa_netmask)->sin_addr, 4);
+			port_net_copy_ipv4_mask(entry->ifa_netmask, cards[count].mask);
 		port_net_card_broadcast(&cards[count++], (entry->ifa_flags & IFF_BROADCAST) != 0);
 	}
 	freeifaddrs(list);
@@ -428,13 +472,16 @@ int port_net_host_hardware(unsigned char *addresses, int room)
 	/* the hardware address is in an entry of its own, with the card's name */
 	for (entry = list; entry && count < room; entry = entry->ifa_next)
 	{
-		const struct sockaddr_ll *hardware = (const struct sockaddr_ll *)entry->ifa_addr;
-		if (!hardware || hardware->sll_family != AF_PACKET || hardware->sll_halen != 6)
+		const unsigned char *hardware = port_net_hardware_address(entry);
+		if (!hardware)
 			continue;
-		for (other = list; other && !(port_net_interface(other) && !strcmp(other->ifa_name, entry->ifa_name)); other = other->ifa_next)
-			;
+		for (other = list; other; other = other->ifa_next)
+		{
+			if (port_net_interface(other) && !strcmp(other->ifa_name, entry->ifa_name))
+				break;
+		}
 		if (other)
-			memcpy(addresses + 6 * count++, hardware->sll_addr, 6);
+			memcpy(addresses + 6 * count++, hardware, 6);
 	}
 	freeifaddrs(list);
 	return count;

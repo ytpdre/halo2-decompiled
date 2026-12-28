@@ -8,24 +8,31 @@
 
    The console's pad gives a stick's place as -32768 to 32767 on each axis, up
    and right positive, and a trigger's as 0 to 255. A PC's pads have 256, 65536
-   or 65535 steps to an axis, y down, and 256 or 1024 to a trigger. A NOTE line
-   for each kind says how far the push is from the console's at the worst
-   place. */
+   or 65535 steps to an axis, y down, and 256 or 1024 to an analog trigger.
+   Some triggers are buttons.
+
+   The console's axes come to their ends before the stick comes to its edge.
+   The runtime gives today's round sticks that reach (stick_reach.h), so past
+   four fifths of the way a number may be up to a tenth further on. The NOTE
+   for each kind gives the largest error in the stick reading and the push.
+   Values between the console's result and the result with the full extra
+   reach count as zero error.
+
+   Start at check_kind for the order of the tests and g_kinds for the five
+   layouts. The tests also check for a full push in every direction at the
+   edge of a round stick and check which buttons give black and white. */
 
 #include "test.h"
 #include "test_root.h"
 #include "host_input.h"
 #include "globals.h"
 #include "input_gamepads.h"
+#include "input_gamepad_mapping.h"
+#include "test_event.h"
+#include "stick_reach.h"
+#include <math.h>
 
-extern "C" int __cdecl socketpair(int domain, int type, int protocol, int fds[2]);
-extern "C" int __cdecl write(int fd, const void *data, unsigned int size);
 extern "C" int __cdecl close(int fd);
-
-/* the game's functions this file calls */
-bool input_open_devices(void);
-void input_update_all(void);
-void input_apply_layouts(void);
 
 /* what the two files need from the rest of the game */
 void input_on_gamepad_change(dword)
@@ -53,7 +60,7 @@ enum { STEP_FRONT = 0x38, STEP_LEFT = 0x3c, TURN_LEFT = 0x40, TURN_UP = 0x44, LE
 
 enum
 {
-	EV_SYN = 0, EV_KEY = 1, EV_ABS = 3,
+	EV_SYN = 0, EV_KEY = 1, EV_ABS = 3, SYN_REPORT = 0,
 	BTN_A = 0x130, BTN_B, BTN_C, BTN_X, BTN_Y, BTN_Z, BTN_TL, BTN_TR, BTN_TL2, BTN_TR2, BTN_SELECT, BTN_START,
 	ABS_X = 0, ABS_Y = 1, ABS_Z = 2, ABS_RX = 3, ABS_RY = 4, ABS_RZ = 5, ABS_GAS = 9, ABS_BRAKE = 10
 };
@@ -99,11 +106,11 @@ extern "C" int __cdecl TEST_PASTE(__wrap_, HOST_IOCTL)(int fd, unsigned long req
 	const kind *k = g_kind;
 	if (number == 0x4502) /* EVIOCGID */
 	{
-		unsigned short *id = (unsigned short *)argument;
-		id[0] = 3;
-		id[1] = k->vendor;
-		id[2] = 1;
-		id[3] = 1;
+		host_input_id *id = (host_input_id *)argument;
+		id->bustype = HOST_BUS_USB;
+		id->vendor = k->vendor;
+		id->product = 1;
+		id->version = 1;
 		return 0;
 	}
 	if (number == 0x4521) /* EVIOCGBIT(EV_KEY) */
@@ -133,13 +140,13 @@ extern "C" int __cdecl TEST_PASTE(__wrap_, HOST_IOCTL)(int fd, unsigned long req
 	}
 	if (number >= 0x4540 && number < 0x4580) /* EVIOCGABS */
 	{
-		long *info = (long *)argument;
+		host_absinfo *info = (host_absinfo *)argument;
 		const int axis = (int)number - 0x4540;
 		const bool trigger = axis == k->left_trigger || axis == k->right_trigger;
-		test_fill(info, 0, 24);
-		info[1] = trigger ? 0 : k->minimum;
-		info[2] = trigger ? k->trigger : k->maximum;
-		info[0] = g_said[axis];
+		test_fill(info, 0, sizeof(*info));
+		info->minimum = trigger ? 0 : k->minimum;
+		info->maximum = trigger ? k->trigger : k->maximum;
+		info->value = g_said[axis];
 		return 0;
 	}
 	return -1;
@@ -148,14 +155,12 @@ extern "C" int __cdecl TEST_PASTE(__wrap_, HOST_IOCTL)(int fd, unsigned long req
 
 /* ---- a number sent, and what the game has of it ---- */
 
-#include "test_event.h"
-
 static DWORD g_counter;
 static HANDLE g_reader;
 
-/* one event and its report, and then the runtime's state with it (the
-   game's own read takes it unless the backend's thread is at it just then);
-   false when it has not come in 2000 tries */
+/* Send a sample and its SYN_REPORT in one write. Return true if the state
+   changes within 2000 tries. The game's read usually takes the sample
+   immediately, so wait only if the backend thread is still reading it. */
 static bool give(int type, int code, long value, XINPUT_STATE *state)
 {
 	host_input_event events[2];
@@ -163,14 +168,16 @@ static bool give(int type, int code, long value, XINPUT_STATE *state)
 	events[0].type = (unsigned short)type;
 	events[0].code = (unsigned short)code;
 	events[0].value = value;
+	events[1].type = EV_SYN;
+	events[1].code = SYN_REPORT;
 	if (type == EV_ABS)
 		g_said[code] = value;
 	write(g_other, events, sizeof(events));
 	for (long i = 0; i < 2000; i++)
 	{
-		if (SUCCEEDED(XInputGetState(g_reader, state)) && state->port_unknown00 != g_counter)
+		if (SUCCEEDED(XInputGetState(g_reader, state)) && state->port_change_count != g_counter)
 		{
-			g_counter = state->port_unknown00;
+			g_counter = state->port_change_count;
 			return true;
 		}
 		if (i > 20)
@@ -184,12 +191,18 @@ static double absolute(double value)
 	return value < 0 ? -value : value;
 }
 
-/* what the console's game makes of a stick's place, -1 to 1, on one axis
-   with the other at rest: the pad's number, then input_read_gamepads's dead
-   zone, then input_apply_layouts's step to 1 */
-static double console_push(double place)
+/* the console's pad's number at a place, -1 to 1, cut as the device's */
+static long console_number(double place)
 {
-	long number = (long)(place * 32767.5 + 32768.0) - 32768;
+	const long number = (long)(place * 32767.5 + 32768.0) - 32768;
+	return number < -32768 ? -32768 : number > 32767 ? 32767 : number;
+}
+
+/* what the console's game makes of a stick's number on one axis with the
+   other at rest: input_read_gamepads's dead zone, then input_apply_layouts's
+   step to 1 */
+static double console_push(long number)
+{
 	if (number > 9000)
 		number = (number - 9000) * 32767 / 23767;
 	else if (number < -9000)
@@ -200,24 +213,32 @@ static double console_push(double place)
 	return push < -1 ? -1 : push > 1 ? 1 : push;
 }
 
-/* one axis from end to end. sign: 1 when the device's highest number is the
-   game's positive end; offset: where input_apply_layouts leaves the push, and
-   its own sign */
+/* how far VALUE lies outside of the two others, which come in either order */
+static double outside(double value, double one, double other)
+{
+	const double least = one < other ? one : other, most = one < other ? other : one;
+	return value < least ? least - value : value > most ? value - most : 0;
+}
+
+/* Results for one stick axis. came means every sample in the sweep arrives.
+   ends means both extremes give the full stick value and push. rest means
+   the middle gives no push. even means that as the device value increases,
+   the push never decreases on an X axis or increases on a Y axis. */
 struct sweep
 {
 	bool came, ends, rest, even;
-	double worst;    /* the push's distance from the console's, the worst place */
-	long number_off; /* the same of the number the game reads, before its dead zone */
-	double first;    /* the nearest place tried that pushes right or up, as a part of the way */
+	double worst;      /* largest distance outside the allowed range of pushes */
+	double number_off; /* largest distance outside the allowed range of stick readings before the dead zone */
+	double first;      /* the nearest place tried that pushes right or up, as a part of the way */
 };
 
 static sweep sweep_axis(int code, int axis_index, int sign, int offset, int push_sign)
 {
 	const kind *k = g_kind;
 	const long steps = k->maximum - k->minimum, middle = (k->minimum + k->maximum + 1) / 2;
-	const long by = steps > 4096 ? 7 : 1; /* (every seventh of 65536 is every kind of rounding) */
+	const long by = steps > 4096 ? 7 : 1; /* Sample every seventh value on the two large ranges. The loop always includes both ends. */
 	const double step = 2.0 / steps;
-	sweep result = { true, true, true, true, 0.0, 0, 2.0 };
+	sweep result = { true, true, true, true, 0.0, 0.0, 2.0 };
 	XINPUT_STATE state;
 	double last = sign > 0 ? -2.0 : 2.0;
 	for (long value = k->minimum;; value = value + by < k->maximum ? value + by : k->maximum)
@@ -227,10 +248,11 @@ static sweep sweep_axis(int code, int axis_index, int sign, int offset, int push
 		input_apply_layouts();
 		const short number = (&state.Gamepad.sThumbLX)[axis_index];
 		const double place = sign * ((value - k->minimum) * step - 1.0), push = push_sign * pushed(offset);
-		/* the console's pad at this place, its number cut as the device's */
-		const long console = (long)(place * 32767.5 + 32768.0) - 32768;
-		const long off = number > console ? number - console : console - number;
-		const double wrong = absolute(push - console_push(place));
+		/* the console's pad at this place, and with all the reach that the runtime may give there */
+		const long console = console_number(place);
+		const long furthest = console_number(absolute(place) > PORT_STICK_PLAIN ? place * PORT_STICK_REACH : place);
+		const double off = outside(number, console, furthest);
+		const double wrong = outside(push, console_push(console), console_push(furthest));
 		if (off > result.number_off)
 			result.number_off = off;
 		if (wrong > result.worst)
@@ -245,12 +267,64 @@ static sweep sweep_axis(int code, int axis_index, int sign, int offset, int push
 		if (!result.came || value == k->maximum)
 			break;
 	}
-	/* back to the middle, which the steps above may have passed over */
+	/* Check the middle separately because the sweep can skip it. */
 	give(EV_ABS, code, middle, &state);
 	input_update_all();
 	input_apply_layouts();
 	result.rest = pushed(offset) == 0;
 	return result;
+}
+
+/* sends a stick's place on one axis, -1 to 1 and up or right positive, unless the device is there already */
+static void push_axis(int code, int sign, double place)
+{
+	const double middle = (g_kind->minimum + g_kind->maximum) / 2.0, half = (g_kind->maximum - g_kind->minimum) / 2.0;
+	const double exact = middle + sign * place * half;
+	const long value = (long)(exact < 0 ? exact - 0.5 : exact + 0.5);
+	XINPUT_STATE state;
+	if (value != g_said[code])
+		give(EV_ABS, code, value, &state);
+}
+
+/* how fast the view turns on its quicker axis, 1 at most:
+   player_control_read_gamepad stretches a push once more where both axes are past a tenth */
+static double quicker_turn(double side, double up)
+{
+	const double x = absolute(side), y = absolute(up), longer = x > y ? x : y;
+	const double shorter = x > y ? y : x, slope = shorter > 0.1 ? shorter / longer : 0;
+	const double turn = longer * sqrt(1 + slope * slope);
+	return turn < 1 ? turn : 1;
+}
+
+/* A round stick at its edge, a direction for each degree: the game has to
+   make a full push of every one, as it does of the console's pad's */
+static void check_round_sticks(const kind *k)
+{
+	double least_step = 2, least_turn = 2;
+	int step_at = 0, turn_at = 0;
+	for (int degree = 0; degree < 360; degree++)
+	{
+		const double across = cos(degree * 3.14159265358979 / 180), up = sin(degree * 3.14159265358979 / 180);
+		push_axis(ABS_X, 1, across);
+		push_axis(ABS_Y, -1, up);
+		push_axis(k->right_x, 1, across);
+		push_axis(k->right_y, -1, up);
+		input_update_all();
+		input_apply_layouts();
+		const double front = pushed(STEP_FRONT), left = pushed(STEP_LEFT);
+		const double step = sqrt(front * front + left * left), turn = quicker_turn(pushed(TURN_LEFT), pushed(TURN_UP));
+		if (step < least_step)
+			least_step = step, step_at = degree;
+		if (turn < least_turn)
+			least_turn = turn, turn_at = degree;
+	}
+	TEST_CHECK("input_apply_layouts", "a round stick at its edge walks at full speed in every direction", least_step > 0.999);
+	TEST_CHECK("input_apply_layouts", "and turns the view at full speed in every direction", least_turn > 0.999);
+	printf("NOTE  a round stick at its edge: the least step %.3f at %d degrees, the least turn %.3f at %d\n", least_step, step_at,
+		least_turn, turn_at);
+	const int sticks[4] = { ABS_X, ABS_Y, k->right_x, k->right_y };
+	for (int i = 0; i < 4; i++)
+		push_axis(sticks[i], 1, 0);
 }
 
 /* Returns the trigger value the game should see, with the rest range in input.c counted as zero. */
@@ -261,13 +335,10 @@ static long trigger_place(long place)
 
 static void plug_in()
 {
-	int fds[2];
 	XINPUT_STATE state;
-	socketpair(1, 1, 0, fds);
+	g_device = open_event_stream(&g_other);
 	test_fill(g_said, 0, sizeof(g_said));
-	g_other = fds[1];
-	g_device = fds[0];
-	TEST_CHECK("port_evdev_attach", "the pad gets the first port", port_evdev_attach(fds[0]) == 0);
+	TEST_CHECK("port_evdev_attach", "the pad gets the first port", port_evdev_attach(g_device) == 0);
 	for (long i = 0; i < 400 && !input_current_buttons_and_sticks(0); i++)
 	{
 		input_update_all();
@@ -276,7 +347,7 @@ static void plug_in()
 	g_reader = XInputOpen(XDEVICE_TYPE_GAMEPAD, 0, XDEVICE_NO_SLOT, NULL);
 	g_counter = 0;
 	XInputGetState(g_reader, &state);
-	g_counter = state.port_unknown00;
+	g_counter = state.port_change_count;
 	input_update_all();
 	input_apply_layouts();
 	TEST_CHECK("port_evdev_attach", "nothing is pushed or pressed before its first event", input_current_buttons_and_sticks(0) &&
@@ -296,8 +367,7 @@ static void check_sticks(const kind *k)
 	const sweep turn = sweep_axis(k->right_x, 2, 1, TURN_LEFT, -1), up = sweep_axis(k->right_y, 3, -1, TURN_UP, 1);
 	const sweep *all[4] = { &right, &front, &turn, &up };
 	bool came = true, ends = true, rest = true, even = true, near_console = true, same_number = true;
-	double worst = 0;
-	long number_off = 0;
+	double worst = 0, number_off = 0;
 	/* the game's dead zone leaves 23767 of 32767 for the push, so a step of
 	   the device is that much more of it */
 	const double step = 2.0 / (k->maximum - k->minimum) * 32767 / 23767, one = 2.5 / 32767; /* (one count of the number is one or two of the push) */
@@ -318,11 +388,11 @@ static void check_sticks(const kind *k)
 	TEST_CHECK("input_apply_layouts", "a stick at an end is a full push, all four ways of both sticks", ends);
 	TEST_CHECK("input_apply_layouts", "a stick at rest is none", rest);
 	TEST_CHECK("input_apply_layouts", "a stick pushed further is never a smaller push", even);
-	TEST_CHECK("XInputGetState", "at every place the number is the console's pad's, to one count", same_number);
+	TEST_CHECK("XInputGetState", "at every place the number is the console's pad's, to one count, or near the edge within its reach", same_number);
 	TEST_CHECK("input_apply_layouts", "and so is the push the player moves and turns by", near_console);
 	TEST_CHECK("input_apply_layouts", "both sticks begin to push at the same place, right and up", absolute(right.first - front.first) <= step &&
 		absolute(turn.first - up.first) <= step && absolute(right.first - turn.first) <= step);
-	printf("NOTE  sticks: the number at most %ld off, the push at most %.6f; it begins at %.4f of the way to the right, %.4f up; "
+	printf("NOTE  sticks: the number at most %.0f off, the push at most %.6f; it begins at %.4f of the way to the right, %.4f up; "
 		"one step of the pad is %.4f of it\n", number_off, worst, right.first, front.first, step);
 }
 
@@ -386,6 +456,7 @@ static void check_kind(const kind *k)
 	printf("NOTE %s: %ld steps to an axis, %ld to a trigger\n", k->name, k->maximum - k->minimum + 1, k->trigger ? k->trigger + 1 : 2);
 	plug_in();
 	check_sticks(k);
+	check_round_sticks(k);
 	check_triggers(k);
 	check_black_and_white(k);
 	pull_out();

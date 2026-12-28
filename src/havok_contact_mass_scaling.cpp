@@ -1,5 +1,6 @@
 // @flags /O2 /arch:SSE /Gr
-/* Contact mass scales limit the effect of extreme mass ratios. */
+/* These functions detect extreme mass ratios and compute the inverse mass and inverse inertia
+   scales for a contact. Only body A's scale can decrease, even when A is already heavier. */
 
 #include "havok_body_mass.h"
 #include "base_definitions.h"
@@ -13,7 +14,8 @@
 // The minimum ratio takes its value at startup.
 real g_havok_minimum_mass_ratio = g_havok_mass_ratio_floor;
 
-// Returns true if numerator / denominator falls below the configured minimum or exceeds 16.
+// Returns true if both masses reach 0.001 and their ratio lies outside the allowed range.
+// The ratio is numerator / denominator. Its lower limit is configurable and its upper limit is 16.
 // Returns false if either mass is below 0.001.
 // @retail 0x181e90
 bool havok_mass_ratio_is_extreme(real numerator, real denominator)

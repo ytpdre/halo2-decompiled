@@ -11,12 +11,12 @@ static unsigned opened_channels;
 /* The device the speaker question opens (with the flag that turns the
    library's channel conversion off), and what it answers: the fewest and
    most channels, and the maps it offers (each a count and positions). */
-enum { own_channels = 0x20000 };
+enum { own_channels = 0x20000, fixed_channel_map = 1, max_offered_maps = 4 };
 static struct stand_in_stream asking;
 struct stand_in_shape { unsigned fewest, most; };
 struct stand_in_map { unsigned channels; unsigned position[8]; };
 struct stand_in_offered { int kind; struct stand_in_map map; };
-static struct stand_in_map offered_maps[4];
+static struct stand_in_map offered_maps[max_offered_maps];
 static unsigned offered_count;
 
 /* Reads the device's channel limits and speaker maps from SOUND_STAND_IN_SPEAKERS
@@ -31,7 +31,7 @@ static void device_setting(struct stand_in_shape *shape)
     char *end;
     shape->fewest = (unsigned)strtoul(setting, &end, 10);
     shape->most = *end == '-' ? (unsigned)strtoul(end + 1, &end, 10) : shape->fewest;
-    while (*end == '/' && offered_count < 4) {
+    while (*end == '/' && offered_count < max_offered_maps) {
         struct stand_in_map *map = &offered_maps[offered_count++];
         map->channels = numbers(end + 1, map->position);
         end = strchr(end + 1, '/');
@@ -43,9 +43,9 @@ static void device_setting(struct stand_in_shape *shape)
 int snd_pcm_open(struct stand_in_stream **out, const char *name, int direction, int mode)
 {
     char line[256];
+    snprintf(line, sizeof(line), "open %s %d %d", name, direction, mode);
     if (mode & own_channels) {
         const char *setting = speakers_setting();
-        snprintf(line, sizeof(line), "open %s %d %d", name, direction, mode);
         asked(line);
         stall("ask");
         if (refused("alsa") || (setting && !strcmp(setting, "fail")))
@@ -54,7 +54,6 @@ int snd_pcm_open(struct stand_in_stream **out, const char *name, int direction, 
         return 0;
     }
     setup();
-    snprintf(line, sizeof(line), "open %s %d %d", name, direction, mode);
     note(line);
     stall("open");
     if (refused("alsa") || (still_gone() && !lose_shape)) {
@@ -139,7 +138,7 @@ struct stand_in_offered **snd_pcm_query_chmaps(struct stand_in_stream *s)
     for (unsigned i = 0; maps && i < offered_count; ++i) {
         maps[i] = malloc(sizeof(**maps));
         if (maps[i]) {
-            maps[i]->kind = 1;
+            maps[i]->kind = fixed_channel_map;
             maps[i]->map = offered_maps[i];
         }
     }
@@ -154,8 +153,9 @@ void snd_pcm_free_chmaps(struct stand_in_offered **maps)
     free(maps);
 }
 
-/* The playback device's own map: the offered one of its channels (listed
-   in the device's calls), or NULL. */
+/* Returns a copy of the first offered map with the playback device's
+   channel count, or NULL if none matches or allocation fails.
+   Records the matching map in the device's list of calls. */
 struct stand_in_map *snd_pcm_get_chmap(struct stand_in_stream *s)
 {
     struct stand_in_shape shape;
@@ -233,8 +233,9 @@ int snd_pcm_close(struct stand_in_stream *s)
     return 0;
 }
 
-/* Not listed: it is called before a device opens and after it closed, and the
-   list goes with the device. */
+/* Accepts the error handler without installing it and returns 0.
+   The call stays out of the log because the log belongs to the device.
+   The library gets this call before the device opens and after it closes. */
 int snd_lib_error_set_handler(void *handler)
 {
     (void)handler;

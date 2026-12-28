@@ -1,12 +1,14 @@
-"""port/winplay/player/switches.py: operate switches named in the way file.
+"""port/winplay/player/switches.py: operate switches and try alternate routes from the way file.
 
 A "use" line names a switch for the current volume wait. A "press" line names one to operate along the way.
-The unit faces the switch, steps closer if necessary, holds the action button and waits for a response."""
+The unit faces the switch, steps closer if necessary, holds the action button and waits for a response.
+
+If a door stays shut, other_way() tries the next route an "or" line supplies for the same volume."""
 
 import math
 import struct
 
-from winplay.geometry import angles, flat, frame_to_world
+from winplay.geometry import flat, frame_to_world
 from winplay.player.common import (
     LEVEL_SEARCH_READS, MACHINE_AT, OBJECT_MACHINE, USE_AT, USE_HOLD, USE_PITCH, USE_WAIT)
 from winplay.player.pushes import held, reads_for
@@ -17,6 +19,7 @@ USE_TRIES, USE_REST = 4, 60.0   # presses per switch in reach, then seconds from
 # A change greater than PRESS_MOVED in its position counts as a response.
 OBJECT_SWITCH = 8
 PRESS_ROUND, PRESS_MOVED = 14.0, 0.01
+PRESS_MOVES_KEPT = 4            # first objects whose movement the report and log describe
 PRESS_BACK = 1.0                # a unit this far from the way's place beside the switch goes back to it
 OTHER_WAYS = 12                 # so often in a life the way to a volume is changed for another at a shut door
 
@@ -51,11 +54,10 @@ class Switches:
                 return False
             note["presses"] = note["nearer"] = 0
         at = near[note["presses"] // USE_TRIES]
-        away, turned = flat(r["unit centre"], at), self.turns
-        self.turn_view(view, pad, now, second, r, at, "at a switch", "the switch")
-        if self.turns != turned:
+        away = flat(r["unit centre"], at)
+        tilt = self.turn_and_pitch((view, pad, now, second, r), at, away, "at a switch", "the switch")
+        if tilt is None:
             return True
-        tilt = math.degrees(math.atan2(at[2] - r["point"][2], max(away, 0.3))) - angles(r["direction"])[0]
         if abs(tilt) > USE_PITCH:
             self.tilt(view, pad, now, second, r, tilt)
         elif away > USE_AT and note["nearer"] < USE_TRIES:
@@ -81,7 +83,7 @@ class Switches:
                 continue
             centre, (on,) = struct.unpack_from("<3f", raw, MACHINE_AT["centre"]), struct.unpack_from(
                 "<f", raw, MACHINE_AT["open"])
-            if math.dist(centre, at) <= PRESS_ROUND and on == on and abs(on) < 1e3:
+            if math.dist(centre, at) <= PRESS_ROUND and abs(on) < 1e3:
                 got[index] = on
         return got
 
@@ -92,6 +94,7 @@ class Switches:
         for j, at in sorted((k.get("presses") or {}).items()):
             if at in self.pressed or j >= k["at"]:
                 continue
+            # A NaN proves neither that a switch is in reach (use_step) nor that we must walk back.
             if flat(u, at) > USE_NEAR or abs(u[2] - at[2]) > USE_RISE:
                 # (a fight or a weapon took the unit from it, or the way was joined past it)
                 if j != k.get("press back"):
@@ -99,18 +102,19 @@ class Switches:
                     self._row(second, "back to place %d of the way, for the switch beside it" % (j + 1), r)
                     return False
                 if flat(u, k["places"][j]) > PRESS_BACK:
-                    k["at"] = min(k["at"], j)
+                    k["at"] = j
                     return False
             note, on = self.press_note(k, at, second), self.moved_by(at)
             note.setdefault("was", on)
             moved = [i for i, share in on.items() if i in note["was"] and abs(share - note["was"][i]) > PRESS_MOVED]
             if note["presses"] and moved or note["over"]:
-                note["moved"] = moved[:4]
+                note["moved"] = moved[:PRESS_MOVES_KEPT]
                 self.pressed.add(at)
                 k["fails"] = k["stuck"] = k["tries"] = 0
                 self._row(second, "the switch beside the way was used %d time%s: %s" % (
                     note["presses"], "" if note["presses"] == 1 else "s", "; ".join("object %d went from %.2f to %.2f" % (
-                        i, note["was"][i], on[i]) for i in moved[:4]) or "nothing near it has moved, the way goes on"), r)
+                        i, note["was"][i], on[i]) for i in note["moved"]) or
+                    "nothing near it has moved, the way goes on"), r)
                 continue
             if self.work_switch(view, pad, now, second, r, [at], note):
                 return True

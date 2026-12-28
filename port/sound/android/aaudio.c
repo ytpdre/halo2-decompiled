@@ -10,6 +10,8 @@ static unsigned device_channels;
 /* A write that finds no room for so long has lost its device. A wireless
    headset can take some hundreds of milliseconds until it plays. */
 static const int64_t patience_ns = 2000000000;
+static const int64_t max_timestamp_age_ns = 1000000000;
+static const int64_t max_delay_frames = 2 * sound_output_rate;
 
 static void finish(int played)
 {
@@ -56,8 +58,9 @@ static int open_stream(unsigned channels)
 	return 1;
 }
 
-/* If six channels fail, open a stereo stream and mix down in play().
-   The mixer keeps all six channels. */
+/* Opens and starts an AAudio stream for the mixer's channel count.
+   Returns 1 if a stream starts and 0 otherwise. If six channels fail,
+   tries stereo and mixes down in play(). The mixer keeps all six channels. */
 int sound_aaudio_open(void)
 {
 	unsigned channels = sound_output_channels();
@@ -91,8 +94,12 @@ static int play(const int16_t *samples, unsigned frames)
 }
 
 /* Estimates how many frames remain unheard, including wireless headset delay.
-   Advances the last reported playback position using CLOCK_BOOTTIME, which runs through
-   the game's pauses (port/compat/not_x86/app_clock.h). A stream may have no timestamp at startup. */
+   Returns sound_host_unknown if either clock reading fails, the timestamp
+   is in the future or at least a second old, or the delay reaches two seconds.
+   A stream may have no timestamp at startup. A valid estimate below zero gives zero.
+
+   Advance the last reported playback position using CLOCK_BOOTTIME, which
+   runs through the game's pauses (port/compat/not_x86/app_clock.h). */
 static unsigned holding(void)
 {
 	int64_t place, at_ns;
@@ -102,7 +109,7 @@ static unsigned holding(void)
 		return sound_host_unknown;
 	int64_t since_ns = (int64_t)now.tv_sec * 1000000000 + now.tv_nsec - at_ns;
 	int64_t left = AAudioStream_getFramesWritten(stream) - place - since_ns / 1000 * sound_output_rate / 1000000;
-	int valid_estimate = since_ns >= 0 && since_ns < 1000000000 && left < 2 * sound_output_rate;
+	int valid_estimate = since_ns >= 0 && since_ns < max_timestamp_age_ns && left < max_delay_frames;
 	return !valid_estimate ? sound_host_unknown : left > 0 ? (unsigned)left : 0;
 }
 

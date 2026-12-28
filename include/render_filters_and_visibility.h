@@ -1,6 +1,8 @@
 /* Sets up shader passes and device state, loads the drawing data for a level and finds
-   the baked lighting at a point. Visibility tests measure how much of the water and
-   lens flares to show. Screen filters add blur, glow and fades. */
+   the baked lighting at a point. Visibility tests decide whether to draw water and
+   how far to fade lens flares in or out. Screen filters add blur, glow and fades.
+   The sections below run from material setup through level lighting, visibility,
+   lines and weather to filters. */
 
 #ifndef RENDER_FILTERS_AND_VISIBILITY_H
 #define RENDER_FILTERS_AND_VISIBILITY_H
@@ -46,8 +48,9 @@ extern bool g_immediate_draw_active;
 
 /* Shader passes and device state */
 
-/* Copies each material bitmap's tag, frame and detail bias into the shader state.
-   A missing bitmap selects the default from the render globals. */
+/* Copies the tag, frame and detail bias of material bitmaps into the material's texture slots.
+   The packed range selects entries in fixed_value_targets. Each entry names a source bitmap
+   and a destination texture slot. A missing bitmap selects the default from the render globals. */
 void __fastcall shader_state_load_bitmaps(s_render_reset_state *state, word const *range);
 
 /* Binds stages selected by texture_stage_mask. Animation wraps at the bitmap count.
@@ -60,8 +63,9 @@ void __fastcall shader_state_apply_samplers(s_render_reset_state const *state, w
 /* Writes the pass states selected by the packed starting index and count in *range. */
 void __stdcall shader_state_apply_render_states(s_render_reset_state const *source, word const *range);
 
-/* Puts the pixel program of a pass together from the combiner blocks that its switches select, and notes in
-   remapping the stage at which each part starts. */
+/* Builds the pixel program for a pass from the blocks selected by its switches.
+   Each block contains stages that mix colors or alpha values. The remapping array records
+   the first stage of each part of the program. */
 void __fastcall shader_state_build_combiners(s_render_reset_state *state);
 
 /* Puts back the render states that the current shader pass changed and forgets the pass and its textures. */
@@ -81,7 +85,8 @@ void __fastcall render_mode_end(void);
 
 /* Level geometry and lighting */
 
-/* Loads lightmap palettes and transparent planes and resets the weather for a new structure bsp. */
+/* Loads lightmap palettes and transparent planes and resets the weather for a new structure bsp
+   (a loaded section of the level). */
 void render_bsp_begin(void);
 
 /* Empties the table of transparent planes when a structure bsp is let go. */
@@ -99,27 +104,30 @@ void __fastcall spherical_harmonics_interpolate(
 
 /* Blends the nearest light sample with the nearest on the opposite side of the point.
    The point's projection onto the line between the samples sets the blend.
-   source has to be the samples of the current lightmap, since the count comes from there and only the
-   entries from source. Both searches stop at 1024 world units. The first defaults to sample zero.
-   Without an opposite sample, copies the first. Each color gets order squared coefficients, except
-   that animated lighting always copies nine. Animated lighting and the green fallback for missing
-   samples leave direction alone. */
+   source must be the samples of the current lightmap. The count comes from the lightmap
+   and the entries come from source. Both searches stop at 1024 world units. The first
+   defaults to sample zero. Without an opposite sample, the function copies the first.
+   Each stored sample has nine coefficients per color, so keep order at most 3 when
+   reading these samples. Allow order squared coefficients in each output array.
+   Animated lighting always needs room for nine per color, even for a smaller order.
+   Animated lighting and the green fallback for missing samples leave direction alone. */
 void __stdcall light_samples_evaluate_at_point(
 	s_light_sample_source const *source, real *red, real *green, real *blue, byte order,
 	vector3f *direction, point3f const *position);
 
 /* Visibility of water and lens flares */
 
-/* Marks all visibility slots as not asked for in the new frame. A slot that nobody asks for again is
-   released by visibility_slots_read_results. The unused frame modes may draw the same frame once more
-   and read no results. */
+/* Marks all visibility slots as not requested in the new frame. When visibility_slots_read_results
+   reads a view's results, it releases that view's unrequested slots. The unused frame modes may
+   draw the same frame once more and read no results. */
 void __fastcall visibility_slots_begin_frame(void);
 
 /* Selects the view for the slots. Disabled tests or a depth layer release the slots.
    Passing NONE leaves the slots and the selection alone. */
 void __fastcall visibility_slots_begin_view(long view_index);
 
-/* Reads tests from two frames ago at most once per view per frame. Water takes the measured
+/* Reads the test set assigned to the view two frames ago, at most once per view per frame.
+   A result can be older if a pending test prevented a new one. Water takes the measured
    fraction directly. Flares fade toward it. Releases slots the view no longer requests. */
 void __fastcall visibility_slots_read_results(void);
 
@@ -128,17 +136,23 @@ void __fastcall visibility_slots_read_results(void);
    without a match, disabled tests, no current view, a scaled frame or a depth layer. */
 long __fastcall visibility_slot_find_or_add(s_slot_key *key, const void *data, long size);
 
-/* Multiplies this slot's visibility by the linked slot's fraction when read. NONE clears the link.
-   Ignores invalid indices and requests outside an active player view. */
+/* Stores linked_index as the link of slot_index. Passing NONE for linked_index clears the link.
+   When the link is used, visibility_slot_get_fraction multiplies the fraction of slot_index
+   by the fraction of linked_index. Ignores invalid indices and requests outside an active player view. */
 void __fastcall visibility_slot_set_link(long linked_index, long slot_index);
 
-/* Returns a fraction in [0, 1], or 1 for an invalid or unused slot. Unless skip_link is set,
-   includes a valid, used slot of the same view if that slot has no further link. */
+/* Returns the visible fraction in [0, 1], or 1 if the slot has no owner or nobody requests
+   it this frame. Unless skip_link is set, multiplies the result by the linked slot's fraction.
+   The linked slot must also have an owner and a request this frame. It must belong to the
+   same view and have no link of its own. */
 real __fastcall visibility_slot_get_fraction(s_visibility_slot *slot, bool skip_link);
 
 /* Requests a visibility test and returns true if the renderer should draw this view's water.
-   The draw callback gets the address of the water state. The result is false without a slot
-   or when the test bit from two frames ago is set and the slot's stored visible fraction is zero. */
+   water_state holds the address of the water plane. All water requests for a view share one slot.
+   The draw callback gets a pointer to the address saved by the first request that frame.
+   The result is false without a slot. It is also false when the slot's bit
+   is set in the test set used two frames ago and its stored visible fraction is zero.
+   The bit stays set until the slot is released. A pending test leaves the stored fraction unchanged. */
 bool __stdcall water_test_visibility(dword water_state);
 
 /* Immediate drawing and weather */
@@ -151,8 +165,8 @@ void __fastcall immediate_draw_line_strip(color4f const *color, short_point2d co
 void __fastcall immediate_draw_finish(void);
 
 /* Selects the weather pixel shader and always returns true.
-   It draws plain lines when lines is set and textured points otherwise. */
-bool __fastcall weather_particles_set_shader(bool alternate);
+   Lines use the vertex color alone. Points multiply it by the color of the texture. */
+bool __fastcall weather_particles_set_shader(bool lines);
 
 /* Timed effects and screen filters */
 
@@ -164,30 +178,37 @@ real __fastcall timed_effect_get_value(long index);
    means that a value is not set. */
 void __fastcall bloom_overrides_allocate(void);
 
-/* Sets up a brightness measurement using 30 percent red, 59 percent green and 11 percent blue.
-   Ignores context and returns true. */
+/* Sets up the brightness measurement and always returns true so the screen quad draws.
+   Uses 30 percent red, 59 percent green and 11 percent blue. Ignores context. */
 bool __stdcall luminance_filter_set_states(void *context);
 
 /* Draws the saved screen with opacity equal to strength capped at 1 raised to a nonnegative exponent.
    Nonpositive strength skips the draw. */
 void __stdcall render_filter_fade_saved_frame(real strength, real exponent);
 
-/* Blurs the image along lines through its center. The sampling radius doubles each pass.
-   Different low and high values vary the weights with distance from the center.
-   Draws to target and alternate in turn (NONE reuses source).
-   Copies the result (source for zero passes) to output unless NONE. Returns the target holding the result. */
+/* Blurs the image along lines through its center. The radius argument sets how far the
+   samples move toward and away from the center. The spread doubles each pass.
+   low and high measure distance from the center. The distance reaches one at the
+   middle of an edge and stays at one farther out, including at the corners.
+   When low and high differ, the spread scales from zero at low to its full value at high.
+   Draws to target and alternate in turn. An alternate of NONE reuses source.
+   With zero passes the result is source. Unless output is NONE, copies the camera rectangle
+   of the result to output, even when full_surface is set.
+   Returns the target holding the result. */
 long __fastcall render_filter_radial_blur(
 	long count, long source, real radius, real low, real high, long target, long alternate, long output,
-	bool configure, bool full_surface, real scale);
+	bool configure, bool full_surface, real brightness_weight);
 
 /* Blurs the image by combining four samples around each pixel. Distortion sets their spread, which grows
    by a factor of 1 + falloff each pass. A fractional last pass narrows it.
    Targets and return value follow render_filter_radial_blur.
-   For both blurs full_surface selects the entire target. Configure sets the shader's brightness
-   weight from scale and its alpha boost from offset (zero for radial blur), each clamped to [0, 1]. */
+   For both blurs full_surface makes each blur pass cover the entire target.
+   When configure is set, the shader favors brighter samples according to brightness_weight
+   and multiplies mean alpha by 1 + alpha_boost.
+   Both values are clamped to [0, 1]. Radial blur uses an alpha boost of zero. */
 long __fastcall render_filter_blur(
 	long source, real passes, real distortion, real falloff, long target, long alternate, long output,
-	long configure, long full_surface, real scale, real offset);
+	long configure, long full_surface, real brightness_weight, real alpha_boost);
 
 /* Blurs the shadow of an object with two passes to give it soft edges. */
 void __fastcall shadow_map_blur(void);
@@ -197,11 +218,12 @@ void __fastcall shadow_map_blur(void);
    and blurred images. Does nothing if neither count is positive. */
 void __stdcall render_filter_depth_of_field(real near_passes, real far_passes, real depth);
 
-/* Blurs brightness above the threshold and adds the glow back at the given strength (0 to 1).
+/* Adds a glow from blurred color above the threshold and any glow mask in the view's alpha.
+   Strength (0 to 1) scales the color. The mask can still produce a glow at zero strength.
    Blend reduces glow over bright colors. Discarding the destination leaves just the glow.
-   Cutscene settings can override the arguments. */
+   Cutscene settings can override the arguments and set the mask's contribution. */
 void __stdcall render_filter_bloom(
-	real passes, real brightness_threshold, real strength, real falloff, real scale,
+	real passes, real brightness_threshold, real strength, real falloff, real brightness_weight,
 	bool blend, bool discard_destination);
 
 #endif

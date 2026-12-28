@@ -1,6 +1,7 @@
 /* port: who kills its own team is put out of the game, in the full house
    (PORT_TEST_SCENE 6). full_house_test.cpp includes this file and nothing else
-   does.
+   does. Start with boot_host_frame for the positions and boot_pad for the attack
+   and the victim's request to remove the betrayer.
 
    In a game of teams the game counts, on the betrayer's own PC, how often its
    players killed one of their team; ten minutes take one off. With three on the
@@ -24,6 +25,8 @@ enum
 	BOOT_PUT_EVERY = 4000,		/* the host puts the two beside each other so often */
 	BOOT_ROUND = 12000,		/* in each round of so long, by the shared clock, */
 	BOOT_FIGHT = 8000,		/* the two fight for so long, and then run: a wall may be between them */
+	BOOT_ATTACK_CYCLE_MS = 1000,
+	BOOT_ATTACK_PRESS_MS = 800,
 	BOOT_HOLD_AFTER = 1000		/* a dead player's X stays up for so long before it goes down */
 };
 static const real BOOT_NEAR = 5.0f;	/* nearer than this the betrayer fires, and the other waits for it, */
@@ -45,43 +48,42 @@ static bool boot_pair(long *victim, long *betrayer)
 	return false;
 }
 
-/* the gamepad of the one who is killed or of the one who kills; everybody else
-   hurts nobody */
+/* Sets the victim's and betrayer's controls and stops the other players
+   from attacking while the pair exists. Outside the boot scene or without
+   a pair, it leaves the normal controls alone. */
 static void boot_pad(long local, s_pad_state *pad)
 {
 	static unsigned int dead_since;
-	long player = g_local_player_assignments ? g_local_player_assignments->entries[local] : NONE, victim, betrayer, unit;
+	long player = house_local_player(local), victim, betrayer, unit;
 	if (scene != SCENE_BOOT || player == NONE || !boot_pair(&victim, &betrayer))
 		return;
 	memset(pad->analog, 0, sizeof(pad->analog));
-	player &= 15;
 	if (player != victim && player != betrayer)
 		return;
 	if (voice_player_is_alive(player))
 		dead_since = 0;
 	else if (!dead_since)
 		dead_since = marked(port_link_test_milliseconds());
-	long who_asks;
-	if (player == victim && dead_since && game_engine_has_betrayal_prompt(player, &who_asks) &&
+	long prompted_betrayer;
+	if (player == victim && dead_since && game_engine_has_betrayal_prompt(player, &prompted_betrayer) &&
 		port_link_test_milliseconds() - dead_since > BOOT_HOLD_AFTER)
 		pad->analog[PAD_USE] = 255;
 	real at[3], there[3];
 	if (port_link_test_shared_milliseconds() % BOOT_ROUND >= BOOT_FIGHT || !player_unit_position(player, at) ||
 		!drawn_place(player == victim ? betrayer : victim, &unit, there) || separation(at, there) > BOOT_NEAR)
 		return;
-	vector3f along = {there[0] - at[0], there[1] - at[1], there[2] + FIRE_AIM - at[2] - EYES};
-	real away = sqrtf(along.i * along.i + along.j * along.j + along.k * along.k);
 	pad->left_x = pad->left_y = pad->right_x = pad->right_y = 0;
-	if (player != betrayer || away < 0.05f)
+	if (player != betrayer)
 		return;
-	along.i /= away;
-	along.j /= away;
-	along.k /= away;
+	vector3f along = aim_at_chest(at, there, EYES);
+	real away;
+	if (!normalize_aim(along, &away))
+		return;
 	look_along(local, &along);
 	/* its rounds do not last for three: it goes up to the other as it fires */
 	if (away > BOOT_BLOW)
 		pad->left_y = 32767;
-	if (port_link_test_milliseconds() % 1000 < 800)
+	if (port_link_test_milliseconds() % BOOT_ATTACK_CYCLE_MS < BOOT_ATTACK_PRESS_MS)
 		pad->analog[away > BOOT_BLOW ? PAD_FIRE : PAD_BLOW] = 255;
 }
 

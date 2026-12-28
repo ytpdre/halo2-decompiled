@@ -24,15 +24,20 @@ bool __fastcall main_has_pending_request(void);
 void __fastcall main_perform_level_restart(void);
 
 /* Checks the player's request and returns true if it schedules a revert.
-   The cutscene must allow the revert and any required wait for the next map must be over.
-   The player request is always cleared. An accepted request keeps revert sounds and drops cinematic music. */
+   The cutscene must allow the revert. If it requires a check of the next campaign map,
+   the check rejects the request while the map is pending. The map stops being pending
+   when it is cached or three copy attempts fail.
+   A missing map counts as pending even before its copy enters the queue.
+   The player request is always cleared. An accepted request keeps ordinary music and looping sounds
+   whose class uses separate front and rear effect levels. It drops cinematic music. */
 bool __fastcall main_start_player_revert(void);
 
 /* Records a load error and requests an unload without a replacement map. Resets the session manager during a
    game or match. */
 void __fastcall main_request_map_unload(void);
 
-/* Cancels any active map copy and waits for saved game storage to go idle before launching another program. */
+/* Marks any active map copy for cleanup and waits for saved game storage to go idle before launching
+   another program. It does not wait for the map copy to finish cleanup. */
 void __fastcall main_finish_background_work(void);
 
 /* Requests a checkpoint for the next pass. In a campaign, clears the HUD messages, plays the save sound
@@ -44,7 +49,7 @@ void __fastcall main_request_checkpoint_save(void);
    the usual completion message. */
 void __fastcall main_ask_to_change_bsp(short bsp_index);
 
-/* Requests a profile save and tells the first local campaign player that saving has started.
+/* Requests a profile save. In a running campaign, the first local player gets a notice that saving has started.
    Repeated requests share the pending save and its notice. */
 void __fastcall main_request_profile_save(void);
 
@@ -53,7 +58,7 @@ void __fastcall main_request_profile_save(void);
 void __fastcall main_perform_checkpoint_save(void);
 
 /* Saves changed profiles and clears the pending request.
-   The first local campaign player gets the completion message. */
+   In a running campaign, the first local player gets the completion message. */
 void __fastcall main_perform_profile_save(void);
 
 /* Consumes a pending intro request and returns true if a movie is playing for the menu to wait on. The launch

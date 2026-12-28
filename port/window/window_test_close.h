@@ -1,14 +1,15 @@
-/* port/window/window_test_close.h: tests in window_test.cpp for closing
-   the window, handling signals and processing events during a long frame.
-   Also checks what happens when the window is disabled or fails to open. */
+/* port/window/window_test_close.h tests how the window closes, handles
+   signals and processes events during a long frame in window_test.cpp.
 
-static void mode_close(bool quit)
+   Start with mode_close for a close or quit that ends the program.
+   mode_close_handler checks the window after the interrupt handler returns.
+   mode_signal sends an interrupt or termination signal directly.
+   mode_answer runs the tests for events during a long frame.
+   mode_without and mode_off cover a window that fails to open or is disabled. */
+
+/* Queue either a request to quit the program or a close for this window. */
+static void push_close(bool quit)
 {
-	start_input();
-	present_test_frame();
-	struct port_window_status status;
-	port_window_read_status(&status);
-	TEST_CHECK("close", "the window is open", status.state == PORT_WINDOW_OPEN);
 	if (quit)
 	{
 		library_event event;
@@ -18,6 +19,16 @@ static void mode_close(bool quit)
 	}
 	else
 		push_window(LIBRARY_CLOSE);
+}
+
+static void mode_close(bool quit)
+{
+	start_input();
+	present_test_frame();
+	struct port_window_status status;
+	port_window_read_status(&status);
+	TEST_CHECK("close", "the window is open", status.state == PORT_WINDOW_OPEN);
+	push_close(quit);
 	host_fflush(0);
 	present_test_frame();
 	/* the run must be over by now */
@@ -40,22 +51,29 @@ static void __cdecl count_interrupt(int number)
 	g_interrupts++;
 }
 
+/* Wait up to two seconds for the interrupt, which any thread in the process can take. */
+static void wait_for_interrupt()
+{
+	for (int i = 0; i < 200 && g_interrupts == 0; i++)
+		host_usleep(10000);
+}
+
 static void mode_close_handler(bool quit)
 {
 	struct port_window_status status;
-	host_handler before = host_signal(2, count_interrupt);
+	host_handler before = host_signal(HOST_SIGINT, count_interrupt);
 	start_input();
 	if (!open_window_and_pad(0))
 		return;
 	push_window(LIBRARY_FOCUS_GAINED);
 	present_test_frame();
 	TEST_CHECK("close", "the window library left the program's own interrupt handler in place",
-		host_signal(2, count_interrupt) == count_interrupt);
+		host_signal(HOST_SIGINT, count_interrupt) == count_interrupt);
 	void *window = test_window();
 	unsigned int flags = window ? g_window_flags(window) : 0;
 	port_window_read_status(&status);
 	TEST_CHECK("close", "before the close: the window open and shown, focused, the mouse's capture asked for",
-		status.state == PORT_WINDOW_OPEN && (flags & 0x4u) && !(flags & 0x8u) && status.focused == 1 &&
+		status.state == PORT_WINDOW_OPEN && (flags & LIBRARY_SHOWN) && !(flags & LIBRARY_HIDDEN) && status.focused == 1 &&
 		status.capture_wanted == 1 && status.hidden_at_close == 0);
 	host_usleep(30000);
 	push_key(KEY_W, true);
@@ -66,16 +84,8 @@ static void mode_close_handler(bool quit)
 	TEST_CHECK("close", "before the close: W, the left button, a wheel notch and the mouse's motion at the game's "
 		"read (the left stick up, the right trigger, Y, the right stick right)", read_pad(g_pad) &&
 		g_state.Gamepad.sThumbLY == 32767 && g_state.Gamepad.bAnalogButtons[7] == 255 &&
-		g_state.Gamepad.bAnalogButtons[3] == 255 && g_state.Gamepad.sThumbRX > 9000);
-	if (quit)
-	{
-		library_event event;
-		test_fill(&event, 0, sizeof(event));
-		event.kind = LIBRARY_QUIT;
-		push(&event);
-	}
-	else
-		push_window(LIBRARY_CLOSE);
+		g_state.Gamepad.bAnalogButtons[3] == 255 && g_state.Gamepad.sThumbRX > STICK_DEAD_ZONE);
+	push_close(quit);
 	/* in the same turn of the queue after the close: a key, a button, the
 	   full-screen key and the focus back */
 	unsigned long switches = status.switches;
@@ -85,20 +95,18 @@ static void mode_close_handler(bool quit)
 	push_window(LIBRARY_FOCUS_GAINED);
 	host_fflush(0);
 	present_test_frame();
-	/* the handler: the signal goes to the process, and any of its threads
-	   may take it */
-	for (int i = 0; i < 200 && g_interrupts == 0; i++)
-		host_usleep(10000);
+	wait_for_interrupt();
 	TEST_CHECK("close", "the program's own handler ran once at the close, and the close's call came back to the "
 		"program", g_interrupts == 1);
 	port_window_read_status(&status);
 	flags = window ? g_window_flags(window) : 0;
 	TEST_CHECK("close", "the window closed and hidden at once (the library's flags; the status says so)",
-		status.state == PORT_WINDOW_CLOSED && (flags & 0x8u) && !(flags & 0x4u) && status.hidden_at_close == 1);
+		status.state == PORT_WINDOW_CLOSED && (flags & LIBRARY_HIDDEN) && !(flags & LIBRARY_SHOWN) &&
+		status.hidden_at_close == 1);
 	TEST_CHECK("close", "the mouse let go, and not asked for again by the focus after the close",
 		status.focused == 0 && status.capture_wanted == 0 && status.captured == 0);
 	TEST_CHECK("close", "the full-screen key after the close switches nothing", status.switches == switches &&
-		status.fullscreen == 0 && !(flags & 0x1u));
+		status.fullscreen == 0 && !(flags & LIBRARY_FULLSCREEN));
 	TEST_CHECK("close", "the game's read: nothing held (W and the left button were still down; D and the right "
 		"button, pressed after the close, never reach it)", read_pad(g_pad) && nothing_held());
 	unsigned long frames = status.frames, undrawn = status.undrawn, events = status.events;
@@ -115,7 +123,7 @@ static void mode_close_handler(bool quit)
 	DWORD insertions = 0, removals = 0;
 	XGetDeviceChanges(XDEVICE_TYPE_GAMEPAD, &insertions, &removals);
 	TEST_CHECK("close", "the keyboard gamepad stays plugged in (no removal for the game to see)", removals == 0);
-	host_signal(2, before);
+	host_signal(HOST_SIGINT, before);
 }
 
 /* Ctrl+C and the termination signal after the library has started: the
@@ -175,7 +183,30 @@ static DWORD WINAPI answer_elsewhere(LPVOID unused)
 	return 0;
 }
 
-/* the events that wait, and when an answer takes none */
+/* Return what an answer takes immediately after a read or frame polls events. */
+static int answer_immediately_after_poll(bool after_pad_read)
+{
+	/* Try up to 200 times if the host delays the calls long enough
+	   for the next poll to be due. */
+	double from;
+	int took = 0, tries = 0;
+	do
+	{
+		host_usleep(60000);
+		from = host_seconds(HOST_CLOCK_STEADY);
+		if (after_pad_read)
+			read_pad(g_pad);
+		else
+			present_test_frame();
+		took = port_window_answer();
+	}
+	while (host_seconds(HOST_CLOCK_STEADY) - from >= 0.05 && ++tries < 200);
+	return took;
+}
+
+/* Check that an answer takes waiting events on the presenting thread.
+   It must leave them alone on another thread or within 50 ms of a poll
+   by a frame, a gamepad read or another answer. */
 static void answer_events()
 {
 	struct port_window_status status;
@@ -189,7 +220,7 @@ static void answer_events()
 	TEST_CHECK("answer", "within a frame, with no read, 50 ms after the last events: the answer takes the waiting "
 		"ones (a key and a button)", first == 1 && status.events == events + 2 && status.reads == reads &&
 		status.answers == 1);
-	double since = host_seconds(HOST_CLOCK_STEADY); /* before the events were taken last */
+	double since = host_seconds(HOST_CLOCK_STEADY); /* just after the first answer takes the events */
 	TEST_CHECK("answer", "the game's next read: W and the left button held", read_pad(g_pad) &&
 		g_state.Gamepad.sThumbLY == 32767 && g_state.Gamepad.bAnalogButtons[7] == 255);
 	int quick = 0;
@@ -215,30 +246,16 @@ static void answer_events()
 		g_answered_elsewhere == 0);
 	/* the 50 ms run from the last taking of the events, the frames' and
 	   the reads' own as well as the answers' */
-	int after_frame = 0, after_read = 0;
-	for (int what = 0; what < 2; what++)
-	{
-		/* (once more when the host held the test up between the two calls) */
-		double from;
-		int took = 0, tries = 0;
-		do
-		{
-			host_usleep(60000);
-			from = host_seconds(HOST_CLOCK_STEADY);
-			if (what)
-				read_pad(g_pad);
-			else
-				present_test_frame();
-			took = port_window_answer();
-		}
-		while (host_seconds(HOST_CLOCK_STEADY) - from >= 0.05 && ++tries < 200);
-		(what ? after_read : after_frame) = took;
-	}
+	int after_frame = answer_immediately_after_poll(false);
+	int after_read = answer_immediately_after_poll(true);
 	TEST_CHECK("answer", "an answer at once after a frame, or after a read, takes nothing: they took the events "
 		"themselves", after_frame == 0 && after_read == 0);
 }
 
-/* a frame of 2.5 s, the answer called every 20 ms, with a key and mouse button let go */
+/* Check that answers process events when due during a 2.5 s frame.
+   Call port_window_answer every 20 ms. Check that the title reports the
+   frame count without counting answers as frames, then shows the loading
+   message. The next gamepad read must see the key and mouse button released. */
 static void answer_long_frame()
 {
 	struct port_window_status status;
@@ -257,8 +274,11 @@ static void answer_long_frame()
 	unsigned long halves = status.unanswered_half_seconds;
 	double longest_turn = 0;
 	double began = host_seconds(HOST_CLOCK_STEADY), turn = began;
-	/* the answer that took the events last, between which two times; the calls that took them less than 50 ms after it,
-	   and those that did not though 50 ms had gone by */
+	/* Count polls that come too early and calls that miss a poll.
+	   The last poll happened between last_from and last_to.
+	   A new poll is early if its call ends less than 50 ms after last_from.
+	   A call misses a poll if it starts at least 50 ms after last_to
+	   and takes no events. */
 	double last_from = 0, last_to = 0;
 	int early = 0, missed = 0;
 	while (host_seconds(HOST_CLOCK_STEADY) - began < 2.5)
@@ -288,9 +308,12 @@ static void answer_long_frame()
 	printf("NOTE answer: unanswered: the longest stretch between two takings so far %lu us, %lu of half a second or "
 		"more; the test's longest turn in the answered frame %.0f us\n", status.unanswered_longest_microseconds,
 		status.unanswered_half_seconds, longest_turn * 1e6);
+	/* Excuse a 500 ms gap between polls if the host delayed a single
+	   turn of this loop by more than 400 ms. */
+	const double host_delay_allowance = 0.4; /* seconds */
 	TEST_CHECK("answer", "a frame of 2.5 s answered every 20 ms: the window counts no stretch of half a second "
 		"unanswered in it (unless this host held the test itself up that long)",
-		status.unanswered_half_seconds == halves || longest_turn > 0.4);
+		status.unanswered_half_seconds == halves || longest_turn > host_delay_allowance);
 	printf("NOTE answer: the first rate within the frame counted %ld frames, of %lu handed before it%s\n",
 		first_update_frames,
 		handed, updates > 1 ? " (two rates given before it: not checked)" : "");
@@ -314,12 +337,9 @@ static void answer_taps()
 	push_window(LIBRARY_FOCUS_GAINED);
 	present_test_frame();
 	read_pad(g_pad);
-	push_key(KEY_W, true);
-	push_key(KEY_W, false);
-	push_key(KEY_Q, true);
-	push_key(KEY_Q, false);
-	push_button(1, true);
-	push_button(1, false);
+	push_key_tap(KEY_W);
+	push_key_tap(KEY_Q);
+	push_left_click();
 	push_wheel(1);
 	push_wheel(1);
 	push_motion(300, 0);
@@ -332,7 +352,7 @@ static void answer_taps()
 	bool wheel[6];
 	bool tapped = read_pad(g_pad) && g_state.Gamepad.sThumbLY == 32767 && g_state.Gamepad.bAnalogButtons[1] == 255 &&
 		g_state.Gamepad.bAnalogButtons[7] == 255;
-	bool turned = g_state.Gamepad.sThumbRX > 9000;
+	bool turned = g_state.Gamepad.sThumbRX > STICK_DEAD_ZONE;
 	wheel[0] = g_state.Gamepad.bAnalogButtons[3] == 255;
 	TEST_CHECK("answer", "a key of a stick, a key of a button and a mouse button tapped early in a frame of 1.2 s: all "
 		"three at the game's next read", tapped);
@@ -350,6 +370,7 @@ static void answer_taps()
 static void answer_late()
 {
 	struct port_window_status status;
+	const unsigned long minute_us = 60 * 1000000;
 	/* 0.7 s with no frame, read or answer: one stretch of half
 	   a second or more, counted at the next taking */
 	port_window_read_status(&status);
@@ -359,7 +380,7 @@ static void answer_late()
 	port_window_read_status(&status);
 	TEST_CHECK("answer", "0.7 s with no frame, read or answer: the next taking counts one stretch of half a second "
 		"or more, and the longest stretch is that long", late == 1 && status.unanswered_half_seconds == halves + 1 &&
-		status.unanswered_longest_microseconds >= 700000 && status.unanswered_longest_microseconds < 60000000);
+		status.unanswered_longest_microseconds >= 700000 && status.unanswered_longest_microseconds < minute_us);
 }
 
 /* the close, taken by an answer */
@@ -369,8 +390,7 @@ static void answer_close()
 	push_window(LIBRARY_CLOSE);
 	host_usleep(60000);
 	int closing = port_window_answer();
-	for (int i = 0; i < 200 && g_interrupts == 0; i++)
-		host_usleep(10000);
+	wait_for_interrupt();
 	port_window_read_status(&status);
 	TEST_CHECK("answer", "the close taken by an answer: the program's handler ran once, the window closed and "
 		"hidden", closing == 1 && g_interrupts == 1 && status.state == PORT_WINDOW_CLOSED && status.hidden_at_close == 1);
@@ -383,7 +403,7 @@ static void answer_close()
 static void mode_answer()
 {
 	struct port_window_status status;
-	host_handler before = host_signal(2, count_interrupt);
+	host_handler before = host_signal(HOST_SIGINT, count_interrupt);
 	start_input();
 	if (!open_window_and_pad(0))
 		return;
@@ -397,7 +417,7 @@ static void mode_answer()
 	answer_taps();
 	answer_late();
 	answer_close();
-	host_signal(2, before);
+	host_signal(HOST_SIGINT, before);
 }
 
 static void mode_without(const char *why)

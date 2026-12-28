@@ -58,6 +58,7 @@ void c_havok_default_error_handler::havok_error_handler_report_level3(char const
 }
 
 // Silences a report ID, or lets its reports through again.
+// A disabled ID has an entry with the value 1. Only the presence of the entry matters.
 // Enabling an ID leaves any filters on source locations in effect.
 // @retail 0x2d8380
 void c_havok_default_error_handler::set_enabled(long id, bool enabled)
@@ -114,8 +115,8 @@ void c_havok_default_error_handler::uncount_location(char const *file, long line
 	}
 }
 
-// These methods increment or decrement the shared silence count for a source location.
-// A decrement removes the entry only if the count is already zero.
+// The count_location methods increment the shared silence count for a source location.
+// The uncount_location methods decrement it. A decrement removes the entry only if the count is already zero.
 // In the original virtual table, slots 6 through 8 share the implementation of count_location,
 // and slots 9 through 11 share uncount_location.
 void c_havok_default_error_handler::count_location_7(char const *file, long line)

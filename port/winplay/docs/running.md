@@ -65,9 +65,9 @@ screen lobby, plays the first player as in the campaign for one, and walks the s
 `4` adds the others, which the program allows as an experiment; `--opt resume=GOAL` begins with the level that has the
 goal.
 
-**What `driven.py` adds to the driver.** The files of `driver_rules/` have rules for the later levels, each a class
-whose methods stand before the driver's own. One is left out where the driver lacks what it goes by; the driver's log
-names those that play.
+**What `driven.py` adds to the driver.** The files of `driver_rules/` have rules, most of them for the later levels,
+each a class whose methods stand before the driver's own. One is left out where the driver lacks what it goes by; the
+driver's log names those that play.
 
 - `arms.py`, **the weapon in hand**: a blade counts as empty, and of a weapon that fires from a charge the charge alone
   counts. With nothing left in either hand no trigger is pulled.
@@ -77,9 +77,10 @@ names those that play.
   is fetched before the fight goes on. With 12 rounds or fewer it fetches one while nobody is near, and fires only from
   within 4.5. After four in a minute that left it with nothing in hand it goes on without.
 - `armoured.py`: **armoured enemies**, a squad of two at most, from whose units five blows took nothing; the pair of
-  the twelfth level's last hall is known as such. While others are near, the unit steps back from them, farther than
-  from others, fires, and throws a grenade every 60 ticks from 3 to 8 away, which it fetches where they lie. With
-  nobody else to fight, or with nothing in hand, it runs on past them: no volume asks for their end.
+  the twelfth level's last hall is known as such. The small creatures of a swarm never count as armoured, for blows go
+  over them. While others are near, the unit steps back from armoured ones, farther than from others, fires, and throws
+  a grenade every 60 ticks from 3 to 8 away, which it fetches where they lie. With nobody else to fight, or with
+  nothing in hand, it runs on past them: no volume asks for their end.
 - `arms.py`, **on what moves**: where a level holds the unit still, on a ship or a lift, it fires as far as 14 and never
   goes back along its own trail. An enemy there is where its body is, and not where the game last noted it.
 - `last_fight.py`: the last opponent can be hurt only while one of the level's numbers counts down, two to three seconds
@@ -92,14 +93,22 @@ names those that play.
   next one comes whole. So the car goes before its guards while it is in reach, and on it the unit does nothing but
   strike.
 - `stretches.py`: **hard stretches**, by what the level's own script does there. Where it sends in new enemies until
-  the player has reached the next volume, the unit runs, armed first where a weapon lies near. At other places it
-  beats everybody near it first but armoured ones, or waits a step back for those who come. The twelfth level's last
-  fight it waits out.
+  the player has reached the next volume, the unit runs, armed first where a weapon lies near. It stops only for an
+  enemy at arm's length that holds it up, and never for the small creatures of a swarm. At other places it beats
+  everybody near it first but armoured ones, or waits a step back for those who come. The twelfth level's last fight it
+  waits out.
 - `checkpoint.py`: a script asks for a checkpoint once, and the game then has eight seconds to find the player safe
   three times in a row. While it waits the unit stands still, or goes back once by the places it came by, out of the
   sight of whoever is in the way; for a request without an end it stops no longer than for another. A unit that walks on
   begins each of its lives before that room. On a lift or a car it stops for nothing, and what it was carried away from
   is no way back.
+- `level_view.py`, on every level: the driver takes no step before its view is level again, as after a rest, and it
+  turns the view to the nearest enemy to fire while it walks. While the view is being levelled this rule leaves out an
+  enemy under the unit or above it, or the unit would stand there. A unit that gets out of a vehicle can come down on an
+  enemy's head.
+- `no_swarm_fight.py`, on every level: the small creatures of a swarm are left out of a fight while no shot can reach
+  them, on the floor under the unit or over it, and while the unit has nothing to fire, since a blow goes over them. The
+  driver alone would stand there for good: they gather under a walkway the unit is on.
 
 **How a long run holds up.** `driven.py` writes a row into `held.tsv` every ten minutes (`--record`): the program's
 memory, resident and its own; the addresses taken below 4 GB and the largest free piece; the host's open files, threads

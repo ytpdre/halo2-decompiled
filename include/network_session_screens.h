@@ -48,26 +48,29 @@ bool __fastcall session_state_text_is_pulsing(long status);
 long __fastcall session_lobby_is_team_game(s_game_variant *variant);
 
 /* Show Start and Settings to the leader and the waiting message to everyone else.
-   Restore button focus for the local lobby leader when no local player is choosing a team
-   and the game is not starting. */
+   Restore the local lobby leader's last button focus when the buttons become enabled again.
+   This requires no local player to be choosing a team and the game not to be starting. */
 void __fastcall session_lobby_screen_update_leader_buttons(c_session_lobby_screen *screen);
 
 void __fastcall player_list_item_hide_voice_icon(c_ui_widget *item);
 
-/* The campaign lobby shows the selected difficulty and offers results if the last game has players. */
+/* Show the selected campaign difficulty icon. Show the last game's results label if the last game
+   has players and hide it otherwise. */
 void __fastcall session_lobby_screen_update_campaign_info(c_ui_widget *screen);
 
 /* Show the selected map preview. The matchmaking lobby shows the widget's own picture instead. */
 void __fastcall session_lobby_screen_update_map_image(c_ui_widget *screen);
 
-/* Show count party player indices in list order. local_list gives the player index for each of the four
-   controllers so a pending team choice can override the assigned team. Hide unused rows and voice icons.
+/* Show the first count players in the order given by the party player indices in players.
+   local_list gives the player index for each of the four controllers so a pending team choice
+   can override the assigned team. Hide unused rows and their voice icons.
    A lobby_mode of NONE clears the list. */
 void __fastcall session_lobby_screen_update_player_list(
 	c_session_lobby_screen *screen, long lobby_mode, s_game_variant *variant, long *players,
 	long *local_list, long count);
 
-/* The lobby shows the variant's game type icon and up to five settings. */
+/* Show the variant's game type icon and up to five settings, and update the last game's results label.
+   Even without a variant, show the label if the last game has players and hide it otherwise. */
 void __fastcall session_lobby_screen_update_variant_info(
 	c_session_lobby_screen *screen, s_game_variant *variant);
 

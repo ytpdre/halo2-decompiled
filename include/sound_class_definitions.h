@@ -11,7 +11,6 @@
 enum
 {
 	k_sound_class_count = 54,
-	k_sound_class_tag_mask = 0xffff,	/* the low half of a tag index selects its entry in g_tag_instances */
 	/* in flags of s_sound_class_settings */
 	_sound_class_uses_separate_history_bit = 5,
 	_sound_class_fades_linearly_flag = 0x400
@@ -41,20 +40,30 @@ enum e_sound_class_pending_mode
 	_sound_class_pending_wait
 };
 
-/* Selects direct or split mix levels for the class's effect sends. When k_load_keep_sounds_flag
-   is set, sounds_after_load also keeps nonmusic loops with split sends playing. */
+/* Selects how the class routes sound to speakers and effects. Each route is called a send.
+   Split sends use separate front and rear levels from the mix. Direct sends can use effect
+   buffers or feed the speakers directly. When k_load_keep_sounds_flag is set, sounds_after_load
+   also keeps nonmusic loops with split sends playing. */
 enum e_sound_class_send_mode
 {
 	_sound_class_send_direct,
 	_sound_class_send_split
 };
 
-/* The sound classes tag points to an array of s_sound_class_settings. */
+/* The sound classes tag points to one entry per class. sound_update_cooldowns addresses
+   the same entries by byte to match the original's code. */
+struct s_sound_class_settings;
 struct s_sound_tag_data
 {
 	byte unknown00[4];
-	byte *class_definitions;
+	union
+	{
+		s_sound_class_settings *entries;
+		byte *class_definitions;
+	};
 };
+CHECK_SIZE(s_sound_tag_data, 8);
+CHECK_OFFSET(s_sound_tag_data, entries, 4);
 
 /* Each class sets how far its level drops in decibels and how long the drop lasts. Times are in seconds. */
 struct s_sound_class_ducking
@@ -65,13 +74,19 @@ struct s_sound_class_ducking
 	real fade_out_time; /* When releasing the previous ambience, this divides hold_time. The fade lasts one second. */
 };
 
-/* One entry per class. Voice limits apply to the same sound definition across all sources
-   and separately at each source. */
+/* Each entry sets the playback rules for one sound class. Voice limits apply to the same sound
+   definition across all sources and separately at each source.
+   Obstruction measures how much of the path from the listener to the sound is blocked.
+   Occlusion measures the loss through doors. obstruction_attenuation_scale applies to both
+   and to the loss along the path through portals. */
 struct s_sound_class_settings
 {
 	short definition_voice_limit;
 	short source_voice_limit;
-	long preemption_time; /* minimum age in ms unless the new sound has a higher rate limit stage */
+	/* Minimum age in milliseconds before a new sound can take over a playing sound's voice.
+	   Repeated attempts to start a sound can advance it to a higher stage of its rate limit.
+	   A new sound at a higher stage than the playing sound can take over regardless of age. */
+	long preemption_time;
 	word unknown08_0 : 1;
 	word shares_object_voice : 1; /* reuse a voice on the same object */
 	word extends_ambience_timers : 1;
@@ -131,13 +146,13 @@ CHECK_OFFSET(s_sound_class_settings, obstruction_rate, 0x54);
 CHECK_OFFSET(s_sound_class_settings, occlusion_rate, 0x58);
 
 /* Both lookups return the settings of one sound class. They require a loaded sound classes tag and an
-   index from 0 through k_sound_class_count - 1. */
+   index from 0 through k_sound_class_count - 1. The sound globals count is tested before the block address is read. */
 static inline s_sound_class_settings *sound_class_definition_get(short index)
 {
 	s_sound_globals_head *header = g_globals_tag->sound_globals_present ? g_globals_tag->sound_globals_head : NULL;
-	s_sound_tag_data *table = g_tag_instances[header->sound_classes_tag_index & k_sound_class_tag_mask].sound;
+	s_sound_tag_data *table = g_tag_instances[header->sound_classes_tag_index & k_tag_index_mask].sound;
 
-	return (s_sound_class_settings *)table->class_definitions + index;
+	return &table->entries[index];
 }
 
 s_sound_class_settings *sound_class_by_index(short index);

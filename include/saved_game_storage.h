@@ -1,7 +1,8 @@
 /* Saved profiles, game variants and playlists: how a file index names one, where the game keeps the list of them
    and how it writes them. Start with the layout of a file index below, then see s_saved_game_storage_cache.
    The cache holds built-in files and one table of hard disk profiles, variants and playlists.
-   A separate table keeps signed-in profiles available when the game releases the cache. */
+   A separate table keeps the file indices of signed-in profiles and their disk locations when the game
+   releases the cache. */
 
 #ifndef SAVED_GAME_STORAGE_H
 #define SAVED_GAME_STORAGE_H
@@ -73,9 +74,11 @@ enum e_saved_game_error
 	_saved_game_error_too_many_files = 1,
 	/* Too few free blocks, or a file that opened could not be written. */
 	_saved_game_error_no_space = 2,
-	/* The file opened, but its data could not be read or its signature does not match. */
+	/* The file opened, but the game could not read its data, calculate or read its signature,
+	   or match the two signatures. */
 	_saved_game_error_damaged = 3,
-	/* Any other failure. Tasks start with it, so it stays if the file does not open. */
+	/* The worker sets this error before it tries to read or write the main save.
+	   It stays if the file does not open. */
 	_saved_game_error_failed = 4
 };
 
@@ -92,7 +95,7 @@ enum
    The scan strips a recognized type prefix and records its language separately. */
 struct s_saved_game_file_location
 {
-	char name[k_saved_game_directory_capacity];  /* directory path from the drive */
+	char directory[k_saved_game_directory_capacity];  /* directory path from the drive */
 	wchar_t display_name[k_saved_game_display_name_capacity];
 	long type;  /* e_saved_game_type */
 	byte unknown3c;
@@ -100,6 +103,7 @@ struct s_saved_game_file_location
 	byte unknown3e[2];
 };
 CHECK_SIZE(s_saved_game_file_location, 0x40);
+CHECK_OFFSET(s_saved_game_file_location, directory, 0);
 CHECK_OFFSET(s_saved_game_file_location, type, 0x38);
 
 /* A built-in file, which exists only in the save cache: the default profile or a variant. The data has room for
@@ -167,7 +171,8 @@ CHECK_OFFSET(s_saved_game_storage_cache, locations, 0xbef8);
 CHECK_OFFSET(s_saved_game_storage_cache, generation, 0x4befc);
 CHECK_OFFSET(s_saved_game_storage_cache, copy_buffer, 0x4bf00);
 
-/* A signed-in profile and its location, which the game copies here before it releases the cache. */
+/* The file index of a signed-in profile. Before releasing the cache, the game copies the location
+   of a disk profile here. A built-in profile has only an index. */
 struct s_saved_game_cached_profile
 {
 	void *file_index;  /* packed file index stored here as a pointer */
@@ -182,9 +187,9 @@ struct s_saved_game_profile_cache
 };
 CHECK_SIZE(s_saved_game_profile_cache, 0x114);
 
-/* The lock that renames share, with the file being renamed and the thread that asked for it. While it is held,
-   only a different thread can update the location of that file, and other locations cannot change. The
-   worker sets free after the copy, before writing the main save. */
+/* The lock that renames share, with the file being renamed and the thread that asked for it.
+   While the lock is held, saved_game_file_set_location accepts updates only for that file and only
+   from a different thread. The worker sets free after the copy, before writing the main save. */
 struct s_saved_game_file_lock
 {
 	bool free;
@@ -286,7 +291,8 @@ bool saved_game_file_write_synchronous(long file_index, void *buffer, long size,
 /* Returns true if the path exists or creating it succeeds. */
 bool __stdcall saved_game_storage_ensure_directory(char const *path);
 
-/* Removes the cached entry and shifts later slots down. Leaves the file on disk.
+/* Removes the entry from the device's cached list and shifts later slots down. Leaves the file on disk.
+   A built-in index removes the corresponding disk slot.
    Does nothing without a cache or if the slot lies outside the listing. */
 void saved_game_storage_remove_location(long file_index);
 

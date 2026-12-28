@@ -1,7 +1,8 @@
 // @flags /O2 /arch:SSE /Gr
 // The search for a lost target, the cover group and the triggers that send an actor into cover or into melee.
 // For the search, start at actor_behavior_search_area_evaluate. For cover, start at actor_behavior_cover_group_choose.
-// A trigger returns the behavior to start, or NONE.
+// A trigger returns the behavior to start, or NONE. The melee and passenger triggers and the search
+// aiming controls follow the handler tables.
 
 #include "base_definitions.h"
 #include "ai_dialogue_requests.h"
@@ -34,18 +35,12 @@
 enum
 {
 	_dialogue_search_area = 0x4c,
-	_firing_position_search_search = 5,
-	_search_exhausted = 2,
-	_vehicle_board_timer = 13,
-	k_cover_pressure_timer = 9,
-	k_melee_timer = 3,
 	_difficulty_melee_cooldown = 0x15
 };
 
 // Each mask combines alert states with the movement modes that allow the trigger.
 enum
 {
-	k_cover_melee_states = 0x780,
 	k_cover_driver_states = 0xbe0,
 	k_cover_pressure_states = 0x7e0
 };
@@ -54,7 +49,6 @@ enum
 #define k_outmatched_attention_threshold 0.8f
 #define k_rear_threat_distance 20.0f
 #define k_rear_threat_forward_dot_limit -0.1f
-#define k_board_retry_seconds 1.0f
 #define k_passenger_shield_threshold 0.25f
 
 struct s_cover_group_slot
@@ -73,6 +67,7 @@ short __stdcall actor_behavior_cover_melee_trigger(long actor_index, s_slot *slo
 short __stdcall actor_behavior_cover_passenger_trigger(long actor_index, s_slot *slot);
 
 // Start the area search and return true if the actor has a target.
+// A prop reference records what this actor knows about one object.
 // Record the area already searched. Before choosing a point, one actor can
 // announce the search for the group.
 // @retail 0x1b6930
@@ -108,19 +103,20 @@ bool __stdcall actor_search_choose_next_point(long actor_index, long prop_ref_in
 	bool result = false;
 	s_actor_view *actor = actor_get(actor_index);
 	s_prop_node_view *node = prop_node_get(prop_ref_index);
-	s_prop_view_fields *view = prop_node_view(node);
+	// prop_node_view returns the first part of the tracking record. Use the full record for
+	// search_direction. Reusing the node avoids a second lookup.
+	s_prop_tracking_view *view = (s_prop_tracking_view *)prop_node_view(node);
 	if (view)
 	{
 		// The scorer flags visited areas and points in clear view less than six units along the approach.
 		memset(&request, 0, sizeof(request));
-		request.type = _firing_position_search_search;
+		request.type = _firing_position_search_target_or_leader;
 		request.search_prop_ref_index = actor->prop_ref_index;
 		request.checks_visited_areas = true;
 		request.last_detection_time = view->last_detection_time;
 		request.allows_visible_points = false;
 
-		// prop_node_view exposes only the start of the tracking record. The direction follows it.
-		vector3f *direction = &((s_prop_tracking_view *)view)->search_direction;
+		vector3f *direction = &view->search_direction;
 		if (direction->i * direction->i + direction->j * direction->j + direction->k * direction->k > 0.0f)
 		{
 			request.has_preferred_direction = true;
@@ -133,7 +129,7 @@ bool __stdcall actor_search_choose_next_point(long actor_index, long prop_ref_in
 			{
 				s_path_node_position *point = &view->investigation_destination;
 				path_point_get_world_position(point, &request.explicit_point);
-				short cluster_index = view->investigation_destination.output_index == NONE ?
+				short cluster_index = view->investigation_destination.binding_index == NONE ?
 					view->investigation_cluster_index : structure_find_cluster_above_point(g_loaded_level_section, &request.explicit_point);
 				request.has_explicit_point = true;
 				request.explicit_location.point = *point;
@@ -143,20 +139,20 @@ bool __stdcall actor_search_choose_next_point(long actor_index, long prop_ref_in
 		}
 
 		// A dynamic position has no scenario area to remember.
-		s_firing_position_candidate entry;
+		s_firing_position_candidate_view entry;
 		request.maximum_distance = k_search_maximum_distance;
-		bool has_valid_search_path;
+		bool has_reusable_path_data;
 		byte *scratch = ai_scratch_buffer_get();
 		/* The owner index that the call reports is written into reference itself, and the result then
 		   overwrites it. The original does the same. */
 		s_reference reference = actor_find_firing_position(actor_index, &request,
-			(s_firing_position_candidate_view *)&entry, (long *)&reference, scratch, &has_valid_search_path);
+			&entry, (long *)&reference, scratch, &has_reusable_path_data);
 		if (!REFERENCE_EQUAL(reference, g_firing_position_none) && !(reference.block_or_type & k_dynamic_firing_position_flag))
 		{
-			s_firing_position_source_record const *definition = entry.definition;
+			// A permanent path point starts a definition that also names its cluster and sector.
+			s_firing_position_source_record const *definition = (s_firing_position_source_record const *)entry.path_position;
 			view->search_mode = _search_investigation_point;
-			// The definition starts with the position and its path node index.
-			view->investigation_destination = *(s_path_node_position const *)definition;
+			view->investigation_destination = *entry.path_position;
 			view->investigation_cluster_index = definition->cluster_index;
 			view->investigation_sector_index = definition->sector_index;
 			short area_index = NONE;
@@ -178,10 +174,11 @@ bool __stdcall actor_search_choose_next_point(long actor_index, long prop_ref_in
 	return result;
 }
 
-// Waits for the next movement update to pick a new search point and finishes after one attempt. It also
-// finishes when the target is gone or seen again.
+// Returns continue until the actor can update its path, then searches once for a point and returns NONE.
+// It waits only while the actor remembers the target or is regaining contact.
+// A missing target or tracking record ends the behavior immediately.
 // @retail 0x1b6c90
-short __stdcall actor_behavior_search_area_evaluate(long actor_index, s_slot *slot, bool candidate_slot)
+short __stdcall actor_behavior_search_area_evaluate(long actor_index, s_slot *slot, bool candidate_slot_byte)
 {
 	s_actor_view *actor = actor_get(actor_index);
 	short result = g_actor_behavior_result_none;
@@ -212,7 +209,9 @@ PRIVATE __forceinline long actor_cover_finished_ticks(void)
 	return remaining_ticks;
 }
 
-// Return zero when ready to regroup, otherwise the initialized cover or peek timer, or k_cover_no_timer.
+// Returns the number of ticks left in cover, or zero when the actor is ready to regroup.
+// Looks for the take-cover timer first and the peek timer only if take cover is absent.
+// Returns k_cover_no_timer if the cover group is absent or the chosen timer is missing or uninitialized.
 // The timer is read as stored, even when cover is indefinite or the countdown has passed zero.
 // @retail 0x1b6e50
 short actor_cover_get_remaining_ticks(long actor_index)
@@ -269,7 +268,8 @@ short __stdcall actor_behavior_cover_outmatched_trigger(long actor_index, s_slot
 	return result;
 }
 
-// Selects cover when pressure reaches the character's limit and the target is marked unreachable.
+// Selects cover when the target is marked unreachable and pressure reaches the character's limit.
+// Pressure is the actor's smoothed threat level.
 // @retail 0x1b6f80
 short __stdcall actor_behavior_cover_unreachable_trigger(long actor_index, s_slot *slot)
 {
@@ -325,16 +325,17 @@ short __stdcall actor_behavior_cover_vehicle_trigger(long actor_index, s_slot *s
 	return result;
 }
 
+// Tests the permission bit for this behavior in the current decision.
 PRIVATE __forceinline byte actor_cover_is_enabled(long behavior_type)
 {
 	return (g_actor_behavior_allowed_types[behavior_type >> k_behavior_type_word_shift] >> (behavior_type & k_behavior_type_bit_mask)) & 1;
 }
 
-// Roll for cover when pressure (smoothed threat) reaches the minimum and health
+// Selects cover by chance when pressure (smoothed threat) reaches the minimum and health
 // and shields are at or below their limits. The actor must be past the cooldown.
 // Aggressive pursuit or a visible target too close to the actor rules out the roll.
 // The chance per tick depends on where pressure falls between the two configured thresholds.
-// A successful roll starts the cooldown immediately.
+// A successful roll starts the cooldown immediately. This trigger requires character cover settings.
 // @retail 0x1b7210
 short __stdcall actor_behavior_cover_pressure_trigger(long actor_index, s_slot *slot)
 {
@@ -391,6 +392,7 @@ short __stdcall actor_behavior_cover_pressure_trigger(long actor_index, s_slot *
 	return result;
 }
 
+// Measures how closely the direction to the threat lines up with the actor's facing.
 PRIVATE __forceinline real actor_cover_direction_dot_product(vector3f const *first_direction, vector3f const *second_direction)
 {
 	// The volatile read preserves the order of the products to match the original's code.
@@ -398,6 +400,7 @@ PRIVATE __forceinline real actor_cover_direction_dot_product(vector3f const *fir
 		first_direction->j * second_direction->j + first_direction->k * second_direction->k;
 }
 
+// Reports whether the current animation blocks a new action.
 PRIVATE __forceinline bool actor_cover_unit_is_busy(long unit_index)
 {
 	bool is_busy = false;
@@ -433,12 +436,13 @@ short __stdcall actor_behavior_priority_zero(long actor_index)
 	return k_actor_priority_none;
 }
 
-// Decide whether to continue cover, switch to regroup or end cover.
-// Losing the target or pursuing aggressively ends cover. Until ready to regroup,
-// the group requires an enemy target. Once ready, any target suffices.
-// The actor switches to regroup if allowed and ends cover otherwise.
+// Return continue while the actor has an enemy target and is not yet ready to regroup.
+// Losing the target or pursuing aggressively ends cover. Once ready to regroup,
+// the actor can have any target. Return the regroup behavior if allowed.
+// Return NONE in all other cases to end cover.
+// The actor still has to join or form a group before regroup can start.
 // @retail 0x1b75b0
-short __stdcall actor_behavior_cover_group_evaluate(long actor_index, s_slot *slot, bool candidate_slot)
+short __stdcall actor_behavior_cover_group_evaluate(long actor_index, s_slot *slot, bool candidate_slot_byte)
 {
 	short result = g_actor_behavior_result_none;
 	s_actor_view *actor = actor_get(actor_index);
@@ -494,7 +498,9 @@ bool __stdcall actor_behavior_cover_group_start(long actor_index, s_slot *slot)
 	return result;
 }
 
-// Chooses a child behavior. When none can run, marks the group ready to regroup and idles.
+// Choose a child behavior by priority. Aggressive pursuit returns NONE immediately.
+// If the priority check chooses no child, mark the group ready to regroup
+// and return the rest behavior.
 // @retail 0x1b76d0
 short __stdcall actor_behavior_cover_group_choose(long actor_index, short level, t_slot_choice_argument candidate_slot)
 {
@@ -539,7 +545,7 @@ s_slot_trigger_handler g_actor_behavior_cover_unreachable =
 };
 
 // Alert states 7 to 9, on foot. The handler gets this mask at startup, as in the original.
-long g_actor_behavior_cover_melee_trigger_mask = k_cover_melee_states;
+long g_actor_behavior_cover_melee_trigger_mask = k_combat_on_foot_mask;
 
 s_slot_trigger_handler g_actor_behavior_cover_melee =
 {
@@ -653,7 +659,8 @@ short __stdcall actor_behavior_cover_melee_trigger(long actor_index, s_slot *slo
 	return result;
 }
 
-// Selects cover for a friendly driver when a player aboard has less than a quarter shield left.
+// Selects cover when a player aboard has less than a quarter shield left and the driver's team
+// is not hostile to the player team.
 // @retail 0x1b73b0
 short __stdcall actor_behavior_cover_passenger_trigger(long actor_index, s_slot *slot)
 {

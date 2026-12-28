@@ -1,5 +1,7 @@
-/* A unit request pairs an action with the arguments it needs. Start with e_unit_request_type
-   in unit_request_dispatch.h and find the corresponding member of s_unit_request below.
+/* A unit request names an action and supplies any arguments it needs. Start with
+   e_unit_request_type in unit_request_dispatch.h. Some actions need only the type.
+   For example, the reload type selects both the hand and the magazine.
+   For actions that take arguments, find the corresponding member of s_unit_request below.
    At the end of this file, unit_request_dispatch sends a filled request and unit_request_by_type
    sends one with zeroed arguments. The type selects a handler from g_unit_request_definition_table. */
 
@@ -16,7 +18,7 @@ enum
 	k_unit_impulse_facing_components = 2
 };
 
-/* The caller fills only the member selected by e_unit_request_type in unit_request_dispatch.h.
+/* The caller sets type and fills only the union member the action needs, if any.
    The handler copies any state needed on later ticks into the unit's action block. */
 struct s_unit_request
 {
@@ -70,14 +72,16 @@ struct s_unit_request
 			byte unknown07;
 			vector3f facing;
 		} melee_animation;
-		/* When opening or closing, finish_immediately finishes matching animations on the unit and
-		   its children at once. Otherwise should_hold_animation pauses the playing channels. */
+		/* When opening or closing, finish_immediately equal to 1 finishes matching animations
+		   on the unit and its immediate children at once. Otherwise, should_hold_animation
+		   equal to 1 pauses the unit's playing transition, base and slow movement channels. */
 		struct
 		{
 			byte finish_immediately;
 			byte should_hold_animation;
 		} playback_options;
-		/* A hurried exit changes the velocity on dismount. */
+		/* A hurried exit puts a biped in the idle pose instead of the airborne pose.
+		   Both exits add the motion of the exit animation to the rider's velocity. */
 		struct
 		{
 			bool hurried;
@@ -123,7 +127,8 @@ struct s_unit_request
 			point3f point;
 			vector3f facing;
 		} perch_pose;
-		/* The seat index belongs to object_index, which may be a variant child. */
+		/* The seat index belongs to object_index. This can be a child unit that the vehicle's
+		   model variant attaches to it. */
 		struct
 		{
 			long object_index;
@@ -163,11 +168,12 @@ struct s_unit_request
 			point2f facing;
 			byte immediate;
 		} vertical;
-		/* The pose mode and the name of the animation state to enter. */
+		/* mode is the pose code stored in the unit's action block. animation_mode_name selects
+		   the mode in which the unit tries _animation_enter, then _animation_idle. */
 		struct
 		{
 			long mode;
-			long state_name;
+			long animation_mode_name;
 		} named_pose;
 		/* Smash the target ahead (0), to the left (1) or to the right (2). */
 		struct
@@ -236,7 +242,7 @@ CHECK_OFFSET(s_unit_request, vertical.facing, 0x10);
 CHECK_OFFSET(s_unit_request, vertical.immediate, 0x18);
 CHECK_OFFSET(s_unit_request, takeoff.immediate, 0x4);
 CHECK_OFFSET(s_unit_request, named_pose.mode, 0x4);
-CHECK_OFFSET(s_unit_request, named_pose.state_name, 0x8);
+CHECK_OFFSET(s_unit_request, named_pose.animation_mode_name, 0x8);
 CHECK_OFFSET(s_unit_request, obstacle.mode, 0x4);
 CHECK_OFFSET(s_unit_request, obstacle.mode_byte, 0x4);
 CHECK_OFFSET(s_unit_request, obstacle.target_index, 0x8);
@@ -252,12 +258,14 @@ CHECK_OFFSET(s_unit_request, perch_pose.animation_variant, 0x4);
 CHECK_OFFSET(s_unit_request, perch_pose.point, 0x8);
 CHECK_OFFSET(s_unit_request, perch_pose.facing, 0x14);
 
-/* Wake the unit and its parents, run the handler and report its result to the local player
-   controlling the unit afterwards. Return the handler's result. An immediate grenade throw
-   returns false even when it releases the grenade. */
+/* Run the request handler and return true if it accepts the request.
+   Wake the unit and its parents first. Pass the handler's result unchanged to the caller
+   and report it to the local player who controls the unit after the request.
+   An immediate grenade throw returns false even when it releases the grenade. */
 bool unit_request_dispatch(long unit_index, s_unit_request *request);
 
-/* Dispatch with all argument bytes zero and return the same result. */
+/* Send a request with all argument bytes zero and return true if its handler accepts it.
+   Pass the handler's result through unchanged. */
 bool unit_request_by_type(long unit_index, long type);
 
 #endif

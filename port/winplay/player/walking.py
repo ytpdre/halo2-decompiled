@@ -1,16 +1,17 @@
 """port/winplay/player/walking.py: choose where to join a way, when to leave it and where to go next.
 
-A way comes from the way file or the planner. An "onward" line links one volume to the next.
-If the unit gets stuck or pushed off a way, the planner can find a detour back to it.
+Start with begin_way() to see how the unit joins a way from the file and end_way() to see how it leaves.
+An "onward" line links one volume to the next. The planner can also supply a way.
+If the unit gets stuck or pushed off a way, detour_step() asks the planner for a way back.
 way_walk.py steers the unit along the chosen way."""
 
 import math
 
 from winplay.geometry import flat, frame_to_world, off
-from winplay.player.common import DASH_HOLD, PLAN_WAIT, STUCK_DROP, WAY_HIGH, WAY_HOPS, WAY_JOIN
+from winplay.player.common import DASH_HOLD, STUCK_DROP, VOLUME_COUNT_SPEC, WAY_HIGH, WAY_HOPS, WAY_JOIN
 from winplay.player.plans import HELD_TOLD
 from winplay.player.way_files import way_name
-from winplay.player.way_walk import WAY_REACH, WayWalk
+from winplay.player.way_walk import WAY_REACH, WayWalk, first_file_index, nearest_place, places_at_height
 
 WAYS_KEPT = 60                  # the ways walked that the report keeps
 HURRY = 20.0                    # seconds to avoid distant fights before joining an immediate onward way
@@ -27,9 +28,10 @@ RIDE_UP, RIDE_MAX_GAP, RIDE_FOR, RIDE_NEAR = 0.2, 4.0, 45.0, 8.0
 # The way that is walked, self.kept: begin_way() makes it of the way file's lines, and planned_way() in plans.py of a planner's
 # answer. The walk itself (way_walk.py) changes it, and so do the parts named here.
 #   volume                      the volume it leads to, None for a way to an enemy, a weapon or a thing
-#   places, hows, runs          its places in the world; how each is come to, "walk", "crouched" or "leap" (not there when all
-#                               are walked); and whether the leg there is run, "dash" with the stick kept over
-#   leap run                    {a leap's index: the reads of its run}
+#   places, hows, runs          world positions, how the unit reaches each one, and whether it runs that leg
+#                               A file uses "walk", "crouched" or "leap" and omits hows when every leg is a walk.
+#                               A planner can also specify "jump". A run marked "dash" keeps the stick held over.
+#   leap run                    {a leap's index: the distance to run before jumping}
 #   at                          the index of the place gone to now
 #   note                        its note in the report
 #   planned, file from          True for a planner's way; where the file's own places begin again in it (plans.py)
@@ -40,7 +42,8 @@ RIDE_UP, RIDE_MAX_GAP, RIDE_FOR, RIDE_NEAR = 0.2, 4.0, 45.0, 8.0
 #   lit, landed                 (second, height, waits) of a unit that may be in the air yet beside a leap's landing; the index
 #                               of a leap that is over before its place: the rest of that leg is walked
 #   chain                       (first, last): the places that the last push went over
-#   run begun, run rest, rest best    whether a run has begun, since when it waits for the shield, and the most it had then
+#   run begun, run rest, rest best    whether the run has begun, when the shield wait began, and the highest combined
+#                                    health and shield reading during the wait
 #   resting, gives way          the number of the rest it is at; True during the one retreat before a run, there after it
 #   press back                  the index of the switch it has gone back for (switches.py)
 #   stay at, staying, stayed    the place of a "stay" line, since when it stays there, and whether a door was still shut as it
@@ -61,8 +64,8 @@ class Walking(WayWalk):
     def begin_again(self):
         """What is kept only until the level is set back."""
         self.chained = None                     # the volume a chain of ways on ended at, no wait gone for since
-        self.nothing = None                     # since when there has been nothing to go for
-        self.on_again = set()                   # the volumes a way on was joined to for that
+        self.without_target_since = None
+        self.onward_destinations_tried = set()
         self.ride, self.rode = None, []         # a moving floor: when and where; the last reads
         self.things = {}                        # what stood on a leg that held the unit: (x, y, radius) by object
         self.detour = None                      # the way to come back to
@@ -89,8 +92,9 @@ class Walking(WayWalk):
     # ---- a floor that moves
 
     def note_ride(self, u, second):
-        """The unit's place U, for riding()."""
-        if any(second - at < 0.5 for at, _ in self.rode[-1:]):
+        """Record the unit's position U and check the last three readings for a moving floor.
+        If both intervals show enough vertical travel in the same direction, save the time and position for riding()."""
+        if self.rode and second - self.rode[-1][0] < 0.5:
             return
         self.rode = [(at, place) for at, place in self.rode if second - at <= 2.0 * RIDE_MAX_GAP][-2:] + [(second, list(u))]
         if len(self.rode) < 3:
@@ -134,7 +138,7 @@ class Walking(WayWalk):
         self.end_hunt("the way on is walked", second)
         self._row(second, "the stand after volume %d has lasted %.0f s: the way file's way to volume %d is walked meanwhile" % (
             at, second - stand["from"], vol), r)
-        self.begin_way(vol, self.read_box(vol).get("volume count"), second, r, on=True)
+        self.begin_way(vol, self.watch_value(VOLUME_COUNT_SPEC), second, r, on=True)
 
     def hurrying(self, second):
         """Whether the unit is in, or just past, the box of a volume whose way on is walked at once, the next way not begun:
@@ -160,7 +164,9 @@ class Walking(WayWalk):
         return to is not None and seconds <= 0.0
 
     def go_through(self, vol, count, through, second, r):
-        """The way on to volume VOL is begun from the box of volume THROUGH; False when there is none here."""
+        """Try to join the onward way from volume THROUGH to volume VOL.
+        Return True if the unit joins it. Keep THROUGH as the source volume even if the wait passes
+        before the unit is seen inside its box."""
         self.begin_way(vol, count, second, r, on=True)
         if self.kept is not None:
             self.kept["through"] = through
@@ -181,17 +187,19 @@ class Walking(WayWalk):
         """Try the nearest immediate onward way when no wait gives the unit a target.
         A save or checkpoint can leave the unit past one wait but short of the next. Try each destination once
         per reset and skip goals already passed. Return True if the unit joins a way."""
-        self.nothing = second if self.nothing is None else self.nothing     # Time spent fighting counts too.
-        if not self.goals() or self.kept is not None or self.retreat is not None or second - self.nothing < ONWARD_DELAY:
+        if self.without_target_since is None:
+            self.without_target_since = second   # Time spent fighting counts too.
+        if not self.goals() or self.kept is not None or self.retreat is not None or \
+                second - self.without_target_since < ONWARD_DELAY:
             return False
         near, u = [], r.get("unit centre")
         done = max([self.goal_rank(v) or 0 for _, v in self.passed] or [-1])
         for vol, (to, seconds) in self.rules("onwards").items():
             rank = self.goal_rank(to)
-            if rank is not None and rank <= done or seconds > 0.0 or to in self.on_again or \
+            if rank is not None and rank <= done or seconds > 0.0 or to in self.onward_destinations_tried or \
                     vol in [v for _, v in tests or []]:
                 continue
-            count = self.read_box(to).get("volume count")
+            count = self.watch_value(VOLUME_COUNT_SPEC)
             far = self.way_near(to, count, u)
             if far is None:         # (still on the last places of the way before it)
                 far = self.way_near(vol, count, u)
@@ -200,13 +208,15 @@ class Walking(WayWalk):
         if not near:
             return False
         far, to, vol, count = min(near)
-        self.on_again.add(to)
+        self.onward_destinations_tried.add(to)
         self._row(second, "nothing to go for, and the way on from volume %d to volume %d is %.2f away: walked" % (
             vol, to, far), r)
         return self.go_through(to, count, vol, second, r)
 
     def follow_through(self, view, pad, now, second, r):
-        """One push along a way on that was begun in a box, and at its end on by the next one; False once the last has ended."""
+        """Follow a way begun inside a volume and try the next immediate onward way when this one finishes.
+        Return True if retreating, following the way or joining the next one takes this turn.
+        Return False when the chain ends or the unit cannot continue it."""
         k = self.kept
         if self.retreat_step(view, pad, now, second, r) or self.follow_way(view, pad, now, second, r):
             return True
@@ -234,18 +244,19 @@ class Walking(WayWalk):
         return note
 
     def join_at(self, vol, places, own, second, r, on):
-        """Return candidate places as (horizontal distance, index) pairs at the unit's height.
+        """Return the nearest distance and index at the unit's height, or (infinity, None).
         For an onward way with no such place within WAY_REACH, assume a moving floor.
         Try nearby places from index OWN onward regardless of height."""
         u = r["unit centre"]
-        near = [(flat(u, q), j) for j, q in enumerate(places) if abs(u[2] - q[2]) <= WAY_HIGH]
-        if on and (not near or min(near)[0] > WAY_REACH):
-            near = [(flat(u, q), j) for j, q in enumerate(places) if j >= own and flat(u, q) <= WAY_JOIN]
-            if near:
+        away, at = nearest_place(places_at_height(u, places))
+        if on and away > WAY_REACH:
+            candidates = ((flat(u, q), j) for j, q in enumerate(places) if j >= own)
+            away, at = nearest_place(pair for pair in candidates if pair[0] <= WAY_JOIN)
+            if at is not None:
                 self.ride = (second, list(u))
                 self._row(second, "no place of the way to volume %d at the unit's height: a floor that moves, joined by its "
                                   "flat distance" % vol, r)
-        return near
+        return away, at
 
     def begin_way(self, vol, count, second, r, on=False):
         """The way file's way to volume VOL, with those that lead into it, joined at its nearest place or the next.
@@ -258,14 +269,14 @@ class Walking(WayWalk):
         places, linked = self.linked_way(vol, ways)
         places = [frame_to_world(self.frame, q) for q in places]
         # LINKED lists the destination first. Allow the moving-floor fallback on its way and the one just before it.
-        near = self.join_at(vol, places, len(places) - sum(len(ways["ways"][v]) for v in linked[:2]), second, r, on)
+        own = len(places) - sum(len(ways["ways"][v]) for v in linked[:2])
+        away, at = self.join_at(vol, places, own, second, r, on)
         note = self.keep_note(self.way_note(vol, len(places), second))
         if len(linked) > 1:
             note["with the ways to"] = linked[:0:-1]
-        away, at = min(near) if near else (math.inf, None)
         if away > WAY_REACH:
             note["ended"] = "no place of it within %g of the unit (the nearest %s)" % (
-                WAY_REACH, "%.2f away" % away if near else "on another height")
+                WAY_REACH, "%.2f away" % away if at is not None else "on another height")
             self._row(second, "the way file's way to volume %d (%d places): %s; answered as without a way" % (
                 vol, len(places), note["ended"]), r)
             return
@@ -293,7 +304,9 @@ class Walking(WayWalk):
                     leap_runs[len(hows)] = leaps[tuple(q)]
                 hows.append("crouched" if q in jumps else "leap" if tuple(q) in leaps else "walk")
                 runs.append("dash" if v in ways["dashes"] else v in ways["runs"])
-        return dict({"runs": runs}, **({"hows": hows, "leap run": leap_runs} if set(hows) & set(WAY_HOPS) else {}))
+        if any(how in WAY_HOPS for how in hows):
+            return {"runs": runs, "hows": hows, "leap run": leap_runs}
+        return {"runs": runs}
 
     def way_stops(self, ways, linked, places, at):
         """Match rests and switches to the nearest places on the way.
@@ -310,7 +323,12 @@ class Walking(WayWalk):
                 j = nearest(q)
                 if q not in self.pressed and (v == linked[0] or j >= at):
                     presses[j] = q
-        return dict(([("rests", rests)] if rests else []) + ([("presses", presses)] if presses else []))
+        stops = {}
+        if rests:
+            stops["rests"] = rests
+        if presses:
+            stops["presses"] = presses
+        return stops
 
     def end_way(self, why, second, r=None):
         """The kept way ends, walked to its end or left; the straight walk and the search go on from here."""
@@ -332,8 +350,8 @@ class Walking(WayWalk):
 
     def keep_rest(self, k):
         """The places left of the file's own way are kept, for a detour back to them."""
-        start = max(k["at"], k.get("file from", 0 if not k.get("planned") else len(k["places"])))
-        tried = sum(1 for d in self.detours if d["volume"] == k["volume"] and not d.get("over"))
+        start = max(k["at"], first_file_index(k))
+        tried = sum(1 for d in self.detours if d["volume"] == k["volume"])
         if self.planner is None or start >= len(k["places"]) or k["volume"] is None or tried >= DETOURS:
             self.detour = None
             return
@@ -342,7 +360,8 @@ class Walking(WayWalk):
                        "rests": set(j - start for j in k.get("rests") or () if j >= start), "tries": 0}
 
     def detour_place(self, d):
-        """The place of the rest D to plan to at its next try, or None when none is left."""
+        """Return the next place to rejoin the saved portion of the route in D.
+        Skip crouched jumps, leaps and places too close to obstacles. Return None when no candidate remains."""
         while d["tries"] < len(DETOUR_ON):
             along, want = 0.0, DETOUR_ON[d["tries"]]
             d["tries"] += 1
@@ -363,11 +382,11 @@ class Walking(WayWalk):
             return False
         asked = d.get("asked")
         if asked is not None:
-            a = self.planner.answer(asked["id"])
-            if a is None and second - asked["at"] < PLAN_WAIT and self.planner.problem is None:
+            a = self.plan_reply(asked["id"], asked["at"], second)
+            if a is None:
                 return True
             d["asked"] = None
-            if a is not None and a.get("way"):
+            if a.get("way"):
                 if self.stale("detour", asked["from"], r):
                     d["tries"] = max(0, d["tries"] - 1)
                 elif a.get("whole"):

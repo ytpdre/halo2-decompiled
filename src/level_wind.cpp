@@ -25,6 +25,8 @@ enum
 	k_wind_apply_damping_flag = 2
 };
 
+#define k_wind_sample_magnitude_mask 0x7fffffff
+
 #define k_wind_random_step 0.01f
 #define k_wind_sample_step 0.125f
 #define k_wind_samples_per_unit 8.0f
@@ -40,12 +42,12 @@ struct s_wind_strength_settings
 	real vertical_angle_span;
 };
 
-void level_wind_sample_noise(vector3f *out, real const *position, real scale, real time);
+void level_wind_sample_noise(vector3f *out, real const *position, real scale, real noise_rate);
 
 /* These fields of the wind tag control noise and damping. */
 struct s_wind_noise_settings
 {
-	real unknown00[4];
+	s_wind_strength_settings strength_settings;
 	real noise_scale;
 	real noise_rate;
 	real damping;
@@ -66,15 +68,15 @@ void level_wind_sample_cell(short cell_index, real const *position, byte flags, 
 		{
 			s_structure_bsp_tag *structure = g_loaded_level_section;
 			s_wind_noise_settings *tag = (s_wind_noise_settings *)
-				g_tag_instances[structure->weathers[cell_index].wind_tag_index & 0xffff].bytes;
-			real noise_scale = 0.0f;
+				g_tag_instances[structure->weathers[cell_index].wind_tag_index & k_tag_index_mask].bytes;
+			real direction_reduction = 0.0f;
 			if (!(mode & k_wind_keep_direction_flag))
-				noise_scale = tag->noise_scale;
+				direction_reduction = tag->noise_scale;
 			vector3f noise;
 			level_wind_sample_noise(&noise, position, tag->noise_scale * cell->strength, tag->noise_rate);
-			out->i = cell->direction.i * (1.0f - noise_scale) + noise.i;
-			out->j = cell->direction.j * (1.0f - noise_scale) + noise.j;
-			out->k = cell->direction.k * (1.0f - noise_scale) + noise.k;
+			out->i = cell->direction.i * (1.0f - direction_reduction) + noise.i;
+			out->j = cell->direction.j * (1.0f - direction_reduction) + noise.j;
+			out->k = cell->direction.k * (1.0f - direction_reduction) + noise.k;
 			if (mode & k_wind_apply_damping_flag)
 			{
 				out->i *= 1.0f - tag->damping;
@@ -89,12 +91,13 @@ void level_wind_sample_cell(short cell_index, real const *position, byte flags, 
 		*out = *g_real_math_zero_vector3d;
 }
 
-// Gets the wind at a position from the source that belongs to the cluster of its location. The result is
-// always false.
+// Writes the wind at the given position to out and always returns false.
+// The location's cluster selects the wind source.
 // @retail 0x211b30
 bool level_wind_sample_location(byte const *location, real const *position, byte flags, vector3f *out)
 {
 	short index = NONE;
+	// The caller passes the location record as bytes. Its cluster is the region containing the point.
 	short cluster = ((s_location const *)location)->cluster_index;
 	if (cluster != NONE)
 	{
@@ -105,6 +108,7 @@ bool level_wind_sample_location(byte const *location, real const *position, byte
 	return false;
 }
 
+// Returns a step of fixed size with a random sign.
 static inline real random_step(void)
 {
 	return random_index(&g_random_seeds->seed, 2) ? k_wind_random_step : -k_wind_random_step;
@@ -128,7 +132,8 @@ void level_wind_update(void)
 
 		if (source->wind_tag_index != NONE)
 		{
-			s_wind_strength_settings *tag = (s_wind_strength_settings *)g_tag_instances[source->wind_tag_index & 0xffff].bytes;
+			s_wind_strength_settings *tag = (s_wind_strength_settings *)
+				g_tag_instances[source->wind_tag_index & k_tag_index_mask].bytes;
 			vector3f const &direction = source->wind_direction;
 			vector2f angles;
 			real scale;
@@ -248,7 +253,8 @@ void level_wind_initialize_noise(void)
 					real first_difference = p1->n[i];
 					real first_value = p0->n[i];
 
-					/* Convert the four samples to forward differences. */
+					/* Form the forward differences. Subtract neighboring samples, then neighboring
+					   differences. Repeat once more to get the third difference. */
 					third_difference -= second_difference;
 					second_difference -= first_difference;
 					first_difference -= first_value;
@@ -277,6 +283,7 @@ void level_wind_initialize_noise(void)
 // @retail 0x211fd0
 void level_wind_sample_noise(vector3f *out, real const *position, real scale, real noise_rate)
 {
+	// Each band advances along one coordinate, in x, y, z order.
 	real frequencies[k_wind_band_count] = { 0.1f, 0.2f, 0.07f };
 	short i;
 
@@ -288,7 +295,8 @@ void level_wind_sample_noise(vector3f *out, real const *position, real scale, re
 		real sample = ((real)g_level_wind.cell_field.tick * frequencies[i] * noise_rate + position[i]) * k_wind_samples_per_unit;
 		short index;
 
-		*(dword *)&sample &= 0x7fffffff;
+		// Clearing the sign bit takes the absolute value before rounding.
+		*(dword *)&sample &= k_wind_sample_magnitude_mask;
 		sample += k_wind_rounding_bias;
 		index = *(dword *)&sample & k_wind_sample_mask;
 
@@ -303,7 +311,9 @@ void level_wind_sample_noise(vector3f *out, real const *position, real scale, re
 	out->k *= scale;
 }
 
-// Evaluate a cubic through four equally spaced samples using forward differences.
+// Writes the point at parameter on the cubic through p0, p1, p2 and p3.
+// The first sample is at start. Each successive sample is step farther along.
+// Repeated subtraction of neighboring values gives the three forward differences.
 // @retail 0x212100
 void point3d_interpolate_cubic(point3f *out, point3f const *p0, point3f const *p1, point3f const *p2, point3f const *p3, real start, real step, real parameter)
 {

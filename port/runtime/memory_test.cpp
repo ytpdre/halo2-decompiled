@@ -1,12 +1,16 @@
 /* port/runtime/memory_test.cpp: tests of the memory calls through the game's
    declarations (memory.c), of the block that is seen at two addresses, and of the
    memory for instructions written at run time (code_memory.c; host_memory.h has
-   both). How the program gets its fixed places is places_test.cpp's.
+   both). places_test.cpp checks how the program gets its fixed addresses.
 
-   As a Windows program it runs twice more, by HALO2_PORT_TEST_MODE:
-   - crash: a function written at run time reads address 0x10, and the start-up's
-     report of that names the block it is in (output_checks.py);
-   - low: the system gives no address above 2 GB, as a 32-bit Windows
+   Start at main for the order of the tests. test_twin_block checks how the
+   game and graphics device share the address space. test_code_memory and
+   test_code_pages check the two ways to write and run instructions.
+
+   On a PC it runs again, by HALO2_PORT_TEST_MODE:
+   - crash: a function written at run time reads address 0x10, and the crash
+     report names the block it is in (output_checks.py);
+   - low, as a Windows program: the system gives no address above 2 GB, as a 32-bit Windows
      (windows/strict_system.c). The runtime says that the game cannot run there,
      and ends the program with status 2. */
 
@@ -16,8 +20,8 @@
 
 extern "C" int __cdecl fflush(void *stream);
 
-/* the calls the runtime made to the test's call (below), the first eight
-   of them kept */
+/* Counts the notifications that XPhysicalProtect sends to protected_pages.
+   Keeps the address, length and protection flags of the first eight. */
 static struct
 {
 	long count;
@@ -37,11 +41,22 @@ static void PORT_HOST_CALL protected_pages(void *address, size_t length, unsigne
 	g_protected.count++;
 }
 
-/* whether call n of the runtime's was for these pages and this word */
+/* Returns true if saved notification n matches the address, length and
+   protection flags. The first notification has index 0. */
 static bool protected_call(long n, BYTE *address, DWORD length, unsigned long protection)
 {
 	return n < 8 && g_protected.address[n] == (DWORD)address && g_protected.length[n] == length &&
 		g_protected.protection[n] == protection;
+}
+
+static const DWORD game_physical_start = 0x61000;
+static const DWORD game_length = 0x3145000 - game_physical_start;
+static const DWORD game_last = game_length - 1;
+
+/* Request the whole range used by physical_memory_reserve_game_range. */
+static void allocate_game_block()
+{
+	XPhysicalAlloc(game_length, game_physical_start, 0, PAGE_READWRITE);
 }
 
 /* the host's own mapping call, to see that the physical memory's range is
@@ -201,7 +216,8 @@ static bool host_hex(const char **text, DWORD *value)
 	return true;
 }
 
-/* Linux's map of the process as a text, NULL where it cannot be read */
+/* Returns the text read from /proc/self/maps, or NULL if the file fails to open.
+   The text ends when the buffer fills, a read fails or the file ends. */
 static const char *host_map()
 {
 	static char map[0x40000];
@@ -216,97 +232,87 @@ static const char *host_map()
 	return map;
 }
 
-static int host_page_rights(DWORD address)
+/* Find the mapping containing address. Return its permissions and set end
+   to the newline or end of the buffer. Return NULL if the range is absent. */
+static const char *host_mapping(DWORD address, const char *&end)
 {
-	const char *map = host_map();
-	/* each line: start-end, a space, "rwxp" */
-	for (const char *line = map; line && *line;)
+	for (const char *line = host_map(); line && *line; line = *end ? end + 1 : end)
 	{
 		const char *at = line;
-		DWORD first = 0, past = 0;
-		if (host_hex(&at, &first) && *at == '-' && (at++, host_hex(&at, &past)) && first <= address && address < past)
-			return (at[2] == 'w' ? HOST_PAGE_WRITES : 0) | (at[3] == 'x' ? HOST_PAGE_RUNS : 0);
-		while (*line && *line++ != '\n')
-			;
+		DWORD first, past;
+		end = line;
+		while (*end && *end != '\n')
+			end++;
+		if (!host_hex(&at, &first) || *at != '-')
+			continue;
+		at++;
+		if (host_hex(&at, &past) && first <= address && address < past)
+			return at < end ? at + 1 : end; /* one space between start-end and rwxp */
 	}
-	return -1;
+	return NULL;
+}
+
+static int host_page_rights(DWORD address)
+{
+	const char *end;
+	const char *rights = host_mapping(address, end);
+	if (!rights)
+		return -1;
+	/* The buffer can fill partway through the permissions. */
+	return (end - rights >= 2 && rights[1] == 'w' ? HOST_PAGE_WRITES : 0) |
+		(end - rights >= 3 && rights[2] == 'x' ? HOST_PAGE_RUNS : 0);
 }
 
 /* whether the mapping that holds an address is shown under a name,
    "[anon:NAME]": 1 or 0; -1 where there is no such mapping */
 static int host_map_shows(DWORD address, const char *name)
 {
-	const char *map = host_map();
-	/* each line: start-end, the rights, three more words, then the name */
-	for (const char *line = map; line && *line;)
+	const char *end;
+	const char *at = host_mapping(address, end);
+	if (!at)
+		return -1;
+	char wanted[100] = "[anon:";
+	test_copy(wanted + test_length(wanted), name);
+	test_copy(wanted + test_length(wanted), "]");
+	const unsigned long wanted_length = test_length(wanted);
+	for (; (unsigned long)(end - at) >= wanted_length; at++)
 	{
-		const char *at = line, *end = line;
-		DWORD first = 0, past = 0;
-		while (*end && *end != '\n')
-			end++;
-		if (host_hex(&at, &first) && *at == '-' && (at++, host_hex(&at, &past)) && first <= address && address < past)
-		{
-			char wanted[100] = "[anon:";
-			unsigned long wanted_length;
-			test_copy(wanted + 6, name);
-			test_copy(wanted + test_length(wanted), "]");
-			wanted_length = test_length(wanted);
-			for (; at + wanted_length <= end; at++)
-			{
-				unsigned long i = 0;
-				while (i < wanted_length && at[i] == wanted[i])
-					i++;
-				if (i == wanted_length)
-					return 1;
-			}
-			return 0;
-		}
-		line = *end ? end + 1 : end;
+		unsigned long i = 0;
+		while (i < wanted_length && at[i] == wanted[i])
+			i++;
+		if (i == wanted_length)
+			return 1;
 	}
-	return -1;
+	return 0;
 }
 #else
 extern "C" __declspec(dllimport) unsigned long __stdcall VirtualQueryEx(void *process, const void *address, DWORD *place, unsigned long size);
 
 static int host_page_rights(DWORD address)
 {
+	enum { WRITABLE_PROTECTIONS = 0xcc, EXECUTABLE_PROTECTIONS = 0xf0 };
 	DWORD place[7]; /* its sixth word: the page's protection now */
 	if (!VirtualQueryEx(GetCurrentProcess(), (const void *)address, place, sizeof(place)))
 		return -1;
-	return (place[5] & 0xcc ? HOST_PAGE_WRITES : 0) | (place[5] & 0xf0 ? HOST_PAGE_RUNS : 0);
-}
-
-extern "C" char *__cdecl getenv(const char *name);
-
-/* the crash way: a function written at byte 0x1230 of a block, whose first
-   instruction reads address 0x10 (nothing is mapped there) */
-static int crash_in_written_code()
-{
-	BYTE *code = (BYTE *)port_host_code_memory(0x2800, "port test code");
-	TEST_CHECK("port_host_code_memory", "gives the block the crash is in", code != NULL);
-	printf("done %s\n", test_failures ? "with failures" : "ok");
-	if (!code)
-		return 1;
-	write_number(code + 0x1230, 0x10);
-	code[0x1230] = 0xa1; /* mov eax, [0x10] */
-	((written_number)(code + 0x1230))();
-	return 1;
+	return (place[5] & WRITABLE_PROTECTIONS ? HOST_PAGE_WRITES : 0) | (place[5] & EXECUTABLE_PROTECTIONS ? HOST_PAGE_RUNS : 0);
 }
 
 /* the highest address the system gives the program (host_windows.c) */
 extern "C" unsigned int __cdecl port_host_highest_address(void);
 
-/* Tests that XPhysicalAlloc ends the program when the system cannot provide the game's fixed address,
-   even though ordinary virtual memory is available. */
+/* Tests the way without addresses above 2 GB: neither the graphics memory nor the game's own can be had, asked for in
+   the game's order. One line says why (output_checks.py), and the program ends. */
 static int below_two_gigabytes()
 {
 	TEST_CHECK("XPhysicalAlloc", "the program has no address above 2 GB in this run", port_host_highest_address() < 0x80000000);
 	TEST_CHECK("port_host_places_again", "makes no new start, which would not help", port_host_places_again(NULL) == 0);
 	BYTE *block = (BYTE *)VirtualAlloc(NULL, 0x4000000, MEM_COMMIT, PAGE_READWRITE);
 	TEST_CHECK("VirtualAlloc", "still gives memory there", block != NULL && VirtualFree(block, 0, MEM_RELEASE));
+	TEST_CHECK("port_host_map_twin", "finds no place for the graphics memory",
+		port_host_map_twin((void *)0x83145000, (void *)0xf3145000, 0x4000000 - 0x3145000) == PORT_HOST_TWIN_TAKEN);
 	printf("done %s\n", test_failures ? "with failures" : "ok");
 	fflush(NULL);
-	XPhysicalAlloc(0x3145000 - 0x61000, 0x61000, 0, PAGE_READWRITE);
+	allocate_game_block();
 	printf("FAIL XPhysicalAlloc ends the program where the system has no such address\n");
 	return 1;
 }
@@ -347,7 +353,8 @@ static void test_many_blocks()
 	TEST_CHECK("VirtualFree", "frees them all", again);
 }
 
-/* then more than there is room for below */
+/* Checks that VirtualAlloc uses addresses above 0x80000000 once the lower
+   range fills, then uses the lower range again after the blocks are freed. */
 static void test_full_below()
 {
 	enum { LARGE = 40, LARGE_SIZE = 0x4000000 };
@@ -373,7 +380,7 @@ static void test_full_below()
 
 static void test_virtual_memory()
 {
-	BYTE *block = (BYTE *)VirtualAlloc(0, 0x1c000, 0x101000, PAGE_READWRITE);
+	BYTE *block = (BYTE *)VirtualAlloc(0, 0x1c000, MEM_COMMIT | MEM_TOP_DOWN, PAGE_READWRITE);
 	TEST_CHECK("VirtualAlloc", "gives memory", block != NULL);
 	bool zero = block != NULL;
 	for (long i = 0; zero && i < 0x1c000; i++)
@@ -487,19 +494,20 @@ static void test_protection_calls(BYTE *base, BYTE *page)
 static void test_physical_memory()
 {
 	BYTE *base = (BYTE *)0x80061000;
-	XPhysicalAlloc(0x3145000 - 0x61000, 0x61000, 0, PAGE_READWRITE);
+	allocate_game_block();
 	/* writes at both ends; a failed map would stop the test here */
 	base[0] = 0x5a;
-	base[0x3145000 - 0x61000 - 1] = 0xa5;
-	TEST_CHECK("XPhysicalAlloc", "maps the game's block at 0x80061000", base[0] == 0x5a && base[0x3145000 - 0x61000 - 1] == 0xa5);
+	base[game_last] = 0xa5;
+	TEST_CHECK("XPhysicalAlloc", "maps the game's block at 0x80061000", base[0] == 0x5a && base[game_last] == 0xa5);
 	test_protection(base, base + 0x10000);
 	test_protection_calls(base, base + 0x10000);
 	MmFreeContiguousMemory((void *)0x80061000);
-	XPhysicalAlloc(0x3145000 - 0x61000, 0x61000, 0, PAGE_READWRITE);
+	allocate_game_block();
 	TEST_CHECK("MmFreeContiguousMemory", "frees the block, so it maps again, zero-filled", base[0] == 0);
 	SetLastError(0);
 	XPhysicalAlloc(0x1000, 0x100000, 0, PAGE_READWRITE);
-	TEST_CHECK("XPhysicalAlloc", "refuses a block over one in use (it would lose its contents)", GetLastError() != 0 && base[0x100000 - 0x61000] == 0);
+	TEST_CHECK("XPhysicalAlloc", "refuses a block over one in use (it would lose its contents)",
+		GetLastError() != 0 && base[0x100000 - game_physical_start] == 0);
 	MmFreeContiguousMemory((void *)0x80061000);
 	TEST_CHECK("XPhysicalAlloc", "maps again after a free", true);
 	TEST_CHECK("MmFreeContiguousMemory", "gives the range back to the reservation", !host_can_map(0x80061000) && !host_can_map(0x83144000));
@@ -507,7 +515,7 @@ static void test_physical_memory()
 
 /* The graphics memory's block: from 0x83145000, right above the game's physical memory, and from 0xf3145000. */
 static BYTE *const first = (BYTE *)0x83145000, *const second = (BYTE *)0xf3145000, *const base = (BYTE *)0x80061000;
-static const DWORD length = 0x4000000 - 0x3145000, game_last = 0x3145000 - 0x61000 - 1;
+static const DWORD length = 0x4000000 - 0x3145000;
 
 /* a protection change across 0x83140000 (one allocation below it, the twin block above on Windows) */
 static void test_twin_protection()
@@ -530,7 +538,7 @@ static void test_twin_protection()
 static void test_game_below_twin()
 {
 	SetLastError(0);
-	XPhysicalAlloc(0x3145000 - 0x61000, 0x61000, 0, PAGE_READWRITE);
+	allocate_game_block();
 	bool allocated = GetLastError() == 0;
 	TEST_CHECK("XPhysicalAlloc", "maps the game's block whole below the twin block", allocated);
 	if (!allocated)
@@ -551,7 +559,7 @@ static void test_game_below_twin()
 	test_twin_protection();
 	MmFreeContiguousMemory(base);
 	SetLastError(0);
-	XPhysicalAlloc(0x3145000 - 0x61000, 0x61000, 0, PAGE_READWRITE);
+	allocate_game_block();
 	TEST_CHECK("MmFreeContiguousMemory", "with the twin block in place, the block maps again zero-filled to its last byte",
 		GetLastError() == 0 && base[0] == 0 && base[game_last] == 0 && base[game_last - 0x4fff] == 0 && first[0] == 0x11);
 	MmFreeContiguousMemory(base);
@@ -608,7 +616,7 @@ static void test_twin_block()
 		test_two_views();
 	test_one_view();
 	SetLastError(0);
-	XPhysicalAlloc(0x3145000 - 0x61000, 0x61000, 0, PAGE_READWRITE);
+	allocate_game_block();
 	bool alone = GetLastError() == 0;
 	if (alone)
 	{
@@ -654,9 +662,12 @@ static void test_code_runs(BYTE *code)
 #endif
 }
 
-/* another thread calls the first function all the while; this one writes new functions through the rest of the
-   block, the first function's page among them, and runs each, in rounds (the same places written again with other
-   numbers) */
+/* Checks that one thread can keep running a function while another writes
+   and runs new functions elsewhere in the block, even on the same page.
+   test_code_runs must first write the function that returns 0x12345678
+   at the start of the block. Each round rewrites the other functions
+   at the same addresses with new return values. Both threads must get
+   the numbers they expect. */
 static void test_code_beside(BYTE *code)
 {
 	g_runner.call = (written_number)code;
@@ -691,7 +702,8 @@ static void test_code_beside(BYTE *code)
 		written, rounds, beside);
 }
 
-/* a second block; the refusals */
+/* Checks that a one-byte request gets a separate page that can run code.
+   Invalid lengths give EINVAL. A valid request too large for the host gives ENOMEM. */
 static void test_code_refusals(BYTE *code, BYTE *other)
 {
 	bool apart = other != NULL && ((DWORD)other & 0xfff) == 0 && (other + 0x1000 <= code || other >= code + whole);
@@ -725,7 +737,9 @@ static void test_code_names(BYTE *code, BYTE *other)
 		port_host_code_memory_name(NULL, NULL) == NULL);
 }
 
-/* 32 blocks at a time: two are out, 30 more come, then none */
+/* Checks the limit of 32 live code blocks and whether freeing blocks
+   makes room for another. test_code_memory already holds two blocks,
+   so 30 more allocations should succeed before the next fails. */
 static void test_code_blocks()
 {
 	BYTE *many[32];
@@ -841,6 +855,26 @@ static void test_code_pages()
 	}
 }
 
+/* the crash way: a function written at byte 0x1230 of a block, whose first
+   instruction reads address 0x10 (nothing is mapped there). Asking for its frame's
+   address gives the caller a frame pointer, as every function of the game has */
+static void *volatile g_frame;
+static __declspec(noinline) int crash_in_written_code()
+{
+	g_frame = __builtin_frame_address(0);
+	BYTE *code = (BYTE *)port_host_code_memory(0x2800, "port test code");
+	TEST_CHECK("port_host_code_memory", "gives the block the crash is in", code != NULL);
+	printf("done %s\n", test_failures ? "with failures" : "ok");
+	if (!code)
+		return 1;
+	write_number(code + 0x1230, 0x10);
+	code[0x1230] = 0xa1; /* mov eax, [0x10] */
+	fflush(NULL);
+	((written_number)(code + 0x1230))();
+	g_frame = NULL; /* so that the call is no jump */
+	return 1;
+}
+
 #endif
 
 /* bink_update_memory_available reads dwAvailPhys to track free memory for movie playback. */
@@ -856,23 +890,28 @@ static void test_status()
 /* the default heap behind XMemAlloc */
 static void test_default_heap()
 {
-	BYTE *block = (BYTE *)XMemAllocDefault(1000, 0x40000000 | (0x01 << 16) | 5);
+	enum { OBJECT_TYPE = 5, ALLOCATOR_ID = 1, ZERO_INITIALIZE = 1 << 30 };
+	const DWORD attributes = ZERO_INITIALIZE | (ALLOCATOR_ID << 16) | OBJECT_TYPE;
+	BYTE *block = (BYTE *)XMemAllocDefault(1000, attributes);
 	bool zero = block != NULL;
 	for (long i = 0; zero && i < 1000; i++)
 		zero = block[i] == 0;
 	TEST_CHECK("XMemAllocDefault", "gives memory, zero-filled when bit 30 is set", zero);
 	TEST_CHECK("XMemAllocDefault", "16-BYTE aligned", ((DWORD)block & 15) == 0);
-	XMemFreeDefault(block, 0x40000000 | (0x01 << 16) | 5);
+	XMemFreeDefault(block, attributes);
 	TEST_CHECK("XMemFreeDefault", "frees it", true);
 }
 
 int main()
 {
 	test_own_root();
-#ifndef __ELF__
 	const char *mode = getenv("HALO2_PORT_TEST_MODE");
+	(void)mode; /* (on ARM Linux there is no other way) */
+#ifndef __arm__
 	if (mode && test_same(mode, "crash"))
 		return crash_in_written_code();
+#endif
+#ifndef __ELF__
 	if (mode && test_same(mode, "low"))
 		return below_two_gigabytes();
 #endif

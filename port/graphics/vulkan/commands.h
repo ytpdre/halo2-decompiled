@@ -1,9 +1,12 @@
-/* port/graphics/vulkan/commands.h: the commands on their way to the card, up to
-   where submissions.h gives them. Here are the waits for the card, each with an
-   end, and what is left alone once it hangs; the command buffer being recorded
-   and the state it already has; the draw command held back, so that like draws
-   become one; and the render pass left open from draw to draw.
-   Part of graphics_vulkan.c. */
+/* port/graphics/vulkan/commands.h: records drawing commands for submissions.h to send to the card.
+   Part of graphics_vulkan.c.
+
+   Start at port_vk_begin to see how a frame gets its command buffer. The backend remembers
+   the state already recorded in that buffer. port_vk_pass_on keeps a render pass open
+   between draws. port_vk_held_give records a draw after combining consecutive draws that match.
+
+   port_vk_wait_fences limits how long the backend waits unless the user disables the limit.
+   port_vk_leave_hung keeps the backend from freeing resources a hung device may still use. */
 
 /* What the last draw set in the command buffer; stencil has the two masks and the reference. The next
    draw records only what differs, as a driver keeps every command, llvmpipe in memory of its own. The
@@ -36,7 +39,6 @@ static void port_vk_state_forget(void)
 
    During a wait port_stop_begin (graphics_device.c) limits the vertical blanks the game gets. */
 #define PORT_VK_WAIT_PIECE 100000000u    /* nanoseconds */
-static int port_vk_hung;                 /* 1: the device hangs; 2: a thread of the port hangs in its driver too */
 static uint64_t port_vk_nanoseconds(void);
 
 /* the seconds a wait may take; 0: no limit */
@@ -77,31 +79,48 @@ static VkResult port_vk_wait_fence(int at)
 	return port_vk_wait_fences(1, &port_vk_fences[at]);
 }
 
-/* gives these command buffers (GIVEN of them, or 0) and waits for everything
-   the card was given; *what says what failed. Where the card has no memory
-   to take them, what it was given before is waited for all the same: the
-   caller lets go of what those commands use unless the device already hangs */
+/* Append pending frame fences in submission slot order and return the new list length.
+   The caller places the separate idle fence before or after them. */
+static uint32_t port_vk_append_pending_fences(VkFence *fences, uint32_t count)
+{
+	int k;
+	for (k = 0; k < PORT_VULKAN_SUBMITS; k++)
+		if (port_vk_pending[k])
+			fences[count++] = port_vk_fences[k];
+	return count;
+}
+
+/* Submits the given number of command buffers and waits for the new submission
+   and all pending submissions. The caller may pass zero buffers.
+   Even if the card lacks memory for the new submission, wait for earlier work.
+   The caller releases the resources it uses unless the device hangs.
+   Returns the wait error if the wait fails. Otherwise it returns the result of
+   resetting the fence or submitting the commands. If either operation fails,
+   *what describes that failure even if the wait for earlier work also fails.
+   After a successful submission, *what describes a wait failure.
+   A device already marked as hung returns VK_TIMEOUT immediately.
+   Without an idle fence, a device that is not hung returns VK_SUCCESS immediately.
+   Neither immediate return changes *what. */
 static VkResult port_vk_wait_idle(uint32_t given, VkCommandBuffer const *commands, char const **what)
 {
 	VkFence fences[PORT_VULKAN_SUBMITS + 1];
 	VkSubmitInfo submit;
-	VkResult taken, waited;
+	VkResult submit_result, wait_result;
 	uint32_t count = 0;
-	int k;
 	if (port_vk_hung || !port_vk_idle_fence)
 		return port_vk_hung ? VK_TIMEOUT : VK_SUCCESS;
 	*what = "a fence could not be reset";
-	taken = vkResetFences(port_vk_device, 1, &port_vk_idle_fence);
-	if (taken == VK_SUCCESS)
+	submit_result = vkResetFences(port_vk_device, 1, &port_vk_idle_fence);
+	if (submit_result == VK_SUCCESS)
 	{
 		memset(&submit, 0, sizeof(submit));
 		submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 		submit.commandBufferCount = given;
 		submit.pCommandBuffers = commands;
 		*what = "the host device did not take the commands";
-		taken = vkQueueSubmit(port_vk_queue, given ? 1 : 0, given ? &submit : NULL, port_vk_idle_fence);
+		submit_result = vkQueueSubmit(port_vk_queue, given ? 1 : 0, given ? &submit : NULL, port_vk_idle_fence);
 	}
-	if (taken == VK_SUCCESS)
+	if (submit_result == VK_SUCCESS)
 	{
 		if (given)
 			port_vk_submitted++;
@@ -109,15 +128,13 @@ static VkResult port_vk_wait_idle(uint32_t given, VkCommandBuffer const *command
 		port_vk_idle_out = 1;
 		fences[count++] = port_vk_idle_fence;
 	}
-	for (k = 0; k < PORT_VULKAN_SUBMITS; k++)
-		if (port_vk_pending[k])
-			fences[count++] = port_vk_fences[k];
-	if (!count || taken == VK_ERROR_DEVICE_LOST)
-		return taken;
-	waited = port_vk_wait_fences(count, fences);
-	if (taken == VK_SUCCESS)
-		port_vk_idle_out = waited != VK_SUCCESS;
-	return waited != VK_SUCCESS ? waited : taken;
+	count = port_vk_append_pending_fences(fences, count);
+	if (!count || submit_result == VK_ERROR_DEVICE_LOST)
+		return submit_result;
+	wait_result = port_vk_wait_fences(count, fences);
+	if (submit_result == VK_SUCCESS)
+		port_vk_idle_out = wait_result != VK_SUCCESS;
+	return wait_result != VK_SUCCESS ? wait_result : submit_result;
 }
 
 /* Does nothing in place of a hung device's destroy and free calls. The driver may still be using the
@@ -164,19 +181,21 @@ static struct
 	uint32_t count;
 } port_vk_left_at_work;
 
-/* the open device hangs: from here on nothing more is asked of it */
+/* Marks the device as hung and disables calls that destroy or free its resources.
+   If the driver draws on the processor, save its pending fences so port_vulkan_stop
+   can wait for them at program exit. */
 static void port_vk_leave_hung(void)
 {
-	int k;
 	port_vk_hung = 1;
 	port_vk_leave_all(1);
 	port_vk_left_at_work.device = port_vk_device;
 	port_vk_left_at_work.count = 0;
-	for (k = 0; port_vk_processor && k < PORT_VULKAN_SUBMITS; k++)
-		if (port_vk_pending[k])
-			port_vk_left_at_work.fences[port_vk_left_at_work.count++] = port_vk_fences[k];
-	if (port_vk_processor && port_vk_idle_out)
-		port_vk_left_at_work.fences[port_vk_left_at_work.count++] = port_vk_idle_fence;
+	if (port_vk_processor)
+	{
+		port_vk_left_at_work.count = port_vk_append_pending_fences(port_vk_left_at_work.fences, 0);
+		if (port_vk_idle_out)
+			port_vk_left_at_work.fences[port_vk_left_at_work.count++] = port_vk_idle_fence;
+	}
 	port_vk_idle_out = 0;
 }
 
@@ -196,8 +215,9 @@ static int port_vk_begin_buffer(VkCommandBuffer commands)
 
 static void port_vk_queries_reset(void);
 
-/* the frame's command buffer begun, where it is not being recorded already; 0
-   where it cannot be. Every command is recorded after this */
+/* Returns 1 when the frame's command buffer is ready to record commands and 0 on failure.
+   If recording is already in progress, it continues. Otherwise this waits for any
+   previous use of the buffer to finish before starting a new recording. */
 static int port_vk_begin(void)
 {
 	if (port_vk_recording)
@@ -260,8 +280,8 @@ static struct
    and their triangles */
 static unsigned long long port_vk_merge_counts[3];
 
-/* for the test (merge_test.cpp): whether like draws are made one; returns
-   what it was */
+/* Enables draw merging when merging is nonzero and disables it otherwise.
+   Returns the previous setting so merge_test.cpp can restore it. */
 int port_vulkan_merge_choose(int merging)
 {
 	int const before = port_vk_merging;
@@ -336,7 +356,8 @@ static void port_vk_pass_on(struct port_vulkan_image *colour, struct port_vulkan
 			clears[pass.clearValueCount++] = images[i]->clear.clearValue;
 		}
 	pass.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-	pass.renderPass = port_vk_passes[starts[0]][starts[1]];
+	/* (a clear of all the stencils empties their bytes' image, so none waits here: stencil_bytes.h) */
+	pass.renderPass = colour && colour->stencil_bytes ? port_vk_stencil_pass : port_vk_passes[starts[0]][starts[1]];
 	pass.framebuffer = colour && depth ? colour->both_framebuffer : drawn->framebuffer;
 	pass.renderArea.extent.width = drawn->width;
 	pass.renderArea.extent.height = drawn->height;
@@ -354,7 +375,8 @@ static void port_vk_pass_on(struct port_vulkan_image *colour, struct port_vulkan
 	port_vk_open_depth = depth;
 }
 
-/* the same on one image alone, of either kind */
+/* Opens or keeps a render pass on a single color or depth image.
+   The image must already be in its attachment layout. */
 static void port_vk_pass_alone(struct port_vulkan_image *image)
 {
 	port_vk_pass_on(image->depth ? NULL : image, image->depth ? image : NULL);

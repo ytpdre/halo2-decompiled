@@ -37,9 +37,11 @@ struct s_joint_invitation_request
 	s_joint_invitation_message invitation;
 };
 
-/* One place in the joint. An actor has room for four invitations. A new one takes the place of an expired
-   one whatever the priorities. It displaces an unexpired one only if the old priority is below both 8 and
-   the new priority. Higher scores keep guests in an overfull joint. */
+/* One place in the joint. An actor has room for four invitations. A new invitation takes the first
+   free slot or the first slot past its expiration tick, whichever comes first. Priority does not
+   matter in either case. If neither exists, the new invitation displaces the one with the lowest
+   priority only if that priority is below both 8 and the new priority.
+   Higher scores keep guests in an overfull joint. */
 struct joint_participant
 {
 	long actor_index; /* NONE for an empty place */
@@ -50,7 +52,7 @@ struct joint_participant
 
 /* Shared record in g_joint_states. The first participant leads. State 0 waits for replies,
    1 runs the behavior, 2 ends it and 3 ends it for lack of participants.
-   s_slot_target_list starts each entry four bytes before its participant. s_actor_joint_state
+   s_joint_control_view starts each entry four bytes before its participant. s_actor_joint_state
    reads the leader and target directly. */
 struct joint_state
 {
@@ -83,9 +85,9 @@ CHECK_OFFSET(joint_state, participants, 4);
 CHECK_OFFSET(joint_state, behavior_data, 0x80);
 CHECK_OFFSET(s_actor_joint_state, leader_index, 4);
 CHECK_OFFSET(s_actor_joint_state, target, 0x80);
-CHECK_OFFSET(s_slot_target_entry, actor_index, 4);
-CHECK_OFFSET(s_slot_target_list, participant_count, 0x7c);
-CHECK_OFFSET(s_slot_target_list, is_ready_to_advance, 0x80);
+CHECK_OFFSET(s_joint_participant_view, actor_index, 4);
+CHECK_OFFSET(s_joint_control_view, participant_count, 0x7c);
+CHECK_OFFSET(s_joint_control_view, is_ready_to_advance, 0x80);
 CHECK_OFFSET(s_joint_behavior_state, joint_index, 0x10);
 
 /* The functions down to joint_choose_behavior are callbacks in the behaviors' handlers. */
@@ -112,12 +114,14 @@ void __stdcall joint_update_controls(long actor_index, s_slot *slot);
    of joint_initiate. Groups use the same joint_leave. */
 bool __stdcall joint_group_initiate(long actor_index, s_slot *slot);
 
-/* Advances the joint of a group and returns the child behavior that the group chooses for this actor, or
-   g_ai_joint_behavior_done when the actor must stop. */
+/* Advances the joint and returns the group's choice for this actor.
+   The group can choose a child behavior, keep the current child or end the group.
+   If participation ends before the group chooses, returns g_ai_joint_behavior_done. */
 short __stdcall joint_choose_behavior(long actor_index, short slot_index, t_slot_choice_argument candidate_slot);
 
-/* Returns a new joint led by the actor, or NONE if the pool is full or the actor has no clump, the group
-   of nearby teammates from which guests come. */
+/* Returns the index of a new joint led by the actor, or NONE if the pool is full
+   or the actor has no clump, a group of nearby teammates.
+   The behavior chooses where to look for guests. */
 long joint_create(long actor_index);
 
 /* Clears the invitation, withdraws the actor from the joint and always returns true. */
@@ -129,8 +133,9 @@ bool joint_decline(long actor_index, short invitation_index);
 bool joint_add_candidate(long joint_index, long actor_index, short priority, real score);
 
 /* Accepts the invitation for the actor and always returns true.
-   Records the joint and participant indices in the actor's behavior slot,
-   increases the accepted count and clears the invitation. */
+   Records the joint and participant indices in the actor's behavior slot
+   and increases the accepted count. Sets the invitation type to NONE.
+   The caller can still read the joint index until the slot is reused. */
 bool joint_accept_invitation(long actor_index, short invitation_index, s_joint_behavior_state *behavior);
 
 /* Stores an invitation received as a message if the joint lists the actor and the actor has

@@ -23,14 +23,6 @@ enum
 /* an edge of the viewport that all of a draw's places lie past */
 enum { NO_SIDE = -1, LEFT_SIDE, RIGHT_SIDE, UPPER_SIDE, LOWER_SIDE };
 
-/* Undo the window transform in set_window_constants, including its
-   half-pixel offset, so the vertex lands at window coordinates (x, y). */
-static void vertex(float x, float y, float z, float w, DWORD color)
-{
-	D3DDevice_SetVertexDataColor(9, color);
-	D3DDevice_SetVertexData4f(D3DVSDE_VERTEX, (x - 320.5f) * w / 320.0f, (y - 240.5f) * w / -240.0f, z * w, w);
-}
-
 /* a place along one side's direction: near an edge of the viewport, in it
    or anywhere around it */
 static float place(float low, float size)
@@ -48,10 +40,9 @@ static float place(float low, float size)
 static void scene(DWORD number)
 {
 	seed = 0x9e3779b9u + number * 7919u;
-	D3DVIEWPORT8 whole = { 0, 0, WIDTH, HEIGHT, 0.0f, 1.0f }, part = { LEFT, TOP, ACROSS, DOWN, 0.0f, 1.0f };
-	D3DDevice_SetViewport(&whole);
-	D3DDevice_Clear(0, NULL, 0xf3, 0, 1.0f, 0);
-	D3DDevice_SetViewport(&part);
+	set_viewport(0, 0, WIDTH, HEIGHT);
+	D3DDevice_Clear(0, NULL, CLEAR_ALL, 0, 1.0f, 0);
+	set_viewport(LEFT, TOP, ACROSS, DOWN);
 	load_own_program(NULL, 0);
 	set_window_constants(WIDTH, HEIGHT, DEPTH_STEPS);
 	for (int d = 0; d < DRAWS; d++)
@@ -82,7 +73,7 @@ static void scene(DWORD number)
 					y[c] = TOP + DOWN + between(1.1f, 90.0f);
 			}
 			for (int c = 0; c < 3; c++)
-				vertex(x[c], y[c], between(0.05f, 0.95f), w[c], 1 | (next() & 0x010100));
+				set_colored_window_vertex(x[c], y[c], between(0.05f, 0.95f) * w[c], w[c], 1 | (next() & 0x010100));
 		}
 		D3DDevice_End();
 	}
@@ -90,9 +81,9 @@ static void scene(DWORD number)
 
 /* Return a hash of all surface words. The first pixel lies outside the
    viewport, so *drawn counts words that differ from the clear value.
-   *most is the largest low byte. On the colour surface it counts the
+   If requested, *most is the largest low byte. On the colour surface it counts the
    most contributions to one pixel, up to saturation at 255. */
-static DWORD checksum(D3DSurface *surface, int *drawn, DWORD *most)
+static inline __attribute__((always_inline)) DWORD checksum(D3DSurface *surface, int *drawn, DWORD *most)
 {
 	int changed = 0;
 	DWORD largest = 0;
@@ -106,12 +97,13 @@ static DWORD checksum(D3DSurface *surface, int *drawn, DWORD *most)
 		{
 			sum = (sum ^ row[x]) * 16777619u;
 			changed += row[x] != *(DWORD const *)locked.pBits;
-			if ((row[x] & 0xff) > largest)
+			if (most && (row[x] & 0xff) > largest)
 				largest = row[x] & 0xff;
 		}
 	}
 	*drawn = changed;
-	*most = largest;
+	if (most)
+		*most = largest;
 	D3DSurface_UnlockRect(surface);
 	return sum;
 }
@@ -141,7 +133,7 @@ int main()
 	D3DDevice_SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
 	for (int z = 0; z < 3; z++)
 	{
-		DWORD sums[2][2], most = 0, unread;
+		DWORD sums[2][2], most = 0;
 		int drawn[2][2];   /* pixels and depths that are not the clear's */
 		D3DDevice_SetRenderState(D3DRS_ZENABLE, z);
 		port_outside_counts_of(before);
@@ -152,7 +144,7 @@ int main()
 			D3DDevice_SetRenderTarget(back, depth);
 			scene(z);
 			sums[way][0] = checksum(back, &drawn[way][0], &most);
-			sums[way][1] = checksum(depth, &drawn[way][1], &unread);
+			sums[way][1] = checksum(depth, &drawn[way][1], NULL);
 			D3DDevice_Swap(0);
 			D3DResource_Release(back);
 			port_outside_choose(kept);

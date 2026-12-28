@@ -1,7 +1,10 @@
-/* Havok tests the single child of shape type 0x14 against the other body.
-   Pair agents reuse the child's agent. The single queries below select a handler for each test.
-   The child keeps the wrapper's placement and key. If the wrapper comes second, both kinds
-   of test reverse the pair and restore the original order for the caller. */
+/* Havok tests the child of a single-child wrapper (type 0x14) against the other body.
+   A pair agent handles collision tests for two shapes. The wrapper's agent keeps the child's
+   agent for later tests. The single queries below select a handler for each test.
+   The child keeps the wrapper's placement and shape key. The key identifies the part of
+   the parent body used in the test. If only the second body is a wrapper, both kinds of
+   test reverse the pair and restore the original order for the caller.
+   If both bodies are wrappers, both kinds of test unwrap the first body first. */
 
 #ifndef HAVOK_WRAPPER_AGENTS_H
 #define HAVOK_WRAPPER_AGENTS_H
@@ -98,7 +101,9 @@ public:
 		s_havok_child_query_body const *other_body, void const *wrapped_body, void const *input);
 };
 
-/* Single queries select a handler from the two shape types without creating a pair agent. */
+/* Test the wrapped child against the other body and report overlapping body pairs.
+   The closest point query below reports points and normals instead.
+   Each query selects a handler from the two shape types without creating a pair agent. */
 void __cdecl havok_wrapped_child_query_penetrations(
 	s_havok_child_query_body const *wrapped_body, s_havok_child_query_body const *other_body,
 	s_havok_dispatch *const *input, void *collector);

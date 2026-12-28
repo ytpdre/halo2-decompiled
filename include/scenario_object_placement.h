@@ -1,5 +1,6 @@
-/* The scenario pairs each object placement with a palette entry. Some objects live across the map,
-   others appear and disappear as the player moves between structure BSPs, the sections of the map. */
+/* A scenario placement selects an object's tag through a palette entry. A palette index of NONE
+   means there is no entry. Some objects live across the map. Others appear and disappear as the
+   player moves between structure BSPs, the sections of the map. */
 
 #ifndef SCENARIO_OBJECT_PLACEMENT_H
 #define SCENARIO_OBJECT_PLACEMENT_H
@@ -82,10 +83,10 @@ bool __fastcall object_placement_can_spawn_here(s_scenario_object_placement cons
 /* Shows an object that a BSP switch hid and assigns it to the loaded BSP. Other hidden objects are unchanged. */
 void __fastcall object_placement_restore_hidden(long object_index);
 
-/* Keeps, hides, deletes or restores objects on a change of BSP (NONE on unload). Children and objects with no
-   placement source are skipped. Objects tied to players stay, and objects hidden by an earlier switch can
-   return. Named and persistent objects that cannot stay are hidden, the rest deleted unless replicated on a
-   client. */
+/* Keeps, hides, deletes or restores objects on a change of BSP (NONE on unload). Children and objects with
+   no placement source are skipped. Objects tied to players stay. An object hidden by an earlier switch
+   can return if it can stay. Other hidden objects remain hidden. Of the visible objects that cannot stay,
+   named and persistent objects are hidden. The rest are deleted unless replicated on a distributed client. */
 void __stdcall object_placement_on_bsp_change(short bsp_index);
 
 /* Fills placement with object creation data and returns true if the placement can be built from its palette tag.

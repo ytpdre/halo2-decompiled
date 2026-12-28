@@ -2,7 +2,8 @@
 /* The channels of the sound driver, each a stream that plays chunks of sound data, and what the driver
    does once a frame: the filters and effects of the channels, the listener and the reverbs around it. Also
    the impulse buffers, which play short curves into a mix bin (one of the device's 32 mixing buses), and the
-   shutdown of the driver.
+   shutdown of the driver. A send routes a copy of a sound to a mix bin. A low-frequency oscillator
+   (LFO) varies the pitch, or the filter cutoff and volume, over time.
    Start at sound_driver_begin_frame and sound_driver_end_frame, near the end. */
 
 #include "base_definitions.h"
@@ -114,6 +115,7 @@ void __stdcall sound_driver_stream_callback(LPVOID stream_context, LPVOID comple
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define PIN(n, floor, ceiling) ((n) < (floor) ? (floor) : ((n) > (ceiling) ? (ceiling) : (n)))
 
+// Returns the stream assigned to this driver channel.
 static inline s_sound_stream *sound_driver_channel_get(long channel_index)
 {
 	return &SOUND_DRIVER_GLOBALS->channels[channel_index];
@@ -228,7 +230,7 @@ bool sound_driver_create_channel(long channel_index, long type)
 
 	memset(&description, 0, sizeof(description));
 	sound_driver_get_stream_format(type, &format, &codec);
-	description.lpwfxFormat = (LPWAVEFORMATEX)&format;
+	description.lpwfxFormat = &format.wfx;
 	description.dwFlags = 0;
 	description.dwMaxAttachedPackets = k_maximum_stream_chunks;
 	description.lpfnCallback = sound_driver_stream_callback;
@@ -236,8 +238,9 @@ bool sound_driver_create_channel(long channel_index, long type)
 	return sound_stream_create(stream, codec, &description, (short)type);
 }
 
-// Gives the completed chunk back to the codec and requests another stream update when needed.
+// Gives a completed ADPCM chunk back to the codec and requests another stream update when needed.
 // The device calls this when it finishes a packet. stream_context is the channel's index.
+// WMA packets carry no chunk, so the callback does nothing for them.
 // The codec gets the chunk even on failure. Only a successful packet prompts another update,
 // and only if the stream is neither flushing nor marked as on its last chunk.
 // @retail 0x220730
@@ -294,7 +297,8 @@ void sound_driver_set_mixbin_headroom(long mixbin, long headroom)
 	}
 }
 
-// Starts the active streams of one controller at the same moment.
+// Starts the active streams of one looping sound controller at the same moment.
+// A controller groups sounds that must start together.
 // @retail 0x21f430
 void __stdcall sound_driver_synchronize_controller_streams(long controller_index)
 {
@@ -349,9 +353,9 @@ real sound_driver_channel_playback_rate(long channel_index, long sample_rate_ind
 	return result;
 }
 
-// Tells the game which channels and voices it can give to a sound: the channels in each state, the range of
-// channels for each stream type and the free standard voices. The last word of free_voices can have spare bits
-// set beyond the standard voice count.
+// Reports the channels in each state, the range for each stream type and the standard voices that no active
+// stream uses. Playback also checks its own reservations before assigning a channel or voice buffer.
+// The last word of free_voices can have spare bits set beyond the standard voice count.
 // @retail 0x21f360
 void __stdcall sound_driver_get_channel_usage(s_sound_driver_channel_usage *usage)
 {
@@ -434,9 +438,9 @@ void __stdcall sound_driver_apply_mix(dword const *direct_levels, dword const *s
 	sound_driver_set_effects(globals->effects);
 }
 
-// Plays a curve in one of the impulse buffers: restarts the looping buffer at full volume. A new identifier
-// replaces its samples with values from the curve at 0.001 intervals from 0 through 0.999. The buffer feeds
-// _mixbin_impulse whatever valid bin is asked for.
+// Rewinds one impulse buffer and sets it to full volume. A new identifier makes the driver pause the buffer,
+// sample the curve at 0.001 intervals from 0 through 0.999 and resume playback. With the same identifier,
+// a paused buffer stays paused. The buffer feeds _mixbin_impulse whatever valid bin is asked for.
 // @retail 0x21f720
 void __stdcall sound_driver_trigger_impulse(s_looping_impulse_parameters const *impulse)
 {
@@ -540,7 +544,7 @@ struct s_sound_effect_data
 {
 	dword effect_mask;
 	byte flags;	/* e_sound_effect_data_flag */
-	byte unknown05[3];
+	byte unused_header_bytes[3];
 	word offset;
 	word size;
 	byte parameters[sizeof(dword)];	/* first word of a variable-length payload */
@@ -561,7 +565,7 @@ struct s_bit_iterator
 	long index;
 };
 
-/* Moves to the next set bit. Returns false after the last one. */
+/* Returns true if the iterator advances to another set bit. Returns false after the last one. */
 static inline bool bit_iterator_next(s_bit_iterator *iterator)
 {
 	for (dword index = iterator->index + 1; index < k_bit_vector_dword_bits; index++)
@@ -674,12 +678,14 @@ struct s_sound_lfo_parameters
 };
 
 // The filter and both oscillators are optional. They draw from one random sequence.
+// Playback clears the two unused words when it loads the defaults. The driver skips them.
+// The same words appear in s_sound_playback_effects.
 // The driver reads the data and byte count of s_sound_effect_buffer as unsigned words.
 struct s_sound_channel_parameters
 {
 	dword seed;
 	real interpolation;
-	byte unknown08[8];
+	long unused_playback_words[2];
 	s_sound_filter_parameters const *filter;
 	s_sound_lfo_parameters const *pitch_lfo;
 	s_sound_lfo_parameters const *combined_lfo;
@@ -842,6 +848,7 @@ void sound_driver_set_reverb(long effect_index, s_sound_driver_reverb const *rev
 {
 	DSFX_HIGH_LEVEL_EFFECT_DESCRIPTION description;
 	description.effectType = DSFX_EFFECT_TYPE_I3DL2REVERB;
+	// The casts treat the stored bits as decibels without converting the levels again.
 	long gain_bits = sound_gain_to_decibels(g_sound_driver_reverb_gain);
 	s_decibels gain = *(s_decibels *)&gain_bits;
 	description.I3DL2Reverb.lRoom = sound_decibels_to_volume(gain + *(s_decibels const *)&reverb->room);
@@ -868,7 +875,8 @@ PRIVATE long const g_sound_driver_reverb_effect_table[] =
 	_image_effect_first_reverb, _image_effect_second_reverb
 };
 
-/* how much of a reverb's range of angles lies in one interval of a speaker's sector */
+/* Returns the overlap in radians between the reverb's range of angles and one interval
+   of the speaker's sector. Returns zero if they do not overlap. */
 PRIVATE __forceinline real sound_speaker_sector_overlap(s_sound_portal_angles const *angles,
 	real const *const *ranges, long channel, long interval)
 {
@@ -882,7 +890,8 @@ PRIVATE __forceinline real sound_speaker_sector_overlap(s_sound_portal_angles co
 	return overlap > 0.0f ? overlap : 0.0f;
 }
 
-/* a linear gain as a volume from k_silent_volume to 0, in hundredths of a decibel */
+/* Converts linear gain to a device volume from k_silent_volume to 0, in hundredths of a decibel.
+   Clamps the gain to 0 through 1 before conversion. */
 PRIVATE __forceinline long sound_submix_gain_to_volume(real gain)
 {
 	long volume;
@@ -1143,19 +1152,19 @@ void sound_driver_set_listener(s_sound_driver_listener const *listener)
 	}
 }
 
-/* how many times the sound processor has been reset, counted by the sound library */
-extern "C" DWORD g_dwDirectSoundDeltaPanicCount;
+/* how many times the sound library had to restart the console's two signal processors, which then lose their effects */
+extern "C" DWORD g_sound_processor_restart_count;
 
-// Reloads effects after a sound processor reset and lets the sound device do its work. A stream out of chunks
-// is flushed once the device has finished playing it. The identical cases match the original's code.
+// Reloads the effects after the signal processors were restarted and lets the sound device do its work. A stream out
+// of chunks is flushed once the device has finished playing it. The identical cases match the original's code.
 // @retail 0x21ec00
 void sound_driver_begin_frame(void)
 {
-	if (SOUND_DRIVER_GLOBALS->last_reset_count != g_dwDirectSoundDeltaPanicCount)
+	if (SOUND_DRIVER_GLOBALS->last_reset_count != g_sound_processor_restart_count)
 	{
 		sound_effects_reload_image();
 		memset(SOUND_DRIVER_GLOBALS->reverb_dirty, true, sizeof(SOUND_DRIVER_GLOBALS->reverb_dirty));
-		SOUND_DRIVER_GLOBALS->last_reset_count = g_dwDirectSoundDeltaPanicCount;
+		SOUND_DRIVER_GLOBALS->last_reset_count = g_sound_processor_restart_count;
 	}
 
 	DirectSoundDoWork();

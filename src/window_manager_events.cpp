@@ -1,8 +1,9 @@
 // @flags /O1 /Oi /Gr
-/* The part of the window manager that reacts to events outside the screens: one handler for each game mode
-   opens the pause screen or the online menu. It also tells which windows and dialogs are in use, resets the
-   windows, reads the selected player's clan and starts a pending join. The rest is in window_manager.cpp.
-   Start at window_manager_handle_event, at the end. */
+/* Handles Start and Y outside the screens. Each game mode has its own handler for opening the pause
+   screen or the online menu. Start at window_manager_handle_event, at the end.
+   This file also checks and resets windows, tracks main menu focus, checks whether the menu music
+   has been silent long enough, reports logon failures, looks up the selected player's clan and starts
+   a pending join. The rest of the window manager is in window_manager.cpp. */
 
 #include "screen_transition.h"
 #include "base_definitions.h"
@@ -35,14 +36,16 @@
 #include "mp_pause_game.h"
 #include "game_loop.h"
 #include "screen_ids.h"
+#include "window_manager_variables.h"
 
 /* A window is in use while it has a current or queued screen. */
 #define WINDOW_IN_USE(window) window_channel_has_screen(window)
 
 CHECK_OFFSET(c_dialog_screen, dialog_id, 0x610);
 
-/* Tells whether a channel's window has a screen or one coming. A channel with only one window has it at
-   k_window_channel_shared_window. */
+/* Returns true if the window has a current or queued screen. A channel with only one window uses
+   k_window_channel_shared_window. An unknown channel tests the background window only at that
+   shared index and returns false at every other index. */
 // @retail 0x1490ec
 bool window_manager_channel_window_in_use(long channel, long index)
 {
@@ -225,7 +228,7 @@ void window_manager_online_menu_open(long controller_index)
 	s_screen_parameters parameters;
 
 	parameters.unused0c = 0;
-	screen_parameters_initialize((s_screen_parameters *)&parameters,
+	screen_parameters_initialize(&parameters,
 		k_screen_skips_history_flag | k_screen_clears_history_flag, 0, 1 << controller_index, _window_channel_online_menu,
 		k_window_channel_shared_window, (long)online_y_menu_open);
 	parameters.load(&parameters);
@@ -250,26 +253,26 @@ void window_manager_handle_main_menu_event(s_widget_event const *event)
 	}
 }
 
-/* Opens a screen for these controllers in the shared window for submenus. */
+/* Opens a shared submenu for these controllers and returns the screen loader's result. */
 // @retail 0x149ef3
 c_ui_screen *window_manager_open_submenu_screen(word user_flags, long load)
 {
 	s_screen_parameters parameters;
 
 	parameters.unused0c = 0;
-	screen_parameters_initialize((s_screen_parameters *)&parameters, 0, 0, user_flags, _window_channel_submenu,
+	screen_parameters_initialize(&parameters, 0, 0, user_flags, _window_channel_submenu,
 		k_window_channel_shared_window, load);
 	return parameters.load(&parameters);
 }
 
-/* Opens a screen for these controllers in the shared window for menus. */
+/* Opens a shared menu for these controllers and returns the screen loader's result. */
 // @retail 0x149f1e
 c_ui_screen *window_manager_open_menu_screen(short user_flags, long load)
 {
 	s_screen_parameters parameters;
 
 	parameters.unused0c = 0;
-	screen_parameters_initialize((s_screen_parameters *)&parameters, 0, 0, user_flags, _window_channel_menu,
+	screen_parameters_initialize(&parameters, 0, 0, user_flags, _window_channel_menu,
 		k_window_channel_shared_window, load);
 	return parameters.load(&parameters);
 }
@@ -385,7 +388,8 @@ void window_manager_keyboard_close(void)
 	window_channel_close_current_screen(&g_window_manager.keyboard_window);
 }
 
-/* Tells whether the game is at the main menu: the focused screen is the main menu or the press start screen. */
+/* Returns true if the game is running in main menu mode and Main Menu or Press Start
+   has focus in the shared menu window. */
 // @retail 0x14a224
 bool window_manager_main_menu_focused(void)
 {
@@ -403,13 +407,11 @@ bool window_manager_main_menu_focused(void)
 	return result;
 }
 
-#if !GAME_BUILD // The PC version keeps this in the window manager (globals.h).
-extern dword g_window_manager_time_ms;
-#endif
-
 enum { k_menu_focus_lost_milliseconds = 200 };
 
-/* Tells whether the main menu has been out of focus for a while. */
+/* Returns 1 if neither Main Menu nor Press Start has focus and at least 200 milliseconds
+   of UI time have passed since the last focused update. The timestamp starts at zero
+   on a new map. */
 // @retail 0x14a250
 long window_manager_away_from_main_menu(void)
 {
@@ -424,8 +426,9 @@ long window_manager_away_from_main_menu(void)
 void online_team_get_details(long task_index, XUID const *team, XONLINE_TEAM *details);
 void online_team_member_get_details(long task_index, XUID const *member_user_id, XONLINE_TEAM_MEMBER *member);
 
-/* Reads the details of the selected player's first clan and starts listing its members as soon as the
-   first results arrive. The clan lookup then closes even if more results could follow. */
+/* Reads the details of the selected player's first clan and starts listing its members.
+   When the first results arrive, both steps require a signed-in controller that is not a guest.
+   The clan lookup then closes even if no such controller remains or more results could follow. */
 // @retail 0x1495aa
 void window_manager_update_team_task(void)
 {
@@ -446,6 +449,7 @@ void window_manager_update_team_task(void)
 
 				if (controller_index >= 0 && controller_index < k_player_slot_count)
 				{
+					// The manager stores both Xbox Live records as arrays of words.
 					online_team_get_details(g_window_manager.team_task, &teams[0],
 						(XONLINE_TEAM *)&g_window_manager.team_details);
 					g_window_manager.team_members_task = online_team_members_enumerate(controller_index, &teams[0]);
@@ -482,10 +486,10 @@ void window_manager_update_team_members_task(void)
 			switch (g_window_manager.target_player.type)
 			{
 			case _target_player_user:
-				xuid = (XUID const *)&g_window_manager.target_player.xuid;
+				xuid = &g_window_manager.target_player.xuid;
 				break;
 			case _target_player_friend:
-				xuid = (XUID const *)&g_window_manager.target_player.xuid;
+				xuid = &g_window_manager.target_player.xuid;
 				break;
 			}
 			count = k_clan_maximum_members;
@@ -507,8 +511,8 @@ void window_manager_update_team_members_task(void)
 struct s_main_menu_music;
 
 /* Tells whether the menu music meets the campaign's silence requirement. The screen must disable music,
-   the loop index must be NONE and the silence interval must pass after the stop request.
-   The music functions also use the stop tick behind the record (s_main_menu_music). */
+   the loop index must be NONE and more than the silence interval must pass after the stop request.
+   The cast to s_main_menu_music includes the stop tick that follows s_window_manager_music. */
 // @retail 0x14a217
 bool window_manager_main_menu_music_silence_done(void)
 {
@@ -534,9 +538,9 @@ void window_manager_update_online(void)
 	}
 }
 
-/* Handles a button in the campaign. Start opens the shared pause screen if the controller has a user in the network
-   session. Another open screen or a cutscene prevents that. Y closes the menus and opens the online menu if that
-   can open. */
+/* Handles Start and Y in the campaign. Start opens the shared pause screen if the controller has a user
+   in the network session. A current or queued screen in any window or a cutscene prevents that.
+   Y closes the menus and opens the online menu if it can open. */
 // @retail 0x149366
 void window_manager_handle_campaign_event(s_widget_event const *event)
 {
@@ -576,9 +580,9 @@ void window_manager_handle_campaign_event(s_widget_event const *event)
 	}
 }
 
-/* Handles a button in multiplayer. Start opens the pause screen in the controller's own window if the controller has a
-   user in the network session. A screen in any window or a simulation waiting to run prevents that. Y works as in
-   the campaign. */
+/* Handles Start and Y in multiplayer. Start opens the pause screen in the controller's own window if the
+   controller has a user in the network session. A current or queued screen in any window or a simulation
+   waiting to run prevents that. Y works as in the campaign. */
 // @retail 0x1493ef
 void window_manager_handle_multiplayer_event(s_widget_event const *event)
 {
@@ -603,7 +607,7 @@ void window_manager_handle_multiplayer_event(s_widget_event const *event)
 					{
 						s_screen_parameters parameters;
 						parameters.unused0c = 0;
-						screen_parameters_initialize((s_screen_parameters *)&parameters, 0, 0, 1 << controller_index,
+						screen_parameters_initialize(&parameters, 0, 0, 1 << controller_index,
 							_window_channel_menu, own_window, (long)mp_pause_game_open);
 						parameters.load(&parameters);
 					}
@@ -626,7 +630,8 @@ void window_manager_handle_multiplayer_event(s_widget_event const *event)
 	}
 }
 
-/* Passes an event that no screen took to the handler for the kind of map: campaign, multiplayer or main menu. */
+/* Routes an event to the campaign, multiplayer or main menu handler. The window manager sends
+   unhandled events here. While a movie plays, it sends events here without asking the screens first. */
 // @retail 0x14954a
 void window_manager_handle_event(s_widget_event const *event)
 {

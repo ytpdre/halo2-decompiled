@@ -70,7 +70,8 @@ s_sound_effect_parameters g_sound_driver_effect_parameters =
 	0.0f, 0, 0.0f, 0, k_occlusion_low_frequency_ratio, k_default_filter_cutoff_hz, 0.0f
 };
 
-/* a gain from 0 to 1 as a volume in hundredths of decibels, from k_silent_volume to 0 */
+/* Converts a linear gain from 0 to 1 to a volume in hundredths of a decibel.
+   Limits the result to k_silent_volume through 0. */
 PRIVATE inline long sound_gain_to_volume(real gain)
 {
 	long volume;
@@ -334,7 +335,8 @@ void sound_class_fades_initialize(void)
 	memset(g_sound_class_fades, 0, k_sound_class_count * sizeof(s_sound_class_fade));
 }
 
-// Starts a new map with every class at full volume, which is zero decibels, and no fade running.
+// Activates the class fades for a new map and resets every class to full volume, or zero decibels.
+// No fade is running. Each class keeps its setting for whether a cutscene can lower its volume.
 // @retail 0x2218a0
 void sound_class_fades_begin_map(void)
 {
@@ -468,7 +470,8 @@ void (__stdcall *const g_sound_fade_callbacks[])(char const *, long, real) =
 
 // Creates a standard voice's 3D buffer and returns true if the device creates it successfully.
 // The stream plays into this buffer, which feeds the speakers and the reverb.
-// The device's own rolloff and Doppler effect are switched off.
+// The game computes how distance lowers the volume and how motion changes the pitch.
+// The driver switches off both device effects, called rolloff and Doppler.
 // @retail 0x220a70
 bool sound_driver_voice_create_buffer(long voice_index)
 {
@@ -516,9 +519,11 @@ enum e_sound_driver_new_voice_flag
 	_sound_driver_new_voice_plays_flag = 0x2	/* that buffer starts at once */
 };
 
-/* Adds a submix for input_mixbin after the standard voices. Returns the index or NONE if all slots are taken
-   or the requested 3D buffer fails. A failed submix alone still consumes a slot. A failed 3D buffer leaves
-   any submix playing. */
+/* Adds a voice after the standard voices and returns its index. Its submix is a buffer that plays
+   whatever arrives on input_mixbin through the six direct speaker bins. An optional 3D buffer
+   takes the same input and places it around the listener.
+   Returns NONE if all slots are taken or the requested 3D buffer fails. A failed submix alone
+   still consumes a slot. A failed 3D buffer leaves any submix playing. */
 // @retail 0x220b90
 short sound_driver_voice_new(
 	dword flags,
@@ -654,15 +659,16 @@ void sound_driver_set_volumes(s_sound_driver_volumes const *volumes)
 	g_sound_driver_effect_parameters.dirty = true;
 }
 
-/* where a level lies between -64 decibels (0) and 0 decibels (1) */
+/* Returns the fraction of the range from -64 to 0 decibels that the level covers.
+   Levels at or below -64 give 0. Levels at or above 0 give 1. */
 PRIVATE inline real sound_decibels_to_fraction(s_decibels decibels)
 {
 	return real_inverse_lerp_clamped(k_sound_silence_db, 0.0f, decibels.value, true);
 }
 
 // Sends the direct and reverb levels, the obstruction, the occlusion and the filter of a voice to its buffer.
-// reverb_gain, in decibels, lowers the reverb level. Obstruction and occlusion, from 0 to 1, take away high
-// frequencies.
+// Obstruction measures how much of the sound path is blocked. Occlusion measures the loss through doors.
+// Both run from 0 to 1 and reduce high frequencies. reverb_gain, in decibels, lowers the reverb level.
 // @retail 0x2211e0
 void sound_driver_voice_environment_set(
 	long voice_index,
@@ -701,7 +707,8 @@ void sound_driver_voice_environment_set(
 }
 
 // Where a voice is and what muffles it. Playback scales each rate by elapsed time. Its view in sound_playback.cpp
-// writes reverb_gain as a real. The driver passes the same bits to the buffer as s_decibels.
+// writes reverb_gain as a real. The driver reads the same bits as s_decibels and uses the gain to lower
+// the room level it sends to the buffer.
 struct s_sound_driver_voice_parameters
 {
 	byte flags;	/* e_sound_driver_voice_flag */

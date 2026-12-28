@@ -1,5 +1,5 @@
 /* An actor runs a stack of behaviors. Groups choose children, triggers suggest new behaviors and each running
-   behavior keeps its own state in one slot. The enum beginning with _behavior_top gives each behavior's index in
+   behavior keeps its own state in one slot. The enum beginning with _behavior_empty gives each behavior's index in
    g_actor_behavior_handler_table. The records below it describe what individual behaviors save in their
    slots. The functions at the end start behaviors, queue requests and update the running behavior. */
 
@@ -40,7 +40,6 @@ enum
 	_slot_running = 0,
 	_slot_stopped = 1,
 	_slot_failed = 2,
-	k_behavior_candidate_limit = 0x200,
 	k_behavior_is_joint = 1,
 	k_behavior_type_word_shift = 5,
 	k_behavior_type_bit_mask = 31
@@ -74,6 +73,8 @@ enum
 	k_behavior_alert_states = 0x1ff8, /* Alert states 3 through 9 in any movement mode. */
 	k_ranged_attack_states = 0x17f8, /* Alert states 3 through 9 on foot or riding as a passenger. */
 	k_alert_on_foot_mask = 0x7fe,
+	k_rally_and_retreat_states = 0xff0, /* Alert states 4 through 9 on foot or driving. */
+	k_combat_on_foot_mask = 0x780, /* Alert states 7 through 9 on foot. */
 	k_grenade_on_foot_mask = 0x7f0, /* Alert states 4 through 9 on foot. */
 	k_vehicle_seat_capacity = 0x40
 };
@@ -81,6 +82,7 @@ enum
 /* Indices in g_actor_behavior_handler_table. */
 enum
 {
+	_behavior_empty = 0, /* No handler occupies this entry. */
 	_behavior_top = 0x1,
 	_behavior_at_rest = 0x2,
 	_behavior_immediate_finish = 0x3,
@@ -211,6 +213,10 @@ enum
 	_joint_running = 1
 };
 
+/* Each guest gets the same score when a joint behavior has no preference among them.
+   The joint drops the lowest scores when too many actors accept. */
+#define k_joint_default_invitation_score 1.0f
+
 /* The retreat triggers supply a threat and may override the group's usual line. */
 enum { _dialogue_retreat_default = 0x3d };
 
@@ -218,7 +224,7 @@ enum { _dialogue_retreat_default = 0x3d };
 struct s_target_search_slot
 {
 	s_slot_header header;
-	bool unknown0c; // The search clears this flag and never reads it.
+	bool unused_search_flag; // The search clears this flag and never reads it.
 	byte unknown0d;
 	short duration_ticks;
 	short callout_delay_ticks; /* Ticks from the start, or NONE if the actor never saw the target. */
@@ -231,16 +237,19 @@ CHECK_SIZE(s_target_search_slot, sizeof(s_slot));
 CHECK_OFFSET(s_target_search_slot, prop_ref_index, 0x18);
 
 /* The command script keeps two flags here. An interrupted script can resume unless finished is set.
-   While its child is active, the script waits for that behavior to finish before stepping again. */
+   The script waits while its child is eligible, running and asks to continue.
+   Otherwise it takes the next script step. */
 struct s_command_script_behavior_state
 {
 	s_slot_header header;
 	byte unknown0c[5];
 	bool finished;          /* the script ended or lost its thread */
-	bool child_active;      /* the script started the behavior one level down */
+	bool child_active;      /* the script selected a child other than at-rest for the next level */
 	byte unknown13[sizeof(s_slot) - 0x13];
 };
 CHECK_SIZE(s_command_script_behavior_state, sizeof(s_slot));
+
+enum { k_retreat_dialogue_priority = 0xd };
 
 /* The retreat group saves the requested threat or, without a request, the current target. */
 struct s_retreat_group_slot
@@ -257,7 +266,10 @@ CHECK_SIZE(s_retreat_group_slot, sizeof(s_slot));
 CHECK_OFFSET(s_retreat_group_slot, threat_prop_ref_index, 0x10);
 CHECK_OFFSET(s_retreat_group_slot, callout_type, 0x14);
 
-/* Entry can inherit a minimum duration and a threat from the behavior that requested retreat. */
+/* Entry can inherit a minimum duration and a threat from the behavior that requested retreat.
+   search_flag_byte and search_flag name the same byte. A successful retreat start clears it.
+   With a current threat reference, the firing position request copies it as retreat_search_flag.
+   With only a remembered actor, the request supplies that actor's position instead. */
 struct s_actor_retreat_route
 {
 	short forced_retreat_ticks;
@@ -305,7 +317,7 @@ struct s_actor_body_visit_state
 	long prop_ref_index;
 	short wait_ticks;
 	short timeout_ticks;
-	short unknown08; // Both visits set this to 2. No callback reads it.
+	short unused_visit_value; // Both visits set this to 2. No callback reads it.
 	bool vocalized;
 	bool has_move_goal;
 	bool arrived;
@@ -369,8 +381,9 @@ CHECK_OFFSET(s_vehicle_board_slot_state, boarding.target_seat_index, 0x14);
 CHECK_OFFSET(s_vehicle_board_slot_state, boarding.entry_complete, 0x18);
 CHECK_OFFSET(s_vehicle_board_slot_state, boarding.aim_direction, 0x1c);
 
-/* After a search, the actor settles when the target comes within 1.25 units. A new target or
-   a distance over 3.75 units clears both flags. */
+/* After a position search, the actor settles when the target comes within 1.25 units.
+   Once settled, this behavior stops requesting half throttle and a crouch while moving.
+   It still requests a crouch at rest. A new target or a distance over 3.75 units clears both flags. */
 struct s_keep_distance_slot_state
 {
 	s_slot_header header;
@@ -396,7 +409,7 @@ struct s_weapon_deployment_state
 	long script_point_reference;
 	long excluded_positions[k_deployment_exclusion_count];
 	short excluded_count;
-	byte unknown2e[0x34 - 0x2e];
+	byte unknown2e[k_slot_local_bytes - 0x2e];
 };
 
 // The command script supplies its point in this slot before the behavior starts.
@@ -429,8 +442,12 @@ short __fastcall actor_behavior_get_insert_level(short type, s_slot_owner_entry 
    Failure leaves the stack in place but can change the supplied state. */
 bool __fastcall actor_behavior_start_at_level(long actor_index, short type, s_slot *state, short level);
 
-/* Returns true if it queues a request to try type as a child of group_type for duration_ticks.
-   This requires a free entry or a queue_priority above the lowest priority in the full queue.
+/* Returns true if it queues a request to try type as a child of group_type.
+   The timer starts at duration_ticks. Each time an action accepts a decision, the actor
+   subtracts one tick and removes the request if the count is zero or less.
+   A request that starts at zero can still take part in the first decision.
+   The queue compares and stores queue_priority as a signed short.
+   It needs a free entry or a converted priority above the lowest priority in the full queue.
    insertion_mode selects first (0), before (1), in place of (2), after (3) or last (4).
    Modes 1 to 3 use reference_type. When the group chooses, the child's handler supplies its priority.
    A trigger instead gives high priority to the eligible behavior it selects. */
@@ -444,7 +461,7 @@ void __fastcall actor_behavior_current_tick(long actor_index);
 /* Lets the deepest behavior set the actor's controls if it has a control callback. */
 void __fastcall actor_behavior_current_update_controls(long actor_index);
 
-/* Weaves toward the retreat position, aiming along the path. Holds still without a destination. */
+/* Requests weaving toward the retreat position and aims along the path. Requests a hold without a destination. */
 void __stdcall actor_behavior_retreat_update_controls(long actor_index, s_slot *slot);
 
 /* Requests a stop inside the visit radius. Within two units of the destination, an actor that still
@@ -455,8 +472,8 @@ void __stdcall actor_behavior_visit_ally_body_control(long actor_index, s_slot *
 /* Aims along the approach direction when the boarding behavior supplies one. */
 void __stdcall actor_behavior_vehicle_board_control(long actor_index, s_slot *slot);
 
-/* Forgets the slot's prop when that prop goes away. Shared by the behaviors that keep a prop index right
-   after the slot header, including body visits and close approach. */
+/* Clears the slot's prop reference when the actor loses that reference. Body visits, close approach
+   and other behaviors share this callback because they store the reference index right after the slot header. */
 void __stdcall actor_behavior_release_prop(long actor_index, s_slot *slot, long prop_ref_index);
 
 #endif

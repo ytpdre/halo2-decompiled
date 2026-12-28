@@ -1,5 +1,6 @@
 // @flags /O2 /arch:SSE /Gr
-/* online_logon_finish resets presence both after a new logon and after a change of users. */
+/* Resets each signed-in non-guest user's online presence to "in a menu, without a session".
+   online_logon_finish calls this both after a new logon and after a change of users. */
 
 #include "online_presence_clear.h"
 #include "online_tasks.h"
@@ -11,7 +12,9 @@ enum
 	k_longest_session_minutes = 0x7fff
 };
 
-/* Publishes the presence "in a menu, without a session" for every signed-in user who is not a guest. */
+/* Publishes an empty state for every signed-in user who is not a guest. The service takes it as "online, but hidden",
+   so friends see the user as offline until the game reports a state of its own. The record that goes along says "in a
+   menu, without a session". */
 // @retail 0x6c1d0
 void online_presence_clear(XONLINE_USER *users)
 {

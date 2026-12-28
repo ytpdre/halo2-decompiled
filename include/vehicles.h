@@ -1,5 +1,6 @@
 /* The vehicle object type creates and places vehicles and updates their controls, physics and animations
-   each tick. This interface also covers ground contact, seat reservations, driving and the vehicles
+   each tick. A vehicle tag holds the settings shared by vehicles of one kind.
+   This interface also covers ground contact, seat reservations, driving and the vehicles
    that prevent a checkpoint. */
 
 #ifndef VEHICLES_H
@@ -37,6 +38,8 @@ bool __fastcall vehicle_is_ai_collision_hazard(long vehicle_index);
 void __fastcall vehicle_set_fixed_motion(long vehicle_index, bool fixed_motion);
 
 /* Finds the point, surface, pathfinding sector, object and BSP key of the ground beneath the vehicle.
+   For an object hit, the BSP key identifies the part of the collision model that the ray hits.
+   Its low byte selects the object's node.
    All outputs are optional. Differential drive, wheel drive, skating and no-drive vehicles trace down at most once
    per tick. A miss returns the vehicle position and NONE for the indices. Later calls that tick read the unchanged
    cache, which can still hold the sector of an earlier tick.
@@ -45,8 +48,8 @@ void __fastcall vehicle_get_ground_location(
 	long vehicle_index, long *surface_index, long *sector_index, point3f *point, long *object_index,
 	long *bsp_key);
 
-/* Returns whether the vehicle goes along when the game moves its player elsewhere. Only the no-drive type stays
-   behind. */
+/* Returns true if the game can try to move the vehicle along with its player. Only the no-drive type
+   is excluded. */
 bool __fastcall vehicle_can_relocate_with_player(long vehicle_index);
 
 /* Returns whether the vehicle can no longer drive because its body is depleted. That holds only for flight and
@@ -60,8 +63,9 @@ bool __fastcall vehicle_is_performing_trick(long vehicle_index);
    Other indices return false and leave the reservations unchanged. */
 bool __stdcall vehicle_set_seat_reservation(long vehicle_index, long seat_index, bool reserved);
 
-/* Returns how firmly the parking brake holds, 0 to 1. It sets in after 0.45 seconds of idle time and holds
-   fully 0.8 seconds later, but not with a driver at 1.75 units per second or more. */
+/* Returns the requested parking brake strength from 0 to 1. It starts to rise after 0.45 seconds
+   of idle time and reaches 1 another 0.8 seconds later. With a driver at 1.75 units per second
+   or more, it returns zero. The physics step applies the brake only if the ground contacts can hold. */
 real __fastcall vehicle_get_parking_brake_strength(long vehicle_index);
 
 /* Returns true if a vehicle moving at least 1 unit per second is less than ten units from a player on foot.
@@ -74,9 +78,10 @@ bool __stdcall vehicle_find_moving_near_player(long *vehicle_index);
 bool __stdcall vehicle_find_wreck_pending_damage(long *vehicle_index);
 
 /* Scales the change in velocity from gravity by the tag's lift. Does nothing without driver power.
-   On differential or wheel drive, if most contacts grip and gravity pulls against the vehicle's up axis, only 45
-   percent of the component perpendicular to that axis remains. In boosted flight the whole change also scales by one
-   minus the absolute throttle. */
+   On differential or wheel drive, the vehicle counts contacts that touch the ground without sliding.
+   If they form a majority and gravity pulls against the vehicle's up axis, only 45 percent of the
+   component perpendicular to that axis remains. In boosted flight the whole change also scales by
+   one minus the absolute throttle. */
 void __fastcall vehicle_scale_gravity(long vehicle_index, vector3f *gravity_change);
 
 #endif

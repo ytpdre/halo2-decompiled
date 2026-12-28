@@ -28,17 +28,22 @@ enum
 	_script_order_jump_by_angle = 7,           /* angle in degrees, then speed */
 	_script_order_jump_by_velocity = 8,        /* forward speed, then upward speed */
 	_script_order_play_recording = 9,          /* look up the recording by reference */
-	_script_order_play_animation = 10,         /* selector chooses an impulse animation */
+	_script_order_play_animation = 10,         /* selector requests a single animation, such as a flinch or dive.
+	                                             Selectors 9 and 10 only wait until the current animation can be interrupted. */
 	_script_order_wait_for_dialogue = 11,      /* fails to start despite the dialogue priority test on update */
 	_script_order_wait_for_condition = 12,     /* selector chooses an alertness test or a signal */
 	_script_order_kill = 13,                   /* selector controls whether the kill is silent */
 	_script_order_run_behavior = 14,           /* selector names the behavior */
-	_script_order_fly_to_point = 15,           /* primary_argument gives the arrival radius */
-	_script_order_fly_through = 16,            /* pass within primary_argument of the point */
+	/* All three flight orders use primary_argument as the arrival radius.
+	   Zero selects the actor's usual arrival radius. */
+	_script_order_fly_to_point = 15,           /* fly to the destination */
+	_script_order_fly_through = 16,            /* pass within the arrival radius of the point */
 	_script_order_fly_to_point_and_face = 17,  /* face second_reference on arrival */
-	_script_order_formation = 18,              /* form up between reference and second_reference */
+	_script_order_formation = 18,              /* face from reference toward second_reference and advance to second_reference */
 	_script_order_start_move = 19,             /* continue the script while the actor moves */
-	_script_order_follow = 20,                 /* approach an object or the nearest player */
+	_script_order_follow = 20,                 /* approach or follow an object or the nearest player.
+	                                             An approach sets waits_for_arrival and waits for arrival or loss of the target.
+	                                             A follow resumes the thread as soon as the actor acquires the target. */
 	_script_order_deploy_weapon = 21,          /* deploy at point reference */
 	_script_order_select_joint_role = 0x16,    /* resume immediately if the same actor still leads */
 	_script_order_end = 0x17                   /* finish the script */
@@ -204,12 +209,14 @@ inline s_command_script *command_script_get(long cs_index)
 /* Allocate room for 40 command scripts and 10 joint scripts. */
 void __fastcall command_script_pools_initialize(void);
 
-/* The three queue operations return a command script index or NONE if the script pool is full.
+/* The three queue operations create a queued instance of the script definition named by script_index.
+   They return the instance's index in g_command_scripts or NONE if the script pool is full.
    Passing NONE for thread_index requests a new thread. If it cannot start, the script is still
    queued with thread_index set to NONE. */
 
-/* Replaces the actor's queue by a new script. If one of the actor's own scripts asks for it, the old ones
-   are only marked, and command_script_update_queue removes them. */
+/* Replaces the actor's queue with a new script. The actor loses its old queue even if allocation fails.
+   If one of the actor's own scripts requests the replacement, this call only marks the old scripts.
+   command_script_update_queue removes them. */
 long __fastcall command_script_replace_queue(long actor_index, short script_index, long thread_index);
 
 /* Puts a new script first in the queue. An order that was being carried out starts again after it. */
@@ -225,14 +232,15 @@ long __fastcall command_script_enqueue(long actor_index, short script_index, lon
 bool __fastcall joint_command_script_start(
 	short scene_index, short script_index, long *actor_indices, short count);
 
-/* Transfers the thread to another actor and returns true if the transfer succeeds.
+/* Transfers the thread to another actor and returns true if that actor gets a new script with the thread.
    The old script gets the order to end. For a joint script, the transfer updates the participant
    list and copies the follower flag but leaves the new script's joint_index at NONE.
    Returns false for an unknown transfer mode or if the new script cannot be allocated. */
 bool __fastcall command_script_transfer(long cs_index, short mode, long actor_index, long new_actor_index);
 
 /* Selects the participant to run the shared thread and returns true if the joint script survives.
-   If the participant's script is gone, the joint script ends and the result is false.
+   If the participant's cs_index is NONE, the joint script ends and the result is false.
+   A failed push leaves cs_index at zero, which passes this test.
    participant_index must be nonnegative. An index at or above the participant count changes
    nothing and returns true. */
 bool __fastcall joint_command_script_set_leader(short participant_index, long joint_index);
@@ -255,7 +263,9 @@ short __fastcall command_script_step_behavior(
 /* Stops the current order, which starts again when the script goes on. */
 void __fastcall command_script_suspend(long cs_index, long actor_index);
 
-/* Cancels a pending or active follow order and clears its object, look and aim settings. */
+/* Cancels a pending or active follow order and clears its target.
+   This disables looking and aiming even at other targets.
+   With no follow order, both targets stay in effect. */
 void __fastcall command_script_clear_follow_target(long cs_index);
 
 /* Clears active look and aim targets and the follow target when they name the deleted object.
@@ -263,18 +273,20 @@ void __fastcall command_script_clear_follow_target(long cs_index);
    those targets refer to something else. */
 void __fastcall command_script_forget_object(long actor_index, long object_index);
 
-/* Returns true and writes a positive speed only for a non-swarm actor whose first script is running
-   an order or ready to run its thread. Otherwise leaves crouch_speed_out untouched. */
+/* Returns true and writes the crouch speed if the actor is outside a swarm and its first script
+   supplies a positive speed while running an order or ready to run its thread.
+   Otherwise returns false and leaves crouch_speed_out untouched. */
 bool __fastcall command_script_get_crouch_speed(long actor_index, real *crouch_speed_out);
 
-/* Checks that both the point set and the point within it exist in the scenario. */
+/* Returns true if the scenario contains both the referenced point set and the point within it. */
 bool __fastcall command_script_point_is_valid(long reference);
 
 /* Applies the first script's settings only while running an order or ready to run the thread.
    Firing takes priority over lowering the weapon. */
 void __fastcall command_script_apply_controls(long actor_index);
 
-/* Clears the pending impulse, ticks the three behavior requests and clears each expired request. */
+/* Clears the flag for a pending reaction to a physical impulse and counts down the three behavior requests.
+   The caller advances these timers after a behavior decision succeeds. Each expired request is cleared. */
 void __fastcall actor_behavior_tick_requests(long actor_index);
 
 #endif

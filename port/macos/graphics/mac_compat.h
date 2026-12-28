@@ -11,14 +11,14 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <time.h>
 
 #ifndef TIMER_ABSTIME
 #define TIMER_ABSTIME 1
 #endif
 
-/* what is left until a time on CLOCK; 0 when it has passed */
+/* Store the difference between UNTIL and the current time on CLOCK in LEFT.
+   Return true if the deadline is still ahead. */
 static inline int port_mac_left(clockid_t clock, const struct timespec *until, struct timespec *left)
 {
 	struct timespec now;
@@ -33,7 +33,8 @@ static inline int port_mac_left(clockid_t clock, const struct timespec *until, s
 	return left->tv_sec >= 0 && (left->tv_sec > 0 || left->tv_nsec > 0);
 }
 
-/* returns the error number, as Linux's does */
+/* Sleep for the given duration, or until the deadline on CLOCK if TIMER_ABSTIME is set.
+   Return zero on success or the error number on failure, as Linux does. */
 static inline int clock_nanosleep(clockid_t clock, int flags, const struct timespec *until, struct timespec *rest)
 {
 	struct timespec left = *until;
@@ -51,7 +52,9 @@ static inline int pthread_cond_clockwait(pthread_cond_t *cond, pthread_mutex_t *
 	return pthread_cond_timedwait_relative_np(cond, mutex, &left);
 }
 
-/* macOS has no timed lock: tried every 50 microseconds */
+/* Try to lock the mutex and return the result of the first attempt that does not report it busy.
+   macOS has no timed lock here, so wait 50 microseconds between attempts.
+   Return ETIMEDOUT if the mutex is busy and the deadline has passed. */
 static inline int pthread_mutex_clocklock(pthread_mutex_t *mutex, clockid_t clock, const struct timespec *until)
 {
 	struct timespec left, nap = { 0, 50000 };
@@ -65,8 +68,9 @@ static inline int pthread_mutex_clocklock(pthread_mutex_t *mutex, clockid_t cloc
 	return result;
 }
 
-/* another thread's processor time has no clockid here: the software path's
-   "follow" rule then reads 0, as on a host with no such clock */
+/* Return ENOSYS because this host has no clock ID for another thread's processor time.
+   In graphics_threads.c, port_pipe_worker_cpu_ns then reports zero to the code that
+   adjusts the number of drawing threads. */
 static inline int pthread_getcpuclockid(pthread_t thread, clockid_t *clock)
 {
 	(void)thread;
@@ -79,18 +83,6 @@ static inline int malloc_trim(size_t keep)
 {
 	(void)keep;
 	return 0;
-}
-
-#ifndef st_mtim
-#define st_mtim st_mtimespec
-#endif
-
-/* no reservation of disk room here (ENOSYS): the file grows as it is written */
-static inline int fallocate(int descriptor, int mode, off_t offset, off_t length)
-{
-	(void)descriptor, (void)mode, (void)offset, (void)length;
-	errno = ENOSYS;
-	return -1;
 }
 
 #define PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP PTHREAD_RECURSIVE_MUTEX_INITIALIZER

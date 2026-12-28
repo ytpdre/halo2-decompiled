@@ -22,10 +22,15 @@ RIGHT = [(MENU, "A", 50, 0, 0),
 STEPS = {"BEGAN": 1, "SAVED": 3, "SET BACK": 1, "NEW LEVEL": 1, "BEGUN AGAIN": 1, "LEFT": 1, "WENT ON": 1}
 LEVEL_ENDS = [(CAMPAIGN, "B", 900, 1, 1), (CAMPAIGN, "B", 974, 1, 1),
               (CAMPAIGN, "B", 2, 1, 1), (CAMPAIGN, "C", 0, 0, 0)]
-WRONG = (("a death that comes back to another time", 6, (CAMPAIGN, "B", 10, 1, 70)),
-         ("a save of a time that was not", 4, (CAMPAIGN, "B", 90, 1, 300)),
-         ("another place after going on", 16, (CAMPAIGN, "C", 400, 1, 399)),
-         ("another map after going on", 16, (CAMPAIGN, "B", 14, 1, 13)))
+SAVED_ANEW = [(CAMPAIGN, "B", 340, 1, 1), (CAMPAIGN, "B", 349, 1, 1), (CAMPAIGN, "B", 5, 1, 2), (CAMPAIGN, "B", 20, 1, 2)]
+# Indices in RIGHT. Resuming first gives a zero tick while the save loads.
+NEW_SAVE_SAMPLE = 4
+SETBACK_SAMPLE = 6
+FIRST_NONZERO_RESUME_SAMPLE = 16
+WRONG = (("a death that comes back to another time", SETBACK_SAMPLE, (CAMPAIGN, "B", 10, 1, 70)),
+         ("a save of a time that was not", NEW_SAVE_SAMPLE, (CAMPAIGN, "B", 90, 1, 300)),
+         ("another place after going on", FIRST_NONZERO_RESUME_SAMPLE, (CAMPAIGN, "C", 400, 1, 399)),
+         ("another map after going on", FIRST_NONZERO_RESUME_SAMPLE, (CAMPAIGN, "B", 14, 1, 13)))
 
 
 def told(looks):
@@ -44,6 +49,8 @@ def campaigns(_):
     counts, faults, lines = told(LEVEL_ENDS)            # (its time falls a look before the map changes)
     bad += check(counts == {"NEW LEVEL": 1} and "left at 974" in lines[0],
                  "a level's end is not a way back to a save", lines)
+    counts, faults, lines = told(SAVED_ANEW)            # (both between two looks)
+    bad += check(faults == 0 and counts == {"SAVED": 1, "SET BACK": 1}, "a level set back can save again at once", lines)
     for what, at, look in WRONG:
         # Repeat the sample so Progress can resolve a pending tick decrease on the next look.
         faults, lines = told(RIGHT[:at] + [look, look])[1:]
@@ -52,8 +59,9 @@ def campaigns(_):
 
 
 def leaving():
-    """Check that Leave takes over at the requested second, sends one quit sequence
-    and terminates the game after allowing time in the menu for the profile write."""
+    """Check that Leave takes over at the requested second and sends one quit sequence.
+    The samples include time in the menu for the profile write. Check that Leave
+    sends one termination signal over the whole run."""
     sent, notes = [], []
     with mock.patch.object(campaign.os, "kill") as kill:
         leave = campaign.Leave(10, sent.append, notes.append)

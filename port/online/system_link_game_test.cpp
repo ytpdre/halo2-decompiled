@@ -5,10 +5,11 @@
    the user's own maps. Each copy checks what it sees, and compares it with what
    the others leave in a folder they share.
 
-   What is here is the way to the map and back. The headers have the rest: a
-   copy's start and its frames (_run.h), what the players do in the map, one
-   header for each subject, the checks after it (_map.h) and the game's end
-   (_end.h).
+   Start at system_link_game_test_main. It reads the settings and calls menu,
+   host or client. Those functions guide a copy through the menu or through
+   a game and back. The headers cover startup and frames (_run.h), what the
+   players do in the map (one header per subject), the checks after play
+   (_map.h) and the end of the game (_end.h).
 
    The way goes by the functions that the game's own screens call:
    1. the whole start-up, and frames until the main menu's map is loaded. The copy
@@ -20,8 +21,9 @@
    5. once every member has the map the game starts, and every copy loads it;
    6. the frames in the map, and the checks of them;
    7. the host ends the game, and the main menu's map is loaded again;
-   8. the host takes everybody back to the lobby, for a second game with the same
-      members by steps 4 to 7.
+   8. the host takes everybody back to the lobby and starts another countdown.
+      The second game uses the same map and variant and repeats steps 5 to 7
+      with the remaining members.
    A copy says how its session stands as it goes, and where it comes to a stop, in
    a line with "stop:".
 
@@ -41,14 +43,20 @@
    PORT_TEST_VARIANT       the kind of game, 0 to 6
    PORT_TEST_TIME_LIMIT    the game's time limit in seconds, 0 for none (the
                            kind's own)
-   PORT_TEST_ACTIONS       what the gamepads do after the first ten seconds, the
-                           walk: 0 they walk on, 1 the eight pressure-sensitive buttons in turn
-                           (pad_actions), 2 one way without end, 3 the varied
-                           cycle (_actions.h), 4 the vehicle fire (_fire.h)
+   PORT_TEST_ACTIONS       what the gamepads do after the first ten seconds of walking
+                           0 keeps the players walking unless the voice test or
+                           scheduled talk holds them in place
+                           1 uses the eight pressure-sensitive buttons in turn
+                           (pad_actions), 2 moves in one direction without end,
+                           3 runs the varied cycle (_actions.h), 4 tests vehicle
+                           fire (_fire.h)
    PORT_TEST_KILL_EDGE     with the vehicle fire: a vehicle is moved to the edge
                            of a place that kills (_kill_volumes.h)
-   PORT_TEST_END_GAME      0 leaves out step 7 and what follows, and also who is
-                           to come late or to go (1)
+   PORT_TEST_END_GAME      0 skips step 7 and what follows. It also skips the
+                           host's invitation to the late client and the test
+                           of a machine leaving without warning (1).
+                           Keep this on with PORT_TEST_LATE or the late client
+                           waits for an invitation that never comes.
    PORT_TEST_SECOND_GAME   0 leaves out step 8 (1)
    PORT_TEST_VOICE         everybody talks, in the lobby and in the map, with the
                            scripted headset (_voice.h, _voice_map.h)
@@ -56,8 +64,9 @@
                            white button
    PORT_TEST_MUTE          with PORT_TEST_VOICE: the first client mutes the host
                            (_mute.h)
-   PORT_TEST_SPEAK         the host speaks a sound file, for so many milliseconds,
-                           with the sound headset (_voice.h, _voice_map.h)
+   PORT_TEST_SPEAK         the host speaks a sound file for this many milliseconds
+                           with the sound headset (_voice.h, _voice_map.h).
+                           PORT_TEST_VOICE turns this setting off.
    PORT_TEST_SPEAKERS      with PORT_TEST_SPEAK: this copy has no headset and
                            plays the talk on its speakers
    PORT_TEST_LATE          the last client joins when the game is on (_end.h)
@@ -65,21 +74,22 @@
                            word: 1 the last client, 2 the host (_end.h)
    PORT_TEST_KEEP_SAMPLES  a client leaves its samples in DIR too
 
-   The files in DIR; those of a second game end in "-2":
-   hosting                 the host hosts
-   joined                  a client's join has ended, well or not
-   NAME-voice-ready        a client's game has every member's player
-   voice-lobby             the host: all are to talk now
-   host-loaded, NAME-loaded   a copy's map is loaded
-   host-samples, NAME-samples   where a copy had the players in each frame
-   host-fire               what the host saw of the vehicle fire
-   vanished                a machine goes
-   NAME-late-ready         a client is ready for the late one
-   late-now                the host: the late one may come
-   late-in-map, late-walked   how far the late one is
+   The copies share these files in DIR. CLIENT stands for "client",
+   "client2" or "client3". Files for the second game end in "-2".
+   hosting                 the host has a session
+   joined                  a client's join ends, whether it succeeds or fails
+   CLIENT-voice-ready      a client's game has every member's player
+   voice-lobby             the host tells everyone to talk
+   host-loaded, CLIENT-loaded   a copy has the map loaded
+   host-samples, CLIENT-samples   a copy's player positions in each frame
+   host-fire               what the host sees of the vehicle fire
+   vanished                a machine leaves without warning
+   CLIENT-late-ready       a client is ready for the late client
+   late-now                the host invites the late client
+   late-in-map, late-walked   how far the late client gets
    late-samples            the host's samples of that walk
    ending                  the host ends the game
-   NAME-done               a client is at its end */
+   CLIENT-done             a client finishes */
 
 #ifdef PORT_ONLINE_NATIVE
 
@@ -131,7 +141,7 @@ static void radio_other_team(void)
 static void to_the_map(const char *directory, unsigned int limit)
 {
 	unsigned int start = port_link_test_milliseconds(), shown = 0;
-	long last_state = -1, last_owner = -1;
+	long last_session_state = -1, last_lifecycle_state = -1;
 
 	/* frames until the map is loaded, with a line whenever something changes and
 	   every 5 s */
@@ -141,13 +151,13 @@ static void to_the_map(const char *directory, unsigned int limit)
 		pace();
 		radio_other_team();
 		c_network_game_session *s = session();
-		if (s && (s->state != last_state || g_session_lifecycle_state.state != last_owner ||
-			port_link_test_milliseconds() - shown >= 5000))
+		bool changed = s && (s->state != last_session_state || g_session_lifecycle_state.state != last_lifecycle_state);
+		if (s && (changed || port_link_test_milliseconds() - shown >= 5000))
 		{
-			if (s->state != last_state || g_session_lifecycle_state.state != last_owner)
+			if (changed)
 				step("the session's state changes");
-			last_state = s->state;
-			last_owner = g_session_lifecycle_state.state;
+			last_session_state = s->state;
+			last_lifecycle_state = g_session_lifecycle_state.state;
 			shown = port_link_test_milliseconds();
 			session_status("session");
 			status("game");
@@ -192,7 +202,9 @@ static void to_the_map(const char *directory, unsigned int limit)
 static bool map_from_tables;
 static const char *given_map_path = NULL;
 
-/* the host hosts, and every client joins it, within 60 s; whether they all did */
+/* Hosts a session and waits up to 60 seconds for the initial clients to join.
+   Returns true if the session has at least the expected number of members.
+   The check requires exactly that many. A late client does not count yet. */
 static bool host_a_session(const char *directory)
 {
 	step("host: network_session_manager_host_system_link 0x591f0");
@@ -287,7 +299,17 @@ static void take_the_variant(void)
 	check(network_session_interface_set_variant(&variant), "the session takes the variant");
 }
 
-/* the host's whole way */
+/* Starts the host's five-second countdown and allows 30 seconds to load the map. */
+static void start_host_countdown(const char *directory, const char *announcement, const char *expected)
+{
+	step(announcement);
+	check(network_session_interface_request_countdown_change(0, true, 5, _countdown_delay_none), expected);
+	to_the_map(directory, 30000);
+}
+
+/* Signs in the host, gathers the clients in the lobby, selects the map
+   and variant, and starts one or two games. The host waits for the clients
+   to finish because ending its session would end theirs too. */
 static void host(const char *directory, long map_id)
 {
 	who = "(host) ";
@@ -307,42 +329,29 @@ static void host(const char *directory, long map_id)
 	take_the_variant();
 	frames(1000, NULL);
 	session_status("map and variant set");
-	step("host: the countdown (network_session_interface_start_countdown 0x64900, 5 s)");
-	check(network_session_interface_start_countdown(0, true, 5, _countdown_delay_none), "the countdown starts");
-	to_the_map(directory, 30000);
-	if (port_link_test_setting_number("PORT_TEST_SECOND_GAME", 1) != 0 && back_in_the_menu && to_the_lobby())
+	start_host_countdown(directory, "host: the countdown (network_session_interface_request_countdown_change 0x64900, 5 s)",
+		"the countdown starts");
+	if (start_second_game_if_ready())
 	{
 		/* a second game on the same map, by the same variant */
 		frames(2000, NULL);
-		game_number = 2;
 		session_status("before the second game");
-		step("host: the countdown again (network_session_interface_start_countdown 0x64900, 5 s)");
-		check(network_session_interface_start_countdown(0, true, 5, _countdown_delay_none), "the countdown starts again");
-		to_the_map(directory, 30000);
+		start_host_countdown(directory, "host: the countdown again (network_session_interface_request_countdown_change 0x64900, 5 s)",
+			"the countdown starts again");
 	}
 	/* a client's session would end with the host's */
 	wait_for_the_clients(directory, "done", 60000);
 }
 
-/* a client's whole way. Wherever it ends it says so ("NAME-done"), since the host
-   waits for that */
-static void client(const char *directory)
+/* Waits for the host's session and, for a late client, the invitation.
+   A timeout records a failed check but still allows a search. */
+static void wait_to_join(const char *directory)
 {
-	sprintf(who_buffer, "(%.16s) ", client_name);
-	who = who_buffer;
-	start_up();
-	if (!main_menu_first())
-	{
-		tell(directory, client_file("done"));
-		return;
-	}
-	frames(300, NULL);
-	sign_in();
 	unsigned int start = port_link_test_milliseconds();
 	while (!file_there(directory, "hosting") && port_link_test_milliseconds() - start < 60000)
 		frames(100, NULL);
 	check(file_there(directory, "hosting"), "the host hosts within 60 s");
-	if (late_one())
+	if (joins_late)
 	{
 		/* the others first have all their frames in the map */
 		unsigned int limit = 170000 + (unsigned int)port_link_test_setting_number("PORT_TEST_MAP_SECONDS", 10) * 1000;
@@ -352,11 +361,14 @@ static void client(const char *directory)
 			frames(100, NULL);
 		check(file_there(directory, "late-now"), "the others are in the game within 170 s and their time in the map");
 	}
+}
 
-	/* the host's session on the list */
+/* Opens the system link list and returns its first session or NONE after ten seconds. */
+static long find_host_session(void)
+{
 	session_search_menu_open(false);
 	long index = NONE;
-	start = port_link_test_milliseconds();
+	unsigned int start = port_link_test_milliseconds();
 	while (index == NONE && port_link_test_milliseconds() - start < 10000)
 	{
 		frame();
@@ -364,17 +376,16 @@ static void client(const char *directory)
 		index = session_search_menu_next(NONE);
 	}
 	check(index != NONE, "the host's session is on the system link list within 10 s");
-	if (index == NONE)
-	{
-		tell(directory, client_file("done"));
-		return;
-	}
+	return index;
+}
 
-	/* the join */
+/* Attempts the join, closes the list and signals completion even if the join failed. */
+static void join_host_session(const char *directory, long index)
+{
 	step("client: joins (session_search_menu_join 0x199c47)");
 	s_session_state_joining_view *joining = (s_session_state_joining_view *)&g_session_lifecycle_state.state_joining;
 	session_search_menu_join(index);
-	start = port_link_test_milliseconds();
+	unsigned int start = port_link_test_milliseconds();
 	while (joining->join_result == _session_join_result_pending && port_link_test_milliseconds() - start < 10000)
 	{
 		frame();
@@ -385,9 +396,12 @@ static void client(const char *directory)
 	check(joining->join_result == _session_join_result_joined, "the join succeeds (2)");
 	session_status("joined");
 	tell(directory, "joined");
+}
 
-	/* the games */
-	if (late_one())
+/* Plays from the lobby or enters a game in progress, then plays a second game if requested. */
+static void play_client_games(const char *directory)
+{
+	if (joins_late)
 	{
 		if (arrive_late(directory) && port_link_test_setting_number("PORT_TEST_END_GAME", 1) != 0 && without_the_vanished(directory))
 			end_of_game(directory);
@@ -399,10 +413,29 @@ static void client(const char *directory)
 		speak_in_the_lobby(directory);
 		to_the_map(directory, 30000);
 	}
-	if (port_link_test_setting_number("PORT_TEST_SECOND_GAME", 1) != 0 && back_in_the_menu && to_the_lobby())
-	{
-		game_number = 2;
+	if (start_second_game_if_ready())
 		to_the_map(directory, 60000);
+}
+
+/* Runs one client and tells the host when it finishes, even if the menu
+   or search fails. A client that leaves without warning sends the same
+   signal in vanish before it exits. */
+static void client(const char *directory)
+{
+	sprintf(who_buffer, "(%.16s) ", client_name);
+	who = who_buffer;
+	start_up();
+	if (main_menu_first())
+	{
+		frames(300, NULL);
+		sign_in();
+		wait_to_join(directory);
+		long index = find_host_session();
+		if (index != NONE)
+		{
+			join_host_session(directory, index);
+			play_client_games(directory);
+		}
 	}
 	tell(directory, client_file("done"));
 }
@@ -419,9 +452,7 @@ extern "C" int __cdecl system_link_game_test_main(int argc, char **argv)
 		return 2;
 	}
 	port_link_test_report_faults();
-	members_expected = port_link_test_setting_number("PORT_TEST_MEMBERS", 2);
-	if (members_expected < 2 || members_expected > 4)
-		members_expected = 2;
+	const long session_size = port_link_test_setting_number("PORT_TEST_MEMBERS", 2);
 	voice_asked = port_link_test_setting_number("PORT_TEST_VOICE", 0) != 0;
 	voice_radio = voice_asked && port_link_test_setting_number("PORT_TEST_RADIO", 0) != 0;
 	mute_asked = voice_asked && port_link_test_setting_number("PORT_TEST_MUTE", 0) != 0;
@@ -435,9 +466,7 @@ extern "C" int __cdecl system_link_game_test_main(int argc, char **argv)
 		sprintf(client_name_buffer, "client%ld", client_number);
 		client_name = client_name_buffer;
 	}
-	/* the copies that are there before the late one expect one member less */
-	if (late_asked && !(strcmp(argv[1], "client") == 0 && client_number == members_expected - 1))
-		members_expected--;
+	set_initial_members(session_size, strcmp(argv[1], "client") == 0, client_number);
 
 	if (strcmp(argv[1], "menu") == 0)
 		menu();

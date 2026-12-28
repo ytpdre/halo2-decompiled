@@ -62,12 +62,16 @@ static struct
 	unsigned long owner, late, full;
 } queue = {.lock = PTHREAD_MUTEX_INITIALIZER, .told = PTHREAD_COND_INITIALIZER};
 
-/* Each test's own: the messages that other threads sent, handled one after another. The
-   system does so inside any look at the queue. Called with the queue's lock held, which is
-   let go while a message is handled */
+/* Handle the messages whose senders are waiting for answers, in order.
+   Both my_wait and my_peek do this before looking for a posted message.
+   Each test supplies its own run_sent. The caller holds the queue lock.
+   run_sent releases it while handling each message and holds it again
+   when it returns. */
 static void run_sent(void);
 
-/* the first posted message from FIRST to LAST (both 0: any), with the lock held */
+/* Copies the first posted message in the range FIRST through LAST and returns 1.
+   Returns 0 if none matches. Two zeros match any message. The message stays in
+   the queue unless REMOVE is nonzero. The caller holds the queue lock. */
 static int take_posted(struct port_system_message *message, uint32_t first, uint32_t last, int remove)
 {
 	int i;

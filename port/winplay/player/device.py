@@ -1,4 +1,8 @@
-"""port/winplay/player/device.py: the first level's control, which its tutorial wants the player to use (--answer-device).
+"""Use the control required by the first level's tutorial (--answer-device).
+
+Start with DeviceAnswer.poll(). It decides when to walk, face the control, wait or press the button.
+DeviceAnswer.judge() measures the result of a push and adjusts the steering.
+VolumeAnswer and LevelAnswer also use these steering methods.
 
 The tutorial first wants the player near a flag of the level, then waits for a device group to read 1.0: the control's. The
 game considers a control for the action button when a line one unit long from the player's eyes meets its bounding sphere
@@ -9,14 +13,18 @@ import math
 import re
 
 from winplay.geometry import angles, bearing, flat, off, off_leg, turn
-from winplay.memory import watch_specs
+from winplay.memory import (
+    DEVICE_GROUP_SIZE, HEADER_DATA, HEADER_SIZE, HEADER_TYPE, OBJECT_HEADERS, POOL_DATA, UNIT_CENTRE, watch_specs)
 from winplay.player.common import DEVICE_FLAG, DEVICE_PRESS_READS, DEVICE_TURN_READS, LEVEL_TURN_GAIN
 from winplay.player.look import fast_turned, fast_weight
+from winplay.player.look_tests import PUSH_RATE_MIN, TURN_MIN_DEGREES
 from winplay.player.pushes import Pushes, held, reads_for
 
 DEVICE_OBJECT = 79              # the control's object index in the first level
 DEVICE_GROUP = 6                # the device group it sets
 DEVICE_TYPE = 8                 # an object header's type for a control
+GROUP_BLOCKING_FLAGS = 0x03     # both flags must be set to prevent use
+DEVICE_BLOCKING_FLAG = 0x02     # this bit alone prevents use
 DEVICE_NEAR = 6.0               # the spiral hands over once the camera is this near the flag (flat); the flag is about 5.4 from
                                 # the player's start, so it does so as the walk begins
 DEVICE_STAND = (0.75, 0.6, 0.45)    # the stand points' distance from the control's centre (flat), one after another,
@@ -33,7 +41,11 @@ DEVICE_FACE = 6.0               # degrees of turn from the control's centre for 
 DEVICE_PITCH = 8.0              # and degrees up or down
 DEVICE_WALK_READS = 8           # the most reads of a walk push
 DEVICE_DEFLECT = 0.75           # how far the look stick goes to begin with (a quarter turns nothing)
+FAST_TURN_MIN_DEGREES = 5.0     # smallest measured turn used to learn the full-stick rate
+AXIS_DEFLECT_STEP = 0.1         # push the stick this much farther after a turn below TURN_MIN_DEGREES
 DEVICE_STUCK = 0.03             # a walk push that moved the player less than this was blocked
+DEVICE_BLOCKED_PUSHES = 2       # try a sidestep or face a control already in reach
+DEVICE_SIDESTEP_READS = (4, 6, 8)   # try each length to the right and then to the left
 DEVICE_USES = 3                 # unanswered presses between changes of stand point by the button
 DEVICE_WAIT_STEP = 60.0         # seconds waited at one stand point for the control to be usable before the next
 DEVICE_GIVE_UP = 90.0           # seconds without coming 0.2 nearer the stand point: back to the spiral,
@@ -44,6 +56,16 @@ DEVICE_ROW_KEYS = ("run second", "what", "answered", "turned", "up-down change",
                    "to the control", "to the flag", "view on forward", "group", "power group")
 
 
+def group_watch(index, field=4, kind="f32"):
+    """Format a watch for a field in the 12-byte device group record at INDEX."""
+    return "g_device_groups->0x%x->0x%x:%s" % (POOL_DATA, field + DEVICE_GROUP_SIZE * index, kind)
+
+
+def object_watch(index):
+    """Return the watch path to the object at header INDEX."""
+    return "%s->0x%x->0x%x" % (OBJECT_HEADERS, POOL_DATA, HEADER_SIZE * index + HEADER_DATA)
+
+
 def device_specs(obj=DEVICE_OBJECT, group=DEVICE_GROUP, flag=DEVICE_FLAG):
     """The watches the device answer reads, by role: the flag's place (the scenario's cutscene flags at +0x1e4 of g_scenario,
     0x38 bytes each, the place at +0x24), the control's header type and its object's bounding center, radius, place and
@@ -51,16 +73,15 @@ def device_specs(obj=DEVICE_OBJECT, group=DEVICE_GROUP, flag=DEVICE_FLAG):
     a handle's low 16 bits are the group's index) and its control flags (+0x1cc, src/devices.cpp's s_control), and the
     group's flags and value (12-byte records, the flags at +2 and the value at +4, include/devices.h's s_device_group).
     The object headers are 12 bytes, the type at +3 and the object at +8 (include/object_datum.h)."""
-    header = 12 * obj
-    thing = "g_object_headers->0x44->0x%x" % (header + 8)
+    thing = object_watch(obj)
     return {"flag": "g_scenario->0x1e4->0x%x:f32x3" % (0x24 + 0x38 * flag),
-            "type": "g_object_headers->0x44->0x%x:u8" % (header + 3),
-            "centre": thing + "->0x30:f32x3", "radius": thing + "->0x3c:f32", "place": thing + "->0x64:f32x3",
+            "type": "%s->0x%x->0x%x:u8" % (OBJECT_HEADERS, POOL_DATA, HEADER_SIZE * obj + HEADER_TYPE),
+            "centre": thing + "->0x%x:f32x3" % UNIT_CENTRE,
+            "radius": thing + "->0x3c:f32", "place": thing + "->0x64:f32x3",
             "forward": thing + "->0x70:f32x3", "device flags": thing + "->0x12c:u32",
             "power group": thing + "->0x130:i32", "position group": thing + "->0x13c:i32",
             "control flags": thing + "->0x1cc:u32",
-            "group flags": "g_device_groups->0x44->0x%x:u16" % (2 + 12 * group),
-            "group": "g_device_groups->0x44->0x%x:f32" % (4 + 12 * group)}
+            "group flags": group_watch(group, 2, "u16"), "group": group_watch(group)}
 
 
 def group_spec(handle, field=4, kind="f32"):
@@ -68,7 +89,7 @@ def group_spec(handle, field=4, kind="f32"):
     None for no group."""
     if handle is None or handle == -1 or handle == 0xffffffff:
         return None
-    return "g_device_groups->0x44->0x%x:%s" % (field + 12 * (int(handle) & 0xffff), kind)
+    return group_watch(int(handle) & 0xffff, field, kind)
 
 
 def stand_point(centre, flag, reach, side=0.0):
@@ -76,6 +97,17 @@ def stand_point(centre, flag, reach, side=0.0):
     centre's height."""
     a = math.radians(bearing(centre, flag) + side)
     return [centre[0] + reach * math.cos(a), centre[1] + reach * math.sin(a), centre[2]]
+
+
+def correct_axis(push, got, sign, rate, deflection):
+    """Update one look axis from the observed turn, increasing deflection if the view barely moved."""
+    if abs(got) >= TURN_MIN_DEGREES:
+        if (got > 0) != (push["want"] > 0):
+            sign = -sign
+        rate = 0.5 * rate + 0.5 * abs(got) / push["reads"]
+    else:
+        deflection = min(1.0, deflection + AXIS_DEFLECT_STEP)
+    return sign, rate, deflection
 
 
 class DeviceAnswer(Pushes):
@@ -133,13 +165,14 @@ class DeviceAnswer(Pushes):
         return bool(r) and flat(r["point"], r["flag"]) <= self.near_flag
 
     def usable(self, r):
-        """The game's own tests of whether the control can be used, as far as the reads tell; None where they do not."""
+        """Return True if power is 1.0 and neither the sampled group flags nor the device flags block use.
+        Return None if the power is unknown. Ignore missing flags."""
         if self.power is None:
             return None
         flags = r.get("group flags")
         dev = r.get("device flags")
-        return self.power == 1.0 and not (flags is not None and flags & 3 == 3) and \
-            not (dev is not None and dev & 2)
+        return self.power == 1.0 and not (flags is not None and flags & GROUP_BLOCKING_FLAGS == GROUP_BLOCKING_FLAGS) and \
+            not (dev is not None and dev & DEVICE_BLOCKING_FLAG)
 
     def enter(self, second):
         self.state, self.entries = "go", self.entries + 1
@@ -163,8 +196,10 @@ class DeviceAnswer(Pushes):
         return row
 
     def stand_point(self, r):
-        """The stand point: in front of the control, by its forward vector; toward the flag where that one is not read or
-        points nearly straight up or down."""
+        """Return the next place to stand around the control.
+        Start in front of it, using its forward vector. Use the direction toward the flag if the vector
+        is missing or points nearly straight up or down. Try each distance in DEVICE_STAND before
+        rotating to the next angle in DEVICE_SIDES."""
         side = DEVICE_SIDES[(self.stand // len(DEVICE_STAND)) % len(DEVICE_SIDES)]
         toward = r["flag"]
         f = r.get("forward")
@@ -179,9 +214,9 @@ class DeviceAnswer(Pushes):
         self.push.update(extra)
 
     def note_groups(self, r):
-        """Tracks the control's group and the group read through its "position group" handle.
-        When the position group watches and game memory are available, records when the control first
-        reads as usable and when its group first reads as set."""
+        """Track the sampled value of the control's group and read its power group through the power group handle.
+        Keep the first power and position group indices. When the power group watches and game memory
+        are available, record when the control first reads as usable and when its group first reads as set."""
         value = r["group"]
         self.first_group = value if self.first_group is None else self.first_group
         self.highest = value if self.highest is None else max(self.highest, value)
@@ -239,7 +274,9 @@ class DeviceAnswer(Pushes):
                    "the device: the action button (%.2f from the control's centre)" % flat(r["point"], r["centre"]), notes=2)
 
     def go(self, view, pad, now, second, r):
-        """The walk to the stand point; False once the player is there."""
+        """Walk toward the stand point and return True while moving or when giving up.
+        Return False when the player can turn to face the control. This happens at the
+        stand point or when the player is blocked within reach on the intended side."""
         p, centre, stand = r["point"], r["centre"], self.stand_point(r)
         yaw, left = angles(r["direction"])[1], flat(p, stand)
         if self.best is None or left < self.best - 0.2:
@@ -249,18 +286,19 @@ class DeviceAnswer(Pushes):
             self._row(second, "no nearer the stand point in %g s: back to the spiral" % DEVICE_GIVE_UP, r)
             return True
         side_off = off(bearing(centre, p), bearing(centre, stand))     # the player's side of the control against the point's
-        if left <= DEVICE_AT or self.blocked >= 2 and flat(p, centre) <= DEVICE_REACH and abs(side_off) <= DEVICE_SIDE_THERE:
+        blocked = self.blocked >= DEVICE_BLOCKED_PUSHES
+        if left <= DEVICE_AT or blocked and flat(p, centre) <= DEVICE_REACH and abs(side_off) <= DEVICE_SIDE_THERE:
             self.state = "face"
             return False
-        if self.blocked >= 2:
+        if blocked:
             self.step_aside(view, pad, now, second, r, 1 if self.sidesteps % 2 == 0 else -1,
-                            4 + 2 * (self.sidesteps // 2 % 3))
+                            DEVICE_SIDESTEP_READS[self.sidesteps // 2 % len(DEVICE_SIDESTEP_READS)])
             self.sidesteps += 1
             return True
         goal, why = stand, "the stand point"
         if abs(side_off) > DEVICE_SIDE_THERE and off_leg(centre, p, stand) < DEVICE_CLEAR:
-            a = math.radians(bearing(centre, p) + max(-DEVICE_ROUND_STEP, min(DEVICE_ROUND_STEP, side_off)))
-            goal = [centre[0] + DEVICE_ROUND * math.cos(a), centre[1] + DEVICE_ROUND * math.sin(a), centre[2]]
+            step = max(-DEVICE_ROUND_STEP, min(DEVICE_ROUND_STEP, side_off))
+            goal = stand_point(centre, p, DEVICE_ROUND, step)
             why, left = "round the control", flat(p, goal)
         want = off(yaw, bearing(p, goal))
         if abs(want) > DEVICE_AIM:
@@ -311,17 +349,22 @@ class DeviceAnswer(Pushes):
         self._push(view, pad, now, second, r, "sidestep", held("left", ["%d" % side, "0"], reads),
                    "the %s: a step %s (%d reads), blocked" % (self.name, "right" if side > 0 else "left", reads))
 
+    def tilt_settings(self, view, want, most):
+        """Return the number of reads and vertical stick setting for a tilt of WANT degrees."""
+        reads = reads_for(abs(want), max(self.pitch_rate, PUSH_RATE_MIN), most)
+        y = (1 if want > 0 else -1) * (-1 if view.inverted else 1) * self.pitch_sign * self.pitch_deflect
+        return reads, y
+
     def tilt(self, view, pad, now, second, r, want):
         """The view WANT degrees up, or down."""
-        reads = reads_for(abs(want), max(self.pitch_rate, 0.5), DEVICE_TURN_READS)
-        y = (1 if want > 0 else -1) * (-1 if view.inverted else 1) * self.pitch_sign * self.pitch_deflect
+        reads, y = self.tilt_settings(view, want, DEVICE_TURN_READS)
         self._push(view, pad, now, second, r, "tilt", held("right", ["0", "%.2f" % y], reads),
                    "the %s: the view %s %d reads (%.0f degrees)" % (self.name, "up" if want > 0 else "down", reads, want),
                    reads=reads, want=want)
 
     def _turn(self, view, pad, now, second, r, want, why):
         """The view WANT degrees to the left, or the right."""
-        reads = reads_for(abs(want), max(self.turn_rate, 0.5), DEVICE_TURN_READS)
+        reads = reads_for(abs(want), max(self.turn_rate, PUSH_RATE_MIN), DEVICE_TURN_READS)
         x = (-1 if want > 0 else 1) * self.turn_sign * self.turn_deflect
         self._push(view, pad, now, second, r, "turn", held("right", ["%.2f" % x, "0"], reads),
                    "the %s: a turn %s %d reads (%.0f degrees %s)" % (
@@ -336,27 +379,19 @@ class DeviceAnswer(Pushes):
             row["turned"] = round(got, 1)
             if p.get("fast"):
                 # (the stick right over, in a fight, has a rate of its own)
-                if abs(got) >= 5.0:
-                    rate = self.turn_fast or LEVEL_TURN_GAIN * max(self.turn_rate, 0.5)
+                if abs(got) >= FAST_TURN_MIN_DEGREES:
+                    rate = self.turn_fast or LEVEL_TURN_GAIN * max(self.turn_rate, PUSH_RATE_MIN)
                     went = fast_turned(got, p["want"], p["reads"], rate) / fast_weight(p["reads"])
                     self.turn_fast = 0.5 * (self.turn_fast or went) + 0.5 * went
-            elif abs(got) >= 0.5:
-                if (got > 0) != (p["want"] > 0):
-                    self.turn_sign = -self.turn_sign
-                self.turn_rate = 0.5 * self.turn_rate + 0.5 * abs(got) / p["reads"]
             else:
-                self.turn_deflect = min(1.0, self.turn_deflect + 0.1)
+                self.turn_sign, self.turn_rate, self.turn_deflect = correct_axis(
+                    p, got, self.turn_sign, self.turn_rate, self.turn_deflect)
         elif kind == "tilt":
             got = angles(r["direction"])[0] - angles(before["direction"])[0]
             row["up-down change"] = round(got, 1)
-            if p.get("fired"):
-                pass        # (a weapon that fires moves the view too)
-            elif abs(got) >= 0.5:
-                if (got > 0) != (p["want"] > 0):
-                    self.pitch_sign = -self.pitch_sign
-                self.pitch_rate = 0.5 * self.pitch_rate + 0.5 * abs(got) / p["reads"]
-            else:
-                self.pitch_deflect = min(1.0, self.pitch_deflect + 0.1)
+            if not p.get("fired"):       # firing also moves the view
+                self.pitch_sign, self.pitch_rate, self.pitch_deflect = correct_axis(
+                    p, got, self.pitch_sign, self.pitch_rate, self.pitch_deflect)
         elif kind == "walk":
             moved = flat(before["point"], r["point"])
             row["moved"] = round(moved, 2)
@@ -387,4 +422,4 @@ class DeviceAnswer(Pushes):
                                                       max(0.0, self.last_second - self.waiting_since)), 1),
                 "degrees per read": round(self.turn_rate, 2),
                 "walk per read": round(self.walk_rate, 3), "problem": self.problem,
-                "row count": sum(1 for r in self.rows)}
+                "row count": len(self.rows)}

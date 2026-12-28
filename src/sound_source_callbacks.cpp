@@ -1,7 +1,8 @@
 // @flags /O2 /Ob1 /Gr
-/* The kinds of source that a sound can have. Each is a table of callbacks that a playing sound calls to find its
-   position, to move its unit's animation and to clean up when it stops. The tables are at the end. The callbacks that
-   find the position and move the animation are in sound_source_updates.cpp. */
+/* Defines the callbacks for object, weapon, impulse and directional sounds. The tables are at the end.
+   The callbacks here compare sources for voice sharing and voice limits, adjust the mix and clean up
+   when a sound stops. The callbacks that find the sound's position and move its unit's animation
+   are in sound_source_updates.cpp. */
 
 #include "object_kinds.h"
 #include "base_definitions.h"
@@ -63,8 +64,9 @@ bool __stdcall sound_source_has_same_holder(long first_object_index, s_sound_sou
 	return first->holder_index != NONE && second->holder_index != NONE && first->holder_index == second->holder_index;
 }
 
-// Adjusts the sound's mix and returns true to keep it if any marker flag is set.
-// The marker's own stereo gains override the definition's placement and turn off positional output.
+// Adjusts the voice's mix and returns true if playback should keep the changes.
+// Any nonzero marker flags give true. The marker's own stereo gains override the definition's
+// placement and turn off positional output.
 // @retail 0x18c810
 bool __stdcall sound_source_on_spatialization(long object_index, long tag_index, s_sound_source_view const *marker,
 	s_sound_spatialization_view *spatialization)

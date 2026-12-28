@@ -1,5 +1,7 @@
-/* Campaign allies can turn hostile after repeated incidents and make peace as incidents expire.
-   A broken alliance still counts as an alliance, but the teams are hostile. */
+/* Defines campaign alliances and the tests for allies and enemies in campaign and multiplayer games.
+   Campaign allies can turn hostile after repeated incidents and make peace as incidents expire.
+   A broken alliance still counts as an alliance, but the teams are hostile.
+   In multiplayer the active game mode decides which teams oppose each other. */
 
 #ifndef GAME_ALLEGIANCES_H
 #define GAME_ALLEGIANCES_H
@@ -77,7 +79,8 @@ void __fastcall game_allegiance_set(
 	short team_a, short team_b, bool team_b_provokes, bool team_a_provokes, short incident_threshold,
 	short incident_decay_ticks);
 
-/* Ends a campaign alliance, so that the teams are enemies again. Returns false if they had none. */
+/* Ends a campaign alliance and returns true if it removes one. The teams become enemies again.
+   Returns false if they had no alliance. */
 bool __fastcall game_allegiance_disband_team_alliance(short team_a, short team_b);
 
 /* Adjusts the incident count and returns true only if this act counts and meets an enabled threshold.

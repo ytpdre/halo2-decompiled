@@ -1,6 +1,11 @@
-"""port/online/menu_copies.py: a copy of the game in a menu run: its
-process, its output, its pictures and its drives, and what is noted of it all the
-while: its frames, its map cache, and the globals that --watch names."""
+"""port/online/menu_copies.py manages a copy of the game during a menu run.
+
+Start with Copy. It keeps the process, its output and the observations
+for one copy. DesktopCopy starts a Windows copy on its own Wine desktop.
+
+The drive helpers read saves and profiles. CacheSlots tracks the maps
+on the drives. snapshot saves pictures, FrameTimes measures frame times,
+and Watch records changes in the globals named by --watch."""
 import glob
 import os
 import pathlib
@@ -11,7 +16,7 @@ import sys
 import time
 import zlib
 
-from menu_screens import Names, image_symbols, mapped_base
+from menu_screens import Names, image_symbols, mapped_base, read_gamertag, read_wide_text
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
@@ -110,20 +115,23 @@ class Copy:
             return self.proc.pid, 0
         if self.base is None:
             self.base = mapped_base(self.proc.pid, self.windows[0])
-        return None if self.base is None else (self.proc.pid, self.base - self.windows[1])
+        return None if self.base is None else (self.proc.pid, self.moved())
 
     def moved(self):
         """How far the copy's image lies from the names' addresses (0 for a
         POSIX copy, and for a Windows copy whose image was never found)."""
         return self.base - self.windows[1] if self.windows is not None and self.base is not None else 0
 
+    def record_stderr(self, out, t, line):
+        """Record one decoded line with the same elapsed time in memory and on disk."""
+        self.lines.append((t, line))
+        out.write("%8.2f %s\n" % (t, line))
+
     def reader(self, stream, start):
         with open(os.path.join(self.folder, "stderr.txt"), "w") as out:
             for raw in iter(stream.readline, b""):
                 line = raw.decode("utf-8", "replace").rstrip("\n")
-                t = time.time() - start
-                self.lines.append((t, line))
-                out.write("%8.2f %s\n" % (t, line))
+                self.record_stderr(out, time.time() - start, line)
                 out.flush()
 
     def follower(self, path, start):
@@ -145,18 +153,15 @@ class Copy:
                 pending += data
                 whole, newline, pending = pending.rpartition(b"\n")
                 if not newline:
-                    pending = whole + pending
                     continue
                 t = time.time() - start
                 for raw in whole.split(b"\n"):
                     line = raw.decode("utf-8", "replace").rstrip("\r")
-                    self.lines.append((t, line))
-                    out.write("%8.2f %s\n" % (t, line))
+                    self.record_stderr(out, t, line)
                 out.flush()
             if pending:
                 line = pending.decode("utf-8", "replace").rstrip("\r")
-                self.lines.append((time.time() - start, line))
-                out.write("%8.2f %s\n" % (time.time() - start, line))
+                self.record_stderr(out, time.time() - start, line)
 
     def ask_end(self):
         """--windows: the pad's "end" line, once: the copy ends itself
@@ -195,8 +200,8 @@ def profile_accounts(root):
             continue
         if len(data) < PROFILE_FILE_ACCOUNT + 16:
             continue
-        name = data[PROFILE_FILE_NAME:PROFILE_FILE_ACCOUNT].decode("utf-16-le", "replace").split("\0")[0]
-        account = data[PROFILE_FILE_ACCOUNT:PROFILE_FILE_ACCOUNT + 16].split(b"\0")[0].decode("ascii", "replace")
+        name = read_wide_text(data, PROFILE_FILE_NAME, 32)
+        account = read_gamertag(data, PROFILE_FILE_ACCOUNT)
         out.append((name, account))
     return out
 
@@ -280,7 +285,10 @@ def png_of_bmp(data):
 
     def chunk(kind, body):
         return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body) & 0xffffffff)
-    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, abs(height), 8, 2, 0, 0, 0)) + \
+
+    bit_depth, rgb, deflate, adaptive_filter, no_interlace = 8, 2, 0, 0, 0
+    header = struct.pack(">IIBBBBB", width, abs(height), bit_depth, rgb, deflate, adaptive_filter, no_interlace)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + \
         chunk(b"IDAT", zlib.compress(b"".join(rows), 6)) + chunk(b"IEND", b"")
 
 
@@ -379,9 +387,11 @@ class FrameTimes:
 
 
 class Watch:
-    """Logs changes in each copy's watched globals to <copy>/watch.txt as the screens are read.
+    """Log changes in each copy's watched globals to <copy>/watch.txt as the screens are read.
     --watch NAME[+OFFSET][->OFFSET2]:SIZE reads SIZE bytes at NAME+OFFSET or follows the pointer there
-    and adds OFFSET2. Pointers below 0x10000 count as null. A bad specification or unknown name exits the runner."""
+    and adds OFFSET2. Pointers below 0x10000 count as null.
+    Compare all the bytes but print only complete four-byte words in hexadecimal.
+    A bad specification or an unknown name stops the runner."""
 
     def __init__(self, image, specs):
         data = {}

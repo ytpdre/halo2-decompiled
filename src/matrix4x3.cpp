@@ -14,12 +14,14 @@
 #include <math.h>
 #include <string.h>
 #include "matrix4x3.h"
+#include "quaternion_and_segment_math.h"
 #include "vector_angle_and_perpendicular.h"
 #include "vector_magnitudes.h"
 #include "character_physics_walking.h"
 #include "matrix_products.h"
 #include "vector_basis_and_quaternion.h"
 #include "sound_level_constants.h"
+#include "estimate_instructions.h"
 
 enum
 {
@@ -132,7 +134,8 @@ void matrix4x3_from_forward_and_up(
 
 bool vector3f_axes_are_orthonormal(vector3f const *forward, vector3f const *left, vector3f const *up);
 
-quaternionf *g_real_math_identity_quaternion = (quaternionf *)&g_real_math_identity_orientation;
+// The shared pointer type lacks const. Its users only read the identity rotation.
+quaternionf *g_real_math_identity_quaternion = (quaternionf *)&g_real_math_identity_orientation.rotation;
 
 /* Rotates a vector by a unit quaternion. This is the vector form of quaternion_rotate_point.
    The order of the products matches the original's code. */
@@ -288,7 +291,8 @@ quaternionf *quaternion_from_matrix3x3(
 	matrix3x3 const *matrix,
 	quaternionf *out)
 {
-	// The nine components in one row, forward, left and up, for the lookups by axis number.
+	// Read the nine components as three consecutive axes, forward, left and up.
+	// Each axis has three components, so the diagonal entries are four components apart.
 	real const *elements = (real const *)matrix;
 	real trace = matrix->left.j + matrix->forward.i + matrix->up.k;
 	if (trace > 0.f)
@@ -410,7 +414,9 @@ void __stdcall matrix4x3_from_orientation(
 		addss xmm0, xmm1
 		comiss xmm0, epsilon
 		ja big
-		/* Fall back to the identity 3x3 rotation for a near-zero quaternion. */
+		/* Fall back to the identity 3x3 rotation for a near-zero quaternion.
+		   Forward starts at 4, left at 0x10 and up at 0x1c in the transform.
+		   The register holds 1, 0, 0, 0. Two copies and a final 1 fill the nine components. */
 		movss xmm0, g_math_real_one
 		movlps qword ptr [ecx + 4], xmm0
 		movhps qword ptr [ecx + 0xc], xmm0
@@ -419,12 +425,7 @@ void __stdcall matrix4x3_from_orientation(
 		movss dword ptr [ecx + 0x24], xmm0
 		jmp done
 	big:
-#if GAME_BUILD && defined(PORT_RCPSS_XMM1_XMM0)
-		/* The PC build can use its own reciprocal estimate for consistency across processors. */
-		PORT_RCPSS_XMM1_XMM0
-#else
-		rcpss xmm1, xmm0
-#endif
+		ESTIMATE_INVERSE_XMM1_XMM0
 		/* Refine the reciprocal with one Newton-Raphson step and double it to 2 / norm_squared. */
 		mulss xmm0, xmm1
 		mulss xmm0, xmm1
@@ -500,8 +501,9 @@ void orientation_from_matrix4x3(
 	out->scale = matrix->scale;
 }
 
-// Writes a frame with unit scale from its position, forward and up. This form for planes uses the staged cross
-// product and clears the position before copying it.
+// Writes a frame with unit scale from its position, forward and up.
+// This form for planes computes all three components of the cross product of up and forward
+// before storing any of them in left. It clears the position before copying it.
 static __forceinline void matrix4x3_basis_store(
 	transform4x3f *out, point3f const *position, vector3f const *forward, vector3f const *up)
 {
@@ -526,8 +528,8 @@ static __forceinline void matrix4x3_get_frame(plane3f const *plane, transform4x3
 	matrix4x3_basis_store(out, &position, &forward, &plane->n);
 }
 
-// Builds a frame that lies on a plane, with its up axis along the normal. Forward is any direction within the plane.
-// For a unit normal, the origin of this frame is the point on the plane nearest the world origin.
+// Builds a frame on a plane with its up axis along the normal. The caller must supply a unit normal.
+// Forward is any direction within the plane. The frame's origin is the point on the plane nearest the world origin.
 // @retail 0x142390
 void matrix4x3_on_plane(
 	plane3f const *plane,
@@ -662,6 +664,9 @@ vector3f *matrix4x3_unapply_vector(
 	return out;
 }
 
+// The length test returns true if the squared length differs from 1 by less than 0.001.
+// The equality test returns true if the two values differ by less than 0.001.
+// Both tests reject nonfinite differences.
 // Allow the original compiler to inline the length test but keep the tolerance test out of line.
 inline bool vector3f_is_unit_length(vector3f const *vector);
 __declspec(noinline) bool real_is_nearly_equal(real first, real second);
@@ -705,6 +710,7 @@ bool vector3f_axes_are_orthonormal(
 		real_is_nearly_equal(basis_dot_xzy_vertical(forward, up), 0.f);
 }
 
+// Multiplies a square matrix by a vector.
 // This declaration lets the original compiler inline the product for each band.
 inline void square_matrix_multiply_vector(unsigned long size, real const *matrix, real const *vector, real *out);
 
@@ -983,7 +989,8 @@ real *spherical_harmonics_rotate(real *result, real const *rotation, real const 
 		real r1_r0_r7 = r1_r0 * r7;
 		real r3_r1_r4 = r3_r1 * r4;
 		real r0_r0_r0 = r0_r0 * r0;
-		// The products for matrix[34] are split in this order to match the original's code.
+		// Both matrix[34] and matrix[48] use r4_r4_r0.
+		// The calculation is split in this order to match the original's code.
 		real r4_r4_r0 = r4_r4;
 		real r3_r3_r0 = r3_r3 * r0;
 		r4_r4_r0 *= r0;

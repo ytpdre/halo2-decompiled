@@ -1,12 +1,12 @@
-"""What runs keep between them under build/play: the locks, the game's cache drives with its preferences, the saved
-games; and the clean-up."""
+"""Manage run locks, cache drives, preferences and saved games under build/play.
+Start with Held for the locks a run needs and clean for what cleanup removes."""
 import json
 import os
 import shutil
 import struct
 
 from harness import PLAY_OUT, ROOT
-from harness.script_copy import DIFFICULTY_DEFAULT
+from harness.script_copy import DIFFICULTIES, DIFFICULTY_DEFAULT
 
 # the game's copies of the maps on both, and on z: its preferences and fonts (src/cache_file_cleanup.cpp)
 CACHE_DRIVES = ("z", "n")
@@ -59,13 +59,15 @@ def take_lock(lock, refusal):
 
 
 def cache_lock(folder):
-    """Takes a kept cache's lock: no two runs use one cache at once."""
+    """Take a kept cache's lock and return its path so runs can avoid sharing a cache.
+    Refuse the lock if its PID identifies another live process.
+    A second run can remove a new lock before the first run writes its PID."""
     return take_lock(folder + ".lock",
                      "--cache %s is in use by process %%d; two runs at once need caches of their own" %
                      os.path.basename(folder))
 
 
-def cache_unlock(lock):
+def release_lock(lock):
     """Gives a lock back (None: nothing)."""
     if lock:
         shutil.rmtree(lock, ignore_errors=True)
@@ -78,7 +80,8 @@ def run_lock_paths(out_root, name, tag):
 
 
 def run_locks(out_root, name, tag):
-    """Takes both, or neither."""
+    """Take the run name and build tag locks and return their paths.
+    Release the name lock if the tag lock is refused."""
     name_lock, tag_lock = run_lock_paths(out_root, name, tag)
     take_lock(name_lock,
               "--name %s is in use by process %%d (a run going now); two runs at once need names of their own" % name)
@@ -86,7 +89,7 @@ def run_locks(out_root, name, tag):
         take_lock(tag_lock, "--tag %s is in use by process %%d (a run going now); two runs at once need tags of their "
                   "own (each shares link.py's folder build/port/TAG)" % tag)
     except SystemExit:
-        cache_unlock(name_lock)
+        release_lock(name_lock)
         raise
     return [name_lock, tag_lock]
 
@@ -100,10 +103,11 @@ class Held:
     """The locks of one run, given back however it ends."""
 
     def __init__(self, out_root, name, tag, cache):
-        self.words, self.cache, self.locks = (out_root, name, tag), cache, []
+        self.run_lock_args = out_root, name, tag
+        self.cache, self.locks = cache, []
 
     def __enter__(self):
-        self.locks = run_locks(*self.words)
+        self.locks = run_locks(*self.run_lock_args)
         if self.cache:
             try:
                 self.locks.append(cache_lock(self.cache))
@@ -114,7 +118,7 @@ class Held:
 
     def __exit__(self, *exc):
         for lock in self.locks:
-            cache_unlock(lock)
+            release_lock(lock)
         return False
 
 
@@ -126,12 +130,17 @@ def cache_folder(args):
     return os.path.join(args.out, "cache", args.cache) if args.cache else None
 
 
+def usable_preferences(path):
+    """Return True for a regular preferences file that is not a symbolic link."""
+    return os.path.isfile(path) and not os.path.islink(path)
+
+
 def kept_preferences(folder):
     """The preferences files on a kept cache's z:, their name in any letter case, without links."""
     z = os.path.join(folder, "z")
     paths = [os.path.join(z, name) for name in sorted(os.listdir(z))
              if name.lower() == CACHE_PREFERENCES] if os.path.isdir(z) else []
-    return [path for path in paths if os.path.isfile(path) and not os.path.islink(path)]
+    return [path for path in paths if usable_preferences(path)]
 
 
 def remembered_difficulty(args):
@@ -142,15 +151,15 @@ def remembered_difficulty(args):
     if not folder or args.forget_preferences or args.saves_from and not args.freeze_preferences:
         return DIFFICULTY_DEFAULT
     saved = os.path.join(folder, CACHE_PREFERENCES_KEPT)
-    files = ([saved] if args.freeze_preferences and os.path.isfile(saved) and not os.path.islink(saved)
-             else []) + kept_preferences(folder)
+    files = ([saved] if args.freeze_preferences and usable_preferences(saved) else []) + kept_preferences(folder)
     if not files:
         return DIFFICULTY_DEFAULT
     with open(files[0], "rb") as f:
         data = f.read(PREFERENCES_SIZE + 1)
     if len(data) != PREFERENCES_SIZE:
         return DIFFICULTY_DEFAULT
-    return max(0, min(3, struct.unpack_from("<i", data, PREFERENCES_DIFFICULTY)[0]))
+    difficulty, = struct.unpack_from("<i", data, PREFERENCES_DIFFICULTY)
+    return max(0, min(len(DIFFICULTIES) - 1, difficulty))
 
 
 def forget_preferences(folder):
@@ -167,7 +176,7 @@ def freeze_preferences(folder):
     Return ("put back", bytes), ("saved", bytes) or ("none", 0).
     A file from a run that started a game includes the language and version needed to keep cached maps."""
     saved, live = os.path.join(folder, CACHE_PREFERENCES_KEPT), kept_preferences(folder)
-    if os.path.isfile(saved) and not os.path.islink(saved):
+    if usable_preferences(saved):
         target = live[0] if live else os.path.join(folder, "z", CACHE_PREFERENCES)
         os.makedirs(os.path.dirname(target), exist_ok=True)
         shutil.copyfile(saved, target + ".new")
@@ -240,7 +249,7 @@ def remove(path):
 
 
 def clean_caches(caches):
-    """The kept cache drives but for those that a run going now holds."""
+    """Delete caches that no other live process holds. Return the number of cache folders removed."""
     gone = live = 0
     for name in sorted(os.listdir(caches)) if os.path.isdir(caches) else ():
         path = os.path.join(caches, name)

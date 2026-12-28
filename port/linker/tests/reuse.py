@@ -1,5 +1,8 @@
-"""Tests for reusing build results and starting the previous executable while the link runs.
-Also covers symbol readers, parallel compilation, Windows process waits and output line limits."""
+"""Test when the linker can reuse build results and start the previous executable while it links.
+Start with check_command_key and check_made_of for the inputs that determine object reuse.
+See check_symbols for symbol readers, check_source_index for saved source information
+and check_kept_or_built for parallel compilation. Early start checks begin at check_start_key.
+The file also tests Windows process waits and output line limits."""
 
 import argparse
 import concurrent.futures
@@ -13,12 +16,13 @@ import subprocess
 import threading
 import time
 
-from .case import build_these, fresh, passed, rel, verdict
+from .case import build_these, failed, fresh, interrupt_as_before, passed, rel, verdict
 from .endings import press_ctrl_c
 
 
 def unit_command(tag, *flags):
-    """The command of a unit the link makes in the tag's own folder, as the Windows program's are."""
+    """Return a compiler command for a source file generated in the tag's build folder.
+    Both the source and the object are in that folder, as they are for the Windows program."""
     return ["clang++"] + list(flags) + ["-c", "-o", str(tag / "keep" / "x.obj"), str(tag / "keep" / "x.cpp")]
 
 
@@ -62,6 +66,13 @@ def states_of(link, folder):
                 r=link.source_state(folder / "b.cpp", own=False), h=link.headers_state(folder), m=link.made_of(folder / "a.cpp"))
 
 
+def rewrite_preserving_times(file, data):
+    """Replace a file's bytes and restore its access and modification times, leaving the change time new."""
+    stat = file.stat()
+    file.write_bytes(data)
+    os.utime(file, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+
 def check_made_of(link, out):
     """What an object is made of: its source with the .cpp and .inl files it includes by name, and every header under include/.
     The texts count, never the times."""
@@ -71,10 +82,10 @@ def check_made_of(link, out):
                                    ("c.inl", "int d;\n", None, "abhmr"), ("x.h", "int y;\n", None, ""),
                                    ("include/y.h", "int y;\n", None, "h"), ("a.cpp", None, 10 ** 9, "")):
         file = folder / name
-        stat = file.stat()
         if text is not None:
-            file.write_text(text)
-        os.utime(file, ns=(stat.st_atime_ns, when or stat.st_mtime_ns))
+            rewrite_preserving_times(file, text.encode())
+        else:
+            os.utime(file, ns=(file.stat().st_atime_ns, when))
         now = states_of(link, folder)
         file.write_text(MADE_OF[name])
         changed = "".join(letter for letter in sorted(first) if now[letter] != first[letter])
@@ -89,6 +100,19 @@ def check_made_of(link, out):
                    "and every header")
 
 
+@contextlib.contextmanager
+def without_cpath():
+    """Remove CPATH for the check and restore its original value or absence even if the check fails."""
+    before = os.environ.pop("CPATH", None)
+    try:
+        yield before
+    finally:
+        if before is None:
+            os.environ.pop("CPATH", None)
+        else:
+            os.environ["CPATH"] = before
+
+
 def check_compilers(link, out):
     """The compilers count in what an object is made of: their files, the libraries they load, and what they read of the
     environment."""
@@ -98,18 +122,15 @@ def check_compilers(link, out):
     for part in ("clang", "libstdc++") + (("libLLVM",) if loads_llvm else ()):
         if not any(part in os.path.basename(file) for file in tools):
             faults.append("no %s among the compilers' files: %s" % (part, tools))
-    had = os.environ.pop("CPATH", None)
     try:
-        states = [states_of(link, folder)["m"]]
-        link.READ[tools[0]] = [1, 2, 3]                          # another compiler's mark
-        states.append(states_of(link, folder)["m"])
-        link.READ.update(read)
-        os.environ["CPATH"] = str(folder)
-        states.append(states_of(link, folder)["m"])
+        with without_cpath():
+            states = [states_of(link, folder)["m"]]
+            link.READ[tools[0]] = [1, 2, 3]                          # another compiler's mark
+            states.append(states_of(link, folder)["m"])
+            link.READ.update(read)
+            os.environ["CPATH"] = str(folder)
+            states.append(states_of(link, folder)["m"])
     finally:
-        os.environ.pop("CPATH", None)
-        if had is not None:
-            os.environ["CPATH"] = had
         link.READ.update(read)
         link.STATES.clear()
     if len(set(states)) != 3:
@@ -119,7 +140,9 @@ def check_compilers(link, out):
 
 
 def check_changed_meanwhile(link, out):
-    """A file changed while the link runs takes the records of the objects made of it with it; a header's takes all."""
+    """Check which reuse records the linker deletes when a file changes during the link.
+    A changed source invalidates the records of objects built from it.
+    A changed header invalidates every record written during the link."""
     folder, faults = made_of_tree(out / "changed"), []
     (folder / "own.cpp").write_text("int own;\n")
     for changed, want in (("c.inl", ["b.cmd"]), ("x.h", ["b.cmd", "x.cmd"]), (None, [])):
@@ -129,10 +152,8 @@ def check_changed_meanwhile(link, out):
         link.write_record(folder / "b.cmd", "b", folder / "b.cpp")
         link.write_record(folder / "x.cmd", "x", folder / "own.cpp")
         if changed:
-            stat = (folder / changed).stat()
-            # Rewrite the same bytes and restore the modification time. Only the file's change time gives it away.
-            (folder / changed).write_text(MADE_OF[changed])
-            os.utime(folder / changed, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            # Only the file's change time gives this rewrite away.
+            rewrite_preserving_times(folder / changed, MADE_OF[changed].encode())
         said = [os.path.basename(file) for file in link.changed_meanwhile()]
         gone = [name for name in ("b.cmd", "x.cmd") if not (folder / name).exists()]
         if gone != want or said != ([changed] if changed else []):
@@ -144,7 +165,9 @@ def check_changed_meanwhile(link, out):
 
 
 def check_leftovers(link, out):
-    """What lies in a folder of objects for a file that is not in the tree any more goes; the rest and other folders stay."""
+    """Check that the linker deletes build files for sources that have left the tree.
+    It keeps the other build files and leaves subfolders alone.
+    Also check how it reports sources that appear only in the current tree or only in the previous link."""
     folder, faults = fresh(out / "leftovers"), []
     kept = ["a.o", "a.log", "a.cmd", "a.try0.o", "a_b.o", "port__link__a.o"]
     gone = ["b.o", "b.cmd", "b.cpp", "a-5b16cace.o.tmp", "port__link__b.o"]
@@ -152,7 +175,7 @@ def check_leftovers(link, out):
         (folder / name).parent.mkdir(exist_ok=True)
         (folder / name).write_text("")
     link.delete_leftovers(folder, {"a", "a_b", "port__link__a"})
-    left = sorted(rel(path)[len(rel(folder)) + 1:] for path in folder.rglob("*") if path.is_file())
+    left = sorted(str(path.relative_to(folder)) for path in folder.rglob("*") if path.is_file())
     if left != sorted(kept + ["port/b.o"]):
         faults.append("left there: %s" % left)
     link.delete_leftovers(folder / "none", set())                 # a folder no link has made yet
@@ -212,22 +235,30 @@ def check_port_objects(link, out):
         form.write_text("int port_test_reuse_form(void) { return %s; }\n" % answer)
         os.utime(form, (10 ** 9, 10 ** 9))
 
-    def build(where=own, reuse=True, **more):
+    faults = []
+
+    def expect_build(what, want, where=own, reuse=True, **more):
+        """Build both files and compare their statuses in source order, blocks first and checksum second."""
         link.STATES.clear()
         rows = build_these(link, names, where, scratch_sources={names[0]: rel(form)}, jobs=2, reuse=reuse, **more)
-        return tuple("kept" if r.get("reused") else r["status"] for r in rows)
+        got = tuple("kept" if r.get("reused") else r["status"] for r in rows)
+        if got != want:
+            faults.append("built and kept: %s, expected %s (%s)" % (got, want, what))
+
     write_form(1)
-    got = [build(), build(), build(reuse=False)]
-    shutil.copytree(own, folder / "copied")
-    got += [build(folder / "copied"), build(define=["PORT_TEST_REUSE=1"]), build()]
+    expect_build("first build", ("built", "built"))
+    expect_build("unchanged files", ("kept", "kept"))
+    expect_build("without --reuse", ("built", "built"), reuse=False)
+    copied = shutil.copytree(own, folder / "copied")
+    expect_build("copied build folder", ("kept", "kept"), where=copied)
+    expect_build("added definition", ("built", "built"), define=["PORT_TEST_REUSE=1"])
+    expect_build("original command restored", ("built", "built"))
     (own / "port" / "port__library__checksum.cmd").unlink()
-    got.append(build())
-    for answer in (2, "no_such_name"):
-        write_form(answer)
-        got.append(build())
-    want = [("built", "built"), ("kept", "kept"), ("built", "built"), ("kept", "kept"), ("built", "built"), ("built", "built"),
-            ("kept", "built"), ("built", "kept"), ("failed", "kept")]
-    faults = [] if got == want else ["built and kept: %s, expected %s" % (got, want)]
+    expect_build("checksum record removed", ("kept", "built"))
+    write_form(2)
+    expect_build("blocks source changed", ("built", "kept"))
+    write_form("no_such_name")
+    expect_build("blocks source no longer compiles", ("failed", "kept"))
     if (own / "port" / "port__library__blocks.o").exists():
         faults.append("a file that no longer compiles left its last object")
     shutil.rmtree(folder)
@@ -236,8 +267,9 @@ def check_port_objects(link, out):
 
 
 def check_windows_wait(link, out):
-    """The wait for the Windows program, with a plain host program in Wine's place: its own status; and at Ctrl+C, which the
-    program gets too, its end by the interrupt and when that came. It is never stopped from here."""
+    """Check that windows_wait returns the program's exit status and the time of Ctrl+C if it occurs.
+    A host program stands in for Wine. The test sends Ctrl+C to both the program and the waiting process,
+    as a terminal does. The program exits on that signal. windows_wait must let it exit on its own."""
     faults = []
 
     def wait(*command):
@@ -245,15 +277,15 @@ def check_windows_wait(link, out):
     plain = wait("sh", "-c", "exit 3")
     if plain != (3, None):
         faults.append("a program's exit 3 reads %s" % (plain,))
-    timer, before = threading.Timer(1.0, press_ctrl_c, [link]), signal.signal(signal.SIGINT, signal.default_int_handler)
-    timer.start()
-    try:
-        status, seconds = wait("sleep", "30")
-    except KeyboardInterrupt:
-        status, seconds = "the interrupt went past windows_wait", None
-    finally:
-        timer.cancel()
-        signal.signal(signal.SIGINT, before if before is not None else signal.SIG_DFL)
+    with interrupt_as_before():
+        timer = threading.Timer(1.0, press_ctrl_c, [link])
+        timer.start()
+        try:
+            status, seconds = wait("sleep", "30")
+        except KeyboardInterrupt:
+            status, seconds = "the interrupt went past windows_wait", None
+        finally:
+            timer.cancel()
     if status != -signal.SIGINT or seconds is None or not 0.5 <= seconds <= 6:
         faults.append("at Ctrl+C: %s after %s s (expected -%d near 1 s)" % (status, seconds, signal.SIGINT))
     return verdict("windows wait", faults, "a program's own status; at Ctrl+C its own end, status %s, %.1f s "
@@ -322,8 +354,9 @@ def check_refused(link, compile_cmd, out):
 
 
 def check_refused_for_source(link):
-    """A compiler's answer is one on the source only where it names a place in an existing file and the compiler was not killed,
-    found no room, failed itself or lacked a header."""
+    """Check when refused_for_source returns true so the linker can reuse a source error.
+    Both the object compile and the syntax check must exit with status 1 and identify a location in an existing file.
+    A missing header, a killed compiler, an internal compiler error or a lack of memory rules out reuse."""
     faults, place = [], "%s:1:5: error: port_test\n" % rel(__file__)
     for code, log, want in ((1, place, True), (4, place, False), (-9, place, False), (1, "no place\n", False),
                             (1, "gone.cpp:1:5: error: port_test\n", False),
@@ -374,7 +407,7 @@ COFF_BUILD = ["clang", "--target=i686-pc-windows-msvc"]
 
 
 def symbol_objects(link, folder, builds):
-    """The objects of SYMBOLS_SOURCE, one a compile command."""
+    """Compile SYMBOLS_SOURCE with each command and return the object paths in command order."""
     source = folder / "kinds.cpp"
     source.write_text(SYMBOLS_SOURCE)
     objects = [folder / ("kinds%d.o" % i) for i in range(len(builds))]
@@ -494,7 +527,7 @@ class IndexTree:
             getattr(index, field) for field in INDEX_FIELDS)]
         wrong = [field for field, a, b in zip(INDEX_FIELDS, fields(plain), fields(again)) if a != b]
         sources = [name for name in INDEX_TREE if (self.folder / name).exists()]
-        if [sorted(plain.includes_of(s)) for s in sources] != [sorted(again.includes_of(s)) for s in sources]:
+        if [sorted(plain.transitive_includes(s)) for s in sources] != [sorted(again.transitive_includes(s)) for s in sources]:
             wrong.append("the included files")
         self.expect(not wrong, "%s: the index differs in %s" % (what, ", ".join(wrong)))
         self.expect(again.kept_files == kept, "%s: %d files taken from the record, expected %d" % (what, again.kept_files, kept))
@@ -511,8 +544,8 @@ def index_tree(link, out, name):
 
 
 def check_source_index(link, out):
-    """What a relink takes of the source's text from an earlier link's record: the same as from the text itself, and only of
-    the files whose text is the same. Each address mark is the next definition's alone."""
+    """Check that rebuilding the source index from a saved record gives the same results as a fresh scan.
+    Only files whose text is unchanged can reuse their entries. Each address mark belongs to the next definition alone."""
     with index_tree(link, out, "source-index") as tree:
         first = link.SourceIndex().scan(tree.record)
         tree.expect(not first.kept_files and tree.record.exists(), "a first scan: %d files from a record, record written: %s" % (
@@ -520,7 +553,7 @@ def check_source_index(link, out):
         index = tree.compare("nothing changed", len(INDEX_TREE))
         want = {"src/one.cpp": ["include/deeper.h", "include/shared.h", "src/two.h"],
                 "src/two.cpp": ["include/deeper.h", "include/shared.h"], "include/deeper.h": []}
-        got = dict((source, sorted(index.includes_of(source))) for source in want)
+        got = dict((source, sorted(index.transitive_includes(source))) for source in want)
         tree.expect(got == want, "the included files: %s" % got)
         tree.expect(index.retail == {"function_12345": "00012345", "s_shape::clear": "20", "marked": "40"} and
                     index.branch_at("src/one.cpp", 9) == 1 and index.defs.get("s_shape::clear") and
@@ -528,11 +561,19 @@ def check_source_index(link, out):
                     "the made-up tree's own facts are not in the index (addresses %s)" % dict(index.retail))
         tree.expect(not link.SourceIndex().scan(tree.record, False).kept_files, "a link without --reuse took files from the "
                                                                                 "record")
+        # A nested source comes after top-level sources. A header under src is read only at the top level.
+        nested = tree.folder / "src/nested"
+        nested.mkdir()
+        extra = nested / "other.cpp"
+        extra.write_text("int g_2000;")
+        (nested / "other.h").write_text("int ignored;")
+        scan = link.SourceIndex().scan()
+        tree.expect([d.file for d in scan.defs["g_2000"]] == ["src/two.cpp", "src/nested/other.cpp"] and
+                    "ignored" not in scan.defs, "source order or header coverage changed")
+        extra.unlink()
         # a file changed though its time says otherwise: the text decides
         two = tree.folder / "src/two.cpp"
-        stat = two.stat()
-        two.write_text(INDEX_TREE["src/two.cpp"].replace("g_2000", "g_3000"))
-        os.utime(two, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        rewrite_preserving_times(two, INDEX_TREE["src/two.cpp"].replace("g_2000", "g_3000").encode())
         index = tree.compare("a changed file", len(INDEX_TREE) - 1)
         tree.expect(index.defs.get("g_3000") and not index.defs.get("g_2000"), "a changed file: its old names stayed")
         (tree.folder / "src/new.cpp").write_text("int g_4000;\n")
@@ -545,9 +586,10 @@ def check_source_index(link, out):
 
 
 def check_source_record(link, out):
-    """The record itself: another source_index.py's, a cut-off one and one of another shape are read past and written again.
-    It is the
-    same when a process of its own reads the source beside a first link's compilers; one that fails is not taken for done."""
+    """Check that the source index replaces invalid records and recognizes a successful background scan.
+    A record with a different source_index.py hash, a truncated record or a record with the wrong structure
+    must be rebuilt. A separate process that scans alongside the compilers must write the same record.
+    A failed process does not count as a completed scan."""
     with index_tree(link, out, "source-record") as tree:
         record, index = tree.record, link.SourceIndex
         index().scan(record)
@@ -560,15 +602,20 @@ def check_source_record(link, out):
             tree.compare(what, 0)
             tree.expect(record.read_text() == whole, "%s was not written again" % what)
         record.write_text(others)
-        counted = [index.record_counts(record)]
+        counted = [index.record_matches_scanner(record)]
         record.unlink()
-        counted += [index.record_counts(record), index.beside_done(index.scan_beside(record)), index.record_counts(record)]
+        counted.append(index.record_matches_scanner(record))
+        counted.append(index.beside_done(index.scan_beside(record)))
+        counted.append(index.record_matches_scanner(record))
         tree.expect([bool(c) for c in counted] == [False, False, True, True] and record.read_text() == whole,
                     "a process of its own: the record counts %s, and is%s the same" % (counted, "" if record.read_text() == whole else " not"))
         tree.compare("read in a process of its own", len(INDEX_TREE))
-        tree.expect(not index.beside_done(os.fork() or os._exit(1)), "a reader that failed counts as done")
-    return verdict("source record", tree.faults, "a record of another link.py's, of another shape or cut off is read past and "
-                   "written again; a process of its own leaves the same one")
+        pid = os.fork()
+        if pid == 0:
+            os._exit(1)
+        tree.expect(not index.beside_done(pid), "a reader that failed counts as done")
+    return verdict("source record", tree.faults, "a record with a different source_index.py hash, of another shape or cut off "
+                   "is read past and written again; a process of its own leaves the same one")
 
 
 class Counted:
@@ -589,9 +636,10 @@ class Counted:
 
 
 def check_kept_or_built(link):
-    """Many compiles at once (kept_or_built): what is kept is asked on this thread, one after another, what is built is built on
-    others, and the answers keep the order; the largest file begins first; two pools share one link's room; none begins once
-    the link is stopped."""
+    """Check how kept_or_built divides work among threads and orders the results.
+    The calling thread checks for reuse one file at a time. Worker threads compile the remaining files.
+    With size estimates, the linker submits the largest files first. Results come back in input order.
+    Two pools share the link's limit on simultaneous compilations. A stopped link starts no more work."""
     here, asked, made, faults = threading.get_ident(), [], [], []
 
     def keep(n):
@@ -626,7 +674,9 @@ def check_kept_or_built(link):
                 raise KeyboardInterrupt
     except KeyboardInterrupt:
         pass
-    if len(sized.begun) > 3 or not compiles.stopped:
+    # Allow the first result and up to two more starts while the caller cancels queued work.
+    max_starts = 3
+    if len(sized.begun) > max_starts or not compiles.stopped:
         faults.append("a stopped link went on to %d compiles" % len(sized.begun))
     return verdict("kept or built", faults, "asked on one thread, built on others, in the order given; the largest first; two "
                    "pools never over their shared room; a stopped link begins no more")
@@ -688,10 +738,11 @@ KEY_FILES = ("src/a.cpp", "include/a.h", "port/link.py", "port/link/a.c", "port/
 
 
 def check_start_key(link, out):
-    """start_key: the same for the same files, options and command; another one after a source, a header, a script or a list
-    changed (its size and modification time kept), came or went, and with another build option, command or CPATH.
-    None for a start that looks
-    into the run."""
+    """Check which build inputs change the key for starting the previous executable early.
+    The same inputs give the same key. Adding or removing a build input changes it.
+    Changes to source files, headers, scripts and lists count even when size and modification time stay the same.
+    Build options, the compiler command and CPATH also count.
+    In these tests, start_key returns None without --reuse or --run, or with sampling or a pad script."""
     tree, faults = fresh(out / "start-key"), []
     for name in KEY_FILES:
         (tree / name).parent.mkdir(parents=True, exist_ok=True)
@@ -713,20 +764,15 @@ def check_start_key(link, out):
                                                                                               "or command")
     for name in KEY_FILES:
         file = tree / name
-        stat, before = file.stat(), key()
-        file.write_text(name.swapcase())
-        os.utime(file, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        before = key()
+        rewrite_preserving_times(file, name.swapcase().encode())
         expect((key() != before) == (not name.endswith((".md", ".txt"))), "%s changed: the key is %s" % (
             name, "another" if key() != before else "the same"))
-    first, had = key(), os.environ.pop("CPATH", None)
-    try:
-        expect(had is not None or key() == first, "the key changes by itself")
+    first = key()
+    with without_cpath() as before:
+        expect(before is not None or key() == first, "the key changes by itself")
         os.environ["CPATH"] = "port_test"
         expect(key() != first, "the same key with another CPATH")
-    finally:
-        os.environ.pop("CPATH", None)
-        if had is not None:
-            os.environ["CPATH"] = had
     (tree / "src" / "b.cpp").write_text("b")
     more = key()
     (tree / "src" / "b.cpp").unlink()
@@ -795,9 +841,7 @@ def check_start_record(link, out):
                ("a compiler that is gone", dict(record, outside=[[str(tag / "no-tool"), None]]), "k"),
                ("no word on the compilers", dict(record, outside=[]), "k"))
     faults += ["started with " + what for what, kept, key in refused if starts.start(kept, key)[0] is not None]
-    data, stat = image.read_bytes(), image.stat()
-    image.write_bytes(data)                          # same bytes, new change time even after restoring the modification time
-    os.utime(image, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    rewrite_preserving_times(image, image.read_bytes())
     if starts.start()[0] is not None:
         faults.append("started another program than the record's")
     if link.EARLY:
@@ -814,9 +858,11 @@ def check_start_record(link, out):
 
 
 def check_early_run(link, out):
-    """A Run that takes up a program started before it: it reads all the program wrote before, counts the time limit from the
-    program's start and by no clock that is set, takes a Ctrl+C that came first, and gives the program's own end where that
-    came first. A program that link.py leaves behind is ended."""
+    """Check how Run takes over a program that starts before the wait begins.
+    Run collects earlier output and measures the time limit from the program's start.
+    Setting the system clock back or forward leaves the time limit unchanged.
+    Run handles an earlier Ctrl+C and preserves the program's exit status if it exits first.
+    The test also checks that cleanup stops a program left running."""
     starts, faults = EarlyStarts(link, fresh(out / "early-run")), []
     wrote = "port link: game data: a made-up line\nroot %s\ntold 15\n" % (starts.tag / "run" / "root").resolve()
     tell = lambda run: "status %s, %s, %.1f s, %r" % (run.status, run.ended, run.took, run.err)
@@ -827,9 +873,8 @@ def check_early_run(link, out):
     run = starts.run(2.0, 1.2)
     expect("the time limit", run, run.status is None and run.ended.get("status") == 5 and run.err == wrote and 1.9 < run.took < 3.5)
     # a shell's background program ignores Ctrl+C from its start, and so would this one
-    before = signal.signal(signal.SIGINT, signal.default_int_handler)
-    run = starts.run(30.0, 0.5, press=True)
-    signal.signal(signal.SIGINT, before if before is not None else signal.SIG_DFL)
+    with interrupt_as_before():
+        run = starts.run(30.0, 0.5, press=True)
     expect("Ctrl+C before the wait", run, run.ended.get("status") == 5 and 0.3 < run.ended.get("interrupted", 0) < 2 and
            run.err == wrote and run.took <= 5)
     (starts.tag / "quick").write_text("")
@@ -873,3 +918,42 @@ def check_held_tag(link, out):
     starts.end()
     return verdict("held tag", [] if right else ["held %s, by a second %s, with the game still going %s, after it %s" % (
         held, second, third, fourth)], "one link.py at a time in a tag's folder, and none beside the game it started")
+
+
+def check_declarations(link):
+    """Check source and header precedence, including declarations with several names and an initializer."""
+    index = link.SourceIndex()
+    src, header = "src/test.cpp", "include/test.h"
+    index.scan_file(header, "extern int local, shared;\nextern const int constant = 1;")
+    index.scan_file(src, '#include "test.h"\nextern int local;\nint local, *pointer;\nextern int only;')
+    index._there = {"src/test.h": False, header: True}
+    for name, defines, wanted in (("local", True, (src, 3)), ("local", False, (src, 2)),
+                                  ("only", True, (src, 4)), ("shared", False, (header, 1)),
+                                  ("unknown", True, (src, 0))):
+        got = index.visible_decl(name, src, defines)
+        if got != wanted:
+            return failed("declarations: %s gave %s, expected %s" % (name, got, wanted))
+    index.scan_file(src, "typedef int grid[2][3]; static grid left[4], right[5];")
+    if index.decls["grid"] != [(src, 1, "typedef")] or [index.defs[n][0].type_or_qualified_name for n in ("left", "right")] != [
+            "static grid left[4]", "static grid right[5]"]:
+        return failed("declarations: array typedef or variables")
+    if index.defs["constant"] != [link.Def(header, 2, "variable", "header", "const int constant")] or \
+            index.var_decls["pointer"] != [(src, 3, "int *pointer")]:
+        return failed("declarations: wrong linkage or type for constant or pointer")
+    return passed("declarations: definitions, local and included declarations, types and linkage")
+
+
+def check_aggregate_declarations(link):
+    """Keep the names after a type body, including array bounds and brace initializers."""
+    index = link.SourceIndex()
+    src = "src/types.cpp"
+    index.scan_file(src, """struct Forward;
+struct Empty {};
+struct Pair { int x, y; } first = {1, 2}, *second, array[3];
+union { int word; } value;""")
+    expected = {"first": "struct Pair {} first", "second": "struct Pair {} *second",
+                "array": "struct Pair {} array[3]", "value": "union {} value"}
+    got = {name: rows[0].type_or_qualified_name for name, rows in index.defs.items()}
+    if got != expected or index.decls["Forward"] != [(src, 1, "type")] or index.decls["Empty"] != [(src, 2, "type")]:
+        return failed("aggregate declarations: %s, %s" % (got, index.decls))
+    return passed("aggregate declarations: forward declarations, types alone and several names after a body")

@@ -1,7 +1,11 @@
 // @flags /O2 /arch:SSE /Gr
 /* Sound effects play companion sounds and loops on their own or along with a sound or looping sound.
+   Start at sound_play_with_effect for an effect attached to a sound or sound_effect_start_standalone
+   for one that plays on its own. This file also handles effects attached to looping sounds but never
+   starts one of that type.
    An effect attached to a sound takes the place of its source and passes requests on to the original source.
-   Start at sound_play_with_effect and sound_effects_update. Both call sound_effect_play_entries, at the end. */
+   The sound's marker is the data passed to its callbacks. It holds the link back to the original source.
+   Both start functions and sound_effects_update call sound_effect_play_entries, at the end of the file. */
 
 #include "tag_groups.h"
 #include "base_definitions.h"
@@ -11,6 +15,7 @@
 #include <string.h>
 #include "sound_effect_playback.h"
 #include "looping_sounds.h"
+#include "looping_sound_tag_lookup.h"
 #include "record_pool.h"
 #include "local_cameras.h"
 #include "sound_playback.h"
@@ -21,14 +26,17 @@
 #include "layout_checks.h"
 #include "object_looping_sound_playback.h"
 
-/* What to do with a looping sound (e_looping_sound_request), by the mode of the effect and by the playback state
-   of the looping sound that the effect belongs to (e_object_looping_sound_state). */
+/* Maps the effect's mode (e_sound_effect_mode) to a request for a companion loop
+   (e_looping_sound_request). A companion that follows its parent loop uses the next table instead. */
 extern long const g_sound_effect_mode_state_table[] =
 {
 	_looping_sound_request_begin,
 	_looping_sound_request_go_on,
 	_looping_sound_request_end
 };
+
+// The parent loop's playback state selects the request for a companion loop.
+// An ending or silent parent asks the companion to end.
 extern long const g_sound_effect_repeat_state_table[] =
 {
 	_looping_sound_request_begin,
@@ -64,7 +72,8 @@ struct s_sound_companion_event_entry
 	dword flags;
 };
 
-/* The companion groups of a platform playback. Only the first one is used. */
+/* The companion groups come from the templates in s_sound_platform_playback_settings
+   in sound_playback_lookup.h. Only the first template supplies companion sounds and loops. */
 struct s_sound_companion_event_block
 {
 	byte unknown00[0x2c];
@@ -119,16 +128,19 @@ struct s_sound_system_effect_view
 
 extern s_sound_source_callbacks const g_sound_effect_source_callback_table;
 
+// Returns the pool that owns the active effects.
 static inline s_record_pool *sound_effect_get_pool(void)
 {
 	return (s_record_pool *)g_sound_effects;
 }
 
+// Returns the effect in the slot named by the low bits of its handle.
 static inline s_sound_effect *sound_effect_get(long effect_index)
 {
 	return &((s_sound_effect *)sound_effect_get_pool()->data)[effect_index & k_record_pool_index_mask];
 }
 
+// Returns the playing sound whose source the effect replaced.
 static inline s_playing_sound *playing_sound_get(long sound_index)
 {
 	return &((s_playing_sound *)g_sound_sources->data)[sound_index & k_record_pool_index_mask];
@@ -341,8 +353,10 @@ PRIVATE __forceinline long sound_effect_allocate(s_sound_companion_event_group *
 	return effect_index;
 }
 
-// Starts the effect of a platform playback on its own, without a sound and without a position. The result is
-// NONE if the playback has no effect or no effect is free.
+// Starts a group of companion sounds and loops without a parent sound or position. Returns the effect
+// index or NONE if the group is missing or empty or no effect is free.
+// The playback handle selects the sound device settings that supply the group. It must work without
+// a sound tag because this function passes NONE for the tag index.
 // @retail 0x21d2c0
 long sound_effect_start_standalone(long platform_playback, real scale, short sound_flags)
 {
@@ -365,7 +379,9 @@ long sound_effect_start_standalone(long platform_playback, real scale, short sou
 	return effect_index;
 }
 
-// Starts the end sounds and asks companion loops to end. The next sound_effects_update deletes the effect.
+// Starts the end sounds and sends the final requests to companion loops.
+// A loop that follows its parent takes its request from the parent's playback state.
+// Other loops get an end request. The next sound_effects_update deletes the effect.
 // @retail 0x21d360
 void sound_effect_stop(long effect_index)
 {
@@ -377,9 +393,10 @@ void sound_effect_stop(long effect_index)
 	effect->is_pending_deletion = true;
 }
 
-// Tells sound_effects_update whether to continue an effect this frame. Standalone effects continue until stopped.
-// Effects of looping sounds never update here. A sound's original source can refuse an update.
-// Once it lets go, later updates skip the source.
+// Returns true if sound_effects_update should continue the effect this frame.
+// Standalone effects continue until stopped. Effects of looping sounds never update here.
+// If a sound's original source refuses an update, later updates skip the source.
+// The effect can still continue this frame if the sound plays once and its class allows it.
 // @retail 0x21d5a0
 bool sound_effect_can_update(long effect_index)
 {
@@ -519,6 +536,7 @@ void sound_effect_update_location(long effect_index, s_sound_source_location *lo
 	}
 }
 
+// Returns the extended marker that holds the effect link for a source callback.
 static inline s_sound_effect_marker const *sound_effect_marker(void const *marker)
 {
 	return (s_sound_effect_marker const *)marker;
@@ -586,14 +604,14 @@ void __stdcall sound_effect_source_on_voice_update(long object_index, long marke
 // Returns false if the original source has no such callback.
 // @retail 0x21da70
 bool __stdcall sound_effect_source_spatialize(long object_index, long tag_index,
-	s_sound_source_view const *source, s_sound_spatialization_view *spatialization)
+	s_sound_source_view const *marker, s_sound_spatialization_view *spatialization)
 {
-	s_sound_source_callbacks const *original_source = sound_effect_marker(source)->link.source;
+	s_sound_source_callbacks const *original_source = sound_effect_marker(marker)->link.source;
 	bool result = false;
 
 	if (original_source && original_source->spatialize)
 	{
-		result = original_source->spatialize(object_index, tag_index, source, spatialization);
+		result = original_source->spatialize(object_index, tag_index, marker, spatialization);
 	}
 	return result;
 }
@@ -658,33 +676,12 @@ extern s_sound_source_callbacks const g_sound_effect_entry_callback_table =
 	NULL
 };
 
-/* A looping sound's controller, a c_synchronized_sound_group (looping_sounds.cpp). */
-struct s_effect_controller_view
-{
-	long unknown00;
-	long owner_handle;
-	byte unknown08[0x1c - 8];
-};
-
-/* The effect reads playback_state as char and only the low flag byte of s_looping_sound_datum
-   in looping_sound_tag_lookup.h. */
-struct s_effect_looping_view
-{
-	short salt;
-	char playback_state;	/* e_object_looping_sound_state */
-	byte unknown03;
-	byte loop_flags;	/* e_object_looping_sound_bit */
-	byte unknown05[0x18 - 5];
-};
-
-CHECK_SIZE(s_effect_controller_view, 0x1c);
-CHECK_SIZE(s_effect_looping_view, 0x18);
 CHECK_OFFSET(s_sound_play_state, gain, 0x94);
 
 /* what the effect of a looping sound reads from it */
 struct s_effect_loop_snapshot
 {
-	long repeat_state;
+	long playback_state;
 	bool alternate;
 };
 
@@ -696,9 +693,10 @@ void __stdcall sound_effect_play_entries(long effect_index, long mode)
 	s_sound_effect *effect = sound_effect_get(effect_index);
 
 	// Effects without a synchronization group use the fallback controller.
-	s_effect_controller_view *controller = (s_effect_controller_view *)g_sound_playback_fallback_controller;
+	c_synchronized_sound_group *controller = (c_synchronized_sound_group *)g_sound_playback_fallback_controller;
 	if (effect->controller_index != NONE)
-		controller = &((s_effect_controller_view *)((s_record_pool *)g_looping_sound_controllers)->data)[effect->controller_index & k_record_pool_index_mask];
+		controller = &((c_synchronized_sound_group *)((s_record_pool *)g_looping_sound_controllers)->data)
+			[effect->controller_index & k_record_pool_index_mask];
 	long controller_owner_key = controller->owner_handle;
 	s_sound_source_location location;
 	location.flags = 0;
@@ -708,9 +706,10 @@ void __stdcall sound_effect_play_entries(long effect_index, long mode)
 	// A companion loop can follow the state and track selection of the parent loop.
 	if (effect->type == _sound_effect_of_looping_sound)
 	{
-		s_effect_looping_view *looping = &((s_effect_looping_view *)g_object_looping_sounds->data)[effect->sound_index & k_record_pool_index_mask];
+		s_looping_sound_datum *looping = &((s_looping_sound_datum *)g_object_looping_sounds->data)[effect->sound_index & k_record_pool_index_mask];
 		loop_snapshot.alternate = (bool)((looping->loop_flags >> _object_looping_sound_alternate_bit) & 1);
-		loop_snapshot.repeat_state = looping->playback_state;
+		// The request table uses the state as a signed byte.
+		loop_snapshot.playback_state = (char)looping->playback_state;
 	}
 
 	s_sound_companion_event_group *definition = effect->definition;
@@ -766,7 +765,7 @@ void __stdcall sound_effect_play_entries(long effect_index, long mode)
 				s_looping_sound_tag *looping_sound = (s_looping_sound_tag *)g_tag_instances[tag_index & k_tag_index_mask].bytes;
 				bool use_loop_state = (entry_flags & _sound_effect_entry_follows_loop_flag) &&
 					effect->type == _sound_effect_of_looping_sound;
-				long request = use_loop_state ? g_sound_effect_repeat_state_table[loop_snapshot.repeat_state] :
+				long request = use_loop_state ? g_sound_effect_repeat_state_table[loop_snapshot.playback_state] :
 					g_sound_effect_mode_state_table[mode];
 				bool alternate = use_loop_state ? loop_snapshot.alternate :
 					(entry_flags & _sound_effect_entry_alternate_flag) ||

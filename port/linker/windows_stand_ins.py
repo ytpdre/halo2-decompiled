@@ -55,16 +55,20 @@ WINDOWS_MISSING_RE = re.compile(r"port link: missing ([\w-]+): (.*) \[(.*)\]\npo
 
 
 def windows_standins_text(functions, globals_):
-    """The Windows run's stand-ins (C, built for the COFF target) for [(mangled, demangled, group)] and [(mangled, bytes)]."""
+    """Return C source for the missing functions and globals in a Windows run.
+    The compiler builds it as a Windows object file (COFF).
+    Each entry in functions gives the linker's name, the readable name and the group.
+    Each entry in globals_ gives the linker's name and the size in bytes."""
     text = [WINDOWS_STANDINS_HEAD.replace("@EXIT@", str(STOP_EXIT))]
-    for i, (n, d, g) in enumerate(functions):
+    for i, (mangled, plain, group) in enumerate(functions):
+        symbol = asm_string(mangled)
         text.append('__attribute__((noinline, used)) void port_link_standin_%d(void) __asm__("%s");' % (
-            i, asm_string(n)))
+            i, symbol))
         text.append('void port_link_standin_%d(void) { port_link_missing("%s", "%s", "%s", '
-                    '__builtin_return_address(0)); }' % (i, g, asm_string(d), asm_string(n)))
-    for i, (n, size) in enumerate(globals_):
+                    '__builtin_return_address(0)); }' % (i, group, asm_string(plain), symbol))
+    for i, (mangled, size) in enumerate(globals_):
         text.append('__attribute__((used, aligned(16))) char port_link_global_%d[%d] __asm__("%s");' % (
-            i, size, asm_string(n)))
+            i, size, asm_string(mangled)))
     return "\n".join(text) + "\n"
 
 
@@ -77,8 +81,9 @@ def windows_port_missing(image_name, rows):
 
 
 def windows_missing_line(names, allowed):
-    """The summary's line for the names the port's own files refer to that a Windows image lacks: the step failed (link.py's
-    MISSING_STATUS), or let go on by --allow-missing."""
+    """Return a summary line for missing Windows symbols that files under port/ reference.
+    If allowed is true, --allow-missing lets the step continue. Otherwise the line reports
+    that the Windows run is skipped and link.py exits with MISSING_STATUS."""
     return "%s: %d name%s the port's own files refer to missing from the Windows image (each on a line " \
            "above): %s%s" % (
                "windows link: names missing (%s lets the step go on)" % MISSING_FLAG if allowed else

@@ -1,7 +1,11 @@
-/* The calls of the sound server's client library that pulse.c makes, for
-   test.py (outputs_test_host.h). As with the library's own, nothing comes of
-   a question before the main loop is turned. */
+/* Simulates the sound server's client library for test.py by answering
+   the calls that pulse.c makes. See outputs_test_host.h for the settings.
+
+   Start at pa_mainloop_iterate. It advances the connection, reports the
+   default output's speakers or handles playback requests. As in the real
+   library, a request gets no answer until the main loop runs. */
 #include "outputs_test_host.h"
+#include "pulse_server.h"
 
 struct stand_in_spec { int format; uint32_t rate; uint8_t channels; };
 struct stand_in_buffer { uint32_t largest, target, start, request, fragment; };
@@ -44,7 +48,7 @@ static struct {
    comes for "never"; the output's always comes, and its stream says whether
    there is a device. */
 
-static void context_step(const char *text)
+static void log_speaker_query_step(const char *text)
 {
     if (context.asks)
         asked(text);
@@ -105,23 +109,23 @@ static int connect_step(void)
 void pa_context_disconnect(void *c)
 {
     (void)c;
-    context_step("disconnect");
+    log_speaker_query_step("disconnect");
 }
 
 void pa_context_unref(void *c)
 {
     (void)c;
-    context_step("context unref");
+    log_speaker_query_step("context unref");
 }
 
 void pa_mainloop_free(void *loop)
 {
-    context_step(loop == &loop_token ? "loop free" : "loop free (not ours)");
+    log_speaker_query_step(loop == &loop_token ? "loop free" : "loop free (not ours)");
 }
 
 void pa_operation_unref(void *operation)
 {
-    context_step(operation == &operation_token ? "operation unref" : "operation unref (not ours)");
+    log_speaker_query_step(operation == &operation_token ? "operation unref" : "operation unref (not ours)");
 }
 
 /* ---- The question for the speakers: the default sink is described on the
@@ -132,7 +136,7 @@ void *pa_context_get_sink_info_by_name(void *c, const char *name, stand_in_descr
     char line[96];
     (void)c;
     snprintf(line, sizeof(line), "sink %s", name);
-    context_step(line);
+    log_speaker_query_step(line);
     context.answer = answer;
     context.data = data;
     return &operation_token;
@@ -142,13 +146,14 @@ static void describe_sink(void)
 {
     const char *setting = speakers_setting();
     struct stand_in_sink sink;
+    static const char front_left_and_right[] = "1,2";
     unsigned positions[8];
     memset(&sink, 0, sizeof(sink));
     sink.name = "stand-in";
     sink.description = "stand-in sink";
-    sink.spec.format = 3;
+    sink.spec.format = pulse_s16le;
     sink.spec.rate = rate;
-    sink.map.channels = (uint8_t)numbers(setting ? setting : "1,2", positions);
+    sink.map.channels = (uint8_t)numbers(setting ? setting : front_left_and_right, positions);
     for (unsigned i = 0; i < sink.map.channels; ++i)
         sink.map.map[i] = (int)positions[i];
     sink.spec.channels = sink.map.channels;
@@ -245,7 +250,9 @@ void pa_stream_unref(void *s)
     stream.state = 0;
 }
 
-/* What the stream has to tell on this turn: how many things that were. */
+/* Advances the stream and returns the number of events on this turn.
+   Opening the stream counts as one event, whether it succeeds or fails.
+   Otherwise each timing or drain callback counts as one. */
 static int stream_step(void)
 {
     stand_in_told timing = stream.timing, drain = stream.drain;
@@ -268,9 +275,12 @@ static int stream_step(void)
     return !!timing + !!drain;
 }
 
-/* Runs one turn of the client library's main loop, advancing the connection,
-   describing the sink or handling stream requests. With WAIT set, an idle
-   ready stream waits for room for another piece. */
+/* Runs one turn of the client library's main loop and returns the number
+   of events it handles, or zero if there is no work.
+   A connection or stream state change counts as one event. Each callback
+   counts as one, so the sink description and the end of the list count
+   as two. With WAIT set, an idle ready stream waits for room for another
+   piece and counts that as one event. */
 int pa_mainloop_iterate(void *loop, int wait, int *result)
 {
     int did = 0;

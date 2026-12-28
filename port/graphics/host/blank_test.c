@@ -1,7 +1,8 @@
 /* port/graphics/host/blank_test.c: the game's wait for the display (port_blank_wait, graphics_device.c), a host C test
    of test.py's. The count is the game's: the vertical blank's callback adds to it. The wait ends with the blank
-   it is for and never earlier, and the thread sleeps meanwhile. No blank comes after an awaited one until the test waits
-   for the next, so a busy PC that wakes it late changes nothing. Each check prints "PASS blank <what>" or "FAIL blank <what>". */
+   it is for and never earlier, and the thread sleeps meanwhile. The callback holds back the next blank so a late
+   wakeup on a busy PC need not change the count. See count_blank for the limit on these pauses.
+   Each check prints "PASS blank <what>" or "FAIL blank <what>". */
 
 #define _GNU_SOURCE
 #include <stdint.h>
@@ -19,8 +20,10 @@ PORT_GFX_CALL(D3DDevice_SetVerticalBlankCallback);
 static volatile long long blanks;
 static volatile long long awaited = -1; /* the count that the test waits for: no blank comes after it */
 
-/* the blank after the awaited one stays away until the test waits for another. A wait that does not end with its blank
-   would leave it away for ever: after half a minute the blanks come as they are due, and the count shows it */
+/* Counts each blank and holds back the next one until the test asks for another.
+   A wait that misses its blank could otherwise block forever. All calls share a
+   limit of 30,000 one-millisecond sleeps. Once they run out, the count advances
+   again and exposes the late wait. */
 static void count_blank(D3DVBLANKDATA *data)
 {
 	static int left = 30000;
@@ -50,31 +53,35 @@ static double test_own_seconds(void)
 
 int main(void)
 {
-	enum { WAITS = 60 };
+	enum { WAITS = 60, DEFAULT_REFRESH_HZ = 60, BLANKS_PER_PICTURE = 2, STARTUP_BLANK_LIMIT = 1000 };
+	double const allowance_seconds = 0.05;
+	double const cpu_fraction_denominator = 20.0;   /* At most 1/20 of elapsed time on the processor. */
 	double begun, own, took;
 	long long first;
 	int i, late = 0, early = 0;
 	port_D3DDevice_SetVerticalBlankCallback(count_blank);
 	port_vblank_start();
-	/* (again when more than two came between the look at the count and the wait for it) */
+	/* If the target passed before the wait began, try again while it is below the startup limit. */
 	do
-		first = blanks + 2;
-	while (blanks_after_wait(first) != first && first < 1000);
+		first = blanks + BLANKS_PER_PICTURE;
+	while (blanks_after_wait(first) != first && first < STARTUP_BLANK_LIMIT);
 	begun = test_seconds();
 	own = test_own_seconds();
 	/* two blanks a picture, as in a level */
 	for (i = 1; i <= WAITS; i++)
 	{
-		long long const come = blanks_after_wait(first + 2 * i);
-		early += come < first + 2 * i;
-		late += come > first + 2 * i;
+		long long const expected = first + BLANKS_PER_PICTURE * i;
+		long long const come = blanks_after_wait(expected);
+		early += come < expected;
+		late += come > expected;
 	}
 	took = test_seconds() - begun;
 	own = test_own_seconds() - own;
 	printf("%d waits of two blanks: %.0f ms, %.1f ms of the processor, %d late\n", WAITS, 1e3 * took, 1e3 * own, late);
-	test_check("no wait ends before its blank", !early && took > 2 * WAITS / 60.0 - 0.05);
+	test_check("no wait ends before its blank",
+		!early && took > BLANKS_PER_PICTURE * WAITS / (double)DEFAULT_REFRESH_HZ - allowance_seconds);
 	test_check("and it ends with that blank", !late);
-	test_check("the thread sleeps meanwhile", own < took / 20);
+	test_check("the thread sleeps meanwhile", own < took / cpu_fraction_denominator);
 	/* (the next one is kept away meanwhile: a wait for it would show) */
 	first = blanks;
 	port_blank_wait(&blanks, first - 5);

@@ -1,12 +1,16 @@
-"""The third level of the campaign, 52 trigger volumes: its goals, the ways to them, and what its fights need.
+"""Define the routes, fights and waits for the third campaign level, which has 52 trigger volumes.
 
-A goal is a trigger volume its scripts wait for, by its number, or a state that has a name. Places are x forward and y
-left of where its play begins, by the way the unit looks then, and the height over that place."""
+Start with GOALS for the order of play and WAYS for the walking routes. Level3.goal3 handles the device,
+the lift ride and the last fight. Level3.script_is_past and Level3.wait_is_over check when waits end.
+
+A goal is the number of a trigger volume that a script waits for, or the name of a game state.
+Coordinates measure distance forward, distance left and height above the starting position.
+The unit's initial facing sets the forward direction."""
 import math
 import re
 
 from driver import watches
-from driver.geometry import SPEED, box, box_at, centre, flat, inside
+from driver.geometry import box, box_at, centre, flat, inside
 from driver.look import floats
 
 NAME = "third"
@@ -35,6 +39,15 @@ DWELL = {27: 120, 28: 30, 12: 90, 13: 12, 7: 30, 8: 30, 9: 5, 10: 5, 0: 300, 15:
          21: 60, 31: 5, 26: 300, 22: 5}
 # Each waypoint gives x and y, optionally a height and "jump". Jump from the preceding waypoint.
 # A height must match within 0.6. This lets the driver find the way back up after a fall.
+LOW_ROOM = [(17.10, -7.90), (18.10, -9.00), (17.95, -10.15), (16.80, -10.50), (16.80, -12.06), (16.40, -13.30)]
+UP_TO_17 = [(17.2, -49.3, -4.5), (15.9, -49.4, -4.0), (16.0, -47.7, -4.0), (16.7, -46.95, -4.0),
+            (17.8, -46.6, -4.0), (18.9, -46.2, -4.0)]
+PAST_41 = [(23.5, -45.4, -4.0), (23.5, -46.7, -4.0), (23.25, -47.9, -4.0), (23.25, -50.0, -4.0),
+           (23.3, -51.3, -4.0)]
+PAST_RAIL = [(31.0, -63.5, -2.04), (29.4, -63.5, -2.04), (28.7, -62.8, -2.3), (28.0, -62.0, -2.5)]
+UNDER_LOCK = [(49.2, -78.7, -4.2), (47.1, -76.0, -4.4), (46.6, -70.7, -4.4), (45.1, -69.5, -4.1),
+              (42.5, -69.85, -4.04), (40.4, -69.85, -4.04)]
+ARM_CROSSING = [(-16.7, -63.6), (-20.0, -61.7), (-23.5, -59.5), (-27.0, -57.5)]
 WAYS = {
     12: [(12.9, 9.0), (15.8, 9.0), (15.8, 9.85), (19.2, 9.85)],
     13: [(22.4, 4.6), (23.35, 1.5), (23.2, 0.05), (23.86, 0.15), (24.97, 2.33), (26.2, 0.7), (27.25, 0.2)],
@@ -47,11 +60,10 @@ WAYS = {
     9: [(9.20, 0.04), (11.62, -1.28, -2.54), (12.60, -1.85, -2.54), (13.90, -2.72, -2.54),
         (14.80, -3.20, -2.50), (16.90, -4.36), (17.40, -6.20)],
     # (from the ramp's foot, for a wall at y -5.6 shuts the straight way south but for a gap at x 17.2)
-    10: [(16.90, -4.36), (17.40, -6.20), (17.10, -7.90), (18.10, -9.00), (17.95, -10.15), (16.80, -10.50),
-         (16.80, -12.06), (16.40, -13.30)],
+    10: [(16.90, -4.36), (17.40, -6.20), *LOW_ROOM],
     # (round the south end, from the low room on, so that a unit driven back there finds the way up; nothing leads north
     # of (23.1, -16.2))
-    0: [(17.10, -7.90), (18.10, -9.00), (17.95, -10.15), (16.80, -10.50), (16.80, -12.06), (16.40, -13.30),
+    0: [*LOW_ROOM,
         (16.0, -14.8), (15.97, -16.11), (16.94, -16.33), (17.76, -17.21), (19.28, -17.04), (20.49, -17.40),
         (22.35, -17.40), (23.05, -17.65), (25.00, -17.63), (25.00, -16.26), (25.00, -14.93), (25.00, -13.47)],
     # (up a ramp, a second one, and through the door 418, which opens for whoever stands beside it)
@@ -79,15 +91,12 @@ WAYS = {
     42: [(20.9, -41.8, -6.5), (19.6, -42.0, -6.0), (18.3, -42.6, -5.5)],
     # (to the landing's south end, round the foot of the stair and up it, and round the wall's corner at (16.5, -47.5))
     17: [(18.3, -42.6), (18.35, -43.6), (18.4, -44.6), (18.6, -45.9), (18.6, -47.3), (19.6, -48.0), (19.3, -48.8),
-         (17.2, -49.3, -4.5), (15.9, -49.4, -4.0), (16.0, -47.7, -4.0), (16.7, -46.95, -4.0), (17.8, -46.6, -4.0),
-         (18.9, -46.2, -4.0), (19.8, -45.3, -4.0)],
+         *UP_TO_17, (19.8, -45.3, -4.0)],
     # (the same stair, through volume 17 and out by the east; the volume's own floor is 0.7 higher and has a ledge on
     # this side)
     41: [(18.4, -44.6, -5.4), (18.6, -45.9, -5.4), (18.6, -47.3, -5.5), (19.6, -48.0, -5.5), (19.3, -48.8, -5.5),
-         (17.2, -49.3, -4.5), (15.9, -49.4, -4.0), (16.0, -47.7, -4.0), (16.7, -46.95, -4.0), (17.8, -46.6, -4.0),
-         (18.9, -46.2, -4.0), (19.8, -45.1, -4.0), (21.1, -44.52, -4.0), (21.9, -44.52, -4.0), (23.5, -45.4, -4.0),
-         (23.5, -46.7, -4.0),
-         (23.25, -47.9, -4.0), (23.25, -50.0, -4.0), (23.3, -51.3, -4.0), (24.2, -52.2, -4.0), (25.7, -54.2, -4.0),
+         *UP_TO_17, (19.8, -45.1, -4.0), (21.1, -44.52, -4.0), (21.9, -44.52, -4.0), *PAST_41,
+         (24.2, -52.2, -4.0), (25.7, -54.2, -4.0),
          (26.4, -55.8, -4.0)],
     40: [(24.2, -52.3, -4.0), (25.7, -54.2, -4.0), (27.0, -57.1, -4.0), (28.6, -57.6, -4.0), (30.0, -58.1, -4.0),
          (31.0, -58.7, -4.0)],
@@ -96,10 +105,9 @@ WAYS = {
     # north of that place)
     39: [(29.8, -57.8, -4.0), (31.9, -58.5, -4.0), (31.9, -60.4, -3.05, "jump"), (31.5, -60.15, -3.0),
          (31.2, -60.8, -2.95), (31.2, -61.2, -2.75),
-         (31.3, -61.9, -2.4), (31.4, -62.6, -2.07), (31.0, -63.5, -2.04), (29.4, -63.5, -2.04),
-         (28.7, -62.8, -2.3), (28.0, -62.0, -2.5)],
+         (31.3, -61.9, -2.4), (31.4, -62.6, -2.07), *PAST_RAIL],
     # (west along y -63.5 first: a rail holds whoever goes straight)
-    18: [(31.0, -63.5, -2.04), (29.4, -63.5, -2.04), (28.7, -62.8, -2.3), (28.0, -62.0, -2.5), (25.0, -61.9, -2.54),
+    18: [*PAST_RAIL, (25.0, -61.9, -2.54),
          (25.3, -64.0, -2.06), (20.6, -66.9, -2.04)],
     # (round the wall south of volume 18 and over something 0.9 high)
     24: [(20.0, -67.1, -2.04), (19.6, -66.65, -2.04), (17.85, -66.95, -2.04), (17.85, -67.6, -2.04),
@@ -113,10 +121,9 @@ WAYS = {
          (46.25, -75.6, -1.99), (47.95, -76.7, -1.99), (48.8, -78.1, -2.04)],
     # (out of the lock by the middle of its outer door, off the edge there, and back north under the lock: its own
     # corridor, which the box covers too, leads nowhere)
-    35: [(48.8, -78.1, -2.04), (49.9, -79.0, -2.04), (50.9, -79.8, -4.04), (50.1, -79.3, -4.1), (49.2, -78.7, -4.2),
-         (47.1, -76.0, -4.4), (46.6, -70.7, -4.4), (45.1, -69.5, -4.1), (42.5, -69.85, -4.04), (40.4, -69.85, -4.04)],
-    4: [(49.8, -80.5, -4.04), (49.45, -79.5, -4.1), (49.2, -78.7, -4.2), (47.1, -76.0, -4.4), (46.6, -70.7, -4.4),
-        (45.1, -69.5, -4.1), (42.5, -69.85, -4.04), (40.4, -69.85, -4.04), (38.6, -69.7, -4.04), (36.4, -69.4, -4.04),
+    35: [(48.8, -78.1, -2.04), (49.9, -79.0, -2.04), (50.9, -79.8, -4.04), (50.1, -79.3, -4.1), *UNDER_LOCK],
+    4: [(49.8, -80.5, -4.04), (49.45, -79.5, -4.1), *UNDER_LOCK,
+        (38.6, -69.7, -4.04), (36.4, -69.4, -4.04),
         (33.7, -70.1, -4.04), (32.35, -70.4, -4.04), (30.8, -71.8, -4.04), (28.5, -72.9, -4.04), (24.5, -72.9, -4.04),
         (23.4, -75.4, -4.04), (23.3, -78.0, -4.04), (21.2, -77.3, -4.04), (19.7, -77.6, -4.04),
         (19.65, -79.4, -4.04), (20.6, -80.0, -4.04)],
@@ -129,44 +136,45 @@ WAYS = {
          (-5.6, -67.6, -13.04), (-7.7, -67.1, -13.04)],
     # (out by the door 425 and over an arm of the hall's gun, device 412: planned with the arm's own shape)
     31: [(-7.7, -67.1, -13.04), (-8.7, -66.6, -13.04), (-9.65, -65.8, -13.04), (-10.6, -65.1, -13.4),
-         (-12.7, -65.3, -13.44), (-13.8, -64.25, -13.44), (-15.5, -63.4, -13.44), (-16.7, -63.6),
-         (-20.0, -61.7), (-23.5, -59.5), (-27.0, -57.5)],
+         (-12.7, -65.3, -13.44), (-13.8, -64.25, -13.44), (-15.5, -63.4, -13.44), *ARM_CROSSING],
     # (over the arm, down to the floor 12.0 below the start, and through the door 427, which opens once a unit has been
     # within 4 of it. The arm moves, so its places have no heights; x -35.5, under the platform's edge, is too near the
     # wall)
-    26: [(-16.7, -63.6), (-20.0, -61.7), (-23.5, -59.5), (-27.0, -57.5),
+    26: [*ARM_CROSSING,
          (-30.8, -54.6), (-34.4, -52.05, -10.14), (-36.2, -52.25, -12.04), (-38.2, -53.0, -12.04),
          (-41.0, -53.8, -12.04), (-42.6, -56.2, -12.04)],
     # (out by the lift's lower door)
     "last": [(-42.6, -56.2, -27.04), (-41.0, -53.8, -27.04), (-38.0, -49.1, -27.04)],
 }
-# Other ways onto a known way: (places, the index of the way's place they lead to). The walk takes the line with
-# the place nearest the unit.
+# From the low floor east of the landing up volume 42's slope.
+LOWER_APPROACH = [(22.2, -46.8, -6.5), (22.9, -46.1, -6.6), (22.5, -43.5, -7.0), (21.9, -42.2, -6.5)] + WAYS[42]
+# The room at volume 17 has two rows of racks and one weapon at the west end.
+# To leave, retrace the longest approach to each row and go back through the doorway.
+DOOR_17 = ((21.9, -44.52, -4.0), (21.1, -44.52, -4.0), (19.7, -45.0, -4.0))
+RACK_17 = ((18.05, -43.75, -4.0), (18.15, -42.85, -4.0), (18.58, -42.7, -4.0))
+WEST_17 = ((18.05, -43.75, -4.0), (16.7, -41.45, -4.0), (15.6, -41.15, -4.0))
+NORTH_ROW = RACK_17 + ((18.5, -41.5, -4.0), (18.3, -40.6, -4.0))
+SOUTH_ROW = ((18.7, -46.4, -4.0), (19.2, -48.0, -4.0), (19.4, -48.65, -4.0), (19.5, -49.65, -4.0),
+             (19.6, -50.6, -4.0))
+ROWS_17 = (RACK_17, NORTH_ROW[:-1], NORTH_ROW, WEST_17)
+ROWS_17S = (SOUTH_ROW[:2] + ((19.7, -48.6, -4.0),), SOUTH_ROW[:-1], SOUTH_ROW)
+OUT_17 = [*reversed(DOOR_17), *PAST_41]
+# Each alternative gives (approach waypoints, index where they join the main route).
+# The driver first chooses the route with the nearest waypoint. While following it, the driver
+# keeps that route unless the unit falls to the height of another one.
 LEADS = {2: [([(42.3, -28.5), (41.4, -28.9), (39.9, -29.3), (41.95, -32.9), (43.6, -35.8)], 7),
              ([(45.4, -47.2), (43.4, -44.7), (43.3, -42.3)], 4)],
          # (from the south end of volume 17's floor, a dead end, back north)
          41: [([(15.9, -52.4, -4.0), (17.5, -52.7, -4.0), (19.5, -51.8, -4.0), (20.0, -50.7, -4.0),
                 (19.05, -48.85, -4.0), (18.95, -47.6, -4.0)], 10),
-              ([(22.2, -46.8, -6.5), (22.9, -46.1, -6.6), (22.5, -43.5, -7.0), (21.9, -42.2, -6.5),
-                (20.9, -41.8, -6.5), (19.6, -42.0, -6.0), (18.3, -42.6, -5.5)], 0)],
+              (LOWER_APPROACH, 0)],
          # (from the room before volume 41)
-         40: [([(23.5, -45.4, -4.0), (23.5, -46.7, -4.0), (23.25, -47.9, -4.0), (23.25, -50.0, -4.0),
-                (23.3, -51.3, -4.0)], 0)],
-         # (from the low floor east of the landing up volume 42's slope)
-         17: [([(22.2, -46.8, -6.5), (22.9, -46.1, -6.6), (22.5, -43.5, -7.0), (21.9, -42.2, -6.5),
-                (20.9, -41.8, -6.5), (19.6, -42.0, -6.0), (18.3, -42.6, -5.5)], 1)],
+         40: [(PAST_41, 0)],
+         17: [(LOWER_APPROACH, 1)],
          # (off the deck of the machine beside the ramp)
          21: [([(4.2, -73.4, -4.0), (5.8, -73.9, -4.0), (7.6, -73.9, -4.0), (9.6, -73.6, -4.0), (10.6, -76.7, -4.0),
                 (10.7, -78.7, -4.0)], 3)]}
-# (from both rows of racks in volume 17's room, out by its doorway)
-OUT_17 = [(19.7, -45.0, -4.0), (21.1, -44.52, -4.0), (21.9, -44.52, -4.0)] + LEADS[40][0][0]
-LEADS[40] += [([(19.6, -50.6, -4.0), (19.5, -49.65, -4.0), (19.4, -48.65, -4.0), (19.2, -48.0, -4.0),
-                (18.7, -46.4, -4.0)] +
-               OUT_17, 0),
-              ([(18.3, -40.6, -4.0), (18.5, -41.5, -4.0), (18.58, -42.7, -4.0), (18.15, -42.85, -4.0),
-                (18.05, -43.75, -4.0)] +
-               OUT_17, 0),
-              ([(15.6, -41.15, -4.0), (16.7, -41.45, -4.0), (18.05, -43.75, -4.0)] + OUT_17, 0)]
+LEADS[40] += [([*reversed(row), *OUT_17], 0) for row in (SOUTH_ROW, NORTH_ROW, WEST_17)]
 # (from the floor under volume 39's platform back to the jump onto it, for the goals up there)
 UP_39 = WAYS[39][:8]
 LEADS.update({18: [(UP_39, 0)], 24: [(UP_39 + WAYS[18], 0)], 19: [(UP_39 + WAYS[18] + WAYS[24], 0)],
@@ -175,7 +183,6 @@ LEADS.update({18: [(UP_39, 0)], 24: [(UP_39 + WAYS[18], 0)], 19: [(UP_39 + WAYS[
 # and, for a slope, its heights) from which the walk to its first place is straight. Chosen by the level's mesh from
 # where the enemies were seen to stand. (volume 17's floor: the corners behind the doorway and beside the south wall;
 # round a loose thing before the doorway at (21.0, -45.4), which the mesh does not have)
-DOOR_17 = ((21.9, -44.52, -4.0), (21.1, -44.52, -4.0), (19.7, -45.0, -4.0))
 COVER_17 = ((((19.7, -45.2, -4.0), (17.75, -43.2, -4.0)), (17.0, 21.2, -47.2, -44.3)),
             (DOOR_17 + ((17.75, -43.2, -4.0),), (21.2, 25.0, -47.4, -43.9)),
             (((22.3, -47.9, -4.0), (21.75, -48.7, -4.0)), (21.2, 25.0, -48.9, -47.4)),
@@ -205,26 +212,18 @@ COVER_43 = ((((25.3, -41.2, -6.5), (31.2, -39.4, -6.5)), (21.0, 29.5, -42.5, -38
 COVER = {43: COVER_43, 17: COVER_17, 41: COVER_17, 39: COVER_39, 18: COVER_39, 21: COVER_21, 31: COVER_31,
          "last": COVER_LAST}
 # Ways to where the level keeps weapons, each with the box from which its first place is straight, as COVER's
-# (two rows of racks before volume 17's floor and one weapon at that room's west end, for goals 17, 41 and 40)
-RACK_17 = ((18.05, -43.75, -4.0), (18.15, -42.85, -4.0), (18.58, -42.7, -4.0))
-WEST_17 = ((18.05, -43.75, -4.0), (16.7, -41.45, -4.0), (15.6, -41.15, -4.0))
-ROWS_17 = (RACK_17, RACK_17 + ((18.5, -41.5, -4.0),), RACK_17 + ((18.5, -41.5, -4.0), (18.3, -40.6, -4.0)), WEST_17)
-ROWS_17S = (((18.7, -46.4, -4.0), (19.2, -48.0, -4.0), (19.7, -48.6, -4.0)),
-            ((18.7, -46.4, -4.0), (19.2, -48.0, -4.0), (19.4, -48.65, -4.0), (19.5, -49.65, -4.0)),
-            ((18.7, -46.4, -4.0), (19.2, -48.0, -4.0), (19.4, -48.65, -4.0), (19.5, -49.65, -4.0), (19.6, -50.6, -4.0)))
-SOUTH_41 = ((23.25, -50.0, -4.0), (23.25, -47.9, -4.0), (23.5, -46.7, -4.0), (23.5, -45.4, -4.0))
+SOUTH_TO_17 = ((24.2, -52.3, -4.0), *reversed(OUT_17))
 ARMS_17 = tuple((lead + row, box) for lead, box in (
     ((), (16.4, 20.3, -47.4, -40.0)),
     # (from beside the southern row)
-    (((19.2, -48.0, -4.0), (18.7, -46.4, -4.0)), (18.4, 20.4, -51.2, -47.4)),
+    (tuple(reversed(SOUTH_ROW[:2])), (18.4, 20.4, -51.2, -47.4)),
     # (from the head of the stair round the wall's corner)
     (((15.9, -49.2, -4.0), (16.0, -47.7, -4.0), (16.7, -46.95, -4.0), (17.8, -46.3, -4.0)), (15.2, 17.6, -50.0, -47.4)),
     (((19.7, -45.2, -4.0),), (20.3, 21.2, -47.2, -43.9)),
     (DOOR_17, (21.2, 27.4, -47.2, -43.4)),
     (((22.3, -50.4, -4.0), (22.3, -47.9, -4.0)) + DOOR_17, (20.8, 23.0, -53.0, -47.2)),
-    (((24.2, -52.3, -4.0), (23.3, -51.3, -4.0)) + SOUTH_41 + DOOR_17, (23.0, 26.4, -54.8, -47.2)),
-    (((27.0, -57.1, -4.0), (25.7, -54.2, -4.0), (24.2, -52.3, -4.0), (23.3, -51.3, -4.0)) + SOUTH_41 + DOOR_17,
-     (26.4, 30.4, -59.4, -54.0)),
+    (SOUTH_TO_17, (23.0, 26.4, -54.8, -47.2)),
+    (((27.0, -57.1, -4.0), (25.7, -54.2, -4.0)) + SOUTH_TO_17, (26.4, 30.4, -59.4, -54.0)),
 ) for row in ROWS_17 + ROWS_17S)
 # (beside the known ways)
 ARMS_4 = ((((20.22, -79.03, -4.0),), (19.0, 21.6, -81.4, -78.4)), (((18.89, -81.5, -4.0),), (17.3, 20.5, -82.6, -80.6)),
@@ -310,36 +309,45 @@ def level5_ticks(text):
 def start_frame(reads):
     """The start's frame (its place in the world, its facing) from the two boxes of FRAME_BY, or None while
     they are unread."""
-    got = []
-    for n, mid in FRAME_BY:
-        b = box(reads, n)
-        if b is None:
+    centre_pairs = []
+    for n, local in FRAME_BY:
+        volume = box(reads, n)
+        if volume is None:
             return None
-        got.append((centre(b), mid))
-    (w1, m1), (w2, m2) = got
-    fa = math.atan2(w2[1] - w1[1], w2[0] - w1[0]) - math.atan2(m2[1] - m1[1], m2[0] - m1[0])
-    ca, sa = math.cos(fa), math.sin(fa)
-    return (w1[0] - m1[0] * ca + m1[1] * sa, w1[1] - m1[0] * sa - m1[1] * ca, w1[2] - m1[2]), \
-        math.atan2(sa, ca)
+        centre_pairs.append((centre(volume), local))
+    (world1, local1), (world2, local2) = centre_pairs
+    facing = (math.atan2(world2[1] - world1[1], world2[0] - world1[0]) -
+              math.atan2(local2[1] - local1[1], local2[0] - local1[0]))
+    cos_facing, sin_facing = math.cos(facing), math.sin(facing)
+    origin = (world1[0] - local1[0] * cos_facing + local1[1] * sin_facing,
+              world1[1] - local1[0] * sin_facing - local1[1] * cos_facing,
+              world1[2] - local1[2])
+    return origin, math.atan2(sin_facing, cos_facing)
 
 
 def door2(driver):
-    """Door 416 before volume 2: script 344 sets global 36 and unlocks it after its last wave's spoken
-    lines, some 1,100 ticks on."""
+    """Check whether the unit can proceed through door 416 before volume 2.
+    The first result is True if global 36 is set or the door is at least halfway open.
+    It is None if neither reading is available, so Goals.hold can check again.
+    Script 344 sets global 36 and unlocks the door after the last wave's dialogue, about 1,100 ticks later."""
     told, door = driver.script_global(36), driver.device(416)
     is_open = None if told is None and door is None else bool(told) or (door or 0.0) >= 0.5
     return is_open, 1500, "global 36 not set, device 416 shut (%d of at most %d ticks)", 1
 
 
 def door17(driver):
-    """Doors 445 and 446 before volume 17: script 346 unlocks them after its lines in volume 42, and they
-    open for a unit near by."""
+    """Check whether either door before volume 17 has started to open.
+    The first result is True if device 445 or 446 reads at least 0.1. It is None if neither can be read.
+    Script 346 unlocks both doors after its dialogue in volume 42. They open when a unit comes near."""
     doors = [d for d in (driver.device(445), driver.device(446)) if d is not None]
     return max(doors) >= 0.1 if doors else None, 120, "devices 445 and 446 shut (%d of at most %d ticks)", 1
 
 
 def door21(driver):
-    """Door 424 before volume 21 opens once a group of script 373's is down to 0.35 of its strength."""
+    """Check whether the unit can proceed through door 424 before volume 21.
+    The first result is True if the door is at least halfway open or cannot be read.
+    Goals.hold remembers either result as open. The door opens when a group in script 373
+    falls to 0.35 of its strength."""
     door = driver.device(424)
     return door is None or door >= 0.5, None, "device 424 shut (%d ticks)", 1
 
@@ -355,9 +363,13 @@ class Level3:
     """What only the third level asks for."""
 
     def script_is_past(self, goal, since):
-        """Words for why a wait of this level counts as over by what its script evaluates now, or None. In a thread's
-        innermost frames f33 is a wait for a player in a volume, f5 with f34 one for every player in it, f18 and f16
-        compare with <= and < respectively, and f13 tests equality. since gives the ticks since the goal before."""
+        """Return a reason the script has passed this goal's wait, or None if there is no evidence yet.
+        since is the number of ticks since the previous goal, or None before the first goal.
+        A thread lists its innermost calls first. An f marks a function number and an s marks a script number.
+        Match the sequence of calls to identify the wait. For example, f6,f21,f0 in script 349 means
+        it now waits for volume 40. Function 21 is the wait function.
+        Function 33 tests for a player in a volume. Functions 5 and 34 together test for every player.
+        Functions 18 and 16 compare with <= and < respectively. Function 13 tests equality."""
         at = lambda n: self.thread(n) or ""
         if goal == 45 and at(341) == "f33,f21,f0":
             return "script 341 waits for volume 16: its waves are over"
@@ -404,7 +416,9 @@ class Level3:
         return None
 
     def goal3(self, seconds, tick, reads, pos, fw, goal):
-        """The goals of this level that are no walk into a volume."""
+        """Handle the device, the last fight and the wait on the lift to volume 22.
+        Return True when this method handles the current sample, even if the goal is still pending.
+        Return False to let the driver continue with its ordinary walk."""
         s = self.s
         if goal == "device":
             self.device_goal(seconds, tick, reads, pos)
@@ -420,7 +434,7 @@ class Level3:
 
     @staticmethod
     def inside_volume(reads, n, pos):
-        """An unread volume counts as inside."""
+        """Return True if pos is inside volume n. An unread volume also counts as inside."""
         b = box(reads, n)
         return b is None or inside(pos, b)
 
@@ -437,13 +451,12 @@ class Level3:
                 since, "%.2f" % value if value is not None else "unread"))
 
     def last_group(self, seconds, tick, pos, fw):
-        """The level's last group, whose fall ends it (script 380): off the lift by the known way, for 900
-        ticks at most, and at them."""
+        """Lead the unit off the lift and hunt the last group of enemies.
+        Allow up to 900 ticks for the walk off the lift. Defeating the group ends the level in script 380."""
         s, way = self.s, self.ways["last"]
         since = self.passed_at(tick)
         if s.get("off_lift") != since and tick - since < 900:
-            x, y = self.unframe(way[-1])
-            if self.approach("last", box_at((x, y, s["origin"][2] + way[-1][2]), 1.0), pos, fw, tick, seconds):
+            if self.approach("last", box_at(self.world(way[-1]), 1.0), pos, fw, tick, seconds):
                 s["off_lift"] = since
                 self.reset_walk()
         elif not self.hunt(seconds, tick, pos, fw, 60.0):
@@ -454,6 +467,8 @@ class Level3:
         """Hold the ramp in volume 12 while script 335's waves attack.
         Once global 21 is set, leave when global 19 is set, global 37 is clear or STAND13_MOST ticks pass.
         Return True while moving to the stand or holding it."""
+        from driver.walk import push_ticks  # walk imports the level tables
+
         s = self.s
         g21, g37, g19 = (self.script_global(n) for n in (21, 37, 19))
         if g21 is None and g37 is None:
@@ -476,7 +491,7 @@ class Level3:
         away = flat(pos, spot)
         if away > 0.4 and s.get("stand_walks", 0) < 8:
             s["stand_walks"] = s.get("stand_walks", 0) + 1
-            self.push(pos, fw, spot, max(4, min(60, int(away / SPEED) + 2)), tick, "stand")
+            self.push(pos, fw, spot, push_ticks(away, least=4), tick, "stand")
         else:
             self.rest(fw, tick)
         return True

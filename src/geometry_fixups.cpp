@@ -1,6 +1,8 @@
 // @flags /O2 /Ob1 /Gr
-/* Resolves pointer and graphics resource fixups inside a loaded geometry cache block, and checks
-   whether the graphics device is still using any of its resources. */
+/* Turns offsets in a loaded geometry cache block into pointers and builds vertex buffer
+   headers for the graphics device. Each fixup entry tells the loader where to write one
+   of these references. The cache also checks whether the device still uses the buffers
+   and can wait for it to finish before reusing the memory. */
 
 #include "base_definitions.h"
 #include <xtl.h>
@@ -18,7 +20,7 @@ enum
 
 #define k_fixup_block_header_size 8
 
-// A fixup writes the stream description used by the renderer and a resource header just after it.
+// A vertex stream fixup writes the stream description used by the renderer and a resource header just after it.
 CHECK_SIZE(s_fixup_entry, 0x10);
 CHECK_SIZE(s_fixup_pointer, 8);
 CHECK_SIZE(s_fixup_trailer, sizeof(D3DResource));
@@ -78,7 +80,8 @@ void fixup_group_apply(s_fixup_group *group, byte *base)
 		}
 		default:
 		{
-			// Back up from the first vertex to get the base address for each processor.
+			// Subtract data_offset from the first vertex address to find the start of the buffer.
+			// The CPU uses the full address. The graphics device uses its low 28 bits.
 			s_fixup_element *element = fixup_entry_target(entry, section_data);
 			short vertex_count = (short)((entry->resource_size - element->offset) / element->stride);
 			element->data = (long)address - element->data_offset;

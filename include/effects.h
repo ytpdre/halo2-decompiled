@@ -1,5 +1,6 @@
 /* An effect plays a sequence of events at named markers. Events can push an object, create parts
    such as lights and decals, draw beams and start particle systems that outlive the event.
+   A marker gives a position and orientation. A tag holds the settings for one kind of effect.
    s_effect_parameters holds what the caller supplies and s_effect_definition what the tag says.
    A running effect is an s_effect_datum, and each of its particle systems an s_particle_system_datum.
    The interface to the two kinds of particle tag and the work on the pools follow at the end. */
@@ -83,7 +84,7 @@ enum
 enum
 {
 	k_effect_location_limit = 32,  /* marker names in the tag */
-	k_effect_event_slot_limit = 16,  /* particle systems of an effect */
+	k_effect_event_slot_limit = 16,  /* slots for systems defined by the effect's own events */
 	k_effect_markers_per_location_limit = 16,
 	k_particle_system_random_count = 2,  /* system random inputs 0 and 1 */
 };
@@ -196,7 +197,8 @@ struct s_effect_particle_system_definition
 		{
 			word stops_on_first_expiry : 1;
 			word persists_offscreen : 1;
-			word recycles_particles : 1;  /* Restart expired particles without adding new ones. */
+			word recycles_particles : 1;  /* Restart expired particles while the system emits.
+                                        The emitter accumulates new particles only when its list is empty. */
 			word is_disabled : 1;  /* never created */
 			word inherits_velocity : 1;
 			word is_hidden : 1;
@@ -236,7 +238,7 @@ struct s_effect_part
 	word faces_down : 1;
 	word seeks_free_space : 1;
 	word is_detached : 1;
-	word flag3 : 1;
+	word : 1;
 	word always_places_decal : 1;
 	word : 11;
 	dword base_group_tag;
@@ -288,10 +290,11 @@ struct s_effect_event
 	s_effect_particle_system_definition *particle_systems;
 };
 
-/* The effect tag ('effe'). locations are marker names. The two halves of the location flags have a bit for
-   each location that stays where it is in the world when the effect loses its object. For an effect still
-   running, a nonzero danger_radius around any non-first-person location of the first marker name can
-   delay a checkpoint if it touches a player's bounding sphere. */
+/* The effect tag ('effe') defines the events and the marker names in locations.
+   The two halves of the location flags hold one bit per marker name. When the effect loses its
+   object, locations with a selected name stay at their world positions. This skips first-person
+   weapon nodes. For an effect still running, a nonzero danger_radius around any non-first-person
+   location of the first marker name can delay a checkpoint if it touches a player's bounding sphere. */
 struct s_effect_definition
 {
 	dword ends_when_inactive : 1;
@@ -313,9 +316,9 @@ struct s_effect_definition
 	long looping_sound_tag_index;  /* NONE for silence */
 	short looping_sound_location;  /* marker name index */
 	short location_flags_high;
-	/* With both limits set, the nearest local camera must be within distance_upper. At or beyond
-	   distance_lower the source cluster must also be visible. Forced creation, cutscenes and sources
-	   without a cluster bypass these tests. */
+	/* With both limits set, the effect passes if the nearest local camera is closer than
+	   distance_lower. Otherwise the camera must be within distance_upper and the source cluster
+	   must be visible. Forced creation, cutscenes and sources without a cluster bypass these tests. */
 	real distance_lower;
 	real distance_upper;
 };
@@ -419,13 +422,13 @@ struct s_particle_system_datum
 		struct
 		{
 			word is_emitting : 1;
-			word flag1 : 1;
-			word flag2 : 1;
+			word : 1;
+			word : 1;
 			word simulates_particles : 1;
 			word stops_on_first_expiry : 1;
 			word persists_offscreen : 1;
 			word recycles_particles : 1;
-			word flag7 : 1;
+			word : 1;
 			word has_current_emission : 1;
 			word has_previous_emission : 1; /* Read separately by s_particle_system_flags_view in particle_emitter_placement.cpp. */
 			word is_in_sky : 1;
@@ -439,7 +442,7 @@ struct s_particle_system_datum
 	s_location location;
 	long source_location_index;  /* marker name index in the source */
 	real random[k_particle_system_random_count];  /* shader inputs in [0, 1], chosen at creation */
-	long location_index;
+	long first_location_index;
 	long last_location_index;
 	long next_index;
 	long previous_index;
@@ -497,7 +500,8 @@ public:
 	virtual bool dies_at_rest() { return false; }
 	virtual bool dies_on_surface() { return false; }
 	virtual bool dies_on_fog_plane() { return false; }
-	/* No caller asks for this flag of the particle or particle model tag, so its purpose is unknown. */
+	/* Returns true if flag12 is set in the particle or particle model tag.
+	   No caller asks for this flag, so its purpose is unknown. */
 	virtual bool has_flag12() { return false; }
 	virtual bool multiplied() { return false; }
 	virtual bool tinted() { return false; }
@@ -527,7 +531,8 @@ extern s_record_pool *g_particle_location_pool;
 /* The group code of a tag. The low 16 bits of the index are signed here, unlike in TAG_GET. */
 #define TAG_GROUP(index) (g_tag_instances[(short)(index)].group_tag)
 
-/* Returns the live record if the high 16 bits match its salt, or null for NONE or a stale index. */
+/* Returns the live record or null for NONE or a stale index. The high 16 bits must match
+   the salt, which distinguishes successive occupants of the slot. A free slot has salt zero. */
 static inline byte *record_pool_lookup_checked(s_record_pool *data, long datum_index)
 {
 	byte *result = 0;
@@ -540,7 +545,8 @@ static inline byte *record_pool_lookup_checked(s_record_pool *data, long datum_i
 		{
 			byte *datum = data->data + data->size * index;
 
-			if (*(short *)datum != 0 && *(short *)datum == (datum_index >> k_record_pool_salt_shift))
+			if (((s_record_pool_slot *)datum)->salt != 0 &&
+				((s_record_pool_slot *)datum)->salt == (datum_index >> k_record_pool_salt_shift))
 				result = datum;
 		}
 	}
@@ -554,7 +560,7 @@ static inline void data_make_valid_inlined(s_record_pool *data)
 	record_pool_release_all(data);
 }
 
-/* Reset empties all four particle pools and marks them valid. Invalidation leaves their data intact. */
+/* Empties all four particle pools and marks them valid. */
 static inline void particle_pools_reset(void)
 {
 	data_make_valid_inlined(g_particle_system_pool);
@@ -563,6 +569,7 @@ static inline void particle_pools_reset(void)
 	data_make_valid_inlined(g_particle_location_pool);
 }
 
+/* Marks all four particle pools invalid and leaves their data intact. */
 static inline void particle_pools_invalidate(void)
 {
 	g_particle_location_pool->valid = false;
@@ -577,6 +584,7 @@ inline c_particle_tag_interface *particle_object_for_tag(long tag_index)
 {
 	c_particle_tag_interface *result = 0;
 
+	/* Only the common view of the virtual methods is defined here. */
 	switch (TAG_GROUP(tag_index))
 	{
 	case _tag_code_particle:
@@ -594,12 +602,14 @@ inline c_particle_tag_interface *particle_object_for_tag(long tag_index)
 /* Allocates the system, location, emitter and particle pools in game state memory. */
 void particle_allocate_pools(void);
 
-/* Updates particle systems that still refer to the old structure. Uses the first location to find
-   the new leaf and cluster, or sets both to NONE if there is no location. Children inherit the result. */
+/* Updates particle systems whose stored level section differs from the one now loaded.
+   Uses the first emitter location to find the leaf and cluster in the new section.
+   Sets both to NONE if there is no location or no section is loaded. Children inherit the result. */
 void particle_systems_update_locations(void);
 
 /* Releases the system, its locations and all descendants. The caller must unlink the system first.
-   Clears its slot on the owning effect. */
+   If the system belongs to an effect and its definition comes from an effect tag,
+   this also clears its slot on the owning effect. */
 void __stdcall particle_system_destroy_tree(long particle_system_index);
 
 /* Remove from or append to the list whose first and last indices the caller supplies. */

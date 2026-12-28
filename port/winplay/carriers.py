@@ -6,12 +6,14 @@ and position, in that order."""
 
 import struct
 
+from winplay.geometry import from_node, rotate_from_node
 from winplay.image import IMAGE_BASE
-from winplay.memory import NAMED_MOST, NAMED_OBJECTS
+from winplay.memory import NAMED_MOST, NAMED_OBJECTS, TAG_RECORD, record_offset
 
 VOLUMES, VOLUME_SIZE, VOLUME_NODE = 0x10c, 0x44, 8      # volume table offset, bytes per volume, node name offset
 CARRIER_MODEL, CARRIER_MATRICES = 0x38, 0x116   # model field in the definition, matrix offset field in the object
-CARRIER_MATRIX = 0x34                           # bytes per node matrix
+NODE_MATRIX = struct.Struct("<13f")            # scale, three axes and position
+CARRIER_MATRIX = NODE_MATRIX.size
 NODE_COUNT, NODES, NODE_SIZE = 0x78, 0x7c, 0x5c     # a model: how many nodes it has, their table, the bytes of one
 NODES_MOST = 256
 
@@ -32,7 +34,7 @@ class Reader:
 
     def definition(self, tags, handle):
         """The address of the definition of a handle, in the table TAGS."""
-        return None if handle in (None, -1) else self.pointer(tags + 16 * (handle & 0xffff) + 8)
+        return None if handle in (None, -1) else self.pointer(tags + record_offset(TAG_RECORD, handle))
 
 
 def node_matrix(watcher, tags, obj, name):
@@ -45,9 +47,11 @@ def node_matrix(watcher, tags, obj, name):
     count = r.value(model + NODE_COUNT) if model else None
     if offset is None or not nodes or count is None or name is None:
         return None
-    k = next((k for k in range(min(max(count, 0), NODES_MOST)) if r.value(nodes + NODE_SIZE * k) == name), None)
-    raw = watcher.read_at(obj + offset + CARRIER_MATRIX * k, CARRIER_MATRIX) if k is not None else None
-    return struct.unpack("<13f", raw) if raw else None
+    for k in range(min(count, NODES_MOST)):
+        if r.value(nodes + NODE_SIZE * k) == name:
+            raw = watcher.read_at(obj + offset + CARRIER_MATRIX * k, CARRIER_MATRIX)
+            return NODE_MATRIX.unpack(raw) if raw else None
+    return None
 
 
 def carried_box(watcher, index, box):
@@ -70,9 +74,8 @@ def carried_box(watcher, index, box):
     if m is None:
         return None
 
-    # Rotate all three vectors. Only the position also takes the node's scale and translation.
-    def turned(v):
-        return [m[1 + i] * v[0] + m[4 + i] * v[1] + m[7 + i] * v[2] for i in range(3)]
-    return dict(box, **{"volume position": [m[10 + i] + m[0] * c for i, c in enumerate(turned(box["volume position"]))],
-                        "volume forward": turned(box["volume forward"]), "volume up": turned(box["volume up"]),
+    # Only the position takes the node's scale and translation.
+    return dict(box, **{"volume position": from_node(m, box["volume position"]),
+                        "volume forward": rotate_from_node(m, box["volume forward"]),
+                        "volume up": rotate_from_node(m, box["volume up"]),
                         "carried by": handle & 0xffff, "carrier": {"object": obj, "definitions": tags, "matrix": m}})

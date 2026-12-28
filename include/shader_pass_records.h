@@ -27,6 +27,9 @@ enum
 #define SHADER_RANGE_FIRST(range) ((range) & k_shader_range_first_mask)
 #define SHADER_RANGE_COUNT(range) ((range) >> k_shader_range_count_shift)
 enum { k_shader_range_count_mask = 0xfe00 };
+/* The byte test in shader_pass_apply skips the ninth bit of the first index. */
+#define k_shader_range_high_byte 1
+#define k_shader_range_count_high_byte_mask 0xfe
 
 /* A variant can require a sky reflection or refraction image before drawing. */
 enum
@@ -51,8 +54,10 @@ enum { k_combiner_block_has_final_stage = 1 };
 	(((destination) >> k_shader_vertex_value_component_shift) & k_shader_vertex_value_component_mask)
 enum { k_shader_vertex_value_texture_shift = 13 };
 
-/* Bits 0 to 2 select a part of the pixel program, bits 3 to 5 the required switch value
-   and bits 6 to 9 the stage within that part. */
+/* A pixel constant destination selects a stage of the pixel program in bits 6 to 9.
+   In a fixed program this is the stage number. In a program built from parts, bits 0 to 2
+   select the part and the stage number counts from its start. Bits 3 to 5 give the required
+   switch value if the part has a switch. Stage 8 always means the final combiner. */
 #define k_shader_pixel_constant_part_mask 7
 #define k_shader_pixel_constant_switch_shift 3
 #define k_shader_pixel_constant_switch_mask 7
@@ -148,7 +153,7 @@ enum e_engine_texture
 	_engine_texture_water_refraction = 20,
 	_engine_texture_first_shader = 21,         /* what s_material_shader_template::first_shader drew */
 	_engine_texture_second_shader = 22,
-	_engine_texture_previous_frame = 23,
+	_engine_texture_current_frame = 23,        /* what is drawn so far of the frame being drawn */
 	_engine_texture_first_filter = 24,         /* the results of a screen effect's two filters */
 	_engine_texture_second_filter = 25,
 	_engine_texture_material_bitmap = 26,      /* the bitmap of the fifth pair in bitmap_index_table */
@@ -165,6 +170,8 @@ enum
 enum
 {
 	k_shader_input_mask_words = 2,
+	/* In s_shader_pass_program_view the pixel program starts at byte 6.
+	   Its first separately named field, texture_modes, starts at byte 0xde. */
 	k_shader_pixel_program_prefix_size = 0xde - 6
 };
 
@@ -174,12 +181,12 @@ enum { k_vertex_instruction_size_shift = 4 };
 /* One vertex program in a shader tag. The inputs array lists its vertex attributes in order. */
 struct s_shader_entry
 {
-	long field_00;
+	long unknown00;
 	dword input_count;
 	word *inputs;
 	long byte_count; /* Program length in bytes, 16 per instruction. */
 	dword *program;
-	byte field_14[8];
+	byte unknown14[8];
 };
 CHECK_SIZE(s_shader_entry, 0x1c);
 CHECK_OFFSET(s_shader_entry, byte_count, 0xc);
@@ -187,7 +194,7 @@ CHECK_OFFSET(s_shader_entry, byte_count, 0xc);
 /* A vertex shader tag holds one entry for each vertex layout it supports. */
 struct s_shader_tag
 {
-	long field_00;
+	long unknown00;
 	dword entry_count;
 	s_shader_entry *entries;
 };
@@ -204,14 +211,15 @@ struct s_shader_pass_program_view
 	word render_state_range;
 	word sampler_state_range;
 	/* The device program runs from pixel_program through pixel_constant_mappings.
-	   Without combiner parts the renderer copies it whole. When building a program from parts
-	   it reuses only texture_modes, dot_mapping and input_texture. */
+	   combiner_part_range selects entries in s_shader_pass_definition::combiner_parts.
+	   If the range is empty, the renderer copies the whole program. When building a program
+	   from parts it reuses only texture_modes, dot_mapping and input_texture. */
 	byte pixel_program[k_shader_pixel_program_prefix_size];
 	dword texture_modes;
 	dword dot_mapping;
 	dword input_texture;
 	byte pixel_constant_mappings[3 * sizeof(dword)]; /* PSC0Mapping, PSC1Mapping and PSFinalCombinerConstants. */
-	word combiner_range;
+	word combiner_part_range;
 	byte unknownf8[8];
 	long program; /* Vertex shader tag index, or NONE. */
 	/* The shader inputs that the variant reads, a bit for each */
@@ -232,7 +240,7 @@ CHECK_OFFSET(s_shader_pass_program_view, texture_modes, 0xde);
 CHECK_OFFSET(s_shader_pass_program_view, dot_mapping, 0xe2);
 CHECK_OFFSET(s_shader_pass_program_view, input_texture, 0xe6);
 CHECK_OFFSET(s_shader_pass_program_view, pixel_constant_mappings, 0xea);
-CHECK_OFFSET(s_shader_pass_program_view, combiner_range, 0xf6);
+CHECK_OFFSET(s_shader_pass_program_view, combiner_part_range, 0xf6);
 CHECK_OFFSET(s_shader_pass_program_view, program, 0x100);
 CHECK_OFFSET(s_shader_pass_program_view, vector_mask, 0x104);
 CHECK_OFFSET(s_shader_pass_program_view, scalar_mask, 0x10c);
@@ -301,7 +309,10 @@ struct s_shader_value_target
 	};
 	union
 	{
-		byte channels;  /* the channels of a pixel constant in bits 0 to 2, e_shader_value_wave in 3 to 5 */
+		/* Bits 0 to 2 select an entry in g_shader_color_channel_mask_table. In order, the choices
+		   are red, green, blue, alpha, all three colors, red, green and blue.
+		   Bits 3 to 5 select an e_shader_value_wave. */
+		byte channels;
 		byte sampler_state_type;
 	};
 	byte source; /* Index in the source table for this kind of value. */
@@ -444,16 +455,20 @@ CHECK_OFFSET(s_shader_pass_tag, definition, 0x20);
 /* The part of the queue's s_sort_record that a draw uses to select its shader programs. */
 struct s_sorted_draw_record_view
 {
-	byte unknown00[4];
+	word index; /* Source in the draw queue. */
+	word key; /* Low word of the material tag index. */
 	byte variant; /* Material variant within the pass. */
-	byte unknown05[3];
+	byte group; /* Sort group for rigid geometry, skinned geometry, effects or placed quads. */
+	word subkey;
 	word format; /* Vertex shader variant. */
-	byte unknown0a[6];
+	word unknown0a;
+	dword geometry_key; /* Groups draws of the same geometry for sorting. */
 	s_shader_pass_program_view const *pass;
 };
 CHECK_SIZE(s_sorted_draw_record_view, 0x14);
 CHECK_OFFSET(s_sorted_draw_record_view, variant, 4);
 CHECK_OFFSET(s_sorted_draw_record_view, format, 8);
+CHECK_OFFSET(s_sorted_draw_record_view, geometry_key, 0xc);
 CHECK_OFFSET(s_sorted_draw_record_view, pass, 0x10);
 
 #endif

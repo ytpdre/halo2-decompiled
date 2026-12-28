@@ -20,9 +20,7 @@
 #include "render_visibility_lists.h"
 #include "render_device.h"
 #include "items.h"
-#if GAME_BUILD
-#include "game_notes.h"
-#endif
+#include "level_limits.h"
 
 enum
 {
@@ -44,7 +42,7 @@ s_record_pool *g_liquids;
    from fade_start_time (in game seconds) and end at endpoint, the origin until a projectile supplies a position. */
 struct s_liquid_instance
 {
-	short salt;
+	short salt; /* Generation number of this slot, stored in the high half of the liquid index. */
 	byte flags;
 	byte unused03;	/* Creation clears this byte. Nothing reads it. */
 	real fade_start_time;	/* k_liquid_no_fade_time for an effect-driven liquid */
@@ -52,8 +50,11 @@ struct s_liquid_instance
 	long object_index;
 	real opacity;
 	point3f endpoint;
-	byte arc_noise[k_liquid_maximum_arcs * k_liquid_arc_noise_size];
+	// Each row holds one s_liquid_arc_noise. Only liquid_draw.cpp defines its fields,
+	// so the noise routines take each row through a cast to that record.
+	byte arc_noise[k_liquid_maximum_arcs][k_liquid_arc_noise_size];
 };
+CHECK_SIZE(s_liquid_instance, 0x110);
 
 // Creates the pool of liquids in the game state.
 // @retail 0xc3a40
@@ -108,18 +109,6 @@ struct s_liquid_callbacks
 	void (__stdcall *update)(real);
 };
 
-#if GAME_BUILD
-// Returns how many arcs of a liquid the game uses. The console takes them all, though each liquid has room for the noise
-// of three.
-long liquid_get_arc_count(s_liquid_definition const *definition)
-{
-	if (definition->arc_count <= k_liquid_maximum_arcs)
-		return definition->arc_count;
-	port_game_note("this level has a liquid with more than 3 arcs: the rest of them is left out");
-	return k_liquid_maximum_arcs;
-}
-#endif
-
 // Returns the noise record of one arc. Each liquid has room for three of 80 bytes. The caller supplies the arc index.
 // An inactive pool or a liquid index of NONE gives a null result.
 // @retail 0xc4210
@@ -130,7 +119,7 @@ byte *liquid_get_arc_noise(long index, long arc_index)
 	if (array && array->valid && index != NONE)
 	{
 		s_liquid_instance *liquid = (s_liquid_instance *)array->data + (index & k_record_pool_index_mask);
-		result = liquid->arc_noise + arc_index * k_liquid_arc_noise_size;
+		result = liquid->arc_noise[arc_index];
 	}
 	return result;
 }
@@ -207,6 +196,8 @@ void liquid_set_opacity_on_object(long tag_index, long object_index, real opacit
 static __forceinline long liquid_datum_get(s_record_pool *pool, long index)
 {
 	long result = NONE;
+	// The slot header holds s_liquid_instance::salt. The pool stride and header view
+	// preserve the original address calculation and the two-byte load.
 	if (index != NONE)
 		result = (((s_record_pool_slot *)(pool->data + index * pool->size))->salt << k_record_pool_salt_shift) | index;
 	return result;
@@ -215,8 +206,9 @@ static __forceinline long liquid_datum_get(s_record_pool *pool, long index)
 extern "C" void _ReadWriteBarrier(void);
 #pragma intrinsic(_ReadWriteBarrier)
 
-// Creates a liquid on the object and returns its index, or NONE on failure. The tag needs a marker name.
-// A tag of the retarget kind creates nothing and always returns NONE. On a projectile, it moves the endpoints
+// Creates a liquid on the object or moves the endpoints of existing liquids for a retarget tag.
+// Creation requires a marker name and returns the new liquid's index or NONE on failure.
+// A retarget tag creates nothing and always returns NONE. On a projectile, it moves the endpoints
 // of the targeted liquids in the owner's object tree to the projectile's current position and restarts their fade.
 // @retail 0xc3ad0
 long __stdcall liquid_create_or_retarget(long tag_index, long object_index)
@@ -285,12 +277,8 @@ long __stdcall liquid_create_or_retarget(long tag_index, long object_index)
 				}
 				liquid->opacity = opacity;
 				liquid->tag_index = tag_index;
-#if GAME_BUILD
-				for (long i = 0; i < liquid_get_arc_count(definition); i++)
-#else
-				for (long i = 0; i < definition->arc_count; i++)
-#endif
-					liquid_noise_randomize((s_liquid_arc_noise *)(liquid->arc_noise + i * k_liquid_arc_noise_size));
+				for (long i = 0; i < LIQUID_ARC_COUNT(definition); i++)
+					liquid_noise_randomize((s_liquid_arc_noise *)liquid->arc_noise[i]);
 			}
 		}
 	}
@@ -330,6 +318,7 @@ void __stdcall liquid_submit_for_draw(short pass, long liquid_index)
 			{
 				long marker_name = definition->marker_name;
 				long object_index = liquid->object_index;
+				// s_first_person_marker adds no fields to s_object_marker.
 				marker_count = first_person_weapon_get_markers(object_index, marker_name,
 					(s_first_person_marker *)&marker, 1);
 				weapon_view = 1;
@@ -419,12 +408,8 @@ void __stdcall liquids_update(real step)
 				liquid->fade_start_time = time;
 			if ((liquid->flags & k_liquid_active_flag) && liquid->object_index != NONE)
 			{
-#if GAME_BUILD
-				for (long i = 0; i < liquid_get_arc_count(definition); i++)
-#else
-				for (long i = 0; i < definition->arc_count; i++)
-#endif
-					liquid_noise_advance((s_liquid_arc_noise *)(liquid->arc_noise + i * k_liquid_arc_noise_size),
+				for (long i = 0; i < LIQUID_ARC_COUNT(definition); i++)
+					liquid_noise_advance((s_liquid_arc_noise *)liquid->arc_noise[i],
 						&definition->arc_list[i], *step_reference);
 			}
 			index = liquid_datum_get(g_liquids, record_pool_get_next_used_index(g_liquids,

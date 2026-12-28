@@ -1,4 +1,5 @@
 // @flags /O2 /arch:SSE /Gr
+// Evasive driving controls for a strafing vehicle avoiding a hazard.
 
 #include "base_definitions.h"
 #include "ai_actor.h"
@@ -19,11 +20,15 @@
 #define k_evasion_boost_cosine 0.8f
 #define NUMBEROF(array) (sizeof(array) / sizeof((array)[0]))
 
-// Steers a strafing vehicle out of the way of a hazard. The driver uses its predicted position to choose
-// an escape direction. Inlining is off and the sum of squares spans the store to has_direct_movement
-// to match the original's code.
+// Inlining is off and the sum of squares spans the store to has_direct_movement to match the original's code.
 #pragma inline_depth(0)
-// Steer away from slow hazards and across the path of fast ones.
+// Steers a strafing vehicle away from a hazard. Compares the driver's predicted position half a second
+// ahead with the hazard's current position.
+// Steers away from slow hazards. For a fast hazard, the driver steers sideways toward the side of
+// the hazard's path where the driver expects to be. The driver reverses that choice if the
+// pathfinding check cannot trace a route across walkable ground.
+// Aims along the escape direction and requests boost once facing that way. Requests fire if the
+// current target is tracked at threat level _threat_perceived or higher.
 // @retail 0x1a9760
 void __stdcall actor_behavior_driver_evasion_control(long actor_index, s_slot *slot)
 {

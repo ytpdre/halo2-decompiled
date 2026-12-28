@@ -48,14 +48,17 @@ def screen_texts(src):
 
 
 def screen_constructors(texts):
-    """[(its class, its parameters, the base it calls first, what it gives that one first)] of every constructor."""
+    """Return the class, parameters, first initializer name and its first argument for each matching constructor.
+    The pattern looks for a constructor definition with an initializer list. The first initializer must have
+    a comma after its first argument."""
     return [(m.group(1), [p.strip() for p in m.group(2).split(",")], m.group(3), m.group(4).strip())
             for text in texts for m in SCREEN_CTOR_RE.finditer(text)]
 
 
 def screen_bases(constructors):
-    """SCREEN_BASES and every class that is one of them for its own classes: its constructor takes the screen id first
-    and gives it to a base first."""
+    """Return the set of screen base classes. Start with SCREEN_BASES. Add each class whose constructor takes
+    screen_id as its first parameter and passes it as the first argument to a known screen base.
+    Repeat until no more classes qualify."""
     bases, more = set(), set(SCREEN_BASES)
     while more:
         bases |= more

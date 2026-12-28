@@ -60,7 +60,7 @@ bool __stdcall vehicle_prepare_physics_state(s_vehicle_physics_state *state, lon
 		// Save the main body's inertia for flight and its center of mass for contact torques.
 		vector3f linear_velocity;
 		object_root_read_velocities(vehicle_index, &linear_velocity, NULL);
-		component->rigid_body_inertia_get(k_vehicle_main_body, &state->world_inertia_tensor);
+		component->rigid_body_inertia_get(k_vehicle_main_body, &state->local_inertia_tensor);
 		c_havok_body_motion_state *body_motion = component->rigid_bodies.data[k_vehicle_main_body].rigid_body->m_motion;
 		point3f const *center = &body_motion->m_center_of_mass;
 		real_point3d_set(&state->mass_center, center->x, center->y, center->z);
@@ -75,7 +75,7 @@ bool __stdcall vehicle_prepare_physics_state(s_vehicle_physics_state *state, lon
 		vector3f_normalize_get_length(vehicle_vector_to_local(world_matrix, &linear_velocity, &state->local_motion_direction));
 		state->steering = 0.0f;
 		state->movement_input = vehicle->throttle;
-		memset(state->points, 0, definition->point_count * sizeof(s_hover_point));
+		memset(state->points, 0, definition->hover_point_count * sizeof(s_hover_point));
 		memset(state->contacts, 0, definition->contact_count * sizeof(s_friction_point));
 		long region_count;
 		long region_records_address;
@@ -85,9 +85,9 @@ bool __stdcall vehicle_prepare_physics_state(s_vehicle_physics_state *state, lon
 
 		// Both marker loops use the first node's transform when a marker is missing.
 		// That fallback also passes the root-node test for lift. Banking uses the local position.
-		for (long hover_index = 0; hover_index < definition->point_count; hover_index++)
+		for (long hover_index = 0; hover_index < definition->hover_point_count; hover_index++)
 		{
-			s_hover_point_definition *hover_definition = &definition->points[hover_index];
+			s_hover_point_definition *hover_definition = &definition->hover_points[hover_index];
 			object_find_markers(vehicle_index, hover_definition->marker_name, &marker, 1, false);
 			state->points[hover_index].base.matrix = *world_matrix;
 			state->points[hover_index].base.position = marker.matrix.position;
@@ -111,7 +111,7 @@ bool __stdcall vehicle_prepare_physics_state(s_vehicle_physics_state *state, lon
 		}
 
 		// Move the contact query box with the body.
-		havok_component_transform_set(component, world_matrix);
+		havok_component_query_shape_transform_set(component, world_matrix);
 		if (definition->geometry_count)
 		{
 			s_vehicle_contact_geometry *geometry = definition->geometry;

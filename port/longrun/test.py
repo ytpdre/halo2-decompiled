@@ -7,17 +7,23 @@ which a run reaches after days, tried in a minute.
 
 The device's sources are copied to build/port/longrun/ and each counter
 there gets a start value from the environment, just below 2^32 (the port's
-own files are only read). The drawing runs must give the same pictures and
-counts as a normal run. No hand-over in the pace test may take more than
-four blanks, and every run must end. One more run stops the program for
+own files are only read). Each drawing run must match a normal run's exit
+status, check results and picture sums. The pace test allows four blanks
+for a frame swap.
+It subtracts the time either the calling thread or the vertical blank thread
+spends ready to run but waiting for a processor. Every run must end. One more run stops the program for
 some seconds, as a PC's sleep does, and counts the vertical blanks that come
 at once after it.
 
 The exit status is 0 when every edge holds, 1 when one fails, and 3 when
 none fails but those of the Vulkan backend could not be tried here.
 
-docs/counters.md has the list of the counters and what each edge would do. Python 3
-and clang, no game data, no window.
+Start with COUNTERS for what each counter measures and RUNS for the starting
+points to try. main builds the programs and reports the results. run_edges
+runs the comparisons and the stop test.
+
+docs/counters.md lists the counters and what can happen at each edge.
+The tests need Python 3 and clang. They need no game data or window.
 """
 import argparse
 import concurrent.futures
@@ -30,6 +36,7 @@ import signal
 import subprocess
 import sys
 import time
+from itertools import zip_longest
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -40,6 +47,9 @@ LINKED = ("src", "include", "config", "docs", "tools")
 # seconds a run may take, on the Vulkan backend and off it: one that needs more never ends (15 and 3 on a quiet PC,
 # 60 and 25 on a loaded one)
 LIMITS = {True: 3600, False: 1200}
+# The child sets up its device and waits 0.3 s before stopping, leaving roughly 12 s before SIGCONT.
+RESUME_DELAY_SECONDS = 13
+MAX_BLANKS_AFTER_RESUME = 60
 NOT_ALL_RUN = 3     # the exit status when nothing failed and the Vulkan edges were not tried
 
 START = """
@@ -66,6 +76,7 @@ COUNTERS = {
                "3 to 11 days in a level"),
     "blanks": ("graphics_device.c", "port_blanks = port_pacing_blank = (unsigned long)start;",
                "the vertical blanks", "828 days"),
+    # A new epoch starts whenever the graphics device sees a possible change to texture memory.
     "epoch": ("graphics_target.c", "port_memory_epoch = (unsigned long)start;", "the memory's epochs", "35 days at least"),
 }
 MERGE, PACE = "merge_test", "pace_test"
@@ -126,8 +137,8 @@ def build(module):
     return programs if all(programs.values()) else None
 
 
-def run(program, vulkan, settings, words=()):
-    """one run: (exit status, None when it never ended; its lines)"""
+def run(program, vulkan, settings):
+    """Return the exit status and output lines. A timeout or SIGALRM gives a status of None."""
     env = {n: v for n, v in test_settings.fresh().items() if not n.startswith("LONGRUN_")}
     env.update(settings, HALO2_PORT_RASTER_THREADS="4", LP_NUM_THREADS="2")
     if vulkan:
@@ -137,7 +148,7 @@ def run(program, vulkan, settings, words=()):
         env.update(HALO2_PORT_GRAPHICS="vulkan", HALO2_PORT_VULKAN_WAIT="0", HALO2_PORT_VULKAN_TEXTURE_ROOM="256",
                    HALO2_PORT_VULKAN_DEVICE=os.environ.get("HALO2_PORT_VULKAN_DEVICE", "llvmpipe"))
     try:
-        p = subprocess.run([str(program)] + list(words), cwd=TREE, env=env, stdout=subprocess.PIPE,
+        p = subprocess.run([str(program)], cwd=TREE, env=env, stdout=subprocess.PIPE,
                            stderr=subprocess.DEVNULL, timeout=LIMITS[vulkan], text=True, errors="replace")
         return (None if p.returncode == -signal.SIGALRM else p.returncode), p.stdout.splitlines()
     except subprocess.TimeoutExpired as e:
@@ -146,7 +157,8 @@ def run(program, vulkan, settings, words=()):
 
 
 def results(lines):
-    """the lines of a merge_test run two runs share: its checks, its pictures' sums"""
+    """Return the checks and picture sums from merge_test for comparison between runs.
+    Remove trailing source line numbers from the results."""
     return [re.sub(r" \(line \d+\)$", "", line) for line in lines if line.startswith(("PASS ", "FAIL ", "merge "))]
 
 
@@ -161,7 +173,7 @@ def stopped(program):
     p = subprocess.Popen([str(program), "stop"], cwd=TREE, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                          text=True)
     try:
-        time.sleep(13)
+        time.sleep(RESUME_DELAY_SECONDS)
         p.send_signal(signal.SIGCONT)
         found = re.search(r"after the stop: (\d+)", p.communicate(timeout=30)[0])
         return int(found.group(1)) if found else None
@@ -171,13 +183,17 @@ def stopped(program):
         return None
 
 
-def from_zero(plain):
-    """What is wrong with the runs the drawing edges are held against ({on Vulkan: (status, lines)}).
-    Each must be a whole run itself, since two that end at once agree in nothing too.
-    Three checks are Vulkan's alone, so the software run ends with failures: the same ones."""
+def from_zero(reference_runs):
+    """Return the faults in the reference runs that start from zero.
+    REFERENCE_RUNS maps each choice of Vulkan or software to its exit status and output lines.
+    Each reference run must finish because two incomplete runs can give identical
+    empty results. A Vulkan run must pass if the backend starts.
+    Three checks apply only to Vulkan, so the software run may finish with
+    status 0 or 1. We do not check which tests fail in that run. Runs near
+    the edge must match its status and results."""
     unfit = []
-    for vulkan, (status, lines) in plain.items():
-        if vulkan and not vulkan_there(plain):
+    for vulkan, (status, lines) in reference_runs.items():
+        if vulkan and not vulkan_there(reference_runs):
             continue
         if status is None:
             unfit.append((vulkan, "it never ended"))
@@ -187,39 +203,45 @@ def from_zero(plain):
     return ["%s: %s" % ("Vulkan" if vulkan else "no picture", what) for vulkan, what in unfit]
 
 
-def vulkan_there(plain):
-    return any(line.startswith("backend vulkan") for line in plain[True][1])
+def vulkan_there(reference_runs):
+    return any(line.startswith("backend vulkan") for line in reference_runs[True][1])
 
 
-def fault_at(program, status, lines, plain):
-    """What is wrong with a run near an edge, or None. Only drawing runs are held against PLAIN."""
+def fault_at(program, status, lines, reference_run):
+    """What is wrong with a run near an edge, or None. Only drawing runs are held against REFERENCE_RUN."""
     if status is None:
         return "the run never ended"
     if program == PACE:
-        return None if status == 0 else lines[-1] if lines else "exit %s" % status
-    if status != plain[0] or not whole(status, lines):
+        if status == 0:
+            return None
+        return lines[-1] if lines else "exit %s" % status
+    reference_status, reference_lines = reference_run
+    if status != reference_status or not whole(status, lines):
         return "exit status %d after %d lines" % (status, len(lines))
-    first, now = results(plain[1]), results(lines)
-    return None if now == first else "%d results differ" % sum(1 for line in now if line not in first)
+    pairs = zip_longest(results(reference_lines), results(lines))
+    differences = sum(expected != actual for expected, actual in pairs)
+    return "%d results differ" % differences if differences else None
 
 
 def run_edges(programs, jobs):
-    """Every run: (those from zero, {edge: its faults, or None where there is no Vulkan}, the blanks after a stop)."""
+    """Run the counter tests and the stop test.
+    Return the runs from zero, the faults for each edge and the blank count after
+    the stop. A Vulkan edge gets None if the reference run does not report Vulkan."""
     with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
-        plain = {vulkan: pool.submit(run, programs[MERGE], vulkan, {}) for vulkan in (True, False)}
+        reference_jobs = {vulkan: pool.submit(run, programs[MERGE], vulkan, {}) for vulkan in (True, False)}
         near = [(edge, program, vulkan, left, pool.submit(run, programs[program], vulkan, {"LONGRUN_" + edge: str(left)}))
                 for edge, program, vulkan, lefts in RUNS for left in lefts]
         stop = pool.submit(stopped, programs[PACE])
-        plain = {vulkan: job.result() for vulkan, job in plain.items()}
+        reference_runs = {vulkan: job.result() for vulkan, job in reference_jobs.items()}
         faults = {}
         for edge, program, vulkan, left, job in near:
             status, lines = job.result()
-            if vulkan and not vulkan_there(plain):
+            if vulkan and not vulkan_there(reference_runs):
                 faults[edge] = None
                 continue
-            fault = fault_at(program, status, lines, plain[vulkan])
+            fault = fault_at(program, status, lines, reference_runs[vulkan])
             faults.setdefault(edge, []).extend(["from %d below, %s" % (left, fault)] if fault else [])
-        return plain, faults, stop.result()
+        return reference_runs, faults, stop.result()
 
 
 def tell(what, runs, faults):
@@ -249,14 +271,15 @@ def main():
     if programs is None:
         print("the device or its test programs did not build (build/port/longrun/build.log)")
         return 1
-    plain, faults, blanks = run_edges(programs, args.jobs)
-    unfit = from_zero(plain)
+    reference_runs, faults, blanks = run_edges(programs, args.jobs)
+    unfit = from_zero(reference_runs)
     if unfit:
         print("the run from zero did not reach its end, so no edge is told (%s)" % "; ".join(unfit))
         return 1
     held = [tell(what, sum(len(lefts) for edge, _, _, lefts in RUNS if edge == name), faults[name])
             for name, (_, _, what, _) in COUNTERS.items()]
-    held.append(tell("a stop of 12 s, as a PC's sleep", 1, [] if blanks is not None and blanks <= 60 else ["%s blanks at once" % blanks]))
+    resumed = blanks is not None and blanks <= MAX_BLANKS_AFTER_RESUME
+    held.append(tell("a stop of 12 s, as a PC's sleep", 1, [] if resumed else ["%s blanks at once" % blanks]))
     print("%d edges failed, %d not run" % (held.count(False), held.count(None)))
     return 1 if False in held else NOT_ALL_RUN if None in held else 0
 

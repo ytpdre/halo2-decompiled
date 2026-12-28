@@ -15,10 +15,12 @@ bool unit_action_active(long, long) { return false; }
 static long asked;
 bool unit_request_by_type(long unit_index, long) { asked = unit_index; return true; }
 
-/* An object of this type sits in the seat already, and goes on into the vehicle. */
+/* Returns true if the game accepts the boarding event and sends a request to the rider.
+   The rider already occupies the boarding seat. Its object type is the one under test. */
 static bool boards(long type)
 {
-	static long definition[16], entities[] = { SOMEBODY, VEHICLE }, seat = SEAT;
+	static c_unit_board_vehicle_event_definition definition;
+	static long entities[] = { SOMEBODY, VEHICLE }, seat = SEAT;
 	s_unit_record *unit = UNIT_OBJECT(SOMEBODY);
 
 	headers[SOMEBODY].type = (byte)type;
@@ -26,8 +28,7 @@ static bool boards(long type)
 	unit->parent_index = VEHICLE;
 	unit->parent_seat_index = SEAT;
 	asked = NONE;
-	return ((c_unit_board_vehicle_event_definition *)definition)->c_unit_board_vehicle_event_definition::apply(
-		2, entities, sizeof(seat), &seat) && asked == SOMEBODY;
+	return definition.apply(NUMBEROF(entities), entities, sizeof(seat), &seat) && asked == SOMEBODY;
 }
 
 static void port_test(void)

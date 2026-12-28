@@ -61,8 +61,9 @@ struct s_havok_sweep_box_array
 	}
 };
 
-/* The low bit of the quantized coordinate marks the upper end. Batch sorting uses the same
-   two words as s_havok_sweep_sort_entry with a slot in place of the coordinate. */
+/* An endpoint stores a quantized coordinate and a box index.
+   The low bit of the coordinate marks the upper end. When reporting pairs for a batch,
+   the sweep also uses this record to hold a lower x slot and a box index. */
 struct s_havok_sweep_endpoint
 {
 	unsigned short value;
@@ -101,7 +102,8 @@ struct s_havok_sweep_axis
 		unsigned short *first_slot, unsigned short *second_slot);
 };
 
-/* The key is the endpoint coordinate in a bounds search or the lower x slot in a batch sort. */
+/* Bounds searches and sorts of new endpoints use the endpoint coordinate as the key.
+   The sort that orders boxes for batch pair reporting uses the lower x slot instead. */
 struct s_havok_sweep_sort_entry
 {
 	unsigned short key;
@@ -148,7 +150,8 @@ struct s_havok_sweep_box_cast;
 class c_havok_sweep_cast_collector;
 struct s_havok_sweep_ray_bundle;
 
-/* The high bit of capacity tells the destructor to leave the index storage alone. */
+/* Stores the indices of boxes that span a grid boundary.
+   A set high bit in capacity tells the destructor to leave the index storage alone. */
 struct s_havok_sweep_grid_indices
 {
 	short *data;
@@ -192,11 +195,11 @@ class c_havok_axis_sweep : public c_sized_reference_base
 {
 public:
 	enum { _havok_memory_tag_sweep = 0x1c };
-	REFERENCED_NEW_WITH_RELEASE(_havok_memory_tag_sweep, void, havok_axis_sweep_free)
+	HAVOK_REFERENCED_NEW(_havok_memory_tag_sweep)
 
-		/* Build a three-axis sweep with 2^bits intervals along x. The two addresses point to world corners.
-		   More than eight bits overrun the endpoint storage. */
-	c_havok_axis_sweep(long bounds_minimum, long bounds_maximum, int bits);
+	/* Build a three-axis sweep with 2^bits intervals along x. The two addresses point to world corners.
+	   More than eight bits overrun the endpoint storage. */
+	c_havok_axis_sweep(long bounds_minimum_address, long bounds_maximum_address, int bits);
 	virtual ~c_havok_axis_sweep();
 
 	/* Add these offsets before scaling the world extent to 65532 steps. */
@@ -228,7 +231,8 @@ public:
 	virtual void insert_boxes(
 		s_havok_sweep_owner_array const *owners, s_havok_aabbs const *bounds, s_havok_sweep_pair_array *pairs);
 
-	/* Report lost overlaps before the last box fills the gap. */
+	/* Remove one box and report lost overlaps before the last box fills the gap.
+	   The removed owner's index stays unchanged. */
 	virtual void havok_sweep_remove_box(long *owner, s_havok_sweep_pair_array *pairs);
 
 	/* Remove at least one box. Report lost overlaps, clear the removed owners' indices and update
@@ -247,13 +251,15 @@ public:
 	/* Replace out with world bounds for every entry, including grid boxes and the sentinel. */
 	virtual void havok_sweep_get_all_bounds(s_havok_aabbs *out);
 
-	/* Read the current box number through the owner index and return its world bounds. */
+	/* Write the owner's world bounds to bounds. Read the current box number through index. */
 	virtual void havok_sweep_get_owner_bounds(long const *index, s_havok_bounds *bounds);
 
 	/* Append matching owner pairs with a null first owner for the query box. */
 	virtual void havok_sweep_query_bounds(s_havok_bounds const *bounds, s_havok_sweep_pair_array *pairs);
 
-	/* Write the rounded shift in world units to applied before clamping individual endpoints.
+	/* Shift the interior endpoints on all three axes by the requested world offset.
+	   Endpoints at 0 or 1 or at or above k_havok_sweep_max_coordinate stay fixed.
+	   Write the rounded shift in world units to applied before clamping individual endpoints.
 	   Each clamp appends an owner to clamped, possibly the same owner again or a tagged grid offset. */
 	virtual void shift_endpoints(__m128 const *offset, __m128 *applied, s_havok_clamped_owner_array *clamped);
 
@@ -265,7 +271,8 @@ public:
 	virtual void havok_sweep_cast_rays(
 		s_havok_sweep_ray_bundle const *rays, c_havok_sweep_cast_collector *collectors, long collector_stride);
 
-	/* Maximum bytes for the three endpoint lists, including their headers and sentinels. */
+	/* Returns the maximum number of bytes needed for the three endpoint lists.
+	   This includes their headers and sentinel endpoints. Grid boxes contribute no endpoints. */
 	virtual long maximum_endpoint_bytes() const;  /* c_havok_sweep_size_view reads just the two counts. */
 
 	/* Build sorted endpoint lists for casts through matching boxes, omitting grid cells.
@@ -307,7 +314,7 @@ extern __declspec(align(16)) const float g_havok_sweep_quantization_bias[k_havok
 extern __declspec(align(16)) const float g_havok_sweep_box_ceiling[k_havok_sweep_vector_size];
 extern __declspec(align(16)) const float g_havok_sweep_coordinate_floor[k_havok_sweep_vector_size];
 
-/* The bit arrays hold one bit for each box, 32 to a word. */
+/* Toggle or clear the bit for box id. The arrays hold one bit per box, 32 to a word. */
 inline void havok_sweep_toggle_bit(long *bits, long id)
 {
 	bits[id >> k_havok_sweep_word_shift] ^= 1 << (id & k_havok_sweep_word_mask);
@@ -321,6 +328,7 @@ inline void havok_sweep_clear_bit(long *bits, long id)
 /* Create and return a three-axis sweep between the two world corners at the supplied addresses.
    The requested number of x intervals rounds down to a power of two. Zero gives one interval
    and no grid boundaries. More than 256 intervals after rounding overrun the endpoint storage. */
-c_havok_world_broadphase *__cdecl havok_axis_sweep_create(long bounds_minimum, long bounds_maximum, int count);
+c_havok_world_broadphase *__cdecl havok_axis_sweep_create(
+	long bounds_minimum_address, long bounds_maximum_address, int count);
 
 #endif

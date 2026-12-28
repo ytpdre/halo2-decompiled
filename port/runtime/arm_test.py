@@ -31,6 +31,7 @@ import test_tools as tools  # noqa: E402
 
 LEFT_OUT = {
     "sse_fixup_test.cpp": "the PC's vector moves",
+    "crash_frames_test.cpp": "a PC program's calls and stack",
     "places_test.cpp": "it starts itself again, which a program in the emulator cannot",
     "log_test.cpp": "it ends in a crash, whose last line is then the emulator's own",
     "player_test.cpp": "it looks at how a PC's desktop starts a program",
@@ -78,7 +79,10 @@ class ArmTools:
         return self.link(cmd, log, more)
 
     def game_object(self, source, obj, level, log, defines=()):
-        """the two steps of the probe, with the defines that a test adds"""
+        """Compile a test as game code for ARM Linux and return the compiler result.
+        Keep the test's extra defines. The first step produces intermediate code with
+        Microsoft's data layout. The second turns it into a Linux object.
+        If the first step fails, return its result."""
         self.game_objects.add(obj)
         own = [word for word in self.probe.command(self.settings, source, self.out) if word != "-fsyntax-only"]
         words = own[:-1] + [word for word in defines if word not in own] + [level, own[-1]]
@@ -130,7 +134,8 @@ class ArmTools:
         return copy
 
     def common_objects(self, log):
-        """what every 64-bit program is linked with"""
+        """Compile the objects shared by all 64-bit ARM tests. Do nothing for 32-bit ARM.
+        Exit with the compiler's error message if a compilation fails."""
         for source in ("compat/msvc_runtime", "compat/not_x86/low_memory",
                        "compat/not_x86/host_test") if self.arm64 else ():
             done = self.run(["clang", "-O2", "-c", "port/" + source + ".c",
@@ -181,6 +186,7 @@ def main():
     import test_settings
     test_settings.own(ROOT / "build" / "port" / "runtime-root", rootless=())
     tests, log = load("runtime_test", "port/runtime/test.py"), []
+    del tests.LINUX_TEST_RUNS["memory_test.cpp"]        # its other run writes x86 code and crashes in it
     tools.OUT = ROOT / "build" / "port" / ("runtime-arm64" if args.arm64 else "runtime-arm")
     tools.OUT.mkdir(parents=True, exist_ok=True)
     if args.no_small_disk:

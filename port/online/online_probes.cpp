@@ -5,7 +5,12 @@
    it the game measures the way to another machine and gets the description of
    that machine's session. The port sends and answers probes itself, over one
    socket of its own. Copies of the port also find each other over that socket,
-   by a hello. */
+   by a hello.
+
+   Start at XNetQosLookup to follow a request or XNetQosListen to see what
+   a machine offers in reply. port_probes_run reads incoming datagrams,
+   completes targets and sends the next probes. port_hello announces this
+   copy to the others. */
 
 #ifdef PORT_ONLINE_NATIVE
 
@@ -51,13 +56,13 @@ struct port_lookup
 	BYTE *data;                                /* count slots of limit bytes */
 	DWORD limit;                               /* the data limit when it was made */
 	int count;
-	int sends;                                 /* the probes each target is to get */
-	int sent;                                  /* and those whose time has come */
+	int scheduled_rounds;                      /* one attempt per unfinished target in each round */
+	int rounds_started;                        /* includes rounds in which every send failed */
 	unsigned gap;                              /* milliseconds from one to the next */
 	bool data_only;                            /* no probes were asked for, only the data */
 	DWORD rate;
 	unsigned start;                            /* the host's clock when it began */
-	unsigned times[port_qos_probe_room];       /* the host's clock when each probe went out */
+	unsigned times[port_qos_probe_room];       /* the host's clock at the start of each round */
 	XNADDR to[port_qos_target_room];
 	XNKID kids[port_qos_target_room];          /* the key each target is asked under */
 	bool done[port_qos_target_room];
@@ -70,9 +75,13 @@ static DWORD port_last_lookup;                    /* for a host without a random
 static int port_qos_socket = -1;
 static unsigned long port_service_probes;   /* XNetQosServiceLookup's calls, for the trace */
 
-/* a probe: the lookup (4 bytes), the target, the probe, and whether it
-   asks for the data; an answer has the first six again, then what it says
-   of the data (a port_qos_data_*), the rate (4) and the data's size (2) */
+/* A probe and its reply share bytes 0 through 5. Bytes 0 through 3 hold
+   the lookup ID, byte 4 the target index and byte 5 the probe index.
+   In a probe, byte 6 asks for the session data when nonzero.
+   In a reply, byte 6 gives the data status (port_qos_data_*).
+   Both send zero in byte 7. A reply adds the rate in bytes 8 through 11
+   and the data size in bytes 12 and 13, followed by the data.
+   Numbers that span several bytes have the low byte first. */
 const int port_probe_size = 8;
 const int port_reply_size = 14;
 const BYTE port_qos_data_none = 0;             /* the machine has none, or was not asked */
@@ -116,12 +125,16 @@ static bool port_qos_open(void)
 	return false;
 }
 
-/* An answer with the session's data can be over 16 times as long as the probe
-   that asks for it, and a probe's sender can be made up, so somebody could
-   have this machine flood another. A machine gets the data at most
-   port_qos_data_most times in a row and then once in port_qos_data_time
-   milliseconds, and all machines together port_qos_all_most and one in
-   port_qos_all_time; an answer past that says "later". */
+/* The port limits replies that carry session data. Such a reply can be
+   over 16 times as long as the probe. Someone can fake the sender's
+   address and make this machine flood another.
+   Each remembered IPv4 address gets up to port_qos_data_most replies
+   in a row and earns one more every port_qos_data_time milliseconds.
+   The table holds port_qos_asker_room addresses. A new address takes
+   the place of the least recent one and starts with a full allowance.
+   All addresses together get up to port_qos_all_most replies in a row
+   and earn one more every port_qos_all_time milliseconds.
+   A reply past either limit says "later". */
 const unsigned port_qos_data_most = 16;
 const unsigned port_qos_data_time = 100;
 const unsigned port_qos_all_most = 256;
@@ -179,8 +192,7 @@ static void port_qos_answer(const port_net_frame *probe, const BYTE *body, const
 	reply[7] = 0;
 	port_write_le32(reply + 8, listener->rate);
 	DWORD size = data == port_qos_data_here ? listener->size : 0;
-	reply[12] = (BYTE)size;
-	reply[13] = (BYTE)(size >> 8);
+	port_write_le16(reply + 12, size);
 	memmove(reply + port_reply_size, listener->data, size);
 	port_net_frame frame;
 	XNADDR sender;
@@ -246,7 +258,7 @@ static void port_qos_measure(port_lookup *lookup, int target)
 	XNQOSINFO *info = &lookup->qos->axnqosinfo[target];
 	unsigned short trips[port_qos_probe_room];
 	int count = 0;
-	for (int probe = 0; probe < lookup->sent; probe++)
+	for (int probe = 0; probe < lookup->rounds_started; probe++)
 		if (lookup->answered[target][probe])
 			trips[count++] = lookup->trips[target][probe];
 	for (int i = 1; i < count; i++)
@@ -272,12 +284,16 @@ static void port_qos_finish(port_lookup *lookup, int target)
 	lookup->qos->cxnqosPending--;
 }
 
-/* an answer counts only under the key its target was asked under */
+/* Records a probe's first accepted answer in the target's result.
+   The key identifier must match the one used to ask that target.
+   Each answer updates the round trips and download rate. The first
+   session data that fits stays in the result. For a data-only request,
+   any accepted answer except "later" completes the target. */
 static void port_qos_record(const port_net_frame *frame, const BYTE *body, int size, unsigned now)
 {
 	port_lookup *lookup = port_find_lookup(port_read_le32(body));
 	int target = body[4], probe = body[5];
-	if (!lookup || target >= lookup->count || probe >= lookup->sent || lookup->done[target] ||
+	if (!lookup || target >= lookup->count || probe >= lookup->rounds_started || lookup->done[target] ||
 		lookup->answered[target][probe] || memcmp(&lookup->kids[target], frame->kid, sizeof(XNKID)) != 0)
 		return;
 	XNQOSINFO *info = &lookup->qos->axnqosinfo[target];
@@ -303,17 +319,20 @@ static void port_qos_record(const port_net_frame *frame, const BYTE *body, int s
 		port_qos_finish(lookup, target);
 }
 
-/* sends a lookup's next probe to every target when its time has come: one at
-   a time even after a long frame, since two at once would measure the same
-   moment. A target to which the host cannot send the first probe is done at
-   once, so a lookup without a network does not wait. A later probe that cannot
-   go out counts as lost */
+/* Sends the next probe to each unfinished target when it is due.
+   Even after a long frame, only one probe per target goes out at a time.
+   Two at once would measure the same moment.
+   If the first send fails, the target completes at once so a lookup
+   without a network does not wait. A later failed send uses up one
+   scheduled attempt. Only successful sends count toward the number
+   of answers the port waits for. */
 static void port_qos_send(port_lookup *lookup)
 {
 	unsigned now = port_net_milliseconds();
-	if (lookup->sent == lookup->sends || (lookup->sent && now - lookup->times[lookup->sent - 1] < lookup->gap))
+	if (lookup->rounds_started == lookup->scheduled_rounds ||
+		(lookup->rounds_started && now - lookup->times[lookup->rounds_started - 1] < lookup->gap))
 		return;
-	int probe = lookup->sent++;
+	int probe = lookup->rounds_started++;
 	lookup->times[probe] = now;
 	for (int target = 0; target < lookup->count; target++)
 	{
@@ -421,7 +440,8 @@ void port_probes_run(void)
 			if (lookup->done[target])
 				continue;
 			const XNQOSINFO *info = &lookup->qos->axnqosinfo[target];
-			if ((lookup->sent == lookup->sends && info->cProbesRecv >= info->cProbesXmit) || now - lookup->start >= port_qos_wait)
+			if ((lookup->rounds_started == lookup->scheduled_rounds && info->cProbesRecv >= info->cProbesXmit) ||
+				now - lookup->start >= port_qos_wait)
 				port_qos_finish(lookup, target);
 		}
 		port_qos_send(lookup);
@@ -494,8 +514,12 @@ int __stdcall XNetQosListen(const XNKID *kid, const BYTE *data, DWORD size, DWOR
 	return 0;
 }
 
-/* Starts a lookup of so many machines and sends its first probes: 0 with a result
-   that fills in as the answers come, or 1 with none. No probes: the data alone.
+/* Starts a lookup of count machines and sends the first probes. Returns
+   0 with a result that fills in as answers arrive, or 1 with no result.
+   A probe count of zero asks for session data alone. The port repeats
+   the request until it gets an answer other than "later", runs out of
+   attempts or reaches the time limit. A failed first send ends the
+   request for that machine at once.
    Only the key identifiers are used, not the keys. */
 int __stdcall XNetQosLookup(DWORD count, const XNADDR **addresses, const XNKID **kids, const XNKEY **keys,
 	DWORD zero4, DWORD zero5, DWORD zero6, DWORD probes, DWORD bits_per_second, DWORD zero9,
@@ -510,9 +534,9 @@ int __stdcall XNetQosLookup(DWORD count, const XNADDR **addresses, const XNKID *
 	if (!lookup)
 		return 1;
 	lookup->data_only = probes == 0;
-	lookup->sends = lookup->data_only ? (int)(port_qos_wait / port_qos_ask_time) :
+	lookup->scheduled_rounds = lookup->data_only ? (int)(port_qos_wait / port_qos_ask_time) :
 		probes > (DWORD)port_qos_probe_room ? port_qos_probe_room : (int)probes;
-	lookup->gap = lookup->data_only ? port_qos_ask_time : port_qos_send_time / (unsigned)lookup->sends;
+	lookup->gap = lookup->data_only ? port_qos_ask_time : port_qos_send_time / (unsigned)lookup->scheduled_rounds;
 	lookup->rate = bits_per_second;
 	for (int target = 0; target < lookup->count; target++)
 	{
@@ -533,21 +557,22 @@ int __stdcall XNetQosLookup(DWORD count, const XNADDR **addresses, const XNKID *
 	return 0;
 }
 
-/* The online service's probe, which reaches no one: its result is complete at
-   once, with one target that was not contacted.
+/* Returns 0 with a completed probe that contacts no one. Its result has
+   one target. Returns 1 if the caller supplies no result pointer or the
+   port cannot allocate a result, as XNetQosLookup does.
 
-   It must not fail. While a sign-in is connected and has no probe,
-   online_logon_update_qos_probe 0x2bb04e starts one (qos_service_lookup 0x7b5e0)
-   and waits for it. After a failure it would start another every frame with no
-   end, and the sign-in screen would wait for good. With this result the game
-   counts the probe as done, takes no measurement from it (qos_target_result
-   0x7b7b0 needs the contacted flag) and releases it
-   (online_logon_finish_qos_probe 0x2bb0e9). Without a measurement,
-   online_logon_finish_qos_probe skips the NAT type lookup.
+   An unreachable service must count as a completed probe. While a sign-in
+   is connected and has no probe, online_logon_update_qos_probe 0x2bb04e
+   starts one through qos_service_lookup 0x7b5e0 and waits for it.
+   If the call reports failure, the game tries again every frame and
+   the sign-in screen waits forever.
 
-   No sign-in of the port's gets connected (online_accounts.cpp), so the game does
-   not come here; online_native_test.cpp checks the answer. Without a free place
-   for a result the call fails, as XNetQosLookup does. */
+   The game takes no measurement because qos_target_result 0x7b7b0
+   requires the contacted flag. online_logon_finish_qos_probe 0x2bb0e9
+   releases the result and skips the NAT type lookup without a measurement.
+
+   No sign-in connects in online_accounts.cpp, so the game does not
+   reach this call. online_native_test.cpp checks the answer. */
 int __stdcall XNetQosServiceLookup(DWORD zero0, DWORD zero1, XNQOS **result)
 {
 	(void)zero0; (void)zero1;

@@ -1,12 +1,16 @@
-"""Steps in which players fight: what a shot, a strike or a life is worth by the variant's settings."""
+"""Test what shots, strikes and deaths are worth under the game's settings.
+Start with Fight.run for the fight itself. Its subclasses check kills, the points for them, friendly fire and shield
+damage. end_own_lives tests deaths by grenade, strike_for_spite the juggernaut's rule for the other players and
+fire_rounds ammunition."""
 import math
 
 from measures.game import (
     CARRIERS, JUGGERNAUT, SLAYER, Level, carries_something, in_hill, player_at, read_game, settings_of, trait_of,
     unit_of)
 from measures.layout import PROBE_MOST, TICKS
-from measures.walking import Walker, explore, feet
-from runner.gamepads import BUTTONS
+from measures.profile import FIRE, GRENADE, MELEE
+from measures.walking import Walker, button_for, explore, feet
+from runner.gamepads import PADS
 
 
 # ticks from the press that throws a grenade until it has surely gone off (45 after it left the hand)
@@ -28,6 +32,17 @@ def end_own_lives(probe, times):
         me = player_at(probe)
         unit = unit_of(probe, me) if me is not None else -1
         return Level(probe).carried(unit) if unit != -1 else None
+
+    def has_grenades():
+        """Check for grenades and keep the reading so a survivor can walk away from the throw site."""
+        nonlocal inventory
+        inventory = carried()
+        return inventory and sum(inventory[2])
+
+    def moved_away():
+        """Stop walking after death or once the player has left the throw site."""
+        return dead() or math.dist((carried() or inventory)[4], inventory[4]) > OTHER_GROUND
+
     while done < times and probe.now < most:
         yield probe.until(lambda: not dead(), 1500)
         yield probe.ticks(20)
@@ -37,17 +52,15 @@ def end_own_lives(probe, times):
             continue
         while not dead() and probe.now < most:
             yield from look_at_feet(probe, dead)
-            has = [None]
+            inventory = None
             # (a single look that finds none proves nothing)
-            yield probe.until(lambda: dead() or has.append(carried()) or has[-1] and sum(has[-1][2]), 30)
-            if dead() or not has[-1] or not sum(has[-1][2]):
+            yield probe.until(lambda: dead() or has_grenades(), 30)
+            if dead() or not inventory or not sum(inventory[2]):
                 break
             yield from throw_grenade(probe)
             yield probe.until(dead, GRENADE_OVER)
             if not dead():
-                place = has[-1][4]
-                yield from explore(probe, lambda: dead() or math.dist((carried() or has[-1])[4], place) > OTHER_GROUND,
-                                   probe.now + 20)
+                yield from explore(probe, moved_away, probe.now + 20)
         probe.pad_line("stick %s 0 0" % feet(probe)[0]["look"][0])
         if not dead():
             break
@@ -73,22 +86,33 @@ def look_at_feet(probe, dead):
 
 def throw_grenade(probe):
     """The step's player presses the button that throws one."""
-    throw = BUTTONS[feet(probe)[1]["actions"][6]]
+    throw = button_for(probe, GRENADE)
     probe.pad_line("down %s" % throw)
     yield probe.ticks(3)
     probe.pad_line("up %s" % throw)
 
 
-def points_of_a_strike(values, engine, points, ones, killer, victim):
-    """The points KILLER has for a life of VICTIM taken with a strike, (least, most), by the POINTS each player had: in
-    the first type one, and with setting 0x1c one more for the strike (an award of game_engine_player_death's) and one
-    for the life of the leader (c_kill_scoring_engine::on_player_kill, which asks once the killer has its first point;
-    who shares the lead is one by the other counts). In the juggernaut's one for a juggernaut (ONES), and between two
-    who are none -1 with setting 0x44, else nothing."""
+def juggernauts_of(got):
+    """The players of the game GOT (read_game's) who are juggernauts now, none in another type."""
+    if not got or settings_of(got)[1] != JUGGERNAUT:
+        return []
+    return [i for i in got["players"] if got["juggernauts"] >> i & 1]
+
+
+def points_of_a_strike(values, engine, points, juggernauts, killer, victim):
+    """Return the minimum and maximum points KILLER earns for killing VICTIM with a strike.
+    POINTS gives each player's score before the kill. A kill normally earns one point.
+    In Slayer with setting 0x1c, game_engine_player_death adds a point for the strike.
+    c_kill_scoring_engine::on_player_kill checks the lead after the killer gets the first point.
+    Killing the sole leader earns another point. If the victim shares the lead, accept either total.
+    In Juggernaut, JUGGERNAUTS lists the players with that role. Killing one earns nothing. A juggernaut earns one point
+    for killing anyone else. Between two other players the killer loses one point with 0x44, otherwise none."""
     if engine == JUGGERNAUT:
-        if victim in ones:
-            return 0, 0             # (it is one from then on)
-        return (1, 1) if killer in ones else (-1, -1) if values[0x44] else (0, 0)
+        if victim in juggernauts:
+            return 0, 0             # The killer becomes a juggernaut.
+        if killer in juggernauts:
+            return 1, 1
+        return (-1, -1) if values[0x44] else (0, 0)
     if engine != SLAYER or not values[0x1c]:
         return 1, 1
     now = dict(points)
@@ -97,70 +121,27 @@ def points_of_a_strike(values, engine, points, ones, killer, victim):
     return 2 + (not ahead and not level), 2 + (not ahead)
 
 
-def strike_for_points(probe, times, spites=False):
-    """The player at the step's gamepad takes TIMES lives with strikes, the leader's if another player leads alone,
-    and what it has for them; with SPITES one of the two who are no juggernaut takes the other's."""
-    got, kept = read_game(probe.mem, probe.at), probe.pad
-    values, engine = settings_of(got)
-
-    def ones(now):
-        return [i for i in now["players"] if engine == JUGGERNAUT and now["juggernauts"] >> i & 1]
-    held = []           # who was a juggernaut, each time that changed: [tick, players]
-
-    def role():
-        """The juggernauts at this look, or None in a moment without a game."""
-        now = read_game(probe.mem, probe.at)
-        if now and now["going"] == 1 and (not held or held[-1][1] != ones(now)):
-            held.append([probe.tick, ones(now)])
-        return ones(now) if now else None
-    if spites:          # (the game draws one by lot once somebody plays)
-        most = probe.now + 20
-        yield lambda: role() or probe.now > most
-        yield probe.ticks(30, role)
-        got = read_game(probe.mem, probe.at)
-        others = sorted(i for i in got["players"] if i not in ones(got))
-        probe.pad = got["players"][others[0]]["local"] if others else kept
-    me, points = player_at(probe), dict((i, p["score"]) for i, p in got["players"].items())
-
-    def of(now, player):
-        role()
-        if spites:
-            return player not in ones(now)
-        best = sorted(((p["score"], i) for i, p in now["players"].items()), reverse=True)
-        leader = best[0][1] if len(best) > 1 and best[0][0] > best[1][0] else None
-        return leader in (None, me, player)
-
-    def judge(taken):
-        now, had, asks = read_game(probe.mem, probe.at), dict(points), [0, 0]
-        for victim in taken:
-            # (the role as it was before that death gave it to another)
-            died = (next((d["tick"] for d in reversed(probe.seen.games[-1]["deaths"]) if d["player"] == victim),
-                         probe.tick)
-                    if probe.seen.games else probe.tick)
-            each = points_of_a_strike(values, engine, had,
-                                      next((who for tick, who in reversed(held) if tick < died), []), me, victim)
-            asks = [a + b for a, b in zip(asks, each)]
-            had[me] += each[0]
-        has = now["players"][me]["score"] - points[me] if now and me in now["players"] else None
-        setting = 0x44 if engine == JUGGERNAUT else 0x1c
-        return [(
-            "the points", "setting 0x%x %s: %s" % (setting, "on" if values.get(setting) else "off",
-                                                   "%d" % asks[0] if asks[0] == asks[1] else "%d to %d" % tuple(asks)),
-            "%s for %d li%s of player%s %s, with %s before%s" %
-            (has, len(taken), "fe" if len(taken) == 1 else "ves", "" if len(taken) == 1 else "s",
-             " ".join(str(v + 1) for v in taken) or "none", " ".join("%d" % points[i] for i in sorted(points)),
-             ", the juggernaut player " + ", then ".join(" ".join(str(i + 1) for i in who) or "none" for _, who in held)
-             if spites else ""),
-            bool(taken) and has is not None and asks[0] <= has <= asks[1])]
-    yield from FightForLives(probe, times, strikes=True, attacks=of, judge=judge).run()
+def strike_for_spite(probe, times):
+    """One of the two players who are not a juggernaut takes TIMES lives of the other, whoever's step it is."""
+    def juggernauts():
+        return juggernauts_of(read_game(probe.mem, probe.at))
+    kept, most = probe.pad, probe.now + 20          # (the game draws one by lot once somebody plays)
+    yield lambda: juggernauts() or probe.now > most
+    yield probe.ticks(30)
+    got, current = read_game(probe.mem, probe.at), juggernauts()
+    others = sorted(i for i in got["players"] if i not in current)
+    if others:
+        probe.pad = got["players"][others[0]]["local"]
+    yield from FightForPoints(probe, times, spites=True).run()
     probe.pad = kept
 
 
 def fire_rounds(probe, seconds):
-    """The player at the step's gamepad fires for so many SECONDS, or until its weapon is loaded again; the rounds left
-    over then go down by those. A juggernaut's do as well with setting 0x46, but weapon_get_reserve_rounds answers with
-    the most its weapon takes, so it goes on until one is loaded with nothing left over."""
-    fire = BUTTONS[feet(probe)[1]["actions"][7]]
+    """Fire for up to SECONDS and check where the rounds for a reload come from.
+    Normally, stop at the first reload and check that the reserve decreases.
+    A juggernaut with setting 0x46 also uses up the reserve, but weapon_get_reserve_rounds
+    reports the weapon's full capacity. Keep firing until the weapon reloads from an empty reserve."""
+    fire = button_for(probe, FIRE)
     got, me, level = read_game(probe.mem, probe.at), player_at(probe), Level(probe)
     unit = got["players"][me]["unit"]
     values, engine = settings_of(got)
@@ -185,17 +166,19 @@ def fire_rounds(probe, seconds):
 
 
 class Fight:
-    """The player at the step's gamepad goes to the nearest other player it may attack, one of another team if there
-    is one, which comes to meet it, and fires and strikes at it until the fight is over. The kinds of fight below say
-    who strikes only, who stays put, when it is over and what came of it."""
+    """Move the step's player toward the nearest eligible target and attack with shots and strikes.
+    If another team is in the game, wait for an eligible opponent instead of attacking a teammate.
+    A local target comes to meet the attacker unless the fight calls for it to stay put.
+    The subclasses below decide who can only strike, who stays put, when to stop and what to check."""
 
     CLOSE = False           # whether it is fired from close by only, to keep hills and walls out of the way
-    LOOK_TICKS = 4          # the ticks between two looks
+    FIRE_TICKS = 4          # ticks credited per firing interval, even when checking hits more often
+    LOOK_TICKS = FIRE_TICKS
     LAST_TICKS = 5          # and after the last one, until the verdicts are read
 
     def __init__(self, probe, times):
         self.probe, self.times, self.walkers = probe, times, {}
-        self.fire, self.melee = (BUTTONS[feet(probe)[1]["actions"][n]] for n in (7, 4))
+        self.fire, self.melee = button_for(probe, FIRE), button_for(probe, MELEE)
         self.lives, self.taken, self.units_before = 0, [], {}      # the others' lives that ended, and whose they were
         self.points_before, self.who = None, None
         # seconds of fire; whether the button is down; the last strike's tick
@@ -217,7 +200,11 @@ class Fight:
         raise NotImplementedError
 
     def run(self):
-        """The fight, a generator of waits, and its verdicts."""
+        """Run the fight and report its verdicts through the probe.
+        Count deaths, choose the nearest eligible target, read both players,
+        move into range and attack. Yield waits between readings until the
+        fight ends or time runs out. Stop the walkers and release the fire
+        button before the final wait and the verdicts."""
         probe, most = self.probe, self.probe.now + PROBE_MOST - 20
         while not self.is_over() and probe.now < most:
             got, me = read_game(probe.mem, probe.at), player_at(probe)
@@ -231,7 +218,7 @@ class Fight:
                 continue
             if self.points_before is None:
                 self.points_before = got["players"][me]["score"]
-            self.fired += 4 / TICKS if self.firing else 0
+            self.fired += self.FIRE_TICKS / TICKS if self.firing else 0
             if self.CLOSE and self.is_over():
                 break
             self.count_lives(got, me)
@@ -283,7 +270,7 @@ class Fight:
         """Walks the two towards each other; how far the player's view is off its next heading, or None."""
         probe, local, mine, there = self.probe, got["players"][self.who]["local"], units[me][4], units[self.who][4]
         for pad in (probe.pad, local):
-            if 0 <= pad < 4 and pad not in self.walkers:
+            if 0 <= pad < PADS and pad not in self.walkers:
                 self.walkers[pad] = Walker(probe, pad)
         apart_yet = far > 8                     # (then they come by a way that is known, if there is one)
         for walker in self.walkers.values():
@@ -316,32 +303,84 @@ class Fight:
 
 
 class FightForLives(Fight):
-    """Fights for a count of TIMES lives, using the player's score gain to catch deaths missed as a round ends.
-    With STRIKES the player only strikes. ATTACKS(game, player) says whom it may attack.
-    JUDGE receives the list of other players seen to lose their lives and returns the verdicts for them."""
+    """Fights for a count of TIMES lives, using the player's score gain to catch deaths missed as a round ends."""
 
     LAST_TICKS = 15         # (a point comes some ticks after the life)
-
-    def __init__(self, probe, times, strikes=False, attacks=None, judge=None):
-        super().__init__(probe, times)
-        self.strikes, self.attacks, self.judge = strikes, attacks, judge
 
     def is_over(self):
         return self.lives >= self.times
 
-    def may_attack(self, got, player):
-        return self.attacks is None or self.attacks(got, player)
+    def verdicts(self):
+        return [("kills", "%d" % self.times, "%d" % self.lives, self.is_over())]
+
+
+class FightForPoints(FightForLives):
+    """Takes the lives with strikes only, and checks what the player has for them. They are the leader's, if another
+    player leads alone. With SPITES they are those of a player who is not a juggernaut."""
+
+    def __init__(self, probe, times, spites=False):
+        super().__init__(probe, times)
+        got = read_game(probe.mem, probe.at)
+        self.spites, self.me = spites, player_at(probe)
+        self.values, self.engine = settings_of(got)
+        self.points = dict((i, p["score"]) for i, p in got["players"].items())      # before the fight
+        self.roles = []         # who was a juggernaut, each time that changed: [tick, players]
 
     def strikes_only(self, got, me):
-        return self.strikes
+        return True
+
+    def may_attack(self, got, player):
+        juggernauts = juggernauts_of(got)
+        if not self.roles or self.roles[-1][1] != juggernauts:
+            self.roles.append([self.probe.tick, juggernauts])
+        if self.spites:
+            return player not in juggernauts
+        best = sorted(((p["score"], i) for i, p in got["players"].items()), reverse=True)
+        leader = best[0][1] if len(best) > 1 and best[0][0] > best[1][0] else None
+        return leader in (None, self.me, player)
+
+    def juggernauts_before_death(self, victim):
+        """Who had the role before VICTIM's last death, which may have given it to another."""
+        games = self.probe.seen.games
+        died = next((d["tick"] for d in reversed(games[-1]["deaths"] if games else []) if d["player"] == victim),
+                    self.probe.tick)
+        return next((who for tick, who in reversed(self.roles) if tick < died), [])
+
+    def points_due(self):
+        """What the lives it took are worth together, (least, most)."""
+        had, least, most = dict(self.points), 0, 0
+        for victim in self.taken:
+            each = points_of_a_strike(self.values, self.engine, had, self.juggernauts_before_death(victim), self.me,
+                                      victim)
+            had[self.me] += each[0]
+            least, most = least + each[0], most + each[1]
+        return least, most
+
+    def whose_lives(self):
+        """The players whose lives it took, in words, with the points and the roles there were."""
+        words = "%d li%s of player%s %s, with %s before" % (
+            len(self.taken), "fe" if len(self.taken) == 1 else "ves", "" if len(self.taken) == 1 else "s",
+            " ".join(str(i + 1) for i in self.taken) or "none",
+            " ".join("%d" % self.points[i] for i in sorted(self.points)))
+        if not self.spites:
+            return words
+        return words + ", the juggernaut player " + ", then ".join(
+            " ".join(str(i + 1) for i in who) or "none" for _, who in self.roles)
 
     def verdicts(self):
-        return ([("kills", "%d" % self.times, "%d" % self.lives, self.is_over())] +
-                (self.judge(self.taken) if self.judge else []))
+        now, (least, most) = read_game(self.probe.mem, self.probe.at), self.points_due()
+        has = now["players"][self.me]["score"] - self.points[self.me] if now and self.me in now["players"] else None
+        setting = 0x44 if self.engine == JUGGERNAUT else 0x1c
+        return super().verdicts() + [(
+            "the points", "setting 0x%x %s: %s" % (setting, "on" if self.values.get(setting) else "off",
+                                                   "%d" % least if least == most else "%d to %d" % (least, most)),
+            "%s for %s" % (has, self.whose_lives()),
+            bool(self.taken) and has is not None and least <= has <= most)]
 
 
 class FightWithoutHarm(Fight):
-    """Until it has fired for so many seconds, which must do the other no harm."""
+    """Check that friendly fire leaves the target unharmed for TIMES seconds of firing.
+    Stop early and fail if the target's body vitality falls below 0.99 or another player loses a life."""
 
     CLOSE = True
 

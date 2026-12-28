@@ -83,7 +83,8 @@ static void sleeps(int i, uint64_t until)
 	threads[i].turn = ++turns;
 }
 
-/* Under the lock, which is given back while the thread waits. */
+/* Wait until the scheduler selects this thread to run.
+   The caller holds the lock on entry and return. The wait releases it temporarily. */
 static void wait_for_turn(void)
 {
 	while (threads[me].place != running)
@@ -144,7 +145,7 @@ int __wrap_pthread_create(pthread_t *thread, const pthread_attr_t *attributes, v
 	if (host_clock)
 		return __real_pthread_create(thread, attributes, start, given);
 	pthread_mutex_lock(&lock);
-	for (i = 0; i < most_threads && threads[i].place != unused; ++i)
+	for (i = 1; i < most_threads && threads[i].place != unused; ++i)
 		;
 	if (i == most_threads) {
 		fputs("film clock: more threads than it has room for\n", stderr);
@@ -167,8 +168,8 @@ int __wrap_pthread_join(pthread_t thread, void **result)
 	if (host_clock)
 		return __real_pthread_join(thread, result);
 	pthread_mutex_lock(&lock);
-	for (i = 0; i < most_threads; ++i)
-		if (threads[i].place != unused && i != 0 && pthread_equal(threads[i].thread, thread))
+	for (i = 1; i < most_threads; ++i)
+		if (threads[i].place != unused && pthread_equal(threads[i].thread, thread))
 			break;
 	if (i < most_threads && threads[i].place != ended) {
 		threads[me].place = joining;

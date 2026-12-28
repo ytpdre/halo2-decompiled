@@ -1,5 +1,5 @@
 /* A component keeps a list of impacts for sounds and effects. A vehicle can release the impacts
-   of one friction point when it loses contact. */
+   of one friction point when it loses contact. A friction point is a ground contact such as a wheel. */
 
 #ifndef HAVOK_COMPONENT_IMPACT_LIST_H
 #define HAVOK_COMPONENT_IMPACT_LIST_H
@@ -38,15 +38,17 @@ static inline long havok_impact_list_count(long list_index)
 	return list_index == NONE ? 0 : havok_impact_list_get(list_index)->count;
 }
 
-/* Allocates the list on first use and appends without checking capacity.
-   Call havok_component_impact_make_room first. */
+/* Appends an impact index to the component's list. Allocates the list on first use.
+   Call havok_component_impact_make_room first because this function does not check capacity. */
 void __fastcall havok_component_impact_add(s_havok_component *component, long impact_index);
 
 /* Releases one reference to each impact of this friction point with a positive count.
-   The shared sound pass sets preserve to skip the scan. */
+   Friction points with the same pair of materials can share a sound. When updating that sound,
+   the caller sets preserve to skip the scan. */
 void __fastcall vehicle_release_contact_impacts(long const *object_index, long friction_point_index, bool preserve);
 
-/* A walk over the components that have impacts. */
+/* Walks the physics components to assign impacts to contacts and joints that lack them.
+   A component can have no impact list yet. */
 struct s_impact_component_iterator
 {
 	s_havok_component *component;

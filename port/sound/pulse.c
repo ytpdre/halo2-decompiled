@@ -67,9 +67,10 @@ static void unload(void)
     library = NULL;
 }
 
-/* A turn of the loop in a wait that ends at a time (in milliseconds): 0 when it
-   is over. The library's own wait has no end to set, so this one looks a
-   millisecond apart. */
+/* Runs the server loop once without waiting for work.
+   Returns true if the loop succeeds and the clock is still before
+   END_MS, the deadline in milliseconds. The library's own wait has
+   no deadline, so sleep for one millisecond when the loop is idle. */
 static int turn_until(uint64_t end_ms)
 {
     const struct timespec pause = {0, 1000000};
@@ -87,7 +88,7 @@ struct sink_answer { int done; unsigned speakers; };
 
 static int has(const struct pa_channel_map *map, int position)
 {
-    for (unsigned i = 0; i < map->channels && i < 32; ++i)
+    for (unsigned i = 0; i < map->channels && i < sizeof(map->map) / sizeof(map->map[0]); ++i)
         if (map->map[i] == position)
             return 1;
     return 0;
@@ -136,11 +137,13 @@ unsigned sound_pulse_speakers(void)
    (sound_host_reserve), so the queue's own idle time tells when the
    server ran dry. */
 
-/* The server has told how long the frames written take to play. That was so
-   when it was asked, or very soon after: the answer may have lain here since,
-   as the loop turns during writes and the final drain. The library's own reckoning between
-   two answers is not used: it wanders by tens of milliseconds with a server
-   that takes its frames in large pieces, as PipeWire does. */
+/* Updates the estimated time when the last frame plays if the timing
+   query succeeds. Clears the outstanding request even if the query fails.
+   Add the reported delay to the time of the request. The delay applies
+   then or shortly afterward, but the answer may wait until a write or
+   the final drain runs the loop. The library's estimate between answers
+   can drift by tens of milliseconds when the server takes large groups
+   of frames, as PipeWire does. */
 static void timing_told(struct pa_stream *playing, int good, void *unused)
 {
     uint64_t us;

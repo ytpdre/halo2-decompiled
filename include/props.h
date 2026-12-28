@@ -1,4 +1,4 @@
-/* These records describe what AI actors know about objects and swarms.
+/* These records describe what AI actors know about objects and swarms, called props.
    Start with s_prop_datum, one actor's reference to a prop. The actor's list starts at
    first_prop_ref_index. Each reference links to an s_ai_prop shared by the group of actors
    (the clump). For an object the actor follows closely, it also links to an s_prop_tracking
@@ -150,8 +150,9 @@ enum
 	_prop_being_reacquired = 4
 };
 
-/* The clump and individual trackers keep snapshots of the object. Motion comes from its
-   outermost parent. The sight point and torso marker belong to the object itself.
+/* The clump and individual trackers keep snapshots of the object. The position, sight
+   point and torso marker belong to the object itself. Its outermost parent supplies
+   the velocity and the location in the level.
    s_prop_state_view in slot_handler.h reads only the height of the sight point. */
 struct s_actor_object_observation
 {
@@ -178,7 +179,7 @@ struct s_actor_object_observation
 		struct
 		{
 			point3f path_point;
-			short output_index; /* Path node binding, or NONE for world coordinates. */
+			short binding_index; /* Selects the object node the point follows, or NONE for world coordinates. */
 			byte unknown56[2];
 		};
 	};
@@ -210,7 +211,7 @@ CHECK_OFFSET(s_actor_object_observation, sight_point, 0x30);
 CHECK_OFFSET(s_actor_object_observation, vehicle_index, 0x3c);
 CHECK_OFFSET(s_actor_object_observation, sector_index, 0x44);
 CHECK_OFFSET(s_actor_object_observation, path_position, 0x48);
-CHECK_OFFSET(s_actor_object_observation, output_index, 0x54);
+CHECK_OFFSET(s_actor_object_observation, binding_index, 0x54);
 CHECK_OFFSET(s_actor_object_observation, is_path_location_valid, 0x58);
 CHECK_OFFSET(s_actor_object_observation, has_target_priority_bonus, 0x67);
 CHECK_OFFSET(s_actor_object_observation, depleted_body_ticks, 0x5c);
@@ -232,7 +233,7 @@ struct s_prop_tracking_view
 	long last_detection_time;
 	long last_seen_time;
 	long first_seen_time;
-	byte last_seen_position[sizeof(s_path_node_position)]; /* Ground point of the root at last sight. */
+	s_path_node_position last_seen_position; /* Ground point of the root at last sight. */
 	short attacker_age_ticks; /* NONE after the recent attack expires. */
 	bool is_recent_attacker;
 	byte unknown2b;
@@ -248,8 +249,8 @@ struct s_prop_tracking_view
 	byte unknown4d[3];
 	long unreachable_time; /* Tick of the failed approach, NONE when clear. */
 	real enemy_attention;
-	real weighted_damage_taken;
-	real unknown5c; /* Set to zero when tracking starts, never read. */
+	real weighted_damage_from_prop; /* Damage the actor takes from this prop. Hits from players count one fifth as much. */
+	real unused_tracking_value; /* Set to zero when tracking starts, never read. */
 	real strength_advantage;
 	bool is_approaching;
 	byte unknown65;
@@ -286,6 +287,7 @@ CHECK_OFFSET(s_prop_tracking_view, auditory_detection_level, 0x2);
 CHECK_OFFSET(s_prop_tracking_view, event_detection_level, 0x4);
 CHECK_OFFSET(s_prop_tracking_view, visible_ticks, 0x8);
 CHECK_OFFSET(s_prop_tracking_view, last_detection_time, 0xc);
+CHECK_OFFSET(s_prop_tracking_view, last_seen_position, 0x18);
 CHECK_OFFSET(s_prop_tracking_view, attacker_age_ticks, 0x28);
 CHECK_OFFSET(s_prop_tracking_view, direction_to_object, 0x2c);
 CHECK_OFFSET(s_prop_tracking_view, distance_category, 0x38);
@@ -347,8 +349,8 @@ struct s_ai_prop
 		byte ignored_flag;
 	};
 	byte unknown27;
-	real damage_taken;
-	real damage_dealt;
+	real damage_from_clump; /* Damage the prop takes from members of the clump. */
+	real damage_to_clump; /* Damage the prop deals to members of the clump. Each report adds at most 1. */
 	byte was_enemy_seen;
 	byte was_gaze_acknowledged;
 	bool was_search_start_announced;
@@ -384,8 +386,8 @@ CHECK_OFFSET(s_ai_prop, hostile_flag, 0x23);
 CHECK_OFFSET(s_ai_prop, player_controlled_flag, 0x25);
 CHECK_OFFSET(s_ai_prop, is_ignored, 0x26);
 CHECK_OFFSET(s_ai_prop, ignored_flag, 0x26);
-CHECK_OFFSET(s_ai_prop, damage_taken, 0x28);
-CHECK_OFFSET(s_ai_prop, damage_dealt, 0x2c);
+CHECK_OFFSET(s_ai_prop, damage_from_clump, 0x28);
+CHECK_OFFSET(s_ai_prop, damage_to_clump, 0x2c);
 CHECK_OFFSET(s_ai_prop, was_gaze_acknowledged, 0x31);
 CHECK_OFFSET(s_ai_prop, was_enemy_seen, 0x30);
 CHECK_OFFSET(s_ai_prop, state.sample_ticks, 0x58);
@@ -399,7 +401,7 @@ struct s_prop_datum
 	byte unknown02[2];
 	long actor_index;
 	long prop_index;
-	short sight_check_priority; /* Grows on ticks without a full sight check. */
+	short sight_check_priority; /* Grows until the actor selects this prop for a sight check. Selection resets it to zero. */
 	byte unknown0e[2];
 	real notice_progress; /* Reaching 1 triggers notice. Shared awareness can skip the wait. */
 	long tracking_index; /* NONE when the actor has no private tracking record. */
@@ -447,9 +449,9 @@ CHECK_SIZE(s_prop_tracking, 0x124);
 CHECK_OFFSET(s_prop_tracking, state, 0x4);
 CHECK_OFFSET(s_prop_tracking, view, 0x70);
 
-/* A prop type, indexed by s_prop_datum::type. sight_priority_increment is the priority gained on ticks
-   without a full sight check. Types with tracking_mode _prop_track_by_priority compete for
-   the actor's eight tracking slots. */
+/* A prop type, indexed by s_prop_datum::type. The actor adds sight_priority_increment each tick
+   it does not select this prop for a sight check. The current target gets an extra increase.
+   Types with tracking_mode _prop_track_by_priority compete for the actor's eight tracking slots. */
 struct s_prop_type_entry
 {
 	short id;
@@ -501,8 +503,10 @@ CHECK_SIZE(s_actor_prop_view, sizeof(s_actor_view));
 
 extern s_prop_type_entry g_ai_prop_types_table[_prop_kind_immediate_notice + 1];
 
-/* These four lookups assume a live index. They skip the salt and range checks of record_pool_lookup. */
-/* A macro and not a function, to match the original's code in actor_find_known_prop,
+/* These four lookups return a pointer to a shared prop, an actor's reference to it,
+   a tracking record or the part of an actor record used by the prop code.
+   Each requires a live index. They skip the salt and range checks of record_pool_lookup.
+   prop_get is a macro rather than a function to match the original's code in actor_find_known_prop,
    actor_resolve_object_prop and clump_on_object_deleted. */
 #define prop_get(prop_index) \
 	((s_ai_prop *)(g_props->data + ((prop_index) & k_record_pool_index_mask) * sizeof(s_ai_prop)))

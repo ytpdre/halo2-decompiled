@@ -26,7 +26,7 @@ public:
 	void release();
 };
 
-/* A collidable releases its property storage on destruction. */
+/* A world object releases its property storage on destruction. */
 struct s_havok_owned_property_array : public c_havok_object_property_array
 {
 	~s_havok_owned_property_array()
@@ -67,7 +67,6 @@ struct s_havok_world_collidable
 	s_havok_collidable_body body;
 	s_havok_broadphase_filter_info info;
 	void *owner;
-	s_havok_owned_property_array elements;
 
 	__forceinline s_havok_world_collidable() : body(0), owner(0) {}
 	s_havok_world_collidable(c_havok_referenced_object *shape, long broadphase_type)
@@ -76,8 +75,9 @@ struct s_havok_world_collidable
 	}
 };
 
-/* c_havok_world_object separates the handle and property list. This constructor groups
-   them in the collidable and takes the broad phase type from the description. */
+/* A world object view that groups the broad-phase handle, filter and owner inside collidable.
+   c_havok_world_object in havok_world_object.h separates the handle and keeps the filter and owner with
+   the property list instead. The description constructor takes the broad-phase type from the description. */
 class c_havok_world_shape_owner : public c_reference_object
 {
 public:
@@ -85,11 +85,13 @@ public:
 	   It then calls havok_world_object_apply_properties for the remaining settings. */
 	c_havok_world_shape_owner(s_havok_world_object_description const *description);
 
-	/* A query volume starts without a shape and uses broad-phase type 2. */
+	/* Initializes a shape owner outside any world with no shape, as used by a query volume.
+	   Sets the broad-phase type to k_havok_broadphase_volume_kind (2). */
 	__forceinline c_havok_world_shape_owner() : world(0) {}
 
 	long world; /* Zero until the object joins a world. */
 	s_havok_world_collidable collidable;
+	s_havok_owned_property_array elements;
 
 	/* Drop the shape reference before releasing the property array. If the last reference goes,
 	   shapes in the map's tag data keep a count of one. Other shapes are destroyed. */

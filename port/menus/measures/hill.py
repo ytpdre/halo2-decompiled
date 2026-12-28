@@ -1,16 +1,18 @@
 """{game stands N}: a player walks into the hill and stands there: who has points for it, and whether it hides."""
 import math
 
-from measures.game import HILL_HIDES, Level, has_teams, in_hill, player_at, read_game, settings_of
+from measures.game import (
+    CARRIED_POSITION, HILL_HIDES, Level, check_camouflage, has_teams, in_hill, player_at, read_game, settings_of)
 from measures.layout import PROBE_MOST, TICKS
 from measures.walking import Walker
 
 
 def hill_points(values, teams, sides, inside, seconds):
-    """The points each player of SIDES (player: team) must have made in so many SECONDS in which those INSIDE stood in
-    the hill, one lot for each that is counted together: ((players), points). hill_update_scores: a point a second; with
-    setting 0x26 only while a single side is in it; of a team in it one player at a time has the point, and each with
-    0x27."""
+    """Return pairs of (player numbers, expected total points) for SECONDS with the same players INSIDE the hill.
+    SIDES maps each player to a team. Players outside the hill earn nothing.
+    hill_update_scores awards one point per second. With 0x26, only a single uncontested side scores.
+    Without teams, each player scores separately. On a team, one player at a time earns the point,
+    so check their combined score. With 0x27, each teammate inside earns a point separately."""
     apart = [[i] for i in sorted(inside)] if not teams else [
         [i for i in sorted(inside) if sides[i] == t] for t in sorted(set(sides[i] for i in inside))]
     counts = 0 if values[0x26] and len(apart) > 1 else 1
@@ -20,8 +22,9 @@ def hill_points(values, teams, sides, inside, seconds):
 
 
 def walk_into_hill(probe, most):
-    """The player at the step's gamepad walks into the hill, and well away from its edge, for the other player may push.
-    Gives its number once it stands there, or None when it did not by MOST or the game is over."""
+    """Walk the step's player into the hill and aim well inside the edge because another player may push.
+    Stop trying at MOST or when the game ends. Return the player number if the last reading
+    shows the player in the hill, or None otherwise."""
     walker = Walker(probe, probe.pad)
     while probe.now < most:
         got, me = read_game(probe.mem, probe.at), player_at(probe)
@@ -32,10 +35,11 @@ def walk_into_hill(probe, most):
         if mine is None:
             yield probe.ticks(10)
             continue
+        position = mine[CARRIED_POSITION]
         middle = got["middle"]
-        if in_hill(got, me) and math.dist(mine[4][:2], middle[:2]) < 0.6 * middle[3]:
+        if in_hill(got, me) and math.dist(position[:2], middle[:2]) < 0.6 * middle[3]:
             break
-        walker.step(mine[4], middle[:3], 0.3)
+        walker.step(position, middle[:3], 0.3)
         yield probe.ticks(4)
     walker.stop()
     return me if got and me in got["players"] and in_hill(got, me) else None
@@ -86,5 +90,4 @@ def judge_hiding(got, body):
     values, _ = settings_of(got)
     hides = bool(values[HILL_HIDES] or values[0x15])
     return ("camouflage in the hill", "setting 0x%x %s" % (HILL_HIDES, "on" if values[HILL_HIDES] else "off"),
-            "%.2f" % body[1] if body else "no player",
-            body is not None and (body[1] > 0.5 if hides else body[1] < 0.05))
+            *check_camouflage(body, hides))

@@ -1,4 +1,7 @@
-"""Running the Linux program: its start, its time limit, Ctrl+C and its end."""
+"""Start the Linux program and follow it until it exits, reaches its time limit or gets Ctrl+C.
+
+Start with Run.go. Run.watch_to_the_end collects output and samples while Run.wait watches for exit
+or an interrupt. Run.end records the threads and stops the program when the wait ends early."""
 
 import os
 import resource
@@ -8,14 +11,17 @@ import threading
 import time
 
 from .common import environment, find_tool
-from .progress import ProgressReader
+from .progress import ProgressReader, child_ids
 from .run_endings import TIME_GRACE, TIME_SIGNAL
-from .run_files import TRACE_CALLS
+from .run_files import TRACE_CALLS, TRACE_STRING_BYTES
 from .run_threads import SNAPSHOT_TRIES, read_maps, stop_and_snapshot, thread_census, thread_snapshot
 from .streams import stream_readers
 from .tag_folder import HELD
 
 WAIT_STEP = 0.25                # how often a run's wait looks for its end and for a noted Ctrl+C
+CLEANUP_WAIT_SECONDS = 5
+READER_JOIN_SECONDS = 5
+SNAPSHOT_RETRY_SECONDS = 0.02
 STACK_LIMIT_LEAST = 64          # KB: the least --stack-limit
 PR_SET_PDEATHSIG = 1            # prctl's option for the signal a process gets when its parent ends
 
@@ -86,8 +92,10 @@ def ends_with_link(env, first):
 
 
 def started_image(cmd, cwd, env, first=None):
-    """Start the child with terminal interrupts ignored and return its Popen object.
-    ends_with_link arranges what happens if link.py dies. first runs in the child before the program starts."""
+    """Start the child and return its Popen object.
+    On the main thread, ignore Ctrl+C so the child inherits that setting, then restore the parent's handler.
+    Other threads leave the handler unchanged. ends_with_link arranges what happens if link.py dies.
+    first runs in the child before the program starts."""
     held = hold_interrupt()
     env = dict(environment(), **(env or {}))
     try:
@@ -99,7 +107,9 @@ def started_image(cmd, cwd, env, first=None):
 
 
 def stack_limiter(limit):
-    """What sets a program's own stack limit, in bytes, before it starts; None for link.py's."""
+    """Return a function that sets the child's soft stack limit before the program starts.
+    The limit is in bytes and cannot exceed the hard limit. If limit is None, return None
+    so the child inherits link.py's stack limit."""
     if limit is None:
         return None
     hard = resource.getrlimit(resource.RLIMIT_STACK)[1]
@@ -110,7 +120,7 @@ def stack_limiter(limit):
 def run_children(pid):
     """The processes pid started (its main thread's children)."""
     try:
-        return [int(k) for k in open("/proc/%d/task/%d/children" % (pid, pid)).read().split()]
+        return [int(child) for child in child_ids(pid)]
     except (OSError, ValueError):
         return []
 
@@ -125,7 +135,9 @@ class Run(object):
     After go(), out and err hold the streams and stamps holds (seconds, line) pairs for selected stderr lines.
     progress holds counter readings and maps holds the last memory map.
 
-    status holds the program's own exit status. If the time limit or Ctrl+C stops the run, status stays None.
+    status holds the program's own exit status if it exits during the first wait.
+    If the program fails to start, status stays None, err holds the error and ended stays empty.
+    If the time limit or Ctrl+C stops the run, status also stays None.
     threads and census describe the threads before the signal. ended records the subsequent status, seconds
     after the signal and whether the program was killed. Its interrupted entry gives the time of Ctrl+C from the start.
     Its again entry records whether Ctrl+C cut short the wait for exit."""
@@ -137,7 +149,7 @@ class Run(object):
         self.stack_limit, self.table, self.notes, self.early = stack_limit, table, notes, early
         if trace:
             self.command = [find_tool("strace") or "strace", "-f", "-qq", "-e", "trace=" + ",".join(TRACE_CALLS),
-                            "-e", "signal=none", "-s", "4096", "-o", str(trace)] + self.command
+                            "-e", "signal=none", "-s", str(TRACE_STRING_BYTES), "-o", str(trace)] + self.command
         self.status, self.out, self.err = None, "", ""
         self.stamps, self.progress, self.maps, self.threads, self.census, self.ended = [], [], [], [], {}, {}
         self.pressed = []           # the times of the Ctrl+C that ended the last wait
@@ -163,7 +175,7 @@ class Run(object):
             finally:
                 if self.proc.poll() is None:
                     self.kill()
-                    self.wait(5)
+                    self.wait(CLEANUP_WAIT_SECONDS)
             late = own and bool(self.notes.take())
             return self
         finally:
@@ -196,7 +208,7 @@ class Run(object):
         self.stamps.extend(self.streams[1].stamps)
         if module:
             self.sampler.run_module("end", self.proc.pid, time.monotonic() - self.began)
-        self.out, self.err = (stream.text().decode("latin-1") for stream in self.streams)
+        self.out, self.err = (stream.joined_bytes().decode("latin-1") for stream in self.streams)
 
     def wait(self, limit):
         """Return True if the program exits, False on timeout or Ctrl+C. None means no time limit.
@@ -212,7 +224,7 @@ class Run(object):
                 try:
                     self.proc.wait(timeout=step)
                     for stream in self.streams:
-                        stream.join(5)
+                        stream.join(READER_JOIN_SECONDS)
                     return True
                 except subprocess.TimeoutExpired:
                     self.pressed.extend(self.notes.take())
@@ -257,7 +269,7 @@ class Run(object):
             threads = thread_snapshot(pid)
             if not any(is_main and call is None for _, is_main, call, *_ in threads):
                 break
-            time.sleep(0.02)
+            time.sleep(SNAPSHOT_RETRY_SECONDS)
         if not self.trace and any(thread[2] is None for thread in threads):
             threads = stop_and_snapshot(pid, threads)
         self.threads.extend(threads)
@@ -265,7 +277,7 @@ class Run(object):
 
     def stop_reader(self):
         self.reader.done.set()
-        self.reader.join(5)
+        self.reader.join(READER_JOIN_SECONDS)
 
     def kill(self):
         """Kills the program; under strace the program first, which strace's end would leave running."""

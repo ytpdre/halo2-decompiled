@@ -1,6 +1,7 @@
 // @flags /O2 /arch:SSE /Gr
 // Actors searching for one object exchange investigation points and search directions.
 // The exchange is a joint behavior shared by members of a clump, a group of nearby teammates.
+// The clump keeps a shared record of the object (a prop). Each actor tracks its own sightings.
 // The latest detection supplies the point. An earlier detection can supply the last nonzero direction.
 // Start at actor_behavior_share_sightings_join to see how actors contribute reports.
 // actor_behavior_share_sightings_evaluate ends the exchange and copies the results to each actor.
@@ -83,8 +84,8 @@ struct s_shared_sighting_joint
 CHECK_SIZE(s_shared_sighting_joint, sizeof(joint_state));
 CHECK_OFFSET(s_shared_sighting_joint, search_target, 0x94);
 
-// Join the first exchange about this target or start one. Each actor contributes
-// what it knows and chooses how long to linger after the exchange.
+// Returns the index of the first exchange the actor joins or starts for this target, or NONE on failure.
+// Each actor contributes what it knows and chooses how long to linger after the exchange.
 // @retail 0x1b6120
 long __stdcall actor_behavior_share_sightings_join(long actor_index, s_slot *slot)
 {
@@ -111,7 +112,7 @@ long __stdcall actor_behavior_share_sightings_join(long actor_index, s_slot *slo
 				s_reference invitation = iterator.reference;
 				if (joint_index == NONE &&
 					joint_state_get(entry->joint_index)->target.partner_or_object_index == node->object_index &&
-					joint_accept_invitation(actor_index, invitation.entry_index, (s_joint_behavior_state *)slot))
+					joint_accept_invitation(actor_index, invitation.entry_index, &((s_share_sightings_slot *)slot)->participation))
 				{
 					joint_index = entry->joint_index;
 				}
@@ -186,10 +187,11 @@ inline s_ai_prop *prop_get_search_callout_view(long prop_index)
 	return prop_get(prop_index);
 }
 
-// Wait for eligible invitees. Each actor takes the newest sighting and direction
-// when it leaves. The actor that ends the exchange skips its exit delay.
+// Returns continue while waiting for eligible invitees or counting down the exit delay, then NONE.
+// Each actor takes the latest available sighting and direction when it leaves.
+// The actor that ends the exchange skips its exit delay.
 // @retail 0x1b6450
-short __stdcall actor_behavior_share_sightings_evaluate(long actor_index, s_slot *slot, bool candidate_slot)
+short __stdcall actor_behavior_share_sightings_evaluate(long actor_index, s_slot *slot, bool candidate_slot_byte)
 {
 	short result = g_actor_behavior_result_continue;
 	s_actor_view *actor = actor_get(actor_index);
@@ -233,9 +235,9 @@ short __stdcall actor_behavior_share_sightings_evaluate(long actor_index, s_slot
 		// Announce a report once per prop, or keep waiting for replies.
 		if (!waiting_for_reply)
 		{
-			s_sighting_view *view = (s_sighting_view *)prop_node_view(node);
+			s_prop_view_fields *view = prop_node_view(node);
 
-			if (view && view->search_target.search_mode == _search_last_known_position &&
+			if (view && view->search_mode == _search_last_known_position &&
 				clump_can_announce_search(node->prop_index, actor_index, actor->clump_index))
 			{
 				s_ai_prop *prop = prop_get_search_callout_view(node->prop_index);
@@ -284,8 +286,9 @@ short __stdcall actor_behavior_share_sightings_evaluate(long actor_index, s_slot
 	return result;
 }
 
-// Counts clump members added as candidates for an invitation. They must be able to share sightings
-// and be searching for the same object. Checking candidates can displace existing invitations.
+// Adds clump members as invitation candidates and returns the number added.
+// They must be able to share sightings and be searching for the same object.
+// Checking candidates can displace existing invitations.
 // @retail 0x1b6740
 short __stdcall actor_behavior_share_sightings_gather_candidates(long actor_index, long joint_index, long behavior_address,
 	long invitation_request_address)
@@ -319,7 +322,7 @@ short __stdcall actor_behavior_share_sightings_gather_candidates(long actor_inde
 							state->prop_ref_index);
 
 						if (other_node && node->object_index == other_node->object_index &&
-							joint_add_candidate(joint_index, other_index, k_joint_invitation_priority, 1.0f))
+							joint_add_candidate(joint_index, other_index, k_joint_invitation_priority, k_joint_default_invitation_score))
 						{
 							count++;
 						}
@@ -331,9 +334,10 @@ short __stdcall actor_behavior_share_sightings_gather_candidates(long actor_inde
 	return (short)count;
 }
 
-// Has the actor lower its weapon while it waits.
+// Requests that the actor lower its weapon while it waits.
+// A request to fire takes precedence.
 // @retail 0x1b6880
-void __stdcall actor_behavior_share_sightings_control(long actor_index, s_slot *slot, s_slot_target_list *list)
+void __stdcall actor_behavior_share_sightings_control(long actor_index, s_slot *slot, s_joint_control_view *joint)
 {
 	actor_get(actor_index)->wants_weapon_lowered = true;
 }
@@ -361,8 +365,9 @@ void __stdcall actor_behavior_share_sightings_reset(long actor_index, s_slot *sl
 		joint->target.partner_or_object_index = NONE;
 }
 
-// The startup mask is in view_limits.cpp. Invitations last 150 seconds, but the exchange waits
-// for outstanding replies only until its own ten-second counter expires.
+// The PC version sets the startup mask in port_startup_values.h, included by view_limits.cpp.
+// Invitations last 150 seconds. The exchange waits for outstanding replies only until
+// its own ten-second counter expires.
 s_slot_joint_action_handler g_actor_behavior_share_sightings =
 {
 	{

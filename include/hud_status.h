@@ -14,6 +14,7 @@
 enum
 {
 	k_hud_user_count = 4,
+	k_last_timer_corner = 4, /* Highest corner index accepted for the shared countdown. */
 	k_hud_variant_name_capacity = 32,
 	k_hud_score_text_capacity = 8,
 	k_hud_zone_capacity = 8,
@@ -101,7 +102,7 @@ enum e_hud_target_flags
 	k_hud_target_first_mark_flag = 1 << 4
 };
 
-/* The last ammunition warning issued for the weapon in one hand. */
+/* The current ammunition warning for one hand. It returns to none when the warning condition ends. */
 enum e_ammunition_warning_kind
 {
 	_ammunition_warning_none = 0,
@@ -215,10 +216,10 @@ struct s_hud_player_status
 	byte seat_disallows_weapons;
 	byte unknown33[0x1];
 	short selected_grenade_count;
-	short selected_grenade_type; /* NONE when no type is selected. */
-	short grenade_count_0;
-	short grenade_count_1;
-	short magnification_step; /* NONE when unzoomed, zero at the first zoom step. */
+	short selected_grenade_type; /* With a unit, NONE when no type is selected. Without a unit, zero. */
+	short first_grenade_count;
+	short second_grenade_count;
+	short magnification_step; /* With a unit, NONE when unzoomed and zero at the first zoom step. Without a unit, zero. */
 	byte zoomed_with_nonzooming_weapon; /* Zoomed while the primary weapon is present but cannot currently zoom. */
 	byte has_motion_sensor;
 	byte has_shields;
@@ -291,8 +292,8 @@ CHECK_OFFSET(s_hud_player_status, holds_two_weapons, 0x31);
 CHECK_OFFSET(s_hud_player_status, seat_disallows_weapons, 0x32);
 CHECK_OFFSET(s_hud_player_status, selected_grenade_count, 0x34);
 CHECK_OFFSET(s_hud_player_status, selected_grenade_type, 0x36);
-CHECK_OFFSET(s_hud_player_status, grenade_count_0, 0x38);
-CHECK_OFFSET(s_hud_player_status, grenade_count_1, 0x3a);
+CHECK_OFFSET(s_hud_player_status, first_grenade_count, 0x38);
+CHECK_OFFSET(s_hud_player_status, second_grenade_count, 0x3a);
 CHECK_OFFSET(s_hud_player_status, magnification_step, 0x3c);
 CHECK_OFFSET(s_hud_player_status, zoomed_with_nonzooming_weapon, 0x3e);
 CHECK_OFFSET(s_hud_player_status, has_motion_sensor, 0x3f);
@@ -354,15 +355,17 @@ CHECK_OFFSET(s_interface_pulse, flash_ticks, 0x0);
 CHECK_OFFSET(s_interface_pulse, fade_ticks, 0x1);
 CHECK_OFFSET(s_interface_pulse, flashes_left, 0x2);
 
-/* The HUD's state for one local player. When the shield drops, shown_shield holds the old level for
-   half a second and shield_fade_time stays at zero. A further drop does not prolong the hold. At its
-   end shown_shield takes the current level, and shield_fade_time goes on from the length of the hold,
-   in seconds. A shield that rises above the shown level ends both at once. */
+/* The HUD's state for one local player. When the shield drops, shown_shield holds the old level.
+   The half-second hold starts at the drop if no fade has begun or the fade timer exceeds one second.
+   Otherwise it starts at the last shield update. During the hold, shield_fade_time stays at zero.
+   A further drop does not prolong the hold. When it ends, shown_shield takes the current level
+   and the fade timer advances by the elapsed time in seconds. A rise above the shown level
+   ends both the hold and the fade at once. */
 struct s_new_hud_user
 {
 	real shown_shield;
 	real shield_fade_time;
-	long shield_update_time; /* Game tick of the last update, initially NONE. */
+	long shield_update_time; /* Initially NONE. Records the tick from which the hold runs, or the last shield update outside a hold. */
 	byte unknown0c[0xc];
 	s_ammunition_warning_state primary_warning;
 	s_ammunition_warning_state secondary_warning;

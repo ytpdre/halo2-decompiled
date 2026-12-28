@@ -14,8 +14,10 @@ struct s_first_person_marker;
 long __fastcall render_model_marker_group_index(long render_model_index, long marker_name);
 
 /* Places up to count visible markers in the space of node_matrices. Returns the number written,
-   zero for group NONE. A null permutation table shows all markers. Optional node_remapping maps
-   model nodes to matrix indices. Mirroring reverses the placed marker's left axis. */
+   zero for group NONE. Each region shows one version of itself, called a permutation.
+   A marker appears if it belongs to that permutation or has no region. A null permutation table
+   shows all markers. Optional node_remapping maps model nodes to matrix indices.
+   Mirroring reverses the placed marker's left axis. */
 long __fastcall render_model_get_group_markers(
 	long marker_group_index, long render_model_index, byte const *region_permutations,
 	long const *node_remapping, transform4x3f const *node_matrices, bool mirrored, s_object_marker *markers,
@@ -33,8 +35,9 @@ short __fastcall render_model_get_named_markers(
    in the same space as nodes. The function removes the marker offset to find the node's target pose.
    Weight blends the node's position from current (0) to target (1). The marker gets the full target
    rotation. Reach stops at 98% of the combined bone length. The node's descendants follow its change.
-   Does nothing if either ancestor is missing, or if either bone or the distance from the grandparent
-   to the blended node target is at most 0.01 units. */
+   Does nothing if either ancestor is missing. The solver leaves the three nodes unchanged if either
+   bone or the distance from the grandparent to the blended node target is at most 0.01 units.
+   The function still computes the change in the node's pose and applies it to its descendants. */
 void __fastcall render_model_reach_marker_target(
 	long render_model_index, long node_index, transform4x3f *nodes, transform4x3f const *marker_matrix,
 	transform4x3f const *target_matrix, real weight, long node_count);

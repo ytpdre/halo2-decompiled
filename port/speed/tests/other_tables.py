@@ -9,7 +9,7 @@ from measure import folders, scenes, side_by_side, source_lines, symbols
 from measure.run_files import KeptRun
 from measure.stages import JIT
 from tests.common import MAIN, check, close, have, made_run, scratch, write_samples
-from tests.sampled import known_program
+from tests.sampled import sample_sites
 
 OTHER = MAIN + 1
 
@@ -21,7 +21,8 @@ def window(start, end, frames, main, others, device=0.0):
 
 
 def analysed(out, name, **kept):
-    """A run of the folder OUT that has been analysed: its speed.json."""
+    """Write a simulated run's speed.json in the folder NAME under OUT.
+    Create the folder if needed. KEPT supplies fields and can replace the default header and function list."""
     os.makedirs(os.path.join(out, name), exist_ok=True)
     folders.write(os.path.join(out, name, "speed.json"),
                   json.dumps(dict({"header": {"interval_us": 2000}, "functions": []}, **kept)))
@@ -61,14 +62,20 @@ def frames_by(second, rates):
     rows, frames, draws = [], 0, 0
     for at in range(second + 1):
         rows.append((at, frames, draws, frames * 100))
-        frames, draws = (total + more for total, more in zip((frames, draws), rates(at)))
+        added_frames, added_draws = rates(at)
+        frames += added_frames
+        draws += added_draws
     return rows
+
+
+def thread_samples(main, worker):
+    """Sample the main thread every 100 ms and the worker every 50 ms starting 1 ms later."""
+    return [(i * 100, MAIN, 0x10) for i in range(main)] + [(i * 50 + 1, OTHER, 0x20) for i in range(worker)]
 
 
 def scene():
     """--scene: a run whose middle third has 7 draws a frame and whose ends have 3."""
-    # (a sample of the main thread every 100 ms all through, and one of another every 50)
-    samples = [(i * 100, MAIN, 0x10) for i in range(300)] + [(i * 50 + 1, OTHER, 0x20) for i in range(600)]
+    samples = thread_samples(300, 600)
     run = KeptRun(made_run("scene", samples, progress=frames_by(30, lambda at: (2, 14) if 10 <= at < 20 else (4, 12))))
     found, other = scenes.find_scene(run, 7), scenes.find_scene(run, 3)
     if not found or not other:
@@ -101,7 +108,7 @@ def slowest():
     def rates(at):
         frames = 4 if at < 10 or at >= 30 else 2 if at < 20 else 1 if at < 22 else 0
         return frames, frames * 5
-    samples = [(i * 100, MAIN, 0x10) for i in range(400)] + [(i * 50 + 1, OTHER, 0x20) for i in range(600)]
+    samples = thread_samples(400, 600)
     run = KeptRun(made_run("slowest", samples, progress=frames_by(40, rates)))
     rows = scenes.slowest(run)
     # Each window has 100 main-thread samples. Only the first three have 200 worker samples. Each sample is 2 ms.
@@ -119,13 +126,15 @@ def slowest():
 
 def lines():
     """--lines: each function's samples on a line of its own source, a function and a span together, one thread alone."""
-    program, at = known_program()
-    three, one = at["speed_test_three"] + 4, at["speed_test_one"] + 4
+    sites = sample_sites()
+    if not sites:
+        return
+    program, at, three, one, mapping = sites
     # 0 to 10 s: 60 samples in one function; 10 to 20: 30 in another, and 10 in a library
     samples = [(i * 100, MAIN, three) for i in range(60)] + [(10000 + i * 300, MAIN, one) for i in range(30)]
     samples += [(10000 + i * 900, MAIN, 0xef000010) for i in range(10)]
-    folder = made_run("lines", samples, maps="08048000-08100000 r-xp 00000000 00:00 0 %s\n"
-                      "ef000000-ef100000 r-xp 00000000 00:00 0 /lib/libc.so.6\n" % program)
+    mapping += "ef000000-ef100000 r-xp 00000000 00:00 0 /lib/libc.so.6\n"
+    folder = made_run("lines", samples, maps=mapping)
     text = source_lines.write_lines(KeptRun(folder, program))
     rows = [row for row in text.splitlines() if row.startswith("| `speed_test_")]
     check("lines: each function's samples on a line of its own source", all(

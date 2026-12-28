@@ -1,6 +1,7 @@
-// The catalog lists built-in and stored saves, creates and deletes them, and loads, stores and builds game
-// variants (the rules of a multiplayer game), among them the presets of matchmaking. It also queues reads and
-// writes of the auxiliary file, which keeps the campaign's progress beside a profile.
+// The catalog lists built-in and stored saves. It adds built-in profiles and variants to the catalog
+// and creates and deletes saves on disk. It loads, stores and builds game variants (the rules of a
+// multiplayer game), including matchmaking presets. It also queues reads and writes of the auxiliary
+// file, which keeps the campaign's progress beside a profile.
 // Start at saved_game_list_by_type for the catalog or game_variant_find_by_name for a variant.
 // saved_game_storage.h tells how a file index is made up.
 
@@ -30,7 +31,7 @@
 // @retail 0x215b40
 c_location_record::c_location_record()
 {
-	name[0] = 0;
+	directory[0] = 0;
 	display_name[0] = 0;
 }
 
@@ -40,7 +41,7 @@ bool saved_game_has_name_change(long file_index, word const *name)
 {
 	bool result = false;
 	s_saved_game_file_location location;
-	location.name[0] = 0;
+	location.directory[0] = 0;
 	location.display_name[0] = 0;
 	if (saved_game_file_get_location(file_index, &location) && name && name[0])
 	{
@@ -84,7 +85,7 @@ void saved_game_storage_remove_location(long file_index)
 		long index = SAVED_GAME_INDEX_SLOT(file_index);
 		s_saved_game_location_table *table = &saved_game_storage_get_cache()->locations + unit;
 		long count = table->count;
-		// A slot is in range if limiting it to the list leaves it unchanged. This file tests every range that way.
+		// A slot is in range if limiting it to the list leaves it unchanged.
 		long bounded_index = index < 0 ? 0 : index > count - 1 ? count - 1 : index;
 		if (bounded_index == index)
 		{
@@ -172,7 +173,7 @@ word *saved_game_copy_file_title(long file_index, word *name)
 	else
 	{
 		s_saved_game_file_location location;
-		location.name[0] = 0;
+		location.directory[0] = 0;
 		location.display_name[0] = 0;
 		if (saved_game_file_get_location(file_index, &location))
 		{
@@ -243,12 +244,12 @@ void __stdcall saved_game_add_builtin_variant(s_game_variant const *variant)
 bool __stdcall saved_game_compare_file_indices(long first, long second, void const *context)
 {
 	bool result;
-	dword first_builtin = (dword)first >> k_saved_game_index_builtin_bit;
-	dword second_builtin = (dword)second >> k_saved_game_index_builtin_bit;
-	if (!((first_builtin ^ second_builtin) & 1))
+	dword first_generation_and_builtin_bit = (dword)first >> k_saved_game_index_builtin_bit;
+	dword second_generation_and_builtin_bit = (dword)second >> k_saved_game_index_builtin_bit;
+	if (!((first_generation_and_builtin_bit ^ second_generation_and_builtin_bit) & 1))
 		result = first > second;
 	else
-		result = (bool)((byte)first_builtin & 1);
+		result = (bool)((byte)first_generation_and_builtin_bit & 1);
 	return result;
 }
 
@@ -382,6 +383,7 @@ bool __stdcall game_variant_find_by_name(word const *name, s_game_variant *varia
 		{
 			word candidate[k_saved_game_title_capacity];
 			long indices[k_saved_game_location_count];
+			// The list reads and updates only the low word of capacity.
 			long capacity = k_saved_game_location_count;
 			saved_game_list_by_type(k_saved_game_no_controller, type, (word *)&capacity, indices, true);
 			for (long index = 0; index < (word)capacity; index++)
@@ -475,9 +477,13 @@ PRIVATE s_matchmaking_ruleset_entry const g_matchmaking_ruleset_table[k_matchmak
 };
 
 // Builds one of the named matchmaking variants by applying preset rules to the game type defaults.
-// All times are in seconds. Menu setting 0x0f ranges from 0 through 16. Its effect is unknown.
-// The Snipers preset uses the sniper rifle and weapon 13 in the multiplayer weapon list.
-// The code does not identify the weapon at that position.
+// All times are in seconds. A score limit of 0 disables the score target.
+// The round limit selects a rule. A value of 2 means four rounds. A value of 5 means the first
+// player or team to win three rounds wins the game.
+// Menu setting 0x0f ranges from 0 through 16. Its effect is unknown.
+// The Snipers preset puts the sniper rifle and the weapon in slot 13 of the multiplayer weapon list
+// on the map. The code does not identify that weapon. Starting weapon settings use a different
+// numbering scheme. Setting 13 selects the rifle. Setting 14 selects the weapon in slot 13.
 // @retail 0x212f40
 void game_variant_build_matchmaking_preset(long preset, s_game_variant *variant)
 {
@@ -674,12 +680,12 @@ bool saved_game_get_directory(long file_index, char *path)
 	if (!SAVED_GAME_INDEX_IS_BUILTIN(file_index))
 	{
 		s_saved_game_file_location location;
-		location.name[0] = 0;
+		location.directory[0] = 0;
 		location.display_name[0] = 0;
 		async_wait_until_done(&g_saved_game_storage_globals.is_idle, true);
 		if (saved_game_file_get_location(file_index, &location))
 		{
-			strncpy(path, location.name, k_saved_game_path_capacity);
+			strncpy(path, location.directory, k_saved_game_path_capacity);
 			path[k_saved_game_path_capacity - 1] = 0;
 			result = true;
 		}
@@ -687,8 +693,9 @@ bool saved_game_get_directory(long file_index, char *path)
 	return result;
 }
 
-// Waits for storage, tries to delete the save from its device and removes its location from the cache.
-// The location goes even if the device is unavailable or the deletion fails. Skips NONE and unknown files.
+// Waits for storage and tries to delete the save from its device.
+// Removes the location from the active cache even if the device is unavailable or deletion fails.
+// Without a cache, a retained profile keeps its location. Skips NONE and unknown files.
 // @retail 0x215e60
 void __stdcall saved_game_file_remove_from_storage(long file_index)
 {
@@ -700,11 +707,11 @@ void __stdcall saved_game_file_remove_from_storage(long file_index)
 		struct
 		{
 			s_saved_game_file_location location;
-			byte unknown40[4];
+			byte unused_after_location[4];
 			s_saved_game_name name;
 		} save_record;
 		s_saved_game_file_location &location = save_record.location;
-		location.name[0] = 0;
+		location.directory[0] = 0;
 		location.display_name[0] = 0;
 		if (saved_game_file_get_location(file_index, &location))
 		{
@@ -758,7 +765,7 @@ long saved_game_file_allocate_disk_slot(long type, wchar_t const *display_name)
 					struct
 					{
 						s_saved_game_file_location location;
-						byte unknown40[4];
+						byte unused_after_location[4];
 					} new_entry;
 					s_saved_game_file_location &location = new_entry.location;
 					memset(&location, 0, sizeof(location));
@@ -768,9 +775,9 @@ long saved_game_file_allocate_disk_slot(long type, wchar_t const *display_name)
 					location.display_name[k_saved_game_name_length] = 0;
 					location.type = type;
 					location.language = (char)index;
-					strncpy(location.name, directory, sizeof(location.name));
-					location.name[sizeof(location.name) - 1] = 0;
-					saved_game_compose_file_path(location.name, path, type);
+					strncpy(location.directory, directory, sizeof(location.directory));
+					location.directory[sizeof(location.directory) - 1] = 0;
+					saved_game_compose_file_path(location.directory, path, type);
 					// An s_file_location whose handle and position are joined in state, to match the original's code.
 					struct
 					{
@@ -822,8 +829,8 @@ long saved_game_file_allocate_disk_slot(long type, wchar_t const *display_name)
 struct s_saved_game_file_task_view;
 
 // Returns true if it queues a read of the auxiliary file's header and body in a save's directory.
-// The file ends in a signature computed from the data, and the task fails if the two do not match.
-// The file's name is misspelled on the disk too.
+// The task computes a signature from both parts. It fails if the signature differs from the one
+// stored immediately after them. The file's name is misspelled on the disk too.
 // @retail 0x2174b0
 bool __stdcall saved_game_auxiliary_read_begin(long file_index, void *header, long header_size, void *body,
 	long body_size, s_saved_game_file_task_view *task)

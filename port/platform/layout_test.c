@@ -33,7 +33,15 @@ SIZE(ULARGE_INTEGER, 8);
 SIZE(SYSTEMTIME, 0x10);
 
 /* graphics_device.h, graphics_setup.h */
+SIZE(struct D3DResource, 0xc);
+PLACE(struct D3DResource, Common, 0);
+PLACE(struct D3DResource, Data, 4);
+PLACE(struct D3DResource, Lock, 8);
 SIZE(struct D3DPalette, 0xc);
+PLACE(struct D3DPalette, Data, 4);
+PLACE(struct D3DPixelContainer, Lock, 8);
+PLACE(struct D3DPixelContainer, Format, 0xc);
+PLACE(struct D3DPixelContainer, Size, 0x10);
 SIZE(struct D3DTexture, 0x14);
 SIZE(struct D3DBaseTexture, 0x14);
 SIZE(struct D3DSurface, 0x18);
@@ -52,6 +60,9 @@ SIZE(DSBUFFERDESC, 0x18);
 SIZE(DSSTREAMDESC, 0x18);
 SIZE(DSCAPS, 0x10);
 SIZE(DSVOICEPROPS, 0x5c);
+PLACE(DSVOICEPROPS, dwMixBinCount, 0);
+PLACE(DSVOICEPROPS, aMixBinVolumePairs, 4);
+PLACE(DSVOICEPROPS, port_unused44, 0x44);
 SIZE(DSFILTERDESC, 0x18);
 SIZE(DSLFODESC, 0x18);
 SIZE(DSENVELOPEDESC, 0x28);

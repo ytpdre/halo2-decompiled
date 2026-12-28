@@ -1,18 +1,23 @@
-"""Stand-ins for what a program still lacks: a function that reports itself, a zero-filled global."""
+"""Generate stand-ins for missing functions and globals and a handler that reports faults.
+standins_text fills in missing_code.s and adds functions that report their calls and zero-filled globals."""
 
 import re
 from pathlib import Path
 
 from .fault_report import FAULT_REGISTERS
 from .missing_globals import GLOBAL_ALIGN
-from .names import C_DECORATED_RE, split_signature
+from .names import decorated_c_name, nonstatic_member, split_signature
 from .objects import STACK_NOTE
 from .run_endings import FAULT_SIGNALS, FRAME_LINKS, FRAME_SPAN, STACK_WORDS, STOP_EXIT, TIME_SIGNAL
 from .source_index import split_top
 
 
 def registers_text():
-    """(code, data) of the handler's registers line: each of FAULT_REGISTERS from the interrupted context, in hex."""
+    """Return (code, data) for the fault handler's line of register values in hex.
+    The context pointer is the handler's third argument, at 12(%esp) after the return address,
+    signal number and signal information pointer. Each FAULT_REGISTERS offset selects a register
+    in that context. port_link_hex8 takes the low four bits first, so it writes backward from
+    the last of eight digits, seven bytes past the label."""
     code, data = [], ['port_link_regs:\n\t.ascii\t"port link: registers %s 0x"\n' % FAULT_REGISTERS[0][0]]
     for i, (reg, off) in enumerate(FAULT_REGISTERS):
         code.append("\tmovl\t12(%%esp), %%eax\n\tmovl\t%d(%%eax), %%eax\n"
@@ -24,6 +29,7 @@ def registers_text():
 
 
 # System call 174 installs one signal handler. The placeholders are the signal number and action label.
+# ESI gives the size of the kernel signal mask in bytes.
 INSTALL_ONE = """	movl	$174, %%eax
 	movl	$%d, %%ebx
 	movl	$%s, %%ecx
@@ -84,11 +90,12 @@ def callee_pops(mangled, demangled, ms_names, cdecl_default):
     """Return (argument bytes the callee pops, whether the name indicates a floating-point result).
     A pop count of None means the stand-in must stop. A Linux name gives no calling convention,
     so assume zero bytes only when cdecl_default says all calls use cdecl."""
-    m = C_DECORATED_RE.match(mangled) if ms_names else None
-    if m:
-        n = int(mangled.rsplit("@", 1)[1])
+    decorated = decorated_c_name(mangled) if ms_names else None
+    if decorated:
+        _, convention, count = decorated
+        n = int(count)
         # assume a fast C call passes its first two dwords in registers
-        return (n if mangled.startswith("_") else max(0, n - 8)), False
+        return (n if convention == "__stdcall" else max(0, n - 8)), False
     if not ms_names:
         return (0 if cdecl_default else None), False
     if not mangled.startswith("?"):
@@ -112,17 +119,18 @@ def callee_pops(mangled, demangled, ms_names, cdecl_default):
         a = a.strip()
         if "*" in a or "&" in a:
             sizes.append((4, False))
-        elif re.sub(r"\bconst\b|\bvolatile\b", "", a).strip() in ARG4_TYPES or a.startswith("enum "):
-            sizes.append((4, re.sub(r"\bconst\b", "", a).strip() == "float"))
-        elif re.sub(r"\bconst\b", "", a).strip() in ARG8_TYPES:
+            continue
+        without_const = re.sub(r"\bconst\b", "", a).strip()
+        # Only the four-byte type test also ignores volatile.
+        if re.sub(r"\bvolatile\b", "", without_const).strip() in ARG4_TYPES or a.startswith("enum "):
+            sizes.append((4, without_const == "float"))
+        elif without_const in ARG8_TYPES:
             sizes.append((8, True))
         else:
             return None, float_result       # the name gives no usable argument size
 
     # __thiscall passes the object in ECX. Count it as the first argument for __stdcall and __fastcall.
-    member = bool(re.match(r"\s*(public|private|protected):", head)) and \
-        not re.search(r"\bstatic\b", head)
-    if member and conv in ("stdcall", "fastcall"):
+    if nonstatic_member(head) and conv in ("stdcall", "fastcall"):
         sizes.insert(0, (4, False))
     if conv == "fastcall":
         regs, total = 0, 0

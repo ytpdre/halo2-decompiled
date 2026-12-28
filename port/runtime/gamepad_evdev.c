@@ -1,17 +1,21 @@
-/* port/runtime/gamepad_evdev.c: gamepads on Linux, by the kernel's event
-   devices. This file has the thread that reads them, the pads that are
-   plugged in and the game's port each of them has. Beside it:
+/* port/runtime/gamepad_evdev.c reads Linux gamepads through the kernel's
+   event devices and assigns them to the game's ports.
+
+   Start with port_evdev_start for startup and port_evdev_add for a new pad.
+   port_evdev_thread watches for devices and reads their events.
+   port_evdev_before_read also reads pending events just before the game
+   reads a port, if it can take the lock without waiting.
 
    gamepad_evdev_search.c   finds the devices
-   gamepad_evdev_maps.c     the line a pad is read by, if it needs one
-   gamepad_evdev_binds.c    reads a pad by its line
+   gamepad_evdev_maps.c     chooses an SDL mapping for a pad that needs one
+   gamepad_evdev_binds.c    reads a pad through that mapping
    gamepad_evdev_layout.c   reads the others by the kernel's names
    gamepad_evdev_halves.c   two halves of a gamepad that play as one
    gamepad_evdev_twice.c    a pad that a program shows a second time
    gamepad_evdev_rumble.c   the motors
 
-   Each report goes to input.c, which has the game's side: it keeps
-   short presses that the console would have sampled for the game's next reads. */
+   Each report goes to input.c, which keeps short presses that the console
+   would have sampled for the game's next reads. */
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -103,10 +107,16 @@ void port_evdev_remember(int port, const struct port_evdev_identity *who)
 		port_evdev_last[port].who = *who;
 }
 
-/* The port the gamepad last had when that is free, else the lowest free one, or
-   the one lent to the keyboard, else -1; called with the lock. A pad with a number of its own that is in another socket
-   now is looked for by the number alone, after the ports whose last pad was in
-   this one */
+/* Claims a port for the gamepad and returns its number, or -1 if none
+   is available. The caller holds port_evdev_lock.
+
+   Try the pad's previous port first. Match the full identity, including
+   the socket. If the pad has a device number, try again without the socket
+   so a pad can move. The bus, vendor, product, version and device number
+   must still match.
+
+   If neither search succeeds, take the lowest free port or, failing
+   that, the port lent to the keyboard. */
 int port_evdev_claim(const struct port_evdev_identity *who)
 {
 	int port, moved, claimed = -1;
@@ -130,21 +140,21 @@ int port_evdev_claim(const struct port_evdev_identity *who)
    found second waits until its events distinguish it from a copy. */
 int port_evdev_choose_port(int is_virtual, const struct port_evdev_identity *who)
 {
-	int i, waits = 0;
+	int i;
 	for (i = 0; i < PORT_EVDEV_MAX; i++)
 	{
 		struct port_evdev_pad *other = &port_evdev_pads[i];
 		if (other->fd < 0 || other->port < 0 || other->is_virtual == is_virtual)
 			continue;
 		if (is_virtual)
-			waits = 1;
-		else if (!other->used)
+			return PORT_EVDEV_WAITS;
+		if (!other->used)
 		{
 			port_gamepad_disconnect(other->port);
 			other->port = -1;
 		}
 	}
-	return waits ? PORT_EVDEV_WAITS : port_evdev_claim(who);
+	return port_evdev_claim(who);
 }
 
 static struct port_evdev_pad *port_evdev_free_entry(void)
@@ -177,9 +187,11 @@ static void port_evdev_tell_added(const struct port_evdev_pad *pad, const char *
 	}
 }
 
-/* Makes a free entry the gamepad on the stream FD, with what it has down now.
-   It is read by the line MAP (GIVEN: the player's), or by the kernel's names
-   where that is NULL. DESCRIPTION is NULL for a stream that is no device */
+/* Initializes a free entry for the gamepad on fd and reads its current
+   state. Uses map if present and memory is available for the bindings.
+   Otherwise it uses the kernel's names. A nonzero given means the player
+   or a launcher supplies the map. A stream that is not a device has a
+   NULL description. */
 static void port_evdev_set_up(struct port_evdev_pad *pad, int fd, enum port_evdev_half half,
 	const struct port_evdev_description *description, const char *map, int given)
 {
@@ -339,6 +351,7 @@ static int port_evdev_watch(void)
 #define PORT_EVDEV_RUMBLE_TICK_MS 8
 #define PORT_EVDEV_COPY_TICK_MS 20
 #define PORT_EVDEV_IDLE_TICK_MS 250
+#define PORT_EVDEV_SEARCH_MS 1000 /* interval between scans without a folder event */
 
 /* what a poll looks at: the wake pipe, the watch on the devices' folder (-1,
    which it leaves out, without one), and each gamepad with its place */
@@ -422,7 +435,7 @@ static void *port_evdev_thread(void *unused)
 	for (;;)
 	{
 		const long long now = port_monotonic_ms();
-		if (now - searched >= 1000)
+		if (now - searched >= PORT_EVDEV_SEARCH_MS)
 		{
 			port_evdev_search();
 			searched = now;
@@ -447,7 +460,7 @@ static void *port_evdev_thread(void *unused)
 		if (list.fds[1].revents)
 		{
 			port_evdev_drain(watch);
-			searched = now - 1000; /* a search at once */
+			searched = now - PORT_EVDEV_SEARCH_MS; /* a search at once */
 		}
 		port_evdev_read_all(&list);
 	}

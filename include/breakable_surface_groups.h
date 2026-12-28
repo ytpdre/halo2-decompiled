@@ -1,4 +1,7 @@
-/* The game keeps a bit for each intact surface. Each network group sends a bit for each broken surface. */
+/* Tracks which breakable surfaces are intact and maps them to network slots in groups of 32.
+   The host shares the state of each group through a network record called a simulation entity.
+   The level structure and each placed copy of geometry have their own surface numbers.
+   A set bit in the game state means intact. A set bit in a network group means broken. */
 
 #ifndef BREAKABLE_SURFACE_GROUPS_H
 #define BREAKABLE_SURFACE_GROUPS_H
@@ -19,31 +22,29 @@ struct s_surface_flags
 	byte unknown06[2];
 };
 
-/* Deletes the entities of the groups, except on a client, and forgets them. */
+/* Clears the group identifiers and the active group count. On machines other than clients,
+   it also deletes the groups' simulation entities. */
 void __fastcall breakable_surface_release_groups(void);
 
-/* Builds the groups again for a new structure bsp. Only distributed games need them. */
+/* Rebuilds the groups for a new structure BSP, one section of the level.
+   Only distributed games need them. */
 void breakable_surface_initialize_for_bsp(void);
 
 /* Releases the groups and clears their tables when the structure bsp is unloaded. */
 void breakable_surface_dispose_from_bsp(void);
 
-/* Checks that a collision surface exists, is breakable and carries the given number. instance_index is the
-   instance, or NONE for the structure itself. */
+/* Returns true if surface_index names an existing breakable collision surface whose intact bit
+   number is breakable_index. instance_index selects a placed copy of the geometry, or NONE for
+   the structure itself. */
 bool __fastcall breakable_surface_matches_index(long instance_index, long surface_index, long breakable_index);
-
-#if GAME_BUILD
-/* Tells whether the instance tables have a place for a surface. The structure itself (NONE) always passes. A number
-   above 7 can pass too and then names a bit of a later instance. A surface without a place counts as whole and never
-   breaks. */
-bool breakable_surface_has_place(long instance_index, long breakable_index);
-#endif
 
 /* Returns the intact bits in the loaded structure's game state. NONE selects the structure's
    256 bits. An instance has eight bits of its own. */
 byte *__fastcall breakable_surface_intact_mask(long instance_index);
 
-/* Tells whether a surface is still whole. A bit of NONE always counts as intact. */
+/* Returns true if the surface is still whole. A bit of NONE (-1) always counts as intact.
+   A surface that cannot break carries 255 instead. The console tests bit 255, which can
+   belong to a later instance. The PC counts a bit outside the table as intact. */
 long __fastcall breakable_surface_is_intact(long instance_index, long bit);
 
 /* Returns the group's entity identifier, or NONE if the group has none. An unmapped surface or
@@ -51,7 +52,8 @@ long __fastcall breakable_surface_is_intact(long instance_index, long bit);
 long __fastcall breakable_surface_get_group_entity(long breakable_index, long instance_index);
 
 /* Assigns network slots to the breakable surfaces of the loaded structure BSP.
-   Numbers the surfaces of the structure first, then those of its instances by cluster.
+   Numbers the surfaces of the structure first, then visits its instances one cluster at a time.
+   A cluster is a region of the level. An instance can belong to several clusters.
    The host requests one entity for each group of up to 32 surfaces. A group can have slots even if
    creation fails. A client waits for the host to supply entity identifiers. */
 void __fastcall breakable_surface_build_groups();

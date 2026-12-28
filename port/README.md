@@ -27,8 +27,8 @@ what it leaves out, under the terms of the [LICENSE](../LICENSE).
 | Map packs you own | the game's own feature for downloaded maps ([how](docs/map_packs.md)) |
 | Sound, music, films | stereo or six speakers. [Music](sound/docs/music.md) and films need decoders. The Windows and Android downloads include the film decoder |
 | Linux and Windows | both programs are built on Linux from the same source |
-| [Mac](macos/README.md) | Apple Silicon, built on a Mac. Early, no network play yet |
-| [Android](android/README.md) | 64-bit ARM, touch or gamepads. Early, no network play |
+| [Mac](macos/README.md) | Apple Silicon, built on a Mac. Early; system link tried on one Mac only |
+| [Android](android/README.md) | 64-bit ARM, touch or gamepads, and aiming by tilting the phone if you like. Early, no network play |
 | The online service | not there: nobody signs in, no matchmaking, no friends |
 
 People play it on Windows 10 and 11 with cards of two makers, at a steady 30 pictures a second. The port's own tests run
@@ -38,12 +38,11 @@ how it went on yours.
 
 ## Run it
 
-You need **your own copy of the game**. The Windows and Mac downloads take a disc image or a folder. Android and
-the Linux build below need a folder. It must contain `default.xbe`, the whole `maps` folder including `fonts`, and
-optionally `bink` for the films.
+You need **your own copy of the game**: the image of your disc, or a folder with `default.xbe`, the whole `maps`
+folder including `fonts`, and optionally `bink` for the films. On Windows, Linux and Android the game plays straight
+from the image, which then has to stay where it is. The Mac app copies the files out of it once, 4 to 5 GB.
 
-The port only reads your copy. Allow about 2 GB for working copies of the maps and your saves, and another 4 to 5 GB
-to unpack a disc image.
+The port only reads your copy. Allow about 2 GB for working copies of the maps and your saves.
 
 ### A ready build
 
@@ -67,11 +66,9 @@ These commands are for 64-bit Ubuntu 24.04 on x86. For another release or an NVI
     sudo apt install libsdl2-2.0-0:i386 libvulkan1:i386 mesa-vulkan-drivers:i386 libpulse0:i386 libavcodec60:i386
     git clone https://github.com/kirklandsig/halo2-decompiled.git
     cd halo2-decompiled
-    python3 tools/xiso_extract.py "/path/to/Halo 2.iso" copy
-    python3 port/window/demo.py --data copy
+    python3 port/window/demo.py --data "/path/to/Halo 2.iso"
 
-`xiso_extract.py` takes the path of your disc image and lists the files as it unpacks them into `copy`. If you already
-have a folder, leave that command out and give the path of your folder in the place of `copy` behind `--data`.
+Behind `--data` stands the path of your disc image, or of a folder with the disc's files.
 
 The last command builds the game, some minutes the first time, and starts it in a window. Press Escape at the title.
 [Building it](docs/building.md) has the tested compilers, the packages of other releases and of NVIDIA's driver, and the
@@ -91,9 +88,9 @@ Use `--linux ~/halo2` in place of `--windows ~/halo2-windows` for a Linux folder
 
 ## How the pieces fit together
 
-The port builds the same `src/` and `include/` as the console build. Where the two need different code, the source
-uses `GAME_BUILD`. The game still calls the console's libraries by their names. Each folder here answers one family
-of those calls.
+The port builds the same `src/` and `include/` as the console build. Where the two need different code, one line of the
+source says so by a name of `include/port_differences.h`. The game still calls the console's libraries by their names.
+Each folder here answers one family of those calls.
 
     src/, include/                       the game, as it was written for the console
         |   compat/                      lets today's compiler read it and gives the console's numbers
@@ -191,7 +188,7 @@ bytes.
 | A save is whole or not made at all | a PC can lose its power or fill its disk in the middle of one ([how, and the one exception on a full disk](runtime/docs/saves.md)) |
 | Closing the window once in a solo campaign level saves the last checkpoint first | on the console nobody closes a window ([how](window/docs/closing.md)) |
 | The port reports a place marked `__assume(0)` the first time the game reaches it | by default execution continues at the next statement. Where the game needs the case the console ran, the source gives it explicitly ([more](compat/docs/source_checks.md)) |
-| Four settings change the game itself, each off until you ask | the wide picture, which the console had among its own settings; full detail in split screen; aiming with the mouse itself; and, as an experiment, a campaign for three or four on one screen |
+| Five settings change the game itself, each off until you ask | the wide picture, which the console had among its own settings; full detail in split screen; aiming with the mouse itself; [aiming by tilting a phone](android/docs/playing.md#aim-by-tilting-the-phone); and, as an experiment, a campaign for three or four on one screen |
 
 Optimised builds, for a PC and for ARM, have an extra step to [round floats as on the
 console](compat/docs/float_rounding.md).
@@ -222,13 +219,17 @@ Play it, try what stands under [What a person looks at](docs/windows_by_hand.md#
 [For another game of the same console](docs/another_game.md). For code,
 [CONTRIBUTING.md](../CONTRIBUTING.md) says how a change is sent, and these rules hold in `port/`:
 
-- **Keep the matching build intact.** Change `src/` or `include/` only where the game would not run or would give a
-  different result, and guard the change with `#if GAME_BUILD`.
+- **Keep the matching build intact.** Change `src/` or `include/` only where the game would not run, where a player would
+  notice the difference, or where a processor cannot run the original's form. A last digit is no reason, except in what
+  moves bodies, vehicles and players.
+- **One line in the game's source for each such place.** It uses a name of `include/port_differences.h` or
+  `include/float_rounding.h`, which is nothing at all, or the plain expression, in the matching build. Longer code of the
+  port's goes into a header of its own under `include/`, inside `#if GAME_BUILD`.
 - **The platform layer declares only what the game uses.** Each name, field and number comes from the game's own calls
   or from the console program's bytes, and nothing from the console SDK's headers or documents.
 - **Libraries are replaced, not decompiled.** Where the port's own differs, a page here says so.
 - **The port shows and plays what the console did.** What makes the picture finer, the frame rate higher or the game
-  another one does not go in. A setting for the player is for what a PC needs and the console did not have. The four
+  another one does not go in. A setting for the player is for what a PC needs and the console did not have. The five
   [above](#how-it-differs-from-the-original-and-why) are the exceptions.
 - **A setting is one line of `runtime/settings_table.h`** ([how to add one](docs/settings.md#adding-one)).
 - **Your copy of the game is only read.** No file of it, and nothing out of one, goes into the repository, a log or a

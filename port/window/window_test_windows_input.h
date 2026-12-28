@@ -1,7 +1,22 @@
-/* port/window/window_test_windows_input.h: tests for window_test_windows.c
-   that check how Windows keyboard and mouse input reaches the game's
-   gamepad. They cover the default and custom bindings, the walk key,
-   scripted input and sharing the gamepad ports with a gamepad script. */
+/* port/window/window_test_windows_input.h tests how Windows keyboard
+   and mouse input reaches the game's gamepad in window_test_windows.c.
+
+   Start at mode_input for the default bindings, taps, mouse and focus.
+   See mode_walk for the walk key and mode_changes for custom bindings.
+   mode_keys runs a keyboard and mouse script. mode_script checks how
+   the window shares gamepad ports with a gamepad script. */
+
+/* If the new window lacks focus, report it when requested and present a frame
+   so the window processes the change before the next read. */
+static void focus_test_window(const char *note)
+{
+	if (system_get_focus() == test_window)
+		return;
+	if (note)
+		test_line("NOTE", "focus", note);
+	system_set_focus(test_window);
+	present_test_frame();
+}
 
 static void input_keys(void)
 {
@@ -47,7 +62,8 @@ static void input_keys(void)
 	post_key(SCAN_LEFT_CONTROL, 1, 0);
 	read_pad();
 	test_check("keyboard", "up and left arrows (extended codes), escape, tab, left control: the pad's up and left, "
-		"start, back, the left stick's press", test_pad.buttons == (0x01 | 0x04 | 0x10 | 0x20 | 0x40));
+		"start, back, the left stick's press",
+		test_pad.buttons == (PAD_UP | PAD_LEFT | PAD_START | PAD_BACK | PAD_LEFT_STICK));
 	post_key(SCAN_UP, 0, 0);
 	post_key(SCAN_LEFT, 0, 0);
 	post_key(SCAN_ESCAPE, 0, 0);
@@ -56,7 +72,7 @@ static void input_keys(void)
 	post_key(SCAN_DOWN, 1, 0);
 	post_key(SCAN_RIGHT, 1, 0);
 	read_pad();
-	test_check("keyboard", "down and right arrows: the pad's down and right", test_pad.buttons == (0x02 | 0x08));
+	test_check("keyboard", "down and right arrows: the pad's down and right", test_pad.buttons == (PAD_DOWN | PAD_RIGHT));
 	post_key(SCAN_DOWN, 0, 0);
 	post_key(SCAN_RIGHT, 0, 0);
 	read_pad();
@@ -65,8 +81,7 @@ static void input_keys(void)
 
 static void input_taps(void)
 {
-	post_key(SCAN_SPACE, 1, 0);
-	post_key(SCAN_SPACE, 0, 0);
+	post_key_tap(SCAN_SPACE);
 	system_post(test_window, MESSAGE_LEFT_DOWN, 0, 0);
 	system_post(test_window, MESSAGE_LEFT_UP, 0, 0);
 	read_pad();
@@ -77,8 +92,7 @@ static void input_taps(void)
 	/* After half a second without a gamepad read, a frame also supplies
 	   the gamepad state. The next read must still see the tap. */
 	test_sleep(600);
-	post_key(SCAN_Q, 1, 0);
-	post_key(SCAN_Q, 0, 0);
+	post_key_tap(SCAN_Q);
 	present_test_frame();
 	read_pad();
 	test_check("keyboard", "a tap a frame's events handed over while the reads had paused is still held at the next "
@@ -95,10 +109,8 @@ static void input_presses(void)
 	   distinct presses even if the window handles them together. */
 	for (i = 0; i < 2; i++)
 	{
-		post_key(SCAN_W, 1, 0);
-		post_key(SCAN_W, 0, 0);
-		post_key(SCAN_Q, 1, 0);
-		post_key(SCAN_Q, 0, 0);
+		post_key_tap(SCAN_W);
+		post_key_tap(SCAN_Q);
 		system_post(test_window, MESSAGE_LEFT_DOWN, 0, 0);
 		system_post(test_window, MESSAGE_LEFT_UP, 0, 0);
 		test_sleep(80);
@@ -111,7 +123,7 @@ static void input_presses(void)
 	}
 	test_check("keyboard", "a key of a stick, a key of a button and a mouse button tapped twice between two reads: two "
 		"presses, with a read between them that has all three let go",
-		found[0] == 'D' && found[1] == '.' && found[2] == 'D' && found[3] == '.' && found[4] == '.');
+		memcmp(found, "D.D..", 5) == 0);
 	/* Simulate contact bounce by releasing and pressing Q immediately.
 	   Retry if posting the two messages takes 10 ms or more. Then try
 	   an 80 ms release, which must appear in one gamepad read. */
@@ -123,15 +135,16 @@ static void input_presses(void)
 		post_key(SCAN_Q, 0, 0);
 		post_key(SCAN_Q, 1, 0);
 		took = test_now() - began;
-		read_pad();
-		found[0] = analog_is(0, 255, 0, 0, 0, 0, 0, 0) ? 'D' : '.';
-		read_pad();
-		found[1] = analog_is(0, 255, 0, 0, 0, 0, 0, 0) ? 'D' : '.';
+		for (int sample = 0; sample < 2; sample++)
+		{
+			read_pad();
+			found[sample] = analog_is(0, 255, 0, 0, 0, 0, 0, 0) ? 'D' : '.';
+		}
 		if (took < 0.010)
 			break;
 	}
 	test_check("keyboard", "a held key let go for no time (a worn contact) is held at every read",
-		found[0] == 'D' && found[1] == 'D');
+		memcmp(found, "DD", 2) == 0);
 	post_key(SCAN_Q, 0, 0);
 	test_sleep(80);
 	post_key(SCAN_Q, 1, 0);
@@ -141,7 +154,7 @@ static void input_presses(void)
 		found[i] = analog_is(0, 255, 0, 0, 0, 0, 0, 0) ? 'D' : nothing_held() ? '.' : '?';
 	}
 	test_check("keyboard", "let go for 80 ms and pressed again between two reads it is let go for one read",
-		found[0] == '.' && found[1] == 'D' && found[2] == 'D');
+		memcmp(found, ".DD", 3) == 0);
 	post_key(SCAN_Q, 0, 0);
 	read_pad();
 }
@@ -155,32 +168,38 @@ static void input_mouse(void)
 	system_post(test_window, MESSAGE_MIDDLE_DOWN, 0, 0);
 	read_pad();
 	test_check("mouse", "left and right buttons: the right and left triggers; the middle: the right stick's press",
-		analog_is(0, 0, 0, 0, 0, 0, 255, 255) && test_pad.buttons == 0x80);
+		analog_is(0, 0, 0, 0, 0, 0, 255, 255) && test_pad.buttons == PAD_RIGHT_STICK);
 	system_post(test_window, MESSAGE_LEFT_UP, 0, 0);
 	system_post(test_window, MESSAGE_RIGHT_UP, 0, 0);
 	system_post(test_window, MESSAGE_MIDDLE_UP, 0, 0);
 	read_pad();
 	test_check("mouse", "the buttons up: nothing held", nothing_held());
-	system_post(test_window, MESSAGE_WHEEL, (uintptr_t)120 << 16, 0);
+	post_wheel(TEST_WHEEL_NOTCH);
 	read_pad();
-	first = test_pad.analog[3] == 255;
+	first = test_pad.analog[PAD_Y] == 255;
 	read_pad();
-	second = test_pad.analog[3] == 255;
+	second = test_pad.analog[PAD_Y] == 255;
 	read_pad();
-	third = test_pad.analog[3] == 0;
+	third = test_pad.analog[PAD_Y] == 0;
 	test_check("mouse", "a wheel notch: Y held for two reads, then let go", first && second && third);
-	system_post(test_window, MESSAGE_WHEEL, (uintptr_t)(uint16_t)-240 << 16, 0);
+	post_wheel(-2 * TEST_WHEEL_NOTCH);
 	presses = previous = 0;
 	for (i = 0; i < 12; i++)
 	{
 		int now;
 		read_pad();
-		now = test_pad.analog[3] == 255;
+		now = test_pad.analog[PAD_Y] == 255;
 		if (now && !previous)
 			presses++;
 		previous = now;
 	}
 	test_check("mouse", "two notches the other way: two presses of Y", presses == 2);
+}
+
+/* Return true when W pushes the left stick up and the left mouse button pulls the right trigger. */
+static int w_and_left_held(void)
+{
+	return test_pad.left_y == 32767 && test_pad.analog[PAD_RIGHT_TRIGGER] == 255;
 }
 
 static void input_focus(void)
@@ -191,7 +210,7 @@ static void input_focus(void)
 	post_key(SCAN_W, 1, 0);
 	system_post(test_window, MESSAGE_LEFT_DOWN, 0, 0);
 	read_pad();
-	test_check("focus", "held: W and the left button", test_pad.left_y == 32767 && test_pad.analog[7] == 255);
+	test_check("focus", "held: W and the left button", w_and_left_held());
 	system_set_focus(NULL);
 	read_pad();
 	port_window_read_status(&status);
@@ -228,13 +247,7 @@ static void mode_input(void)
 	read_pad();
 	test_check("gamepad", "a new keyboard gamepad reads nothing held", test_pad.given > 0 && nothing_held());
 
-	/* the focus: the system gives a new shown window the keyboard */
-	if (system_get_focus() != test_window)
-	{
-		test_line("NOTE", "focus", "the new window did not have the focus; the test gives it");
-		system_set_focus(test_window);
-		present_test_frame();
-	}
+	focus_test_window("the new window did not have the focus; the test gives it");
 	port_window_read_status(&status);
 	test_check("focus", "the focused window asks for the mouse's capture and the backend holds it",
 		status.focused == 1 && status.capture_wanted == 1 && status.captured == 1);
@@ -245,9 +258,9 @@ static void mode_input(void)
 	input_focus();
 }
 
-/* wine_test.py sets HALO2_PORT_GAMEPAD_SCRIPT to a Windows path.
-   Check that the script gets port 0 and the window sends its gamepad
-   state only to port 1. */
+/* Check that the gamepad script gets port 0 and the window sends
+   its gamepad state only to port 1. wine_test.py sets
+   HALO2_PORT_GAMEPAD_SCRIPT to the script's Windows path. */
 static void mode_script(void)
 {
 	struct port_window_status status;
@@ -255,8 +268,8 @@ static void mode_script(void)
 	test_check("script", "the first frame opens the window", present_test_frame() == 1);
 	port_window_read_status(&status);
 	test_check("script", "the script's file is found by its Windows path: port 0 plugged in for the script, the "
-		"window in port 1", status.port == 1 && status.script_port == 0 && test_pad.plugged == 3u &&
-		test_pad.claims == 1 && test_pad.port == 1);
+		"window in port 1", status.port == 1 && status.script_port == 0 &&
+		test_pad.plugged == ((1u << 0) | (1u << 1)) && test_pad.claims == 1 && test_pad.port == 1);
 	for (i = 0; i < 10; i++)
 	{
 		present_test_frame();
@@ -269,8 +282,9 @@ static void mode_script(void)
 /* Run the same keyboard and mouse script as the Linux test. Write one
    STATE line per gamepad read. Stop once all steps have run and 40
    consecutive reads show nothing held, or after 1400 reads.
-   wine_test.py compares the steps timed by read count with the Linux
-   run and checks the final press, timed in seconds, separately. */
+   When Linux results are available, wine_test.py compares the two
+   runs through the last step timed by read count. It always checks
+   the final press, timed in seconds, separately. */
 static void mode_keys(void)
 {
 	struct port_window_status status;
@@ -330,7 +344,10 @@ static void walk_window_registers_port_zero(void)
 		test_window != NULL && status.port == 0 && test_pad.before_read != NULL);
 }
 
-/* Open and focus the window, then read the gamepad once before pressing any keys. */
+/* Open and focus the window, then read the gamepad once before pressing any keys.
+   Return 1 if the first frame is shown, the test finds the window and the
+   window registers its call before a read. Otherwise return 0.
+   Report high as the expected positive stick value while walking. */
 static int prepare_walk(int high)
 {
 	char text[200];
@@ -339,11 +356,7 @@ static int prepare_walk(int high)
 	walk_window_registers_port_zero();
 	if (!test_window || !test_pad.before_read)
 		return 0;
-	if (system_get_focus() != test_window)
-	{
-		system_set_focus(test_window);
-		present_test_frame();
-	}
+	focus_test_window(NULL);
 	read_pad();
 	snprintf(text, sizeof(text), "a held key of the left stick must give %d with the walk key down", high);
 	test_line("NOTE", "walk", text);
@@ -434,7 +447,7 @@ static void walking_leaves_other_controls_unchanged(void)
 	read_pad();
 	test_check("walk", "with left shift down the right stick's keys keep its end, and the buttons, the pad's "
 		"directions and the triggers are as without it", sticks_are(0, 0, 32767, 32767) &&
-		analog_is(255, 0, 0, 0, 0, 0, 0, 255) && test_pad.buttons == 0x01);
+		analog_is(255, 0, 0, 0, 0, 0, 0, 255) && test_pad.buttons == PAD_UP);
 }
 
 /* Check that releasing the keys and mouse button clears the gamepad. */
@@ -454,8 +467,7 @@ static void releasing_all_controls_leaves_pad_idle(void)
 static void shift_tap_walks_on_next_read(int high)
 {
 	post_key(SCAN_W, 1, 0);
-	post_key(SCAN_LEFT_SHIFT, 1, 0);
-	post_key(SCAN_LEFT_SHIFT, 0, 0);
+	post_key_tap(SCAN_LEFT_SHIFT);
 	read_pad();
 	test_check("walk", "left shift tapped between two reads while W is down: that read has the stick part of the "
 		"way", sticks_are(0, high, 0, 0));
@@ -543,9 +555,10 @@ static void mode_walk(const char *value_text)
 	releasing_w_leaves_pad_idle();
 }
 
-/* CHANGES in test_tools.py binds F to the left trigger, V to White and
-   the right mouse button to the right stick press. Check that Space
-   and W retain their default bindings. */
+/* Check that the custom bindings take effect and that Space and W
+   keep their default bindings. CHANGES in test_tools.py binds F to
+   the left trigger, V to White and the right mouse button to the
+   right stick press. */
 static void mode_changes(void)
 {
 	if (!present_test_frame() || !(test_window = find_test_window()))
@@ -553,18 +566,14 @@ static void mode_changes(void)
 		test_check("changes", "the window opens", 0);
 		return;
 	}
-	if (system_get_focus() != test_window)
-	{
-		system_set_focus(test_window);
-		present_test_frame();
-	}
+	focus_test_window(NULL);
 	read_pad();
 	post_key(SCAN_F, 1, 0);
 	post_key(SCAN_V, 1, 0);
 	system_post(test_window, MESSAGE_RIGHT_DOWN, 0, 0);
 	read_pad();
 	test_check("changes", "the two keys and the mouse button do what the line says, and not what they did",
-		analog_is(0, 0, 0, 0, 0, 255, 255, 0) && test_pad.buttons == 0x80);
+		analog_is(0, 0, 0, 0, 0, 255, 255, 0) && test_pad.buttons == PAD_RIGHT_STICK);
 	post_key(SCAN_F, 0, 0);
 	post_key(SCAN_V, 0, 0);
 	system_post(test_window, MESSAGE_RIGHT_UP, 0, 0);

@@ -6,6 +6,11 @@
    the few calls the game makes regardless get the answer its callers
    expect.
 
+   Start with XNetGetEthernetLinkStatus to see why the transport stays
+   off. XNetRandom shows what still runs offline. The online service
+   section explains which tasks the game can start and how the tests
+   find out which calls it makes.
+
    Each library function here is one the game's compiled objects need and
    the image lacks, with the calling convention the game calls it with
    (__stdcall: the callers push the arguments and never take them back), so
@@ -22,9 +27,9 @@
    (online_native.h names their files: start-up and the link, the title address,
    the socket calls, the secure layer's keys, addresses and connections, the QoS
    probes, the online service's start-up, clean-up, accounts and sign-in,
-   and the voice engine) are left out here. The byte-order calls stay, being the same
-   either way, and XNetRandom, which then asks the host for its bytes. Every
-   other call still answers offline. */
+   and the voice engine) are left out here. Both builds use the same byte-order calls
+   and port_fd_isset. XNetRandom stays here and asks the host for its bytes
+   in a native build. Every other call still answers offline. */
 
 #include "xhv.h"   /* xonline.h, xtl_net.h and xtl.h come with it */
 #include <time.h>
@@ -172,8 +177,8 @@ WORD __stdcall htons(WORD value)
 	return (WORD)(((value & 0xff) << 8) | ((value >> 8) & 0xff));
 }
 
-#ifndef PORT_ONLINE_NATIVE
-/* the console's set: a count and the sockets */
+/* Returns 1 if the socket belongs to the console's set (xtl_net.h),
+   or 0 if it does not. */
 int __stdcall port_fd_isset(long s, fd_set *set)
 {
 	for (DWORD i = 0; i < set->port_count; i++)
@@ -182,6 +187,7 @@ int __stdcall port_fd_isset(long s, fd_set *set)
 	return 0;
 }
 
+#ifndef PORT_ONLINE_NATIVE
 int __stdcall select(int ignored, fd_set *read_set, fd_set *write_set, fd_set *error_set, const struct timeval *timeout)
 {
 	(void)ignored; (void)read_set; (void)write_set; (void)error_set; (void)timeout;
@@ -205,20 +211,24 @@ DWORD __stdcall XNetGetTitleXnAddr(XNADDR *address)
 }
 #endif
 
-/* reached offline (transport_get_random_bytes): every byte random, since
-   transport_get_random_identifier asks again while its 8 bytes are all zero. On
-   a network the game makes its session identifiers from these, so there they
-   are the host's own random bytes. Two copies that first ask in the same second
-   draw the same ones from the generator if its state has the same address in
-   both. It is left for a host that has none */
+/* Fills the buffer with random bytes and returns 0. The offline build uses
+   the local generator. The native build asks the host first and uses the
+   generator if that fails.
+   transport_get_random_bytes calls this even offline.
+   transport_get_random_identifier asks again while all 8 bytes are zero.
+   On a network the game uses these bytes for session identifiers. The host
+   supplies them when possible because two copies of the local generator
+   give the same sequence if their states have the same address and both
+   copies first ask in the same second. */
 int __stdcall XNetRandom(BYTE *buffer, DWORD count)
 {
 #ifdef PORT_ONLINE_NATIVE
 	if (port_net_random(buffer, count) == 0)
 		return 0;
 #endif
-	/* Advance once per request. If another caller got there first,
-	   take the bytes after its own. */
+	/* Advance the generator once per byte and save the new state once
+	   per request. If another caller saves its state first, generate
+	   the whole buffer again starting from that state. */
 	unsigned long long before = __atomic_load_n(&port_random_state, __ATOMIC_RELAXED), after;
 	do
 	{
@@ -269,6 +279,9 @@ int __stdcall XNetTsAddrToInAddr(const TSADDR *address, DWORD service, const XNK
 #ifndef PORT_ONLINE_NATIVE
 int __stdcall XNetConnect(IN_ADDR address) { (void)address; return 1; }
 
+/* no connection to close */
+int __stdcall XNetUnregisterInAddr(IN_ADDR address) { (void)address; return 1; }
+
 /* anything but 2 is "not connected" to network_observer_answer_connect_request */
 DWORD __stdcall XNetGetConnectStatus(IN_ADDR address) { (void)address; return 0; }
 #endif
@@ -312,12 +325,12 @@ int __stdcall XNetQosServiceLookup(DWORD zero0, DWORD zero1, XNQOS **result)
 
 /* ---- the online service ------------------------------------------------
 
-   Every answer below sends the game down the path it takes when the
-   online service cannot be reached, with the switch on as well as off: the
-   comment above each stand-in names the game functions that read it and
-   what they then do. With the switch on (PORT_ONLINE_NATIVE) and the link
-   up, XOnlineStartup succeeds (online_native.cpp) and the transport
-   starts. Without an account sign-in fails at once (online_logon_add_user)
+   These stand-ins give the answers the game gets when it cannot reach
+   the online service. This holds in both builds. The notes identify
+   callers and the conditions that let them reach each call. The task
+   failure rule below applies wherever a stand-in uses PORT_NO_TASK.
+   With PORT_ONLINE_NATIVE on and the link up, XOnlineStartup succeeds
+   (online_native.cpp) and the transport starts. Without an account sign-in fails at once (online_logon_add_user)
    and g_online_logon_task_index stays NONE. With an account the sign-in
    task starts but ends without a service (online_accounts.cpp).
    online_logon_connected() (the sign-in test, include/online_tasks.h)
@@ -353,7 +366,9 @@ port_call_record port_call_records[port_call_record_size];
 int port_call_record_count;
 unsigned char port_call_record_busy;
 
-/* Only the fixed table is held. The trace can wait on host output. */
+/* Takes the lock on the call record table. The caller releases it
+   after reading or changing the table. Release it before writing the
+   trace because the host may make the writer wait for output. */
 void port_call_record_take(void)
 {
 	while (__atomic_test_and_set(&port_call_record_busy, __ATOMIC_ACQUIRE))
@@ -422,6 +437,9 @@ extern "C" int __cdecl port_online_offline_calls(const void **functions, unsigne
 	return count;
 }
 
+/* the task-starting calls: each fails and hands back no task, and the game
+   usually frees its slot (online_task_close) */
+#define PORT_NO_TASK(task) do { if (task) *(task) = NULL; return port_offline_failure; } while (0)
 
 /* start-up and sign-in. XOnlineStartup and XOnlineCleanup are
    online_native.cpp's with the switch on. */
@@ -436,23 +454,25 @@ HRESULT __stdcall XOnlineCleanup(void) { return S_OK; }
    while the port has no accounts, and a sign-in task that ends without a
    service for an account it has. */
 #ifndef PORT_ONLINE_NATIVE
-/* sign-in: online_logon_add_user 0x6c8b0, from the slot profile's sign_in_live
-   0x24b824, once the transport has started (so only with the switch on).
-   The failure and no task: it frees the task slot it took (online_task_close),
-   sets g_online_logon_task_index back to NONE and returns NONE, and
-   sign_in_live then runs sign_in_failed 0x24ba33 (the voice engine restarts,
-   the screen's callback gets false). Nobody is signed in. */
+/* Refuses sign-in and returns no task. Nobody is signed in.
+   The game asks only after the transport starts, so it reaches the
+   implementation in online_accounts.cpp with PORT_ONLINE_NATIVE on.
+   With no account that implementation gives the same answer as this one.
+   The slot profile's sign_in_live 0x24b824 calls online_logon_add_user
+   0x6c8b0. On this failure online_logon_add_user frees its task slot
+   (online_task_close), sets g_online_logon_task_index back to NONE and
+   returns NONE. sign_in_live then runs sign_in_failed 0x24ba33, which
+   restarts the voice engine and passes false to the screen's callback. */
 HRESULT __stdcall XOnlineLogon(const XONLINE_USER *users, const DWORD *services, DWORD service_count, HANDLE event, PXONLINETASK_HANDLE task)
 {
 	PORT_CALLED(XOnlineLogon);
 	(void)users; (void)services; (void)service_count; (void)event;
-	if (task)
-		*task = NULL;
-	return port_offline_failure;
+	PORT_NO_TASK(task);
 }
 
-/* online_task_get_logon_status 0x6cd50, only for a sign-in task with a
-   handle, which never exists offline. E_FAIL is its default case, 10 */
+/* Returns E_FAIL for a sign-in task. The game maps this failure to
+   its default status, 10, in online_task_get_logon_status 0x6cd50.
+   It asks only for a task with a handle. No such task exists offline. */
 HRESULT __stdcall XOnlineLogonTaskGetResults(XONLINETASK_HANDLE task) { PORT_CALLED(XOnlineLogonTaskGetResults); (void)task; return port_offline_failure; }
 #endif
 
@@ -483,9 +503,7 @@ HRESULT __stdcall XOnlineChangeLogonUsers(const XONLINE_USER *users, HANDLE even
 {
 	PORT_CALLED(XOnlineChangeLogonUsers);
 	(void)users; (void)event;
-	if (task)
-		*task = NULL;
-	return port_offline_failure;
+	PORT_NO_TASK(task);
 }
 
 /* online_task_get_change_logon_status 0x6c750, only for a task
@@ -501,10 +519,11 @@ HRESULT __stdcall XOnlineChangeLogonUsersTaskGetResults(XONLINETASK_HANDLE task,
    failure it hands over no saved sign-in (the launch data's sign-in stays zero) */
 HRESULT __stdcall XOnlineSaveLogonState(XONLINE_LOGON_STATE *state) { PORT_CALLED(XOnlineSaveLogonState); (void)state; return port_offline_failure; }
 
-/* online_connect_to_service_20 0x6d220 (its service 0x14 is not marked to
-   connect in g_online_logon_service_table, so the call is not made) and
-   online_logon_finish 0x6bff0 after a sign-in: a failure, cleared, and the game
-   connects to nothing (no XNetConnect) */
+/* Fails and clears the record, if there is one: no service has an address here.
+   online_logon_finish 0x6bff0 asks after a sign-in.
+   online_disconnect_from_service_20 0x6d220 asks only for a service that is
+   marked as found in g_online_logon_service_table. None is, so it closes no
+   connection (no XNetUnregisterInAddr) */
 HRESULT __stdcall XOnlineGetServiceInfo(DWORD service, XONLINE_SERVICE_INFO *info)
 {
 	PORT_CALLED(XOnlineGetServiceInfo);
@@ -517,12 +536,31 @@ HRESULT __stdcall XOnlineGetServiceInfo(DWORD service, XONLINE_SERVICE_INFO *inf
    three kinds, so the game's own answer is 0 as well */
 DWORD __stdcall XOnlineGetNatType(void) { PORT_CALLED(XOnlineGetNatType); return 0; }
 
-/* online_friend_state_get_flags 0x8cf00, online_friend_get_presence_status 0x8d230,
-   online_presence_get_flags 0x8c280 and online_title_is_this_title 0x8c540:
-   each asks about a friend's, a presence record's or a message's title,
-   none of which exists offline, so FALSE (the flags then leave out "this
-   game"); a native service will compare with the game's own title */
+/* Returns FALSE for every title ID in both builds. The flags then leave
+   out "this game". A native service would compare the supplied title ID
+   with the game's own ID.
+   online_friend_state_get_flags 0x8cf00, online_presence_get_flags 0x8c280 and
+   online_title_is_this_title 0x8c540 ask about a friend's, a presence record's
+   or a message's title. None of those records exists offline. */
 BOOL __stdcall XOnlineTitleIdIsSameTitle(DWORD title_id) { PORT_CALLED(XOnlineTitleIdIsSameTitle); (void)title_id; return FALSE; }
+
+/* Returns FALSE for every title ID in both builds. The upper half of a title ID
+   is its publisher. online_friend_get_presence_status 0x8d230 asks about the
+   game of a friend who is online, and there is no such friend here. */
+BOOL __stdcall XOnlineTitleIdIsSamePublisher(DWORD title_id) { PORT_CALLED(XOnlineTitleIdIsSamePublisher); (void)title_id; return FALSE; }
+
+/* Fails, because there is no update to fetch. dialog_callback_update_title
+   0x236926 calls this when the player agrees to the update that the service
+   demands. After the failure the game leaves its sessions and goes to the main
+   menu. */
+HRESULT __stdcall XOnlineTitleUpdate(DWORD context) { PORT_CALLED(XOnlineTitleUpdate); (void)context; return port_offline_failure; }
+
+/* The address of the online library's client object.
+   transport_endpoint_begin_connection 0xb51b0 hands it to the socket library
+   to ask for a connection without protection. No caller of the game asks for
+   one, so it can stay null. */
+class CXo;
+CXo *g_pXo = NULL;
 
 /* tasks: none ever starts (with the switch on, only a sign-in task of
    online_accounts.cpp's, which has these two there) */
@@ -536,10 +574,6 @@ HRESULT __stdcall XOnlineTaskContinue(XONLINETASK_HANDLE task) { PORT_CALLED(XOn
 /* online_task_close 0x6b640, only for a task with a handle */
 HRESULT __stdcall XOnlineTaskClose(XONLINETASK_HANDLE task) { PORT_CALLED(XOnlineTaskClose); (void)task; return S_OK; }
 #endif
-
-/* the task-starting calls: each fails and hands back no task, and the game
-   usually frees its slot (online_task_close) */
-#define PORT_NO_TASK(task) do { if (task) *(task) = NULL; return port_offline_failure; } while (0)
 
 /* friends and invitations */
 
@@ -561,8 +595,9 @@ HRESULT __stdcall XOnlineFriendsRemove(DWORD user, const XONLINE_FRIEND *friend_
 /* online_friends_answer_request 0x8ce40, behind the sign-in test; the result is not read */
 HRESULT __stdcall XOnlineFriendsAnswerRequest(DWORD user, const XONLINE_FRIEND *friend_, XONLINE_REQUEST_ANSWER_TYPE answer) { PORT_CALLED(XOnlineFriendsAnswerRequest); (void)user; (void)friend_; (void)answer; return port_offline_failure; }
 
-/* online_friends_game_invite 0x8cfe0, behind the sign-in test; the result is not read */
-HRESULT __stdcall XOnlineFriendsGameInvite(DWORD user, XNKID session, DWORD count, const XONLINE_FRIEND *friends) { PORT_CALLED(XOnlineFriendsGameInvite); (void)user; (void)session; (void)count; (void)friends; return port_offline_failure; }
+/* Fails to take back an invitation. online_friends_cancel_game_invite 0x8cfe0
+   calls this only while signed in and does not read the result. */
+HRESULT __stdcall XOnlineFriendsRevokeGameInvite(DWORD user, XNKID session, DWORD count, const XONLINE_FRIEND *friends) { PORT_CALLED(XOnlineFriendsRevokeGameInvite); (void)user; (void)session; (void)count; (void)friends; return port_offline_failure; }
 
 /* online_friends_answer_game_invite 0x8d050, behind the sign-in test; the result is not read */
 HRESULT __stdcall XOnlineFriendsAnswerGameInvite(DWORD user, const XONLINE_FRIEND *friend_, XONLINE_GAMEINVITE_ANSWER_TYPE answer) { PORT_CALLED(XOnlineFriendsAnswerGameInvite); (void)user; (void)friend_; (void)answer; return port_offline_failure; }
@@ -750,8 +785,9 @@ HRESULT __stdcall XOnlineTeamMemberAnswerRecruit(DWORD user, XUID team, XONLINE_
 
 /* matchmaking */
 
-/* online_match_search 0x8fa80 passes it only to XOnlineMatchSearch, which
-   fails, so it may be 0 */
+/* Returns zero for the size of the search results buffer.
+   online_match_search 0x8fa80 passes the size only to XOnlineMatchSearch,
+   which always fails here. */
 DWORD __stdcall XOnlineMatchSearchResultsLen(DWORD maximum_results, DWORD attribute_count, const XONLINE_ATTRIBUTE_SPEC *specs)
 {
 	PORT_CALLED(XOnlineMatchSearchResultsLen);
@@ -834,11 +870,12 @@ HRESULT __stdcall XOnlineArbitrationReport(const XONLINE_ARB_ID *id, DWORD count
 
 /* storage */
 
-/* online_storage_build_server_path 0xb4120, which the storage helpers
-   (online_storage_download_to_memory, online_storage_download_to_file,
-   online_storage_upload_from_file, online_storage_upload_from_memory) call
-   before their sign-in test: a failure makes the helper return its error 1
-   without starting a task */
+/* Fails to build a server path and leaves the path and its size unchanged.
+   The storage helpers call online_storage_build_server_path 0xb4120
+   before they check sign-in. This failure makes each helper return
+   error 1 without starting a task. The callers are
+   online_storage_download_to_memory, online_storage_download_to_file,
+   online_storage_upload_from_file and online_storage_upload_from_memory. */
 HRESULT __stdcall XOnlineStorageCreateServerPath(DWORD facility, ULONGLONG user, ULONGLONG team, const WCHAR *name, WCHAR *path, DWORD *path_size)
 {
 	PORT_CALLED(XOnlineStorageCreateServerPath);

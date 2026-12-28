@@ -1,9 +1,10 @@
 """port/winplay/follow_pad.py: the gamepad played by port/runtime's own script reader, to whose script lines are added as the
 run goes (--pad follow).
 
-With FOLLOW_SETTING the reader reads its file again some times a second, from the end of its last whole line. An action
-gives one step, a press two. A "+" time counts from the action before, or from the moment the lines were read. So nothing
-is written into the run's process, and every step is made on the game's own gamepad path. The rounds of a second script
+With FOLLOW_SETTING the reader checks the file several times a second and resumes at the end of the last complete line.
+An action gives one step, a press two. A "+" time on the first action in a new batch counts from when the reader reads
+the batch. On later actions it counts from the previous action. The harness writes nothing into the running process.
+Every step goes through the game's own gamepad code. The rounds of a second script
 (--then) are added one at a time, each after the previous round's last action line is noted, and the answers' steps as
 they choose them."""
 
@@ -13,7 +14,7 @@ import re
 import time
 
 from winplay.pad_notes import PAD_STEP_RE
-from winplay.pad_scripts import round_lines
+from winplay.pad_scripts import line_words, round_lines
 from winplay.paths import ROOT
 
 FOLLOW_SETTING = "HALO2_PORT_GAMEPAD_SCRIPT_FOLLOW"
@@ -42,9 +43,10 @@ def made_again(made, at):
 
 
 class FollowPad:
-    """The run's script copy at PATH. LINES: the run's lines as they come, with the runtime's notes of the steps it made;
-    FIRST_EVENTS: the first script's steps; THEN: the second script's plan, THEN_RAWS: its lines; LIMIT: no round is added
-    past this script second."""
+    """Append actions and rounds to the run's script copy at PATH.
+    LINES supplies the run's log as it grows, including the runtime's notes of completed steps.
+    FIRST_EVENTS holds the first script's steps. THEN holds the second script's plan and THEN_RAWS its lines.
+    Stop adding rounds once the current script time exceeds LIMIT. A round added earlier can start after LIMIT."""
 
     def __init__(self, path, lines, first_events, then=None, then_raws=(), limit=None):
         self.path, self.lines, self.then, self.then_raws, self.limit = path, lines, then, list(then_raws), limit
@@ -54,7 +56,7 @@ class FollowPad:
         self.seen = 0               # the run's lines looked at
         self.began, self.found_at = None, None  # when the runtime said it reads the copy: time.time(), and a run second
         self.followed = None        # whether it said that it follows it
-        self.added, self.steps_added, self.by_others = 0, 0, 0  # lines and steps added, and lines somebody else added
+        self.added, self.actions_added, self.by_others = 0, 0, 0  # lines we add, actions among them and others' lines
         self.rounds, self.later_line = 0, None  # the rounds added; the copy's line at which the second one begins
         self.notes_seen, self.made_lines = 0, {}  # the notes with a line number; a line: (when its newest note was seen, how many)
         # the step whose note lets the next round go, and whether it is a button's coming up
@@ -72,9 +74,11 @@ class FollowPad:
         """The script's own second."""
         return None if self.began is None else (time.time() if now is None else now) - self.began
 
-    def attach(self, pid, now, run_second):
+    def read_script_header(self, now, run_second):
         """Whether the runtime has said that it reads the copy."""
-        for when, text in self.lines[self.seen:] if self.began is None else ():
+        if self.ready:
+            return True
+        for when, text in self.lines[self.seen:]:
             m = PAD_HEAD_RE.match(text)
             if m:
                 self.began, self.found_at = when, run_second - (now - when)
@@ -108,8 +112,9 @@ class FollowPad:
         return first
 
     def play(self, now, steps):
-        """Steps chosen now, [(line, action, words, note[, time])], added with "+0" or the time given; the copy's line
-        of each. The given line numbers are ignored."""
+        """Append STEPS and return their line numbers in the script copy.
+        Each step is (line, action, words, note[, time]). Ignore the supplied line numbers and NOW.
+        Use the supplied time or "+0". The runtime starts timing the batch when it reads it."""
         lines = []
         for _, action, words, note, *given in steps:
             when, = given or ("+0",)
@@ -117,20 +122,22 @@ class FollowPad:
         if not lines:
             return []
         first = self.append(lines)
-        self.steps_added += len(lines)
+        self.actions_added += len(lines)
         return list(range(first, first + len(lines)))
 
     def add_round(self, shift):
-        """The next round of the second script, from script second SHIFT."""
+        """Append the next round of the second script starting at script second SHIFT.
+        Wait for the runtime's note for the last action line before adding another round.
+        If that action is a press, wait for its release."""
         self.rounds, self.shift = self.rounds + 1, shift
         lines = round_lines(self.then_raws, shift, self.rounds, self.then["rounds"])
         first = self.append(lines)
         if self.rounds == 2:
             self.later_line = first
-        steps = [(first + k, words[1:2] == ["press"]) for k, words in enumerate(
-            line.partition("#")[0].split() for line in lines) if words]
-        self.steps_added += len(steps)
-        self.wait = steps[-1] if steps else (first, False)
+        actions = [(first + k, words[1:2] == ["press"])
+                   for k, (words, _) in enumerate(map(line_words, lines)) if words]
+        self.actions_added += len(actions)
+        self.wait = actions[-1] if actions else (first, False)
 
     def poll(self, now):
         """The runtime's new notes read; and the next round added once the step waited for is made."""
@@ -165,4 +172,5 @@ class FollowPad:
     def where(self):
         """What the report says of the pad."""
         return {"found at run second": self.found_at, "followed": self.followed, "lines added": self.added,
-                "steps added": self.steps_added, "rounds added": self.rounds, "step notes": self.notes_seen, "problem": self.problem}
+                "actions added": self.actions_added, "rounds added": self.rounds, "step notes": self.notes_seen,
+                "problem": self.problem}

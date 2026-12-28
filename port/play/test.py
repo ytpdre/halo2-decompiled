@@ -23,10 +23,12 @@ import test_settings  # noqa: E402  (port/test_settings.py)
 from tests import common  # noqa: E402
 # Importing each test module registers its @check functions in common.CHECKS.
 from tests import difficulty, kept, maps, pad_scripts, planner_ways, reports, runs, tutorial_script  # noqa: E402, F401
-from tests import driver_aim, driver_beside, driver_begins, driver_fight, driver_flights  # noqa: E402, F401
+from tests import driver_aim, driver_beside, driver_begins, driver_both_hands  # noqa: E402, F401
+from tests import driver_fight, driver_flights  # noqa: E402, F401
 from tests import driver_later, driver_later_walk, driver_levels, driver_menus  # noqa: E402, F401
 from tests import driver_level4, driver_level5, driver_level6, driver_level7, driver_level7_top  # noqa: E402, F401
-from tests import driver_retreat, driver_second, driver_state, driver_vehicles, driver_view  # noqa: E402, F401
+from tests import driver_retreat, driver_second, driver_state, driver_swarms  # noqa: E402, F401
+from tests import driver_vehicles, driver_view  # noqa: E402, F401
 from tests import driver_walk, driver_weapons  # noqa: E402, F401
 
 OUTCOMES = ("pass", "FAIL", "skip")         # what a check's process answers with, by its exit code
@@ -48,13 +50,14 @@ def one_check(name):
     sys.exit(OUTCOMES.index(how))
 
 
-def side_by_side(names, most):
-    """Run at most most checks at once and return their outcomes.
+def side_by_side(names, max_jobs):
+    """Run up to max_jobs checks at once and return their outcomes.
     Fork here because a Pool can fork from a thread while another thread holds a lock the child needs."""
     fork, waiting, going, outcomes = multiprocessing.get_context("fork"), list(names), [], []
     while waiting or going:
-        while waiting and len(going) < most:
-            going.append(fork.Process(target=one_check, args=(waiting[0],), name=waiting.pop(0)))
+        while waiting and len(going) < max_jobs:
+            name = waiting.pop(0)
+            going.append(fork.Process(target=one_check, args=(name,), name=name))
             going[-1].start()
         connection.wait([p.sentinel for p in going])
         for p in [p for p in going if p.exitcode is not None]:

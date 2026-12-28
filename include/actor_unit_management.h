@@ -1,4 +1,5 @@
-/* An actor controls a unit or a swarm, checks its weapons and belongs to a team and sometimes a squad.
+/* Manage an actor's control of a unit or swarm, its weapons, its team and its squad membership.
+   Sample an object's motion and predict where it aims from.
    These functions also free actors and clear references to known objects (props), deleted objects
    and parts of the level that go away. */
 
@@ -29,15 +30,19 @@ void __fastcall actor_predict_aim_origin(
 	point3f *position);
 
 /* Give the unit neutral controls while preserving its facing, aim and gaze. Request deactivation.
-   A living unit with an actor, actor slot or player stays active. */
+   A living unit stays active if it has an actor, a slot in the simulation's actor table or a player. */
 void __fastcall actor_neutralize_unit_controls(long unit_index);
 
-/* Sample the object's world position and forward direction, the unit's head if applicable,
-   and the velocity and location of the outermost parent. */
+/* Sample the object's world position, stored forward direction and sight point.
+   An attached object's forward direction is relative to its parent node.
+   Use the head marker for a unit, or its first node if the marker is missing.
+   Other objects use their world position for sight.
+   Take velocity and location from the outermost parent. */
 void __fastcall actor_sample_object_motion(long object_index, s_actor_perception_origin *sample);
 
-/* Choose randomly among the character's least used variants. Return the model variant
-   override, or zero when the character has no usable variant. */
+/* Return the model variant override for a new unit, or zero if none is available.
+   If the character lists one variant, return its override directly. Otherwise,
+   choose at random among the least used eligible variants. */
 long __fastcall actor_choose_character_variant(long tag_index);
 
 /* Sets the team of the actor and of its unit or swarm. */
@@ -47,16 +52,19 @@ void __fastcall actor_assign_allegiance(long actor_index, short team);
    Mark active actors for reactivation. */
 void __fastcall actor_on_ai_disabled(void);
 
-/* Give up the current claim and notify the behaviors. Clear firing position goals and history,
-   limiting those two changes to dynamic positions when dynamic_only is set. */
+/* Give up the current claim and notify the behaviors. Clear firing position goals and history.
+   When dynamic_only is set, clear only goals and history entries for positions created around
+   an object while the game runs. */
 void __fastcall actor_release_position_claims(long actor_index, bool dynamic_only);
 
-/* Clears a removed prop reference from the actor's targets, threats, hazards, goals, aim
-   and gaze, then notifies the swarm and active behaviors. */
+/* Clears a removed prop reference from the actor's targets, threats, hazards, aim
+   and gaze. Cancels a matching prop goal without erasing its stored reference.
+   Then notifies the swarm and active behaviors. */
 void __fastcall actor_on_prop_removed(long actor_index, long prop_ref_index);
 
-/* Clear the actor's location and path and its props' locations when leaving a section
-   of the level (structure BSP). Mark searches for investigation points to restart
+/* Clear the actor's movement goal, path and location and its props' locations before
+   updating them for the loaded section of the level (structure BSP).
+   Mark searches for investigation points to restart at the last known position
    and notify running behaviors. */
 void __fastcall actor_clear_bsp_locations(long actor_index);
 
@@ -68,9 +76,9 @@ void __fastcall actor_reassign_squad_membership(long actor_index, short squad_in
    blocks its path, and tells its behaviors and its command script. */
 void __fastcall actor_on_object_deleted(long actor_index, long object_index);
 
-/* Detaches the actor from its unit or swarm and frees the actor. The unit stays in the game.
-   Counting a casualty preserves the squad's member count and updates the casualty count
-   if the assault tracks this actor. */
+/* Detach the actor from its unit or swarm and free the actor. The unit stays in the game.
+   Counting a casualty preserves the squad's member count. If the character has the assault
+   flag, it also adds to the casualty count used to decide when actors call out an assault. */
 void __stdcall actor_release_and_unlink(long actor_index, bool count_casualty);
 
 /* Returns the new actor index or NONE. Creation failure leaves the previous controller in place.

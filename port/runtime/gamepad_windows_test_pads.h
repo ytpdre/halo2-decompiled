@@ -50,7 +50,7 @@ struct fake_joypad
 	volatile unsigned long axis[6]; /* X, Y, Z, R, U, V, from 0 to 65535 */
 	volatile unsigned long buttons;
 	volatile unsigned long direction;
-	volatile long checking; /* pause the search while another pad goes */
+	volatile long checking; /* 1 requests a pause while another pad disconnects, 2 means the search is waiting, 0 lets it resume */
 	volatile long state_calls;
 };
 
@@ -67,7 +67,7 @@ struct fake_report_pad
 	volatile long opened, closed, reads;
 	volatile long wireless;         /* wireless motor reports carry a checksum */
 	volatile long own_form;         /* send long wireless reports, set by the first successful motor write */
-	volatile long sound_lookups;    /* attempts to read a control value from a sound-only report */
+	volatile long sound_lookups;    /* stick, trigger or direction queries on sound-only reports */
 	volatile long sound_only;       /* mark PlayStation 4 reports as sound only */
 	volatile long refuses;          /* it takes no motor report */
 	volatile long out_kept;         /* another program lets nobody write to it */
@@ -88,6 +88,13 @@ enum
 	FAKE_SWITCH_PADS
 };
 
+/* Switch command codes. The charging grip test rejects the first device query. */
+enum
+{
+	FAKE_DEVICE_INFO = 0x02, FAKE_INPUT_MODE = 0x03, FAKE_READ_CALIBRATION = 0x10,
+	FAKE_SET_LAMPS = 0x30, FAKE_ENABLE_MOTORS = 0x48
+};
+
 struct fake_switch_pad
 {
 	/* set by the test */
@@ -98,9 +105,9 @@ struct fake_switch_pad
 	volatile long mute;            /* ignore orders but keep sending input */
 	volatile long out_kept;        /* another program prevents opening the pad for writing */
 	volatile long quiet;           /* block all reports while the pad remains connected */
-	volatile long sits;            /* 0 whole pad or empty grip side, 1 left half, 2 right half, higher for other contents */
+	volatile long device_type;     /* 0 whole pad or empty grip side, 1 left half, 2 right half, higher for other contents */
 	volatile unsigned char keys[3]; /* the bytes of its full report */
-	volatile unsigned short place[4]; /* the sticks: 12 bits each, right and up positive */
+	volatile unsigned short place[4]; /* Each stick axis uses 12 bits. Right and up are positive. */
 	volatile unsigned char makers[18], players[22]; /* factory and player stick calibration data */
 
 	/* The library records these. The test can also start a pad in full mode. */
@@ -110,6 +117,7 @@ struct fake_switch_pad
 	   count of accepted requests to return to short reports. */
 	volatile long greeted, line, stays, asked, motors_on, shortened;
 	volatile long opened, closed, reads, out_opened, out_closed, writes, wrong, motor_reports;
+	volatile long stop_reports;       /* motor reports with both speeds zero since the last rumble */
 	volatile long left_step, right_step; /* the motors: 0 to 100, or -1 for a bad encoding */
 	volatile long lamps, lamp_orders;    /* lit lamp bits (0 while blinking) and number of lamp orders */
 
@@ -120,3 +128,14 @@ struct fake_switch_pad
 	volatile long turn;
 	volatile unsigned char sent[12];
 };
+
+#ifndef PORT_FAKE_GAMEPAD_LIBRARY
+/* One bit per game port, starting at bit zero. */
+enum { ALL_FOUR_PORTS = 0xf };
+
+/* Expected game buttons clockwise from up. Codes 8 through 15 are neutral. */
+static const unsigned short direction_masks[16] = {
+	FAKE_UP, FAKE_UP | FAKE_RIGHT, FAKE_RIGHT, FAKE_RIGHT | FAKE_DOWN,
+	FAKE_DOWN, FAKE_DOWN | FAKE_LEFT, FAKE_LEFT, FAKE_LEFT | FAKE_UP
+};
+#endif

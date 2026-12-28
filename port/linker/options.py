@@ -41,8 +41,9 @@ def add_build_options(ap):
         help="one more compiler flag for the port's own C files in the Linux program (repeatable; write "
              "--port-flag=-fsanitize=undefined)")
     add("--game-opt", choices=LEVELS, metavar="LEVEL",
-        help="build the game's files, and the port's C++ files, at -O<LEVEL>, with the flags that take away what the "
-             "game's source does not keep to (%s); lists the loops too (--loops)" % " ".join(GAME_OPT_FLAGS["clang"]))
+        help="build the game's files and the port's C++ files at -O<LEVEL> and list loops (--loops). "
+             "To limit optimisations the game cannot tolerate, clang adds %s. GCC uses its own list of flags."
+             % " ".join(GAME_OPT_FLAGS["clang"]))
     add("--port-opt", choices=["0"] + LEVELS, metavar="LEVEL",
         help="build the port's own C files at -O<LEVEL> in place of the level their folder's command names")
     add("--host-fp", choices=["sse", "folder"], default="sse",
@@ -65,9 +66,10 @@ def add_build_options(ap):
     add("--no-host-link", help="skip the link with the PC's libraries, and so the program that runs", **ON)
     add(LEFT_OUT_FLAG, help="go on without a port file that does not compile. Otherwise no program is made and link.py "
         "exits with %d" % LEFT_OUT_STATUS, **ON)
-    add(MISSING_FLAG, help="go on when a program lacks a name it can come to, with a stand-in that ends the program there. "
-        "Otherwise no program is made and link.py exits with %d (port/link/missing_known.tsv holds what may be missing)"
-        % MISSING_STATUS, **ON)
+    add(MISSING_FLAG, help="go on with stand-ins for missing functions. By default a call to one stops the program. "
+        "Without this option, a full game build with Microsoft names fails with status %d if it can reach a missing "
+        "name that port/link/missing_known.tsv does not accept as reachable. The Windows link also fails for missing "
+        "names referenced by the port itself, even in a partial build." % MISSING_STATUS, **ON)
     add(APART_FLAG, help="go on when a global that lies inside another object's record cannot be put there. Otherwise no "
         "program is made and link.py exits with %d" % APART_STATUS, **ON)
 
@@ -194,7 +196,8 @@ def check_samples(args):
 
 
 def check_runs(args):
-    """The folder and the limits of a run."""
+    """Validate the run folder, the Linux stack limit and the Wine desktop size.
+    A stack limit requires --run. A desktop size requires both --windows and --windows-run."""
     root = args.port_root
     stop_unless(root is None or root and (os.path.isdir(root) or not os.path.exists(root)),
                 "--port-root: %s (it names the folder the run's console drives map to)" % (

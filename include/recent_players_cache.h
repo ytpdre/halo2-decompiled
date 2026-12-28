@@ -16,25 +16,29 @@ struct s_network_session_player;
 extern bool g_player_configuration_cache_save_enabled;
 extern dword g_player_configuration_cache_save_time; /* Last save attempt in milliseconds. */
 
-/* Gets the next player met recently who is neither local nor a guest and has an online account and a name.
+/* Returns true if it finds the next recently met player who is neither local nor a guest and has
+   an online account and a name. Copies the player if player is not null.
    Start iterator at g_recent_players_file.newest_met_index. Each call leaves it at the next entry
-   or NONE. Returns true even for a match at the last entry, false when no match remains.
-   A null player still advances the iterator. */
+   or NONE, even when player is null. A match at the last entry still returns true.
+   Returns false when no match remains. */
 bool __fastcall player_configuration_cache_next_recent_player(s_recent_player *player, long *iterator);
 
 /* Lists the players that are due for a refresh as statistics to read. Each takes one record, four
-   properties and one 64-byte name buffer. Capacities count entries in each array.
+   properties and one 64-byte name buffer. Record and property capacities count array entries.
+   buffer_capacity and buffer_count count whole name buffers.
    Stops when any runs out and writes the counts to whichever outputs are supplied. */
 void __fastcall player_configuration_cache_build_read_requests(
 	long record_capacity, s_cache_property_record *records, long property_capacity,
 	s_cache_property *properties, long buffer_capacity, byte *buffers, long *record_count,
 	long *property_count, long *buffer_count);
 
-/* Compares the 12 bytes of s_cached_player_identity in memory order, including the account flags.
-   Returns the entry index or NONE. If supplied, position receives the matching index or the insertion point. */
+/* Finds a player by identity and returns the cache entry index or NONE.
+   The search compares all 12 bytes of s_cached_player_identity in memory order, including the account flags.
+   If supplied, position receives the matching index or the insertion point. */
 long __stdcall player_configuration_cache_find(const void *identity, long *position);
 
-/* Empties both lists and restores every slot to the default player configuration. */
+/* Empties the list ordered by last use and the list ordered by meetings.
+   Restores every slot to the default player configuration. */
 void __fastcall player_configuration_cache_reset(void);
 
 /* Loads the cache from disk and returns true if it passes validation.
@@ -58,8 +62,8 @@ void __fastcall player_configuration_cache_build_write_requests(
 void __fastcall player_configuration_cache_store_read_results(s_cache_property_record *records, long count);
 
 /* Adds or updates the player from a view of s_player_properties. An unknown highest level
-   preserves the previous level. Moves the player to the front of the meeting list and queues
-   changed local properties for writing.
+   preserves the previous level. Moves the player to the front of the meeting list and marks
+   changed local properties for a later statistics write.
    Setting recent marks a meeting. Passing false preserves any earlier mark. */
 void __fastcall player_configuration_cache_update_player(
 	const s_cached_player_identity *identity, const s_cached_player_source *source, bool local,
@@ -69,12 +73,13 @@ void __fastcall player_configuration_cache_update_player(
 void __fastcall player_configuration_cache_record_session_player(s_network_session_player *player);
 
 /* Copies the player and marks the entry most recently used. A new player gets a default appearance
-   pending a statistics read. A full cache evicts the least recently used entry. */
+   pending a statistics read. Adding a player to a full cache evicts the least recently used entry. */
 void __fastcall player_configuration_cache_get_player(
 	const s_cached_player_identity *identity, s_recent_player *player);
 
-/* Saves the cache if it has changed and marks the players whose details are to be read again.
-   A save needs saving enabled and more than ten seconds since the last attempt.
+/* Queues a save if the cache is marked for saving and marks players whose details need a refresh.
+   Saving must be enabled and more than ten seconds must pass since the last attempt.
+   A queued write clears the mark. A statistics reply can change player details without setting it.
    Players are due for refresh when the six-minute counter advances by more than 72 (7.2 hours). */
 void __fastcall player_configuration_cache_update(void);
 

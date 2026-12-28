@@ -15,6 +15,8 @@ OUT = ROOT / "build" / "port" / "sound"
 RUNTIME_CC = ["clang", "--target=i686-linux-gnu", "-m32", "-std=c99", "-O1", "-mstackrealign",
               "-fms-extensions", "-D_FILE_OFFSET_BITS=64", "-D_TIME_BITS=64", "-msse2", "-mfpmath=sse",
               "-Ibuild/port/sound/include", "-Iport/platform"]
+# Check only the selected platform header, before adding any generated include directory.
+HEADER_CC = ["clang", "--target=i686-linux-gnu", "-m32", "-std=c99", "-O1", "-mstackrealign", "-fms-extensions"]
 GAME_CXX = ["clang++", "--target=i686-pc-windows-msvc-elf", "-fms-compatibility-version=13.10",
             "-msse", "-msse2", "-std=gnu++11", "-fms-extensions", "-fms-compatibility",
             "-fasm-blocks", "-Xclang", "-fno-wchar", "-Wno-error=address-of-temporary",
@@ -25,7 +27,7 @@ SECTIONS = ["-ffunction-sections", "-fdata-sections"]
 
 GAME_SUPPORT = ("sound_mixbins", "sound_filter_coefficients", "sound_driver_static_block", "clamped_inverse_lerp",
                 "crc", "sound_cache", "tag_function", "curve_tables")
-RESET_COUNTER = "g_dwDirectSoundDeltaPanicCount"
+RESET_COUNTER = "g_sound_processor_restart_count"
 
 # The stand-ins of the hosts' sound libraries (outputs_test_*.c). For Windows it is a DLL, whose calls go out under
 # the names host_windows.c finds for wave output and output_windows.c finds for the four calls of the speaker question.
@@ -91,12 +93,12 @@ def prepare_header(platform):
     directory.mkdir(parents=True, exist_ok=True)
     dest = directory / "sound_device.h"
     clean = strip_comments(original)
-    probe = subprocess.run(RUNTIME_CC[:7] + ["-I" + str(platform), "-x", "c", "-fsyntax-only", "-"],
+    probe = subprocess.run(HEADER_CC + ["-I" + str(platform), "-x", "c", "-fsyntax-only", "-"],
                            input="#include <sound_device.h>\n", text=True, capture_output=True)
     if probe.returncode == 0:
         dest.unlink(missing_ok=True)
         return clean
-    pattern = r"(?ms)^(struct (?:XMediaObject|IDirectSound(?:Buffer|Stream)?))\s*\{.*?^\};"
+    pattern = r"(?ms)^(struct (?:XWmaFileMediaObject|IDirectSound(?:Buffer|Stream)?))\s*\{.*?^\};"
     view, count = re.subn(pattern, r"\1;", clean)
     if count != 4:
         raise RuntimeError(probe.stderr)
@@ -112,7 +114,7 @@ def inventory(header, nm, callers, log):
     """
     declared = set(re.findall(r"\bWINAPI\s+(\w+)\s*\(", header))
     virtual = set()
-    for tag, kind in (("IDirectSoundStream", "stream"), ("XMediaObject", "decoder")):
+    for tag, kind in (("IDirectSoundStream", "stream"), ("XWmaFileMediaObject", "decoder")):
         body = re.search(r"struct " + tag + r"\s*\{(.*?)\n\};", header, re.S).group(1)
         for method in re.findall(r"virtual\s+\w+\s+(\w+)\(", body):
             if not method.startswith("port_slot"):

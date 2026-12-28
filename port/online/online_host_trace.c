@@ -27,16 +27,18 @@ static void port_net_trace_setup(void)
 }
 
 #define PORT_NET_TRACE_DEPTH 4
+#define PORT_NET_TRACE_ADDRESS_BYTES 16   /* allowance for one return address and its " <- " separator */
+#define PORT_NET_TRACE_FIRST_CALLS 16     /* after these, trace only powers of two */
 #define PORT_NET_TRACE_SPAN 0x10000u   /* how far above a frame the next one may lie */
 
 void PORT_NET_CALL port_net_trace(const char *name, const void *frame, unsigned long count)
 {
 	const unsigned char *link = (const unsigned char *)frame;
-	char chain[PORT_NET_TRACE_DEPTH * 16 + 1];
+	char chain[PORT_NET_TRACE_DEPTH * PORT_NET_TRACE_ADDRESS_BYTES + 1];
 	size_t used = 0;
 	int depth;
 	pthread_once(&port_net_trace_once, port_net_trace_setup);
-	if (!port_net_trace_state || (count > 16 && (count & (count - 1)) != 0))
+	if (!port_net_trace_state || (count > PORT_NET_TRACE_FIRST_CALLS && (count & (count - 1)) != 0))
 		return;
 	chain[0] = 0;
 	/* each frame: the caller's frame pointer, then the return address */
@@ -74,14 +76,14 @@ void PORT_NET_CALL port_net_trace_packet(int what, int s, const struct port_net_
 	pthread_once(&port_net_trace_once, port_net_trace_setup);
 	if (!port_net_packets_state)
 		return;
-	if (frame && frame->kind >= 1 && frame->kind <= PORT_NET_FRAME_HELLO)
+	if (frame && frame->kind >= PORT_NET_FRAME_PLAIN && frame->kind <= PORT_NET_FRAME_HELLO)
 		snprintf(kind, sizeof(kind), "%s", kinds[frame->kind]);
 	else
 		snprintf(kind, sizeof(kind), "kind %d", frame ? frame->kind : -1);
 	shown = length > PORT_NET_TRACE_BYTES ? PORT_NET_TRACE_BYTES : length;
 	for (i = 0; i < shown && bytes; i++)
 		snprintf(head + i * 2, sizeof(head) - (size_t)i * 2, "%02x", bytes[i]);
-	head[bytes && shown > 0 ? shown * 2 : 0] = 0;
+	head[i * 2] = 0;
 	if (peer && peer->family == PORT_NET_FAMILY_IPV4)
 		snprintf(where, sizeof(where), "%u.%u.%u.%u:%u", peer->address[0], peer->address[1], peer->address[2],
 			peer->address[3], port_read_be16(peer->port));

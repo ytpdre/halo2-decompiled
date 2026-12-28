@@ -1,20 +1,26 @@
-/* How a biped moves, jumps, lands, fights and falls. The object callbacks also track ground contact,
-   place the biped after a vehicle exit and supply its collision and aiming shapes. */
+/* Describes how a biped moves, jumps, lands, fights and falls. The object callbacks also track
+   ground contact, place the biped after a vehicle exit and supply its collision and aiming shapes.
+   biped_tick_movement_and_animation prepares the move. biped_late_update handles the results
+   after physics. Fallen physics (_biped_physics_ragdoll) governs a dead biped or one that a stun
+   knocks down. A biped in this mode can slide on a sphere or become a ragdoll, a body of jointed
+   parts. */
 
 #ifndef BIPEDS_H
 #define BIPEDS_H
 
 #include "base_definitions.h"
 
-/* Bits of the definition's biped.physics.flags. A centered shape uses the lower sphere center as its origin.
-   At spawn, a nonflying biped with this shape moves one radius along the placement's up axis. */
+/* k_biped_centered_shape is a mask for biped.physics.flags. _biped_align_to_surface_bit is a bit number.
+   A centered shape uses the lower sphere center as its origin. At spawn, a nonflying biped with this
+   shape moves one radius along the placement's up axis. */
 enum
 {
 	k_biped_centered_shape = 1,
 	_biped_align_to_surface_bit = 3
 };
 
-/* Bits of biped_flags in s_biped_record. A forced vehicle exit requests the hard landing. */
+/* Bits of biped_flags in s_biped_record. An ejection through unit_action_finish_forced_dismount
+   requests a hard landing. An immediate vehicle exit alone does not set this bit. */
 enum
 {
 	_biped_sprinting_bit = 4,
@@ -51,13 +57,14 @@ void __stdcall biped_on_physics_detached(long biped_object_index);
    count as seen. A fast lunge skips this check and can force a crouch. */
 void __fastcall biped_set_melee_target(long biped_object_index, long target_index, bool fast_lunge);
 
-/* Updates movement and animation and reports activity this tick. Does nothing and returns false
-   without a physics component. */
+/* Updates movement and animation and returns true when the object system must keep the biped awake.
+   Without a physics component it does nothing and returns false. */
 bool __stdcall biped_tick_movement_and_animation(long biped_object_index);
 
 /* Updates crouch, takeoff and ground contact after physics and starts landing recovery.
-   With a physics component, it also checks for long fall dialogue and kill volumes.
-   A kill volume deals fatal damage when the root is awake, except on a distributed client.
+   Only a biped with a physics component gets these updates and the checks for long fall dialogue
+   and kill volumes. A kill volume deals fatal damage when the root object is awake, except on a
+   distributed client.
    The movement tick checks for a fatal speed of descent. This function always clears the external
    force flag. */
 void __stdcall biped_late_update(long biped_object_index);
@@ -77,14 +84,16 @@ void __stdcall biped_get_aim_origin(
 	point3f *point, long biped_object_index, short mode, point3f const *origin, vector3f const *forward,
 	real const *offsets);
 
-/* Writes the capsule that aim assistance aims at: its bottom point, the vector to its top and its radius, the
-   tag's autoaim width. It runs from the pelvis to the head, or is their midpoint with a zero axis for a
-   sphere. Without both nodes it is the upper half of the collision capsule. */
+/* Writes the bottom point, axis and radius of the capsule used for aim assistance.
+   The axis runs from the pelvis to the head. For a sphere, the bottom point is their midpoint
+   and the axis is zero. If either node is missing, the axis covers the upper half of the collision
+   capsule's axis. The radius is always the tag's autoaim width. */
 void __stdcall biped_get_autoaim_capsule(
 	point3f *bottom, vector3f *axis, long biped_object_index, real *radius);
 
-/* Writes the last ground point and any requested indices or key (NONE when absent). A flyer clears the
-   indices and needs a point buffer even though the last contact replaces its world position. */
+/* Writes the last ground point and any requested indices or key (NONE when absent).
+   A flyer clears the indices and needs a point buffer. The final write replaces the flyer's
+   world position in that buffer with last_ground_position. */
 void __fastcall biped_get_ground_location(
 	long biped_object_index, long *surface, long *sector_index, point3f *point, long *ground_object_index,
 	long *bsp_key);
@@ -110,6 +119,7 @@ void __stdcall biped_exit_ragdoll(long biped_object_index, bool place);
    at random. The byte can wrap. */
 void __fastcall biped_start_stun(long biped_object_index);
 
+/* Returns true while the stun timer has ticks left. */
 bool __fastcall biped_is_stunned(long biped_object_index);
 
 /* Ends the recovery from a landing. */
@@ -121,7 +131,8 @@ void __fastcall biped_on_platform_removed(long biped_object_index);
 /* Applies the jump velocity and returns true on takeoff.
    Raises the speed along the biped's up vector if it falls short of the jump speed relative to the
    platform. Airborne bipeds and hard landings block takeoff. Stun weakens a player's jump.
-   An actor on foot can substitute a saved launch velocity. */
+   An actor on foot can substitute a saved launch velocity. For an actor without a replacement,
+   takeoff adds the platform velocity a second time. */
 bool __stdcall biped_apply_takeoff_velocity(long biped_object_index);
 
 /* Puts a dying biped into fallen physics and, on entering it, saves the hit if given both a node and a
@@ -138,8 +149,12 @@ void __stdcall biped_play_footstep_effect(long biped_object_index, long effect, 
    _biped_physics_ragdoll for a dead one, otherwise _biped_physics_flying or _biped_physics_walking. */
 long __fastcall biped_get_default_physics_mode(long biped_index);
 
-/* Returns the nearer reachable target or NONE. When both are closer than 0.6 units, prefers the smaller
-   yaw from aim. Ties keep previous_index. */
+/* Chooses between two melee targets and returns NONE if neither is reachable.
+   If only one is reachable, it wins. If both are reachable, the smaller gap wins unless
+   both gaps are below 0.6 units. Then the smaller absolute yaw from aim wins.
+   The gap is the distance from the attacker's eye to the target point minus both collision radii,
+   with a minimum of zero. A target other than a biped contributes no radius.
+   Ties keep previous_index. */
 long __stdcall biped_choose_melee_target(long unit_index, long object_index, long previous_index);
 
 #endif

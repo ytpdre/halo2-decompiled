@@ -1,5 +1,7 @@
 """With --windows, link one Windows executable per C library after the Linux link.
-Reuse its generated inline units, symbol groups and choices between duplicate definitions."""
+Reuse its generated inline units, symbol groups and choices between duplicate definitions.
+Start at link_windows. WindowsLink.make shows the build order. compare_programs checks the
+Linux and Windows game objects for differences that can make a network game drift apart."""
 
 import collections
 import os
@@ -86,7 +88,9 @@ class WindowsLink:
         self.paths = self.ports + self.entry + [copies.get(o, o) for o in self.games]
 
     def join_names(self):
-        """Joins the globals the Linux link joined to their records: a Windows object gives no sizes to decide by."""
+        """Give each global that names a field the address of that field inside its record.
+        Use the Linux link's choice of records and offsets because Windows objects lack
+        the symbol sizes needed to make that choice."""
         joined, link, source_of = inside.to_join(self.link.joined), self.link, self.files.source_of
         if not joined:
             return
@@ -155,7 +159,9 @@ class WindowsLink:
         return Image(library, file, missing, twice, self.namesake_words(homes))
 
     def check_program(self, file, places, homes, source_of):
-        """What the program holds of the names both sides define, for doubled.tsv, and each joined name at its place."""
+        """Record which file supplies each duplicate definition for doubled.tsv.
+        Check that each joined name has the expected offset in its record.
+        Add any misplaced names to link.not_joined."""
         link = self.link
         if link.windows_holds is None:
             link.windows_holds = collections.defaultdict(set)
@@ -183,9 +189,9 @@ class WindowsLink:
         self.plain = demangle_all(sorted(set(self.missing) | set(n for i in self.images for n in i.twice)))
         self.rows = []
         for name, images in self.missing.items():
-            group, where = self.group_of(windows_elf_name(name))
-            plain = windows_elf_name(name)
-            plain = self.plain.get(name, name) if name.startswith("?") else c_name(plain)
+            elf_name = windows_elf_name(name)
+            group, where = self.group_of(elf_name)
+            plain = self.plain.get(name, name) if name.startswith("?") else c_name(elf_name)
             self.rows.append((Missing(group, plain, name, sorted(set(f for i in images for f in i.missing[name])), where, "", ""),
                               [i.library for i in images]))
         self.rows.sort(key=lambda r: (GROUPS.index(r[0].group), -len(r[0].objects), r[0].name))
@@ -211,10 +217,13 @@ class WindowsLink:
         return group, where
 
     def list_duplicates(self):
-        write_table(self.out / "duplicates.tsv", ("symbol", "mangled", "defined by", "kept from", "with"), (
-            (self.plain.get(name, name), name, ", ".join(files), kept, image.library)
-            for name, image in sorted(((n, i) for i in self.images for n in i.twice), key=lambda x: (x[0], x[1].library))
-            for files, kept in [image.twice[name]]))
+        """List duplicate definitions by mangled name, then by C library."""
+        rows = []
+        for image in self.images:
+            for name, (files, kept) in image.twice.items():
+                rows.append((self.plain.get(name, name), name, ", ".join(files), kept, image.library))
+        rows.sort(key=lambda row: (row[1], row[4]))
+        write_table(self.out / "duplicates.tsv", ("symbol", "mangled", "defined by", "kept from", "with"), rows)
 
     def find_lacking(self):
         """List missing symbols referenced by the port separately from those reachable from the entry point or root sections.
@@ -253,7 +262,7 @@ class WindowsLink:
         files, reused = self.files, collections.Counter(o.parent.name for o in self.files.reused)
         yield "windows link (lld-link, %s; flags: port/probe.py's WINDOWS_LINK_FLAGS; import libraries from the DLLs in %s): %d " \
             "game objects (COFF; %d keep units in place of their files' objects%s%s)%s" % (
-                files.flags, self.dlls, len(files.game), files.units,
+                files.flags, self.dlls, len(files.game), files.units_used,
                 "; not used: " + ", ".join(files.units_refused) if files.units_refused else "",
                 "; %d game files do not compile for it (windows/codegen-fail.txt)" % files.game_refused if files.game_refused
                 else "", "; objects kept from an earlier build (--reuse): %d (game %d, keep units %d, port %d)" % (
@@ -404,13 +413,14 @@ def windows_work_call(win, wrun, nm, game_objects, port_objects, work=None):
             callers[n].add(obj)
     if not callers:
         return {}, [], "not counted (no game object calls %s)" % work
-    defined = set(n for d, u in coff_symbols_of(nm, port_objects).values() for n in d)
-    names = sorted(n for n in callers if n in defined)
+    # Only a port object can supply the Windows entry's target. The Linux plan considers the whole link.
+    defined = {name for definitions, _ in coff_symbols_of(nm, port_objects).values() for name in definitions}
+    names = defined.intersection(callers)
     if len(names) != 1:
         return {}, [], "not counted (%s defined by a port object)" % (
             "none of its names (%s) is" % ", ".join(sorted(callers)) if not names else
             "%d of its names are" % len(names))
-    name = names[0]
+    name, = names
     if '"' in name or not name.isprintable():
         return {}, [], "not counted (its name %s cannot be named in the entry)" % name
     objcopy = find_tool("llvm-objcopy")

@@ -17,6 +17,7 @@
 #define PORT_SYSTEM_COPY 0x00cc0020u
 #define PORT_SYSTEM_BLACKNESS 0x00000042u
 #define PORT_SYSTEM_COLOUR_ON_COLOUR 3
+#define PORT_SYSTEM_DIB_RGB_COLORS 0 /* the bitmap uses RGB values instead of palette indices */
 #define PORT_SYSTEM_STILL_MS 100u /* no frame for this long: the last one is drawn again when needed */
 
 /* the last frame, kept for the window's own thread (port_system_draw_last). Only one
@@ -30,8 +31,11 @@ static struct
 	uint32_t tried_at;
 } port_system_last;
 
-/* a frame drawn to the picture's own size, by the nearest pixel if the filter's tables
-   cannot be had, or NULL if the frame itself will not fit in memory. Kept between frames */
+/* Return the frame scaled to the picture's size in a buffer kept between
+   frames. Return NULL if the buffer cannot grow enough.
+   If the filter tables do not fit in memory, window_draw.c tries the
+   nearest pixel. If that also needs a table it cannot allocate, it
+   draws black. */
 static const unsigned char *port_system_blend(const struct port_window_frame *frame,
 	const struct port_window_picture *picture)
 {
@@ -40,14 +44,8 @@ static const unsigned char *port_system_blend(const struct port_window_frame *fr
 	/* (no bars: the area is the picture) */
 	const struct port_window_picture whole = {picture->width, picture->height, 0, 0, picture->width, picture->height};
 	const size_t bytes = (size_t)picture->width * picture->height * 4;
-	if (bytes > size)
-	{
-		unsigned char *more = realloc(kept, bytes);
-		if (!more)
-			return NULL;
-		kept = more;
-		size = bytes;
-	}
+	if (!port_window_reserve_pixels(&kept, &size, bytes))
+		return NULL;
 	port_window_draw(kept, (size_t)picture->width * 4, frame->pixels, frame->width, frame->height, frame->pitch, &whole);
 	return kept;
 }
@@ -119,7 +117,7 @@ static int port_system_draw(const unsigned char *pixels, unsigned width, unsigne
 		return 0;
 	port_system.stretch_mode(dc, PORT_SYSTEM_COLOUR_ON_COLOUR);
 	drawn = port_system.stretch(dc, (int)picture->x, (int)picture->y, (int)picture->width, (int)picture->height, 0, 0,
-		(int)frame.width, (int)frame.height, frame.pixels, &header, 0, PORT_SYSTEM_COPY) != 0;
+		(int)frame.width, (int)frame.height, frame.pixels, &header, PORT_SYSTEM_DIB_RGB_COLORS, PORT_SYSTEM_COPY) != 0;
 	at = port_system_part(PORT_WINDOW_PART_COPY, at, counted);
 	port_system_bars(dc, picture);
 	at = port_system_part(PORT_WINDOW_PART_DRAW, at, counted);
@@ -135,14 +133,8 @@ static void port_system_keep(const unsigned char *pixels, unsigned width, unsign
 	unsigned y;
 	/* A zero width tells port_system_draw_last there is no frame if allocation fails. */
 	port_system_last.width = 0;
-	if (bytes > port_system_last.room)
-	{
-		unsigned char *more = realloc(port_system_last.pixels, bytes);
-		if (!more)
-			return;
-		port_system_last.pixels = more;
-		port_system_last.room = bytes;
-	}
+	if (!port_window_reserve_pixels(&port_system_last.pixels, &port_system_last.room, bytes))
+		return;
 	if (pitch == row)
 		memcpy(port_system_last.pixels, pixels, bytes);
 	else
@@ -169,7 +161,9 @@ int port_system_show(const unsigned char *pixels, unsigned width, unsigned heigh
 	return drawn;
 }
 
-/* Redraws the last frame on the window's own thread when no new frame has arrived for a while. */
+/* Redraw the saved frame on the window's own thread if the presenting
+   thread has not tried to draw for PORT_SYSTEM_STILL_MS milliseconds.
+   A failed draw restarts the wait and leaves the saved frame in place. */
 void port_system_draw_last(void)
 {
 	struct port_window_picture picture;

@@ -1,18 +1,27 @@
-/* port/link/game_runtime.c: the C library functions the game's objects call by
-   their plain names, for the Linux program. Each is named port_game_NAME and
-   hands the call to the PC's own NAME; port/link.py points the game's objects at
-   it, and the port's own code calls the PC's library itself (port/link/docs/names.md,
-   "The game's C runtime calls"). What means something else on a PC than on the
-   console (rand, fopen, qsort, the wide text) is not here but in port/compat.
+/* port/link/game_runtime.c: passes the game's library calls to the host
+   libraries on Linux. Start with the PORT_GAME macros below. They show how
+   each function prepares a call from the game's stack.
+
+   For a plain C library name, port/link.py directs the game's calls to
+   port_game_NAME, which calls the PC's NAME. The port's own code calls
+   the PC's library directly (port/link/docs/names.md, "The game's C runtime
+   calls"). port/compat handles functions whose behavior differs on the
+   console, including rand, fopen, qsort and the wide text functions.
+
+   The PORT_GAME_RUNTIME_LINUX_NAMES section at the end supplies extra
+   calls for game objects with Linux names. These include C++ allocation
+   and cleanup, initialization of static variables and 64-bit division.
 
    Why the calls come through here: the game's code keeps the stack aligned to 4
    bytes, and the PC's library may count on 16. Each function aligns the stack
    before it calls.
 
-   Its arguments stay where the game put them, and the compiler does not know
-   that they are not aligned: 16 bytes of them or more (two doubles, four
-   pointers) it would hand on in one move that faults at such an address. A
-   function with so many reads them one by one (PORT_GAME_READ).
+   The incoming arguments stay on the game's stack. The compiler assumes
+   they are aligned. With 16 bytes or more of fixed arguments (two doubles
+   or four pointers), it can copy them in one move that faults on a
+   misaligned stack. These functions read each fixed argument separately
+   with PORT_GAME_READ. Functions with variable arguments pass those
+   arguments on as a list.
 
    The comments say what the game relies on. check_runtime in
    port/linker/tests/linux_names.py tests the calls the compiler makes, from a
@@ -430,11 +439,13 @@ PORT_GAME void port_game__ZdaPv(void *block)
 	PORT_GAME_CALLED();
 }
 
-/* The calls that g++ and clang write by themselves. __cxa_atexit stands where the
-   port's compiler writes atexit (above). __cxa_guard_acquire and
-   __cxa_guard_release have a function's static variable set once.
-   __cxa_pure_virtual fills the slot of a function that a class only declares:
-   called, it says so and ends the program. */
+/* These functions handle calls that g++ and clang generate for C++ code.
+   __cxa_atexit registers a destructor where the port's compiler uses
+   atexit (above). A nonzero result from __cxa_guard_acquire tells the
+   caller to initialize a function's static variable. __cxa_guard_release
+   marks that initialization complete so it runs only once.
+   __cxa_pure_virtual fills the slot of a function that a class only
+   declares. If called, it reports the problem and ends the program. */
 
 int __cxa_atexit(void (*function)(void *), void *object, void *image);
 int __cxa_guard_acquire(void *guard);

@@ -1,6 +1,8 @@
-"""port/winplay/tests/test_faults.py: checks for test.py of how the harness reports why a run stopped, reads the
-host's fault record and traces the files the program asked for."""
+"""port/winplay/tests/test_faults.py checks how the harness traces file opens and reports why a run stops.
+Start with files_trace for Wine's file log, FaultStage for the host's fault records and fault_stop_text for
+the report. test.py runs these checks."""
 
+import io
 import json
 import os
 import shutil
@@ -8,8 +10,9 @@ import signal
 import struct
 import subprocess
 import time
+from unittest.mock import Mock
 
-from winplay import fault_places, fault_record, faults, files_opened, report
+from winplay import elf, fault_places, fault_record, faults, files_opened, report
 from winplay.tests.support import Skip, capture, check, scratch_folder
 from winplay.tests.stage import Stage
 
@@ -24,6 +27,17 @@ def answered(thread, handle):
     return "%04x:trace:file:OpenFile returning %08X" % (thread, handle & 0xffffffff)
 
 
+def make_file_drives(folder):
+    """Create a linked C drive and a maps folder with an uppercase file, then return the data and prefix paths."""
+    data, prefix = os.path.join(folder, "data"), os.path.join(folder, "prefix")
+    os.makedirs(os.path.join(prefix, "drive_c"))
+    os.makedirs(os.path.join(prefix, "dosdevices"))
+    os.symlink("../drive_c", os.path.join(prefix, "dosdevices", "c:"))
+    os.makedirs(os.path.join(data, "maps"))
+    open(os.path.join(data, "maps", "CAPITALS-1"), "wb").close()
+    return data, prefix
+
+
 @check
 def files_trace():
     """The file trace's reader on lines of Wine's file channel (the channel names the system's open call where these lines
@@ -32,14 +46,12 @@ def files_trace():
     counted."""
     write = "GENERIC_READ GENERIC_WRITE  creation 4"
     with scratch_folder() as d:
-        root, data, prefix = os.path.join(d, "root"), os.path.join(d, "data"), os.path.join(d, "prefix")
-        for folder in (os.path.join(root, "z"), os.path.join(data, "maps"), os.path.join(prefix, "dosdevices"),
-                       os.path.join(prefix, "drive_c", "windows")):
-            os.makedirs(folder)
-        os.symlink("../drive_c", os.path.join(prefix, "dosdevices", "c:"))
-        for path in (os.path.join(data, "maps", "example_level.map"), os.path.join(root, "z", "cache000.map"),
-                     os.path.join(data, "maps", "CAPITALS-1")):
-            open(path, "wb").close()
+        data, prefix = make_file_drives(d)
+        root = os.path.join(d, "root")
+        os.makedirs(os.path.join(root, "z"))
+        os.makedirs(os.path.join(prefix, "drive_c", "windows"))
+        open(os.path.join(data, "maps", "example_level.map"), "wb").close()
+        open(os.path.join(root, "z", "cache000.map"), "wb").close()
 
         def z(path):
             return "Z:" + path.replace("/", "\\")
@@ -71,11 +83,7 @@ def files_host_paths():
     """Where a file of the program's lies on the host: by the prefix's link for its drive, none for what is no file; and in
     whatever letters the host holds its name, for Windows names are not held to their case."""
     with scratch_folder() as d:
-        data, prefix = os.path.join(d, "data"), os.path.join(d, "prefix")
-        for folder in (os.path.join(data, "maps"), os.path.join(prefix, "dosdevices"), os.path.join(prefix, "drive_c")):
-            os.makedirs(folder)
-        os.symlink("../drive_c", os.path.join(prefix, "dosdevices", "c:"))
-        open(os.path.join(data, "maps", "CAPITALS-1"), "wb").close()
+        data, prefix = make_file_drives(d)
         assert files_opened.any_case(data, "MAPS/Capitals-1") == os.path.join(data, "maps", "CAPITALS-1")
         assert files_opened.any_case(data, "maps/none") is None and files_opened.any_case(data, ".") == data
         assert files_opened.host_path("C:\\\\windows\\\\system.ini", prefix) == os.path.join(
@@ -114,6 +122,50 @@ def traced_run():
     return "2 files by game path"
 
 
+# Sizes in bytes for the 32-bit ELF files written below.
+ELF_HEADER, PROGRAM_HEADER, SECTION_HEADER = 52, 32, 40
+ELF_X86, SHARED_LIBRARY = 3, 3
+ELF_SYMBOL = struct.Struct("<IIIBBH")
+GLOBAL_FUNCTION = 0x12
+DYNAMIC_SYMBOL_TABLE, STRING_TABLE = 11, 3
+
+# The 32-bit host stores a thread ID and 17 registers in each status note.
+THREAD_ID_AT, REGISTERS_AT, REGISTER_COUNT = 24, 72, 17
+STATUS_BYTES, SIGNAL_BYTES, PAGE_BYTES = 144, 128, 4096
+
+
+def elf_header(kind, programs, sections_at=0, sections=0):
+    """Build a 32-bit x86 ELF header with the program table immediately after it."""
+    return b"\x7fELF\x01\x01\x01" + b"\0" * 9 + struct.pack(
+        "<HHIIIIIHHHHHH", kind, ELF_X86, 1, 0, ELF_HEADER, sections_at, 0, ELF_HEADER, PROGRAM_HEADER, programs,
+        SECTION_HEADER if sections else 0, sections, 0)
+
+
+@check
+def extended_program_count():
+    """An extended segment count is stored in the first section even when there is only one section."""
+    header = elf_header(elf.CORE, elf.EXTENDED_COUNT, ELF_HEADER + 2 * PROGRAM_HEADER, 1)
+    part = struct.pack("<8I", elf.NOTES, 0, 0, 0, 0, 0, 0, 4)
+    section = struct.pack("<10I", 0, 0, 0, 0, 0, 0, 0, 2, 0, 0)
+    assert len(elf.ElfFile(io.BytesIO(header + part * 2 + section)).parts()) == 2
+
+
+@check
+def mixed_segments():
+    """Read both note segments in order and skip the loaded bytes between them, even if they look like a note."""
+    head = elf_header(elf.CORE, 3)
+    start = len(head) + 3 * PROGRAM_HEADER
+    note = elf.NOTE_HEADER.pack(2, 1, 7) + b"X\0\0\0"
+    size = len(note) + 4
+    table = b"".join(struct.pack("<8I", kind, start + i * size, 0, 0, size, size, 0, 4)
+                     for i, kind in enumerate((elf.NOTES, elf.LOADED, elf.NOTES)))
+    data = b"".join(note + value + b"\0\0\0" for value in (b"a", b"b", b"c"))
+    file = elf.ElfFile(io.BytesIO(head + table + data))
+    file.read = Mock(wraps=file.read)
+    assert list(file.notes()) == [(b"X", 7, b"a"), (b"X", 7, b"c")]
+    assert (start + size, size) not in [call.args for call in file.read.call_args_list]
+
+
 def fault_file(path, threads, signal_code, address, ranges, files, call_page=0xf7f00000):
     """A made-up record of a fault as a 32-bit host writes it: THREADS as (instruction, stack pointer) or (instruction, stack
     pointer, {register: value}), each with a thread id of its own (the first thread's the highest: the newest thread faults),
@@ -125,27 +177,31 @@ def fault_file(path, threads, signal_code, address, ranges, files, call_page=0xf
         ip, sp = t[0], t[1]
         named = dict(cs=0x23, ss=0x2b, ds=0x2b, es=0x2b, fs=0x3b + 8 * n, gs=0x63)
         named.update(t[2] if len(t) > 2 else {})
+        named.update(eip=ip, esp=sp)
         regs = [named.get(name, 0) for name in fault_record.REGS_32]
-        regs[12], regs[15] = ip, sp
         thread_id = 5000 + (len(threads) if n == 0 else n)
-        notes += note(1, struct.pack("<iiiHH", 11, 0, 0, 11, 0) + b"\0" * 8 + struct.pack("<i", thread_id) +
-                      b"\0" * 44 + struct.pack("<17I", *regs) + b"\0" * 4)
+        status = bytearray(STATUS_BYTES)
+        struct.pack_into("<iiiHH", status, 0, signal.SIGSEGV, 0, 0, signal.SIGSEGV, 0)
+        struct.pack_into("<i", status, THREAD_ID_AT, thread_id)
+        struct.pack_into("<%dI" % REGISTER_COUNT, status, REGISTERS_AT, *regs)
+        notes += note(fault_record.NOTE_STATUS, status)
         if n == 0:
-            notes += note(0x53494749, struct.pack("<iiiI", 11, 0, signal_code, address) + b"\0" * 112)
-            notes += note(6, struct.pack("<4I", 33, call_page, 0, 0))
+            info = bytearray(SIGNAL_BYTES)
+            struct.pack_into("<iiiI", info, 0, signal.SIGSEGV, 0, signal_code, address)
+            notes += note(fault_record.NOTE_SIGNAL, info)
+            notes += note(fault_record.NOTE_TABLE, struct.pack("<4I", fault_record.TABLE_CALL_PAGE, call_page, 0, 0))
             names = b"".join(name.encode() + b"\0" for _, _, _, name in files)
-            notes += note(0x46494c45, struct.pack("<II", len(files), 4096) + b"".join(
-                struct.pack("<III", start, end, offset // 4096) for start, end, offset, _ in files) + names)
+            notes += note(fault_record.NOTE_FILES, struct.pack("<II", len(files), PAGE_BYTES) + b"".join(
+                struct.pack("<III", start, end, offset // PAGE_BYTES) for start, end, offset, _ in files) + names)
     count = 1 + len(ranges)
-    at = 52 + 32 * count
-    table = struct.pack("<8I", 4, at, 0, 0, len(notes), 0, 0, 4)
+    at = ELF_HEADER + PROGRAM_HEADER * count
+    table = struct.pack("<8I", elf.NOTES, at, 0, 0, len(notes), 0, 0, 4)
     body_at = at + len(notes)
     body = b""
     for start, end, flags, kept in ranges:
-        table += struct.pack("<8I", 1, body_at + len(body), start, 0, kept, end - start, flags, 4096)
+        table += struct.pack("<8I", elf.LOADED, body_at + len(body), start, 0, kept, end - start, flags, PAGE_BYTES)
         body += b"\0" * kept
-    head = b"\x7fELF\x01\x01\x01" + b"\0" * 9 + struct.pack("<HHIIIIIHHHHHH", 4, 3, 1, 0, 52, 0, 0, 52, 32, count,
-                                                              0, 0, 0)
+    head = elf_header(elf.CORE, count)
     with open(path, "wb") as f:
         f.write(head + table + notes + body)
 
@@ -154,19 +210,19 @@ def host_library(path, functions, base=0x1000, code_at=0x400):
     """A made-up 32-bit host library with no code in it: one loaded part (the file from CODE_AT on, at address BASE) and a
     table of the names it gives other files, FUNCTIONS as (name, address, bytes)."""
     text = b"\0" + b"".join(name.encode() + b"\0" for name, _, _ in functions)
-    table, at = b"\0" * 16, 1
+    table, at = bytes(ELF_SYMBOL.size), 1
     for name, address, size in functions:
-        table += struct.pack("<IIIBBH", at, address, size, 0x12, 0, 1)
+        table += ELF_SYMBOL.pack(at, address, size, GLOBAL_FUNCTION, 0, 1)
         at += len(name) + 1
-    parts_at, sections_at = 52, 52 + 32
-    table_at = sections_at + 3 * 40
+    sections_at = ELF_HEADER + PROGRAM_HEADER
+    table_at = sections_at + 3 * SECTION_HEADER
     text_at = table_at + len(table)
     assert text_at + len(text) <= code_at
-    head = b"\x7fELF\x01\x01\x01" + b"\0" * 9 + struct.pack("<HHIIIIIHHHHHH", 3, 3, 1, 0, parts_at, sections_at, 0,
-                                                              52, 32, 1, 40, 3, 0)
-    part = struct.pack("<8I", 1, code_at, base, base, 0x2000, 0x2000, 5, 0x1000)
-    sections = b"\0" * 40 + struct.pack("<10I", 0, 11, 2, 0, table_at, len(table), 2, 1, 4, 16) + \
-        struct.pack("<10I", 0, 3, 2, 0, text_at, len(text), 0, 0, 1, 0)
+    head = elf_header(SHARED_LIBRARY, 1, sections_at, 3)
+    part = struct.pack("<8I", elf.LOADED, code_at, base, base, 0x2000, 0x2000, 5, PAGE_BYTES)
+    sections = bytes(SECTION_HEADER)
+    sections += struct.pack("<10I", 0, DYNAMIC_SYMBOL_TABLE, 2, 0, table_at, len(table), 2, 1, 4, ELF_SYMBOL.size)
+    sections += struct.pack("<10I", 0, STRING_TABLE, 2, 0, text_at, len(text), 0, 0, 1, 0)
     body = head + part + sections + table + text
     with open(path, "wb") as f:
         f.write(body + b"\0" * (code_at + 0x2000 - len(body)))
@@ -182,7 +238,22 @@ class FaultMap:
         self.learnt += list(addresses)
 
     def where(self, address):
-        return {"text": "function_at_0x%x" % (address & ~0xfff)}
+        return {"text": "function_at_0x%x" % (address & ~(PAGE_BYTES - 1))}
+
+
+# Keep the simulated header layout independent of the reader in faults.py.
+PE_AT, PE_POINTER_AT = 0x80, 0x3c
+MACHINE_AT, OPTIONAL_HEADER_AT = PE_AT + 4, PE_AT + 24
+IMAGE_SIZE_AT = OPTIONAL_HEADER_AT + 56
+
+
+def windows_header(size):
+    """Build a blank Windows program header with the DOS and PE signatures in place."""
+    head = bytearray(size)
+    head[:2] = b"MZ"
+    struct.pack_into("<I", head, PE_POINTER_AT, PE_AT)
+    head[PE_AT:MACHINE_AT] = b"PE\0\0"
+    return head
 
 
 class FaultStage:
@@ -194,12 +265,9 @@ class FaultStage:
         d = self.dir = self.folder.name
         self.image, self.core = os.path.join(d, "image.exe"), os.path.join(d, "core")
         with open(self.image, "wb") as f:
-            head = bytearray(0x400)
-            head[:2] = b"MZ"
-            struct.pack_into("<I", head, 0x3c, 0x80)
-            head[0x80:0x84] = b"PE\0\0"
-            struct.pack_into("<I", head, 0x80 + 24 + 56, 0x300000)      # the image's extent once loaded
-            f.write(bytes(head))
+            head = windows_header(0x400)
+            struct.pack_into("<I", head, IMAGE_SIZE_AT, 0x300000)
+            f.write(head)
         self.data = os.path.join(d, "data")
         os.makedirs(os.path.join(self.data, "maps"))
         level = os.path.join(self.data, "maps", "example_level.map")
@@ -222,7 +290,7 @@ class FaultStage:
         """What is said of a record with these threads: (the words, their lines as one text)."""
         fault_file(self.core, threads, code, address, ranges or self.ranges, files or self.files)
         got = fault_record.fault_words(fault_record.read_fault_file(self.core), self.image, places or FaultMap(), base,
-                                       (self.data,), *([seen] if seen else []))
+                                       (self.data,), names=seen or None)
         return got, "\n".join(got["lines"])
 
     def made_library(self):
@@ -239,14 +307,16 @@ IN_LIBRARY = [(0xf000061a, 0x7f0ff000, dict(gs=0, eax=0x10, ebx=0xf0001000, esi=
 
 @check
 def fault_in_host_library():
-    """The host's record of a fault that ends the process by a signal is read as counts and places and holds none of the
-    process's memory: where the faulting thread's instruction, the address at fault and the stack pointer lie (here in a host
-    library's code, on a thread whose stack ran out), and which of the threads it was."""
+    """Check how the report identifies the thread whose fault ends the process and locates three addresses.
+    The instruction is in a host library. The thread runs out of stack space. Its stack pointer
+    and the address at fault both lie just below the stack, outside any mapped range.
+    The record gives counts and locations and keeps none of the process's memory.
+    The host's own pages count separately."""
     with FaultStage() as s:
         got, text = s.words([(0xf0012345, 0x7effffe0), (0x402000, 0x7f080000), (0x20000100, 0x7f090000), (0xf0000010, 0x7f0a0000)],
                             1, 0x7effffdc)
         record = fault_record.read_fault_file(s.core)
-        assert record["signal"] == 11 and record["code"] == 1 and record["address"] == 0x7effffdc and \
+        assert record["signal"] == signal.SIGSEGV and record["code"] == 1 and record["address"] == 0x7effffdc and \
             len(record["threads"]) == 4 and len(record["ranges"]) == 8 and len(record["files"]) == 4 and \
             record["memory kept"] == 0 and record["host pages kept"] == 0x6000, record
         assert "4 threads, 8 mapped ranges, 3 mapped files; none of the process's memory in it, 24576 bytes of the " \
@@ -278,6 +348,13 @@ def fault_registers():
             names.name(made, 0x4ff) is None and names.name(made, 0x10) is None and \
             names.name(s.image, 0x500) is None and names.name(os.path.join(s.dir, "none"), 0) is None
         got, text = s.words(IN_LIBRARY, 128, 0, files=files)
+        places = fault_places.FaultPlaces(fault_record.read_fault_file(s.core), s.image, FaultMap())
+        places.file_at = Mock(wraps=places.file_at)
+        assert "made_up_key_read+0x1a" in places.where(0xf000061a)
+        places.file_at.assert_called_once_with(0xf000061a)
+        places.file_at.reset_mock()
+        assert "made_up_last+0x900" in fault_record.register_words({"ebx": 0xf0001000}, places)[0]
+        places.file_at.assert_called_once_with(0xf0001000)
         assert "the faulting thread's instruction 0xf000061a: in the file libmadeup.so.3, 0x61a above where its " \
             "first mapped range begins: made_up_key_read+0x1a by the names it gives other files" in text, text
         assert "its segment registers: cs 0x23, ss 0x2b, ds 0x2b, es 0x2b, fs 0x3b, gs 0x0" in text and \
@@ -296,14 +373,16 @@ def fault_registers():
 
 @check
 def fault_thread():
-    """Whose thread it was, by the threads' names and blocked signals as read while the process ran: a faulting thread that
-    blocks Wine's own signal is one a host library made, and its bad memory access with no selector in gs is a second fault;
-    one that leaves that signal open is one Wine made."""
+    """Check how the report identifies the faulting thread from names and blocked signals read while the process runs.
+    A thread that blocks the signal Wine uses to stop its threads appears to come from a host library.
+    A bad memory access on that thread with no selector in gs indicates a second fault.
+    A thread that leaves the signal open looks like one Wine creates."""
     with FaultStage() as s:
         _, files = s.made_library()
         got, text = s.words(IN_LIBRARY, 128, 0, files=files)
         assert "the host's name of that thread" not in text and "second fault" not in text and \
             "thread name" not in got, text
+        assert s.words(IN_LIBRARY, 128, 0, files=files, seen={}) == (got, text)
         blocks = 0xffffffff3ffbfaff     # every signal but 9, 11, 19, 31 and 32, as the driver's threads do
         seen = {5003: ("pool-0", blocks), 5001: ("image.exe", 0), 5002: ("pool-1", blocks)}
         got, text = s.words(IN_LIBRARY, 128, 0, files=files, seen=seen)
@@ -377,8 +456,9 @@ def fault_record_deleted():
 
 
 def real_fault(folder, inside):
-    """A process of the host's in FOLDER that a signal ends, if its record is let on for a run whose folder is INSIDE: (the
-    record's keeper, which has the problem where it is not; the process's number)."""
+    """Start a host process in FOLDER and send it SIGSEGV if the harness allows a fault record for the run in INSIDE.
+    Return the FaultRecord and the process ID. Its problem field explains any refusal by poll.
+    Raise Skip if the host cannot write a record in the process's folder here."""
     keeper = fault_record.FaultRecord(inside)
     if keeper.problem is not None:
         raise Skip("the host writes no record into a process's folder here")
@@ -400,7 +480,8 @@ def real_fault(folder, inside):
 
 @check
 def fault_record_real():
-    """A real process of the host's: the record is let on only when its folder is inside the run's, read and then deleted."""
+    """Check that the harness allows a real host process to leave a fault record only inside the run's folder.
+    The harness reads the record and deletes it."""
     with FaultStage() as s:
         work = os.path.join(s.dir, "run", "work")
         os.makedirs(work)
@@ -411,7 +492,7 @@ def fault_record_real():
             raise Skip("no real record here (%s)" % keeper.problem)
         assert keeper.where() == {"on": True, "problem": None} and keeper.folder == os.path.realpath(work)
         got = keeper.take_report(s.image, FaultMap(), None, (s.data,))
-        assert got and got["signal"] == 11 and got["threads"] == 1 and got["memory kept"] == 0 and \
+        assert got and got["signal"] == signal.SIGSEGV and got["threads"] == 1 and got["memory kept"] == 0 and \
             os.listdir(work) == [], (got, os.listdir(work))
         # (its thread's name and blocked signals were read while it ran)
         assert keeper.names.get(pid) == ("sleep", 0) and got.get("thread name") == "sleep" and \
@@ -424,8 +505,8 @@ def fault_record_real():
 @check
 def fault_stop_text():
     """The stop's wording: with no record asked for, with none written, and with one."""
-    stop = faults.find_stop(-11, "", "port windows: the game's main begins\n", FaultMap(), 100.0)
-    assert stop["kind"] == "exit" and stop["by signal"] == 11, stop
+    stop = faults.find_stop(-signal.SIGSEGV, "", "port windows: the game's main begins\n", FaultMap(), 100.0)
+    assert stop["kind"] == "exit" and stop["by signal"] == signal.SIGSEGV, stop
     lines = report.stop_text(stop)
     assert "the host ended the program by signal 11 (a bad memory access), exit status -11; no crash line came " \
         "from the start-up" in lines[0] and lines[1] == \
@@ -434,7 +515,7 @@ def fault_stop_text():
     assert lines[1] == "  no record of the fault from the host: the host wrote none into the process's folder"
     with FaultStage() as s:
         rec, _ = s.words([(0xf0012345, 0x7effffe0)], 1, 0x7effffdc)
-    stop = faults.find_stop(-11, "", "", FaultMap(), 100.0, None, None, rec)
+    stop = faults.find_stop(-signal.SIGSEGV, "", "", FaultMap(), 100.0, None, None, rec)
     lines = report.stop_text(stop)
     assert len(lines) == 8 and lines[1].startswith("  the host's record of the fault (1 threads") and \
         lines[3].startswith("  the faulting thread's instruction 0xf0012345") and \

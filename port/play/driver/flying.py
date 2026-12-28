@@ -7,8 +7,18 @@ from driver.levels import level6, level7
 from driver.look import LET_GO
 
 LEAD = 9.0                  # how far ahead on the line the view is
-STANDS_FOR, BACK_FOR = 60, 45               # ticks after which one that something holds goes back, and for how long
+MIN_FLIGHT_SPEED = 0.02     # world units per tick while pushing forward
+STANDS_FOR, BACK_FOR = 60, 45               # slow ticks before reversing and ticks in reverse
 OUT_AGAIN = 60              # ticks from one press to get out to the next
+
+
+def reverse_if_stalled(flight, tick, ticks, moved, ahead):
+    """Count slow ticks under forward thrust and return True when the aircraft starts reversing."""
+    flight["slow"] = flight["slow"] + ticks if moved < MIN_FLIGHT_SPEED * ticks and ahead else 0
+    if flight["slow"] >= STANDS_FOR:
+        flight["slow"], flight["back"] = 0, tick + BACK_FOR
+        return True
+    return False
 
 
 class Flying:
@@ -19,8 +29,9 @@ class Flying:
 
     @staticmethod
     def along(line, i, pos, ahead):
-        """The place on a flight's line that lies ahead of the one nearest pos, on the stretch that ends
-        at place i or after it."""
+        """Return the point ahead units along the flight path from the nearest point on segment i - 1 to i.
+        For i equal to zero, start at the first point. Continue onto later segments as needed
+        and stop at the end of the path."""
         a, b = line[max(0, i - 1)], line[i]
         long = math.dist(a, b) or 1.0
         at = max(0.0, min(long, sum((p - q) * (e - q) for p, q, e in zip(pos, a, b)) / long)) + ahead
@@ -55,19 +66,17 @@ class Flying:
         if tick - r["out"] >= OUT_AGAIN:
             r["out"] = tick
             self.log("t%d over the landing at %s: out of the vehicle" % (tick, self.where(pos)))
-            self.press_out()
+            self.press_seat_action()
 
     def steer(self, tick, pos, r, to, speed, ticks, moved):
-        """The sticks for a sample: the view toward a place, and the move stick at speed ahead once the way is before
-        it. True when it has just been found to stand, and goes back."""
+        """Turn toward the next point and push forward once it is in view. Return True on the sample
+        that starts a reversal after a stall."""
         yaw, pitch = self.s.get("view") or self.view(self.s["facing"])
         side = half_turn(bearing(pos, to) - yaw)
         up = math.degrees(math.atan2(to[2] - pos[2], max(flat(to, pos), 0.5))) - pitch
         ahead = 0.0 if abs(side) > 70.0 else speed
-        r["slow"] = r["slow"] + ticks if moved < 0.02 * ticks and ahead else 0
-        stands = r["slow"] >= STANDS_FOR
+        stands = reverse_if_stalled(r, tick, ticks, moved, ahead)
         if stands:
-            r["slow"], r["back"] = 0, tick + BACK_FOR
             self.log("t%d it stands at %s, %+.0f and %+.0f degrees to turn: back" % (tick, self.where(pos), side, up))
         lines = [(0, "stick left 0 %.2f" % (-1.0 if r["back"] > tick else ahead)), (50, "stick left 0 0")]
         self.send_timed(lines + self.steer_view(*(max(-60.0, min(60.0, e)) for e in (side, up)), ticks, 2.0),
@@ -86,12 +95,15 @@ class Flying:
         return 0 <= (self.s.get("newest_tick") or 0) - self.s.get("peek6", 1 << 30)
 
     def fly(self, seconds, tick, pos):
-        """One sample of those levels' flights. True while the unit sits in the vehicle."""
+        """Handle one sample of flight on levels six and seven. Return True while the unit occupies seat zero
+        at goal board6, fly6, 4053, scene7 or fly7. Otherwise clear any previous flight and return False.
+        If the scene puts the unit in the seat before goal 4053 counts as passed, starting the flight
+        completes both 4053 and scene7."""
         s, goal, seat = self.s, self.goal, self.s.get("seat")
-        if not seat or seat["seat"] != 0 or goal not in ("board6", "fly6", "scene7", "fly7"):
+        if not seat or seat["seat"] != 0 or goal not in ("board6", "fly6") + level7.IN_FLIGHT:
             self.flight_over(seconds, tick, pos)
             return False
-        if goal in ("scene7", "fly7"):
+        if goal in level7.IN_FLIGHT:
             line, places = level7.FLIGHT, range(len(level7.FLIGHT))
         else:
             if abs(pos[0]) < 47.0 and pos[1] > 100.5 and not self.peeked():
@@ -106,7 +118,9 @@ class Flying:
         if not self.flight_goes_on(r, line, tick):
             r = s["fly"] = self.begin_flight(seconds, tick, pos, line,
                                              min(places, key=lambda k: math.dist(pos, line[k])))
-            if goal in ("board6", "scene7"):
+            if goal == 4053:
+                self.passed(seconds, tick, pos, "the scene behind the volume has put the unit into the flying vehicle")
+            if goal in ("board6", 4053, "scene7"):
                 self.passed(seconds, tick, pos, "in the vehicle's seat")
         ticks, moved, s["in_flight"] = tick - r["tick"], math.dist(pos, r["last"]), tick
         if ticks:
@@ -142,9 +156,10 @@ class Flying:
                    if far > 8.0 else 0.35, ticks, moved)
 
     def fly_line(self, seconds, tick, pos, r, ticks, moved):
-        """The seventh level's flight: the line itself is followed, not only its places, and lower or higher by what
-        the vehicle has been off it for a while, for it does not hold its height; at full speed into the hall, since
-        flown slowly it climbs."""
+        """Follow the seventh level's flight path between its waypoints and into the hall.
+        The vehicle drifts in height. Accumulate the difference from the path's height and aim
+        lower when the vehicle stays too high or higher when it stays too low.
+        Fly at full speed into the hall because the vehicle climbs at low speed."""
         line, last = r["line"], len(r["line"]) - 1
         if pos[0] > 104.5 and abs(pos[1]) < 10.0 and 23.2 < pos[2] < 36.0:
             self.passed(seconds, tick, pos, "in volume 54, the hall: a scene takes the unit out of the vehicle")

@@ -1,5 +1,5 @@
 /* The renderer keeps the current light and its projection alongside the shader inputs and the stipple patterns
-   used to fade objects. */
+   used to fade objects by drawing only some pixels. */
 
 #ifndef SHADER_INPUT_STATE_H
 #define SHADER_INPUT_STATE_H
@@ -7,6 +7,7 @@
 #include "base_definitions.h"
 #include "real_math_types.h"
 #include "layout_checks.h"
+#include "render_pass_states.h"
 
 enum
 {
@@ -19,17 +20,25 @@ enum
 	k_stipple_pattern_rows = 32,
 };
 
+/* Indices in input_masks. Each low word covers keys 0 through 31. */
+enum
+{
+	_shader_input_mask_scalar_low = 0,
+	_shader_input_mask_scalar_high = 1,
+	_shader_input_mask_vector_low = 2,
+	_shader_input_mask_vector_high = 3,
+	_shader_input_mask_switches = 4,
+};
+
 /* The two colors light_begin_rendering prepares for the light passes. */
 struct s_light_color_pair
 {
-	/* For a light from the game, the first color uses the distance fade times the render scale.
-	   The second uses the smaller of the fade and its limit. */
-	vector3f first;
+	/* For a light from the game, the primary color uses the distance fade times the light strength.
+	   The secondary color uses the smaller of the fade and its limit. */
+	vector3f primary_color;
 	/* Black skips passes that require a second color. */
-	vector3f second;
+	vector3f secondary_color;
 };
-
-struct s_light_projection_definition;
 
 /* light_begin_rendering fills the light fields. The shader passes share the state in data. */
 struct s_shader_input_state
@@ -55,8 +64,13 @@ struct s_shader_input_state
 	real unused_light_value;
 	/* Left, right, top and bottom in pixels, then the far and near limits in camera z. */
 	real light_screen_bounds[k_light_screen_bound_count];
-	/* Holds the light's origin, texture projection, falloff and colors as nine vertex shader constants */
-	real projection_constants[k_light_projection_reals];
+	/* The device takes the light's origin, texture projection, falloff and colors as nine rows
+	   of four numbers. The named fields end at the second color's blue. */
+	union
+	{
+		real projection_constants[k_light_projection_reals];
+		s_light_projection_constants projection;
+	};
 	/* During light_begin_rendering, light_build_projection_constants saves two projection rows
 	   before the texture offset is added. */
 	real unshifted_projection_rows[k_unshifted_projection_reals];
@@ -72,7 +86,7 @@ struct s_shader_input_state
 	byte unknown_485a45[2];  /* the second byte is g_object_shadows_rendering */
 	byte shadow_border_mode;  /* set by light_shadow_set_constants */
 	/* g_shader_input_context and g_render_model_transform_table lie in this range. */
-	byte unknown184[0x485a60 - 0x485a48];
+	byte shader_context_and_transform_storage[0x485a60 - 0x485a48];
 	long bitmap_index;  /* bitmap within the current lightmap's bitmap tag, or NONE */
 	long secondary_color_mode;
 	long material_switch;
@@ -89,7 +103,9 @@ struct s_shader_input_state
 		struct
 		{
 			byte pass_selection_and_scale[0x30];  /* index to scale_bias in s_render_reset_state */
-			dword input_masks[k_changed_input_mask_words];  /* changed scalars, vectors and switches */
+			/* A set bit means the next pass that uses the input must read it again.
+			   Words 0 and 1 cover scalars, 2 and 3 cover vectors, and 4 covers switches. */
+			dword input_masks[k_changed_input_mask_words];
 			/* scalar_mask to changed_constants there, and eight bytes more */
 			byte inputs_and_program_state[0x1740 - 0x44];
 			/* Stipple patterns from empty to fully opaque. Each word holds one row of pixels. */
@@ -103,6 +119,7 @@ CHECK_LAYOUT(offsetof(s_shader_input_state, unshifted_projection_rows) == 0x485a
 	offsetof(s_shader_input_state, casts_shadow) == 0x485a44 - 0x4858c4 &&
 	offsetof(s_shader_input_state, attached_object_index) == 0x4858cc - 0x4858c4 &&
 	offsetof(s_shader_input_state, projection_constants) == 0x48597c - 0x4858c4);
+CHECK_OFFSET(s_shader_input_state, projection, offsetof(s_shader_input_state, projection_constants));
 CHECK_OFFSET(s_shader_input_state, last_view_forward, 0x485b14 - 0x4858c4);
 CHECK_LAYOUT(offsetof(s_shader_input_state, input_masks) == 0x284 + 0x30);
 CHECK_LAYOUT(offsetof(s_shader_input_state, texture_masks) == 0x284 + 0x1740);

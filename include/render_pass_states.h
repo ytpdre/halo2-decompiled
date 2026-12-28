@@ -9,6 +9,10 @@
 #include "base_definitions.h"
 #include "real_math_types.h"
 #include "layout_checks.h"
+#include "port_differences.h"
+
+/* The scale argument of light_begin_rendering is unused for both world and first-person lights. */
+#define k_unused_light_render_scale 1024.0f
 
 enum
 {
@@ -30,7 +34,9 @@ enum
 	k_light_ignores_camouflage_flag = 0x80,
 	k_light_is_always_enabled_flag = 0x100,  /* even in a game that turns the others off */
 	k_light_in_small_views_flag = 0x400,  /* only where a view is a _view_mode_small */
-	/* The next two flags exclude the carrier from lighting or shadows only with k_light_treats_carrier_apart_flag.
+	/* The carrier includes the object the light hangs on and that object's topmost parent.
+	   If either object index is NONE, the rule applies to all objects.
+	   The next two flags exclude the carrier from lighting or shadows only with k_light_treats_carrier_apart_flag.
 	   Without it, either flag restores both lighting and shadow casting for the carrier. */
 	k_light_spares_carrier_flag = 1 << _light_spares_carrier_bit,
 	k_light_without_carrier_shadow_flag = 1 << _light_without_carrier_shadow_bit,
@@ -42,6 +48,7 @@ enum
 	k_light_texture_is_screen_copy_flag = 0x80000,
 	k_light_is_kept_from_fading_flag = 1 << _light_is_kept_from_fading_bit,  /* however many lights there are */
 	k_light_marks_its_carrier_flag = 0x400000,  /* visibility_object_lists_add_light_carrier */
+	k_light_carrier_query_shift = 12,  /* to k_visibility_query_only_colliding_machines_flag */
 };
 
 /* How the depth of a light, a part of its projection, goes from 0 to 1. During level changes a definition can hold 0,
@@ -51,6 +58,12 @@ enum e_light_projection_mode
 	_light_depth_from_near_plane = 1,  /* to the far plane */
 	_light_depth_from_light = 2,
 };
+
+/* Gives the switch its projection mode. On the PC, it maps every value except _light_depth_from_near_plane
+   to _light_depth_from_light. On the console, it passes the value through. The original tests only for
+   _light_depth_from_near_plane. Another compiler may drop a mode without a case. */
+#define LIGHT_DEPTH_MODE(mode) PORT_OR_CONSOLE( \
+	(int)((mode) == _light_depth_from_near_plane ? _light_depth_from_near_plane : _light_depth_from_light), mode)
 
 /* How a drawn color joins the color in the target. The tables of render_state_set_blend_mode
    (src/render_pass_states.cpp) hold the factors. */
@@ -63,7 +76,7 @@ enum e_render_blend_mode
 	_blend_mode_subtract,  /* the target minus the drawn color */
 	_blend_mode_minimum,
 	_blend_mode_maximum,
-	_blend_mode_premultiplied_alpha,  /* the drawn color already holds its opacity */
+	_blend_mode_premultiplied_alpha,  /* the red, green and blue values are already multiplied by alpha */
 	_blend_mode_constant_color,
 	_blend_mode_inverse_constant_color,
 	_blend_mode_off,
@@ -94,21 +107,22 @@ enum
 	k_shadow_row_width = 4,
 };
 
-/* The size of a light of type 0, which shines in all directions. */
+/* The size of a spherical light (_light_kind_sphere, type 0), which shines in all directions.
+   light_shape_compute_extents scales both radii by the current frame's radius_scale. */
 struct s_light_sphere_shape
 {
-	byte unknown00[4];
-	real radius_a;
-	real radius_b;
+	byte unused[4];
+	real primary_color_radius;
+	real secondary_color_radius;
 	real radius;  /* larger of the two scaled radii, in world units */
 };
 
 /* The size of a light of any other type, which shines along a direction. */
 struct s_light_cone_shape
 {
-	byte unknown00[4];
+	byte unused[4];
 	vector3f direction;
-	real distance;  /* forward distance to the endpoint, or 1 for a short or backward direction */
+	real distance;  /* forward distance to the endpoint, or 1 if that distance is too small or negative */
 	real slope_x;
 	real slope_y;
 	real aspect;  /* includes the proportions of the projected bitmap */
@@ -128,7 +142,7 @@ struct s_light_shape_view
 		short kind_low;
 	};
 	real cone_width;  /* width at the light in world units */
-	real aspect;  /* height divided by width */
+	real aspect;  /* height divided by width before adjustment for the projected bitmap */
 	real cone_angle;  /* radians */
 	real near_distance;  /* multiplied by the frame's radius_scale to get the distances in cone_render */
 	real far_distance;
@@ -177,8 +191,8 @@ struct s_light_projection_definition
 	real shadow_size_bias;
 	short shadow_filter_mode;
 	byte unknown16[2];
-	real radius_a;
-	real radius_b;
+	real primary_color_radius;
+	real secondary_color_radius;
 	real cone_width;
 	real aspect;
 	real cone_angle;  /* radians */
@@ -251,7 +265,7 @@ struct s_light_projection_constants
 	real primary_red;
 	real primary_green;
 	real primary_blue;
-	real unknown6c;  /* fills up the row of four numbers */
+	real primary_color_padding;  /* fills up the row of four numbers */
 	real secondary_red;
 	real secondary_green;
 	real secondary_blue;
@@ -268,8 +282,9 @@ extern dword g_render_cull_mode;
 extern real g_shadow_map_vertex_constants[k_shadow_row_count * k_shadow_row_width];
 extern real g_material_detail_scales[k_material_detail_level_count];
 
-/* Selects the main render target and turns stippling on before the depth sorted records are drawn. It also
-   has the processor's cache written back if that was asked for. */
+/* Selects the main render target and turns on stippling before drawing the records sorted by depth.
+   Stippling represents opacity by drawing a pattern of pixels. The processor also writes back its
+   cache if requested. */
 void __fastcall sorted_records_draw_begin(void);
 
 /* Sets source, destination and operation of alpha blending for a blend mode, or turns it off. */
@@ -282,8 +297,8 @@ void __fastcall immediate_vertex_set_color(real const *color);
    two x limits followed by two y limits. */
 void __fastcall shadow_map_fit_window(real const *window, real const *bounds);
 
-/* Sets multisampling and polygon offset for the shadow map. Object shadows clamp depths outside the
-   range to its ends. Other shadows discard them. */
+/* Sets the polygon offset for the shadow map. Object shadows clamp depths outside the range to its ends.
+   Other shadows discard them. The multisample mode it sets counts for the back buffer only, not for the map. */
 void __fastcall shadow_map_states_begin(void);
 
 /* Turns the depth clip, polygon offset, multisample and depth bias states of the shadow map off again. */
@@ -300,15 +315,21 @@ void __fastcall shadow_compare_states_end(void);
    _material_detail_always_best skips the comparison and _material_detail_cutscene doubles the fraction during a cutscene. */
 void __fastcall material_detail_update_scales(void);
 
-/* Sets how a texture stage samples its bitmap. Without k_sampler_border_flag the bitmap repeats, and without
-   k_sampler_point_filter_flag its pixels are blended. Resets the stage's mipmap bias, anisotropy, color sign
-   and alpha kill. */
+/* Sets how a texture stage samples its bitmap. Without k_sampler_border_flag the bitmap repeats.
+   Without k_sampler_point_filter_flag the sampler blends neighboring pixels and blends between
+   mipmaps, the smaller copies of the bitmap. Sets four sampling controls to zero. Mipmap bias
+   shifts the choice of mipmap, and the maximum level limits that choice. Maximum anisotropy
+   limits how much filtering can differ between directions. Color sign controls which color
+   channels use signed values. Turns off alpha kill, which discards pixels whose texture has
+   zero alpha. */
 void __fastcall texture_stage_set_sampler_flags(short stage, byte flags);
 
 /* Requests a flat (two-dimensional) bitmap for a texture stage and returns true if the request yields no
    texture yet. In that case the sampler settings stay unchanged. Otherwise it sets them and returns false.
-   The index wraps at the bitmap count. A tag of NONE selects the round spot. For an explicit tag, an empty
-   group or a ready bitmap of a different type selects bitmap 1 of the default flat bitmap tag. */
+   A nonnegative index wraps at the bitmap count. A tag of NONE selects the round spot.
+   For an explicit tag, use a nonnegative index. An empty group or a ready bitmap of a different
+   type selects bitmap 1 of the default flat bitmap tag.
+   The round spot has no such fallback. Even a missing round spot sets the sampler and returns false. */
 bool __fastcall texture_stage_set_bitmap(long tag, short stage, short index, byte flags);
 
 #endif

@@ -1,6 +1,6 @@
 // @flags /O2 /Gr
-// Manages the slots of the entities (the things that all machines of a network game know) and the chains that link
-// some of them. The channels of all other machines share this table.
+// Manages slots for entities that machines in a network game can share and the chains that link some of them.
+// The channels of all other machines share this table.
 // A handle combines the slot index with a sequence number so a reused slot
 // can be distinguished from its previous occupant.
 // Start at replication_table_create for a local entity and at replication_table_add_chain for a received chain
@@ -221,7 +221,7 @@ void replication_table_queue_deletion(s_replication_entity_table *entities, long
 }
 
 /* Removes the chain with this head from the game and queues deletions from tail to head on every attached channel.
-   An empty head mask lets the whole chain be released at once. */
+   Frees the whole chain immediately if no channel needs to send the head's deletion. */
 // @retail 0x89570
 void replication_table_queue_deletion_chain(s_replication_entity_table *entities, long handle)
 {
@@ -344,7 +344,8 @@ void replication_table_take_ownership(s_replication_entity_table *entities)
 }
 
 // Attaches a channel and queues the creation of all local entities on it, except those marked for deletion.
-// The initial update covers fields that differ from the state the receiver can build from the creation data.
+// The entity definition compares the current state with the state the receiver can build from creation data.
+// It can request unchanged fields as well as changed ones for the initial update.
 // @retail 0x898c0
 void replication_table_attach_sender(s_replication_entity_table *entities, long channel_index, c_replication_entity_channel *sender)
 {

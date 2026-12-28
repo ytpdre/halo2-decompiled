@@ -1,7 +1,9 @@
 /* Tracks which entities one other machine knows about and which changes still need delivery.
    An entity is a thing the machines share, such as a unit. Start at c_replication_entity_channel
    for one machine's state and at c_replication_entity_owner for the calls to the simulation database.
-   The channels share a handle table and keep separate records for packets awaiting acknowledgement. */
+   A handle combines a table slot with a sequence number that distinguishes successive occupants.
+   The channels share the table and keep separate records for packets awaiting acknowledgment.
+   This header also defines heap allocation helpers and declares the event channel cleanup function. */
 
 #ifndef REPLICATION_ENTITY_CHANNEL_H
 #define REPLICATION_ENTITY_CHANNEL_H
@@ -128,7 +130,8 @@ struct s_replication_sent_packet
 };
 
 /* The channel calls the simulation database through these slots. The observers argument points to the
-   other machine's s_replication_observer_set. Field masks select parts of the state. */
+   other machine's s_replication_observer_set. It gives the positions and aims of that machine's players
+   so the database can rate changes for them. Field masks select parts of the state. */
 class c_replication_entity_owner
 {
 public:
@@ -148,7 +151,8 @@ public:
 	/* Estimates the priority and bit cost of a creation, both zero if the view cannot receive it. */
 	virtual void creation_relevance(long handle, dword mask, long observers, real *priority, long *bits) = 0;
 
-	/* The database's description slot is unused by the channel. */
+	/* Describes the priority of creating an entity for this view in a text buffer.
+	   The channel never calls this database method. */
 	virtual void describe_creation() = 0;
 
 	/* Writes fields selected by mask and returns true if the writer succeeds and writes at least one field.
@@ -156,7 +160,8 @@ public:
 	virtual bool write_update(long handle, dword mask, long observers, s_bitstream *stream,
 		long reserved_bits, long *written_fields) = 0;
 
-	/* Decodes a separate copy of the state and appends it at *produced. Returns a read status. */
+	/* Decodes a separate copy of the state and returns a read status. On success it appends one
+	   state block at *produced. The caller must leave room for it. The reader ignores max_items. */
 	virtual long read_update(long handle, void *update_mask, long max_items, long *produced,
 		void *items, s_bitstream *stream) = 0;
 
@@ -198,7 +203,7 @@ struct s_replication_entity_slot
 			byte : 3;
 		};
 	};
-	byte sequence;  /* four-bit salt in the handle */
+	byte sequence;  /* four-bit sequence number (salt) in the handle */
 	word deletion_views;  /* one bit per channel still responsible for deletion */
 	dword next_entity_handle;  /* full handle of the next member, or NONE at the tail */
 };
@@ -225,7 +230,7 @@ struct s_replication_channel_entity
 	short next_active_index;  /* next slot in this view, or NONE */
 	dword last_send_time;     /* network milliseconds at the last update, initially zero */
 	word was_creation_sent;   /* bit zero stays set across retries until the entity becomes absent */
-	word unknown12;
+	word unused;  /* The channel skips this word even on reset. Its original purpose is unknown. */
 };
 
 /* One received message names one entity or the members of one chain, in order. */
@@ -312,13 +317,13 @@ public:
 	byte is_initialized;
 	byte can_send;
 	byte has_allocation_error;  /* stops writing items and makes subsequent reads fail */
-	byte unknown0b;
+	byte unused0b;  /* Initialization and reset leave this untouched. Its original purpose is unknown. */
 	long view_index;  /* slot in the world's table of remote machines */
 	long view_bit;    /* this view's bit in deletion_views */
 	s_replication_entity_table *table;
 	s_replication_sent_packet *sent_packets;  /* oldest first */
 	s_replication_sent_packet *open_packet;   /* receives items until write_terminator */
-	long unknown20;
+	long unused20;  /* Initialization and reset leave this untouched. Its original purpose is unknown. */
 	s_replication_channel_entity entries[k_entity_slot_count];
 	long first_active_index;  /* NONE for an empty list */
 

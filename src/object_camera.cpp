@@ -1,6 +1,6 @@
 // @flags /O2 /arch:SSE /Gr
-/* The object camera: a camera that scripts place at a marker of a named scenario object. The view from it is
-   drawn by render_object_camera_view. */
+/* Scripts place the object camera at a marker (an attachment point) on a named scenario object.
+   The view from it is drawn by render_object_camera_view. */
 
 #include "location_queries.h"
 #include "base_definitions.h"
@@ -30,7 +30,7 @@ struct s_object_camera
 	char name[k_scenario_object_name_length];
 	long marker_name;
 	real field_of_view_degrees;
-	bool missing_marker; /* The object has no marker of that name. */
+	bool missing_marker; /* The lookup found no marker of that name. */
 	bool multiple_markers;
 	byte unknown2e[2];
 };
@@ -42,7 +42,7 @@ CHECK_OFFSET(s_object_camera, field_of_view_degrees, 0x28);
 inline void object_camera_reset(void)
 {
 	memset(g_object_camera, 0, sizeof(g_object_camera));
-	g_object_camera[0] = NONE;
+	((s_object_camera *)g_object_camera)->object_index = NONE;
 }
 
 // Turns the object camera off and forgets its object.
@@ -59,7 +59,8 @@ void object_camera_clear(void)
 // @retail 0x25600
 void object_camera_set(long object_index, long marker_name, real field_of_view_degrees)
 {
-	s_loaded_scenario *scenario = g_scenario;
+	// The name table views the scenario's object names as fixed-length strings.
+	s_scenario_name_table *scenario = (s_scenario_name_table *)g_scenario;
 
 	object_camera_reset();
 	g_object_camera_replaces_view = false;
@@ -71,7 +72,7 @@ void object_camera_set(long object_index, long marker_name, real field_of_view_d
 			s_object_camera *camera = (s_object_camera *)g_object_camera;
 			s_object_common_datum *object = OBJECT_DATUM_AT(object_index);
 
-			strncpy(camera->name, ((s_scenario_object_name *)scenario->object_names)[object->name_index].name,
+			strncpy(camera->name, scenario->object_names[object->name_index].name,
 				sizeof(camera->name));
 			camera->name[sizeof(camera->name) - 1] = 0;
 			camera->marker_name = marker_name;
@@ -105,9 +106,11 @@ void object_camera_set(long object_index, long marker_name, real field_of_view_d
 	}
 }
 
-// Gets the camera's position and axes in the world, as they are now, and returns whether it has any.
-// Uses the first matching marker, falling back to the first node if the marker is absent or unnamed.
-// If that fallback has no nodes, the camera turns off. Any failure returns false and the identity matrix.
+// Finds the camera's current position and axes in the world and returns true if it finds a view.
+// Uses the first matching marker, which a parent or holder can supply. If the marker is absent
+// or unnamed, the camera uses the object's first node. If there are no nodes for this fallback,
+// the camera turns off. Failure returns false. A non-null transform receives the view on success
+// or the identity matrix on failure.
 // @retail 0x256f0
 bool object_camera_get_transform(transform4x3f *transform)
 {

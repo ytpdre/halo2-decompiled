@@ -2,6 +2,7 @@
 // How walls, portals and doors affect what a listener hears, and how playback supplies filters,
 // oscillators and effect parameters to the sound driver. Start at sound_listener_test_voice_obstruction
 // at the end for transmission, and sound_playback_build_effects for playback effects.
+// Portals are openings between regions of the level called clusters.
 
 #include "base_definitions.h"
 #include "array_construction.h"
@@ -10,10 +11,12 @@
 #include "local_cameras.h"
 #include "particle_properties.h"
 #include <math.h>
+#include <limits.h>
 #include "bit_vector.h"
 #include <string.h>
 
 #include "sound_transmission_and_effects.h"
+#include "tag_links.h"
 #include "tag_function.h"
 #include "tag_function_data.h"
 #include "x87_round.h"
@@ -46,7 +49,7 @@ enum
 	k_effect_source_index_shift = 1,
 
 	k_bsp_trace_entering_solid_flag = 1,
-	k_breakable_surface_slot_count = 0x100,	/* bits in the mask of intact surfaces */
+	k_structure_intact_mask_bits = k_breakable_surfaces_state_size * CHAR_BIT,
 	k_door_side_count = 2,
 
 	_portal_distance_attenuation = 0,
@@ -109,7 +112,7 @@ real sound_effect_speaker_gain(vector3f const *direction, long speaker)
 		vector3f normal = *direction;
 
 		vector3f_normalize_get_length(&normal);
-		result = sound_speaker_get_gain((point3f const *)&normal, speaker, true);
+		result = sound_speaker_get_gain(&normal.xyz, speaker, true);
 		result = CLAMP_TO_RANGE(result, 0.0f, 1.0f);
 	}
 	return result;
@@ -124,7 +127,7 @@ struct s_effect_data_header
 {
 	dword effect_mask;
 	byte flags;	/* e_sound_effect_data_flag */
-	byte unknown05[3];
+	byte unused_header_bytes[3];  // Copied from the component and skipped by the driver.
 	word offset;
 	word size;
 };
@@ -175,6 +178,7 @@ struct s_effect_function
 {
 	short input;	/* e_effect_input */
 	short range_input;	/* the input that blends between the two ranges of a curve that has them */
+	// The evaluator accepts a generic tag block. A typed union changes the code of sound_effect_build_component_block.
 	s_tag_data curve;
 	real period;
 };
@@ -192,7 +196,9 @@ struct s_effect_component_overrides
 	dword parameter_mask;
 };
 
-/* a template's settings for the components that component_mask has a bit for */
+/* Supplies overrides for the components of a sound effect. The first effect in the playback settings
+   is the template. It names the effect tag and supplies these overrides.
+   Each set bit in component_mask selects a component. The overrides follow the order of the set bits. */
 struct s_effect_overrides
 {
 	long count;
@@ -421,14 +427,16 @@ struct s_sound_effect_request
 CHECK_OFFSET(s_sound_effect_request, requested_buffer_index, 0x8e);
 CHECK_OFFSET(s_sound_effect_request, platform_playback, 0x98);
 
-/* The first effect of playback settings, or NULL if there is none. */
+/* Returns the first effect in the playback settings, or NULL if they contain no effects. */
 static inline s_playback_sound_effect *sound_effect_source_get_template(s_platform_playback_view *source)
 {
 	return source->effect_count > 0 ? source->effects : NULL;
 }
 
-// Chooses the driver's voice buffer and the mix bin for a sound that is about to start, by the name in the first
-// entry of its effect tag. The settings that the request selects take precedence over the sound tag's own.
+// Chooses the driver's voice buffer and mix bin for a sound that is about to start.
+// A mix bin collects sound for a speaker or for further processing. The name in the first entry of the
+// effect tag determines the routing. The settings that the request selects take precedence over the sound
+// tag's own when they contain an effect.
 // @retail 0x2226b0
 void sound_effect_set_request_routing(long tag_index, s_sound_effect_request *request)
 {
@@ -453,7 +461,7 @@ void sound_effect_set_request_routing(long tag_index, s_sound_effect_request *re
 		if (definition_tag_index != NONE)
 		{
 			s_sound_effect_tag_view *definition =
-				(s_sound_effect_tag_view *)g_tag_instances[definition_tag_index & 0xffff].bytes;
+				(s_sound_effect_tag_view *)g_tag_instances[definition_tag_index & k_tag_index_mask].bytes;
 
 			if (definition->entry_count > 0)
 			{
@@ -488,8 +496,7 @@ struct s_sound_playback_effects
 {
 	dword seed;
 	real interpolation;
-	long unknown08;  // Both words are cleared with the defaults. The driver skips them.
-	long unknown0c;
+	long unused_playback_words[2];  // Both words are cleared with the defaults. The driver skips them.
 	void *filter;
 	void *pitch_lfo;
 	void *combined_lfo;
@@ -521,10 +528,11 @@ static inline s_playback_sound_effect const *playback_sound_effect_valid(s_playb
 	return result;
 }
 
-/* The components of the first entry of a sound effect tag. */
+/* Returns the address of the component list in the first entry of a sound effect tag.
+   The tag must have a first entry. */
 static inline s_effect_components *sound_effect_tag_get_components(long tag_index)
 {
-	return ((s_sound_effect_tag_view *)g_tag_instances[tag_index & 0xffff].bytes)->components;
+	return ((s_sound_effect_tag_view *)g_tag_instances[tag_index & k_tag_index_mask].bytes)->components;
 }
 
 /* Collects the sound's filter and oscillators and builds its effect buffer for the driver.
@@ -534,13 +542,13 @@ static inline s_effect_components *sound_effect_tag_get_components(long tag_inde
 void sound_playback_build_effects(long tag_index, long handle, s_effect_inputs const *inputs,
 	s_sound_playback_effects *effects)
 {
-	s_platform_playback_view *source;
+	s_platform_playback_view *playback_with_valid_effect;
 	s_platform_playback_view *playback = (s_platform_playback_view *)sound_get_platform_playback(tag_index, handle);
 	s_platform_playback_view *default_playback = (s_platform_playback_view *)sound_get_default_platform_playback(tag_index);
 
-	source = NULL;
+	playback_with_valid_effect = NULL;
 
-	// The sound tag supplies the first filter, oscillators and effect.
+	// The sound tag supplies default filters and oscillators. Its first effect can enable the buffer build.
 	if (default_playback)
 	{
 		void *filter = tag_block_get_first(default_playback->filter_count, default_playback->filters);
@@ -549,14 +557,14 @@ void sound_playback_build_effects(long tag_index, long handle, s_effect_inputs c
 		s_playback_sound_effect *effect =
 			(s_playback_sound_effect *)tag_block_get_first(default_playback->effect_count, default_playback->effects);
 
-		effects->unknown08 = 0;
-		effects->unknown0c = 0;
+		effects->unused_playback_words[0] = 0;
+		effects->unused_playback_words[1] = 0;
 		effects->filter = filter;
 		effects->pitch_lfo = pitch_lfo;
 		effects->combined_lfo = combined_lfo;
 		if (playback_sound_effect_valid(effect))
 		{
-			source = default_playback;
+			playback_with_valid_effect = default_playback;
 		}
 	}
 
@@ -583,11 +591,11 @@ void sound_playback_build_effects(long tag_index, long handle, s_effect_inputs c
 		}
 		if (playback_sound_effect_valid(effect))
 		{
-			source = playback;
+			playback_with_valid_effect = playback;
 		}
 	}
 
-	if (source)
+	if (playback_with_valid_effect)
 	{
 		// A valid default alone triggers unchecked reads of playback and its first effect, as in the original.
 		s_playback_sound_effect *effect = playback->effect_count > 0 ? playback->effects : NULL;
@@ -623,9 +631,9 @@ void sound_platform_build_effect_buffer(long handle, s_sound_effect_buffer *buff
 
 // Sound through walls, portals and doors
 
-// Gets the distance attenuation and door occlusion for a sound in another cluster. Measures from the source
+// Writes the distance attenuation and door occlusion for a sound in another cluster. Measures from the source
 // to the disk of the portal whose center is nearest the listener and takes door occlusion from the source
-// cluster. Without a portal, returns full distance attenuation and zero door occlusion.
+// cluster. Without a portal, the distance attenuation is full and the door occlusion is zero.
 // @retail 0x222150
 void sound_portal_get_attenuation(long listener_cluster_index, real const *cluster_occlusions,
 	point3f const *listener_position, point3f const *sound_position, long sound_cluster_index, real *result)
@@ -660,9 +668,11 @@ PRIVATE inline void sound_obstruction_hit_point(point3f const *point, vector3f c
 	result->z = vector->k * fraction + point->z;
 }
 
-// Works out what lies between the listener's camera and one sound. Obstruction is the share of the straight path that
-// walls block, and this function adds to it. Occlusion is the loss at the doors between the two clusters.
-// It is set, with the portal attenuation for the distance, only between different known clusters.
+// Estimates how much walls, portals and doors reduce the sound that reaches the listener's camera.
+// Adds to obstruction the fraction of the path between the first wall hits from opposite ends.
+// This includes any open space between those hits. If the reverse trace misses, everything beyond the
+// first hit counts as blocked. A spatial sound that skips traces can use cluster distances instead.
+// Sets door occlusion and portal attenuation only between different known clusters.
 // Sounds in the camera's leaf, a small convex piece of the level's space, keep their current values.
 // @retail 0x221e30
 void sound_voice_test_source_transmission(s_sound_voice_obstruction_test *test, real const *cluster_occlusions,
@@ -684,11 +694,11 @@ void sound_voice_test_source_transmission(s_sound_voice_obstruction_test *test, 
 				((s_breakable_surface_state *)g_breakable_surface_state)->structure_bits[g_scenario_loaded_structure];
 			vector3d_from_points3d(&camera->position, &test->position, &ray);
 			if (collision_bsp_trace_segment(k_bsp_trace_entering_solid_flag, g_structure_collision_bsp, &forward_result,
-				1.0f, k_breakable_surface_slot_count, intact_surface_mask, &camera->position, &ray))
+				1.0f, k_structure_intact_mask_bits, intact_surface_mask, &camera->position, &ray))
 			{
 				vector3f_negate(&ray, &reverse_ray);
 				if (collision_bsp_trace_segment(k_bsp_trace_entering_solid_flag, g_structure_collision_bsp, &reverse_result,
-					1.0f, k_breakable_surface_slot_count, intact_surface_mask, &test->position, &reverse_ray))
+					1.0f, k_structure_intact_mask_bits, intact_surface_mask, &test->position, &reverse_ray))
 				{
 					blocked_fraction = 1.0f - reverse_result.fraction - forward_result.fraction;
 					blocked_fraction = CLAMP_TO_RANGE(blocked_fraction, 0.0f, 1.0f);
@@ -725,7 +735,9 @@ void sound_voice_test_source_transmission(s_sound_voice_obstruction_test *test, 
 			camera->cluster_index != test->cluster_index)
 		{
 			// Non-spatial sounds use the cluster's door occlusion directly. Spatial sounds get zero
-			// occlusion without a portal and use portal attenuation only across environment paths.
+			// occlusion without a portal. Each cluster's environment path identifies the portals that
+			// lead to another sound environment. Portal attenuation applies only when the two clusters
+			// have different environment path indices.
 			if (test->is_non_spatial)
 			{
 				test->portal_attenuation = 0.0f;

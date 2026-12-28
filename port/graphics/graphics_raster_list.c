@@ -1,7 +1,9 @@
-/* port/graphics/graphics_raster_list.c: prepare a draw's triangles once for
-   all bands. The list holds each triangle's corner steps, area, pixel box
-   and a mask of bands that need to visit it. A band can skip a triangle
-   by its mask without reading the 348-byte triangle.
+/* port/graphics/graphics_raster_list.c prepares a draw's triangles once
+   for all bands. Start at port_raster_bands_of. It calls port_raster_box
+   to find the enclosing box and record each triangle's corner steps,
+   area and pixel box when a list is supplied. With a list, it then calls
+   port_raster_list_bands to mark the bands that need each triangle.
+   A band can skip a triangle by its mask without reading its corners.
 
    HALO2_PORT_RASTER_BAND controls the list and two short forms of the
    walk over a triangle's rows. The default (1) uses the list, inlines depth
@@ -62,7 +64,9 @@ static void port_corners_report(char const *when)
 		port_corners_counts[PORT_BAND_COVERED], port_corners_counts[PORT_BAND_COVERED_DIFFERENT]);
 }
 
-/* a count of the check's, and its report at a difference (the first 20 of each kind) */
+/* Add N to the check's counter for KIND. For a nonzero increase in a
+   difference counter, report the totals if that counter is still at
+   most 20. One call can add several differences. */
 void port_band_counted(int kind, unsigned long long n, int different_kind)
 {
 	if (!n)
@@ -92,23 +96,27 @@ static int port_raster_band_rows_walk(long top, long bottom, unsigned band, unsi
 	return 0;
 }
 
-/* the draw's list against the steps, area and box a band works out for
-   itself where there is no list, once a draw */
-static void port_corners_check(struct port_triangle const *triangles, unsigned count,
+/* Check the draw's list once per draw. Recompute each triangle's corner
+   steps, area and pixel box as a band does without the list. Compare
+   the results and check the row test for bands 1 through BANDS - 1
+   by walking the row blocks. */
+static void port_corners_check(struct port_band_triangles const *triangles,
 	struct port_raster_corners const *list, DWORD x0, DWORD y0, DWORD x1, DWORD y1, unsigned bands)
 {
 	int snap_fast = port_snap_fast();
 	unsigned t, band;
-	for (t = 0; t < count; t++)
+	for (t = 0; t < triangles->count; t++)
 	{
-		struct port_triangle const *triangle = &triangles[t];
 		struct port_raster_corners const *listed = &list[t];
 		long x[3], y[3], left, right, top, bottom;
 		long long area = 0;
 		int ok = 1, i, kind, same;
 		unsigned long long tests = 0, wrong = 0, before;
 		for (i = 0; i < 3; i++)
-			ok &= port_snap_with(triangle->x[i], &x[i], snap_fast) & port_snap_with(triangle->y[i], &y[i], snap_fast);
+		{
+			struct port_band_vertex const *v = &triangles->vertices[triangles->corners[t][i]];
+			ok &= port_snap_with(v->x, &x[i], snap_fast) & port_snap_with(v->y, &y[i], snap_fast);
+		}
 		left = right = top = bottom = 0;
 		if (!ok)
 			kind = PORT_CORNERS_NO_STEP;
@@ -144,13 +152,26 @@ static void port_corners_check(struct port_triangle const *triangles, unsigned c
 	}
 }
 
-/* port_raster_half_of for a draw whose triangles go several columns at a
-   time (port_raster_band's test), 0 for one that draws every pixel */
+/* Return the pixel spacing the list can use when it checks coverage.
+   Use port_raster_band's test for drawing several columns at a time.
+   Only those draws can use port_raster_half_of to skip pixels.
+   Return 0 for every pixel, 1 for even rows, or 2 for even columns
+   of even rows. */
 static int port_raster_list_half(struct port_target const *target, struct port_pixel_state const *pixel,
 	struct port_pixel_plan const *plan)
 {
 	return plan && pixel && !port_close_map && !pixel->stencil_late && port_corners_mode() == 1 &&
 		port_pixel_wide_mode() != 2 && port_pixel_plan_wide(plan) ? port_raster_half_of(target, pixel) : 0;
+}
+
+/* A triangle with no covered pixels still needs a band if a texture is counted. */
+static inline __attribute__((always_inline)) int port_raster_counts_textures(struct port_pixel_state const *pixel)
+{
+	int counted = 0, stage;
+	if (pixel && port_raster_counts())
+		for (stage = 0; stage < PORT_TEXTURE_STAGES; stage++)
+			counted |= pixel->samplers[stage].on != 0;
+	return counted;
 }
 
 /* Marks the bands that need each triangle and stores their masks after the corner records.
@@ -166,11 +187,9 @@ static unsigned long long port_raster_list_bands(struct port_raster_corners *lis
 	   for counts alone. The close-call map needs pixels near edges too,
 	   so it keeps the whole box. HALF restricts coverage to even rows (1)
 	   or to even columns of even rows (2). */
-	int small = !port_close_map && bands > 1, counted = 0, stage;
+	int small = !port_close_map && bands > 1, counted;
 	port_raster_covers const covers = port_raster_covers_of_form();
-	if (pixel && port_raster_counts())
-		for (stage = 0; stage < PORT_TEXTURE_STAGES; stage++)
-			counted |= pixel->samplers[stage].on != 0;
+	counted = port_raster_counts_textures(pixel);
 	for (t = 0; t < count; t++)
 	{
 		struct port_raster_corners *c = &list[t];
@@ -211,26 +230,26 @@ static unsigned long long port_raster_list_bands(struct port_raster_corners *lis
 	return all;
 }
 
-/* the check of the bits (HALO2_PORT_RASTER_BAND=check): each band's bit
-   against the pixels of its rows the edges keep, one at a time (a triangle
-   of more than 64 columns or rows: against the box's rows, as its bits are
-   made) */
+/* Check each triangle's band mask when HALO2_PORT_RASTER_BAND=check.
+   For a box wider or taller than 64 pixels, require the mask of all
+   bands in the box. Otherwise test the pixels one at a time. The mask
+   must include every band with a covered pixel and no band outside
+   the box. Where setup tests coverage, require an exact match, including
+   the bit for texture counts when no pixel is covered. */
 static void port_corners_covered_check(struct port_raster_corners const *list, unsigned count, unsigned bands,
 	struct port_pixel_state const *pixel)
 {
 	unsigned long long const *masks = port_raster_list_masks(list, count);
-	int counted = 0, stage;
+	int counted;
 	unsigned t;
 	if (bands < 2)
 		return;
-	if (pixel && port_raster_counts())
-		for (stage = 0; stage < PORT_TEXTURE_STAGES; stage++)
-			counted |= pixel->samplers[stage].on != 0;
+	counted = port_raster_counts_textures(pixel);
 	for (t = 0; t < count; t++)
 	{
 		struct port_raster_corners const *c = &list[t];
 		unsigned long long covered = 0, first;
-		int order[3] = { 0, 1, 2 }, i, right;
+		int order[3] = { 0, 1, 2 }, i, mask_ok;
 		long row, column;
 		if (c->kind < PORT_CORNERS_COUNTED)
 		{
@@ -246,7 +265,7 @@ static void port_corners_covered_check(struct port_raster_corners const *list, u
 		first = counted && c->kind == PORT_CORNERS_COUNTED ?
 			1ull << (((unsigned long)c->top / PORT_RASTER_BAND_ROWS) % bands) : 0;
 		if (c->right - c->left >= 64 || c->bottom - c->top >= 64)
-			right = c->kind == PORT_CORNERS_DRAWN && masks[t] == port_raster_rows_bands(c->top, c->bottom, bands);
+			mask_ok = c->kind == PORT_CORNERS_DRAWN && masks[t] == port_raster_rows_bands(c->top, c->bottom, bands);
 		else
 		{
 			for (row = c->top; row <= c->bottom; row++)
@@ -266,39 +285,39 @@ static void port_corners_covered_check(struct port_raster_corners const *list, u
 			/* Every covered band must be in the mask, and every bit
 			   must belong to the box. Where setup tests coverage,
 			   require an exact match including the count-only bit. */
-			right = !(covered & ~masks[t]) && !(masks[t] & ~port_raster_rows_bands(c->top, c->bottom, bands)) &&
+			mask_ok = !(covered & ~masks[t]) && !(masks[t] & ~port_raster_rows_bands(c->top, c->bottom, bands)) &&
 				(c->kind == PORT_CORNERS_DRAWN || !covered);
 			if (!port_close_map && c->right - c->left < 8 && c->bottom - c->top < PORT_RASTER_COVERED_ROWS &&
 				port_raster_covered_fits(c))
-				right &= masks[t] == (covered | first) && (c->kind == PORT_CORNERS_DRAWN) == (covered != 0);
+				mask_ok &= masks[t] == (covered | first) && (c->kind == PORT_CORNERS_DRAWN) == (covered != 0);
 		}
 		port_band_counted(PORT_BAND_COVERED, bands, 0);
-		port_band_counted(PORT_BAND_COVERED_DIFFERENT, !right, 1);
+		port_band_counted(PORT_BAND_COVERED_DIFFERENT, !mask_ok, 1);
 	}
 }
 
 /* Finds the smallest box enclosing all clipped triangle boxes, or returns zero if all are empty.
    BOX holds left, top, right and bottom, inclusive. It fills LIST when supplied.
    *WEIGHED counts triangles with valid steps and nonzero area that use 1/w, even outside the rectangle. */
-static int port_raster_box(struct port_triangle const *triangles, unsigned count, DWORD x0, DWORD y0, DWORD x1,
-	DWORD y1, long box[4], struct port_raster_corners *list, unsigned long *weighed)
+static int port_raster_box(struct port_band_triangles const *triangles, DWORD x0, DWORD y0, DWORD x1, DWORD y1,
+	long box[4], struct port_raster_corners *list, unsigned long *weighed)
 {
 	unsigned t;
 	int found = 0, i, fast = port_snap_fast();
-	for (t = 0; t < count; t++)
+	for (t = 0; t < triangles->count; t++)
 	{
-		struct port_triangle const *triangle = &triangles[t];
+		struct port_band_vertex const *corner[3];
 		struct port_raster_corners *listed = list ? &list[t] : NULL;
 		long x[3], y[3], left, right, top, bottom;
 		long long area;
 		int ok = 1;
-		/* Prefetch eight triangles ahead. The queue copies triangles
-		   with streaming stores (port_raster_list_copy). */
-		_mm_prefetch((char const *)triangles + (size_t)(t + 8) * sizeof(*triangle), _MM_HINT_T0);
 		for (i = 0; i < 3; i++)
-			ok &= port_snap_with(triangle->x[i], &x[i], fast) & port_snap_with(triangle->y[i], &y[i], fast);
+		{
+			corner[i] = &triangles->vertices[triangles->corners[t][i]];
+			ok &= port_snap_with(corner[i]->x, &x[i], fast) & port_snap_with(corner[i]->y, &y[i], fast);
+		}
 		area = ok ? port_edge(x[0], y[0], x[1], y[1], x[2], y[2]) : 0;
-		if (area != 0 && port_triangle_perspective(triangle))
+		if (area != 0 && port_weighs_perspective(corner[0]->w, corner[1]->w, corner[2]->w))
 			++*weighed;
 		if (listed)
 		{
@@ -347,7 +366,7 @@ static int port_raster_box(struct port_triangle const *triangles, unsigned count
 /* Return the draw's band mask. Without LIST, include every band in
    the enclosing box. With LIST, combine the individual triangle masks. */
 unsigned long long port_raster_bands_of(struct port_target const *target,
-	struct port_triangle const *triangles, unsigned count,
+	struct port_band_triangles const *triangles,
 	DWORD x0, DWORD y0, DWORD x1, DWORD y1, struct port_pixel_state const *pixel, struct port_pixel_plan const *plan,
 	unsigned bands, struct port_raster_corners *list, unsigned long *weighed)
 {
@@ -355,13 +374,13 @@ unsigned long long port_raster_bands_of(struct port_target const *target,
 	unsigned long long all;
 	long box[4];
 	*weighed = 0;
-	found = port_raster_box(triangles, count, x0, y0, x1, y1, box, list, weighed);
+	found = port_raster_box(triangles, x0, y0, x1, y1, box, list, weighed);
 	if (!list)
 		return found ? port_raster_rows_bands(box[1], box[3], bands) : 0;
 	if (check)
-		port_corners_check(triangles, count, list, x0, y0, x1, y1, bands);
-	all = port_raster_list_bands(list, count, bands, pixel, port_raster_list_half(target, pixel, plan));
+		port_corners_check(triangles, list, x0, y0, x1, y1, bands);
+	all = port_raster_list_bands(list, triangles->count, bands, pixel, port_raster_list_half(target, pixel, plan));
 	if (check)
-		port_corners_covered_check(list, count, bands, pixel);
+		port_corners_covered_check(list, triangles->count, bands, pixel);
 	return all;
 }

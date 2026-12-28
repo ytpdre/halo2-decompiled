@@ -1,10 +1,12 @@
 // @flags /O2 /arch:SSE /Gr
 /* The sounds of the surroundings. Fades the ambient loops of the level in and out as the camera moves between
-   its clusters, and tells the sound system which sound environments (reverbs) the listener is in or near.
+   its clusters (regions of the level), and tells the sound system which sound environments (reverbs)
+   the listener is in or near.
    Start at sound_listener_update_environments, at the end. It follows the camera of the first local player and
    calls sound_ambience_update_loops for the loops. */
 
 #include "base_definitions.h"
+#include "angles.h"
 #include "sound_playback.h"
 #include "globals.h"
 #include "real_math_types.h"
@@ -36,21 +38,21 @@ enum
 
 #define k_default_ambient_fade_seconds 2.0f
 #define k_ambient_fade_time_epsilon 0.0001f
-#define k_full_turn 6.2831855f
 #define k_decibels_per_decade 20.0f
 #define k_decades_per_decibel 0.05f
 #define k_natural_log_of_ten 2.3025851f
 #define k_silent_gain_threshold 0.0001f
-#define k_farthest_ambient_loop 20.0f	/* world units, used only if the sound definition is missing */
+#define k_ambient_fallback_range 20.0f	/* world units, used only if the sound definition is missing */
 
 extern real g_weather_fade_current;
 
-/* One of the nearest loops. It has two independent levels. decibels comes from the full path length, including
-   travel between clusters. The playback scale blends the portal gain toward the inside or outside gain
-   as the distance to the portal grows from zero to the sound's range. Weather can change all three gains. */
+/* One of the nearest loops. A portal joins two clusters. The loop has two independent levels.
+   decibels comes from the full path length, including travel between clusters. The playback scale
+   blends the portal gain toward the inside or outside gain as the distance to the portal grows from zero
+   to the sound's range. Weather can change all three gains. */
 struct s_loop_path_choice
 {
-	real distance;
+	real portal_distance;
 	real inside;
 	real portal;
 	real outside;
@@ -62,16 +64,17 @@ struct s_loop_path_choice
 	bool use_alternate_tracks;
 };
 
-/* What a loop fades toward. step limits changes to scale and linear gain in this update. allow_details enables its detail
-   sounds, and use_alternate_tracks selects its alternate tracks, as object_looping_sound_set_alternate does. priority is
-   never read. */
+/* What a loop fades toward. step limits changes to scale and linear gain in this update.
+   allow_details lets the loop play its own occasional sounds. The listener's separate detail loop
+   comes from the background sound's detail_tag. use_alternate_tracks selects alternate tracks,
+   as object_looping_sound_set_alternate does. Nothing reads selection_order. The override comes last. */
 struct s_loop_path_target
 {
 	long tag;
 	real scale;
 	real step;
 	s_decibels decibels;
-	long priority;
+	long selection_order;
 	long cluster;
 	long source;
 	bool allow_details;
@@ -91,7 +94,7 @@ struct s_loop_path_datum
 	long tag_index;
 	s_decibels decibels;
 	char ambient_source_index;
-	char bsp_index;
+	char bsp_index; /* level section (structure BSP) containing the cluster */
 	short cluster_index;
 };
 CHECK_SIZE(s_loop_path_datum, 0x18);
@@ -133,12 +136,14 @@ PRIVATE inline real sound_inside_gain(s_loop_path_sound const *sound)
 	return 1.0f;
 }
 
-// The background sound that an ambient loop plays, or NONE for any other loop.
+// Returns the index of the loop's background sound in the level, or NONE if it has none.
+// Nonambient loops and the listener's separate detail loop give NONE.
 PRIVATE inline long loop_path_source(s_loop_path_datum const *sound)
 {
 	return sound->type == _object_looping_sound_ambient ? (long)sound->ambient_source_index : NONE;
 }
 
+// Limits the blend to the interval from lower to upper.
 PRIVATE inline real loop_path_pin(real blend, real lower, real upper)
 {
 	return lower > blend ? lower : (blend > upper ? upper : blend);
@@ -222,6 +227,7 @@ PRIVATE inline real loop_path_fraction(real start, real end, real position, bool
 	return fraction;
 }
 
+// Returns the loop record for an ambient or detail sound.
 PRIVATE inline s_loop_path_datum *loop_path_get(s_record_pool *pool, long index)
 {
 	return &((s_loop_path_datum *)pool->data)[index & k_record_pool_index_mask];
@@ -246,7 +252,11 @@ __forceinline long loop_path_start(s_record_pool *pool, long tag, real scale)
 }
 
 // Fades the nearest two distinct ambient loops toward distance-based gains and fades the rest out.
-// Switches the listener's detail loop. An override with its own loop leaves target fields unset. elapsed is in seconds.
+// A cluster is a region of the level. For a sound from another cluster, the path length includes travel
+// between clusters and the distance to the portal. For a sound in the listener's cluster, the path length
+// is zero. In both cases the playback scale uses the distance to the portal alone.
+// Also switches the listener's separate detail loop. An override with its own loop leaves target fields unset.
+// elapsed is in seconds.
 // @retail 0x18ae80
 void __stdcall sound_ambience_update_loops(s_structure_bsp_tag *bsp, long listener, point3f const *point,
 	long cluster, long override_tag, real elapsed)
@@ -263,7 +273,7 @@ void __stdcall sound_ambience_update_loops(s_structure_bsp_tag *bsp, long listen
 		long portals[k_maximum_background_sounds];
 		long clusters[k_maximum_background_sounds];
 		long count = 0;
-		sound_portal_find_ambient_paths(bsp, cluster, point, k_farthest_ambient_loop,
+		sound_portal_find_ambient_paths(bsp, cluster, point, k_ambient_fallback_range,
 			indices, path_decibel_bits, portals, clusters, &count);
 		// The nearest two different loops are chosen. The shortest path to each supplies its initial gains.
 		s_loop_path_choices choices;
@@ -312,10 +322,10 @@ void __stdcall sound_ambience_update_loops(s_structure_bsp_tag *bsp, long listen
 						else
 							choice->use_alternate_tracks = false;
 						if (portals[i] != NONE)
-							choice->distance = structure_portal_distance_to_point((s_structure_bsp_tag *)bsp,
+							choice->portal_distance = structure_portal_distance_to_point(bsp,
 								&bsp->portals[portals[i]], point);
 						else
-							choice->distance = 0.0f;
+							choice->portal_distance = 0.0f;
 					}
 				}
 			}
@@ -323,7 +333,10 @@ void __stdcall sound_ambience_update_loops(s_structure_bsp_tag *bsp, long listen
 
 		// If the first path belongs to the listener's cluster, both choices blend from their portal gains
 		// toward their inside gains. Otherwise both blend toward their outside gains.
-		// A later path with the first choice's tag can supply its portal distance and replacement gains.
+		// When the first path is local, the next path with the first choice's tag supplies its portal distance.
+		// Its inside gain can replace the first choice's portal gain or outside gain, or both.
+		// The outside gain written here has no effect because the blend uses the inside gain in this case.
+		// The original reads clusters[0] even when count is zero and the path search leaves that slot unset.
 		bool inside = cluster == clusters[0];
 		if (count > 1 && choices.count && inside)
 		{
@@ -333,7 +346,7 @@ void __stdcall sound_ambience_update_loops(s_structure_bsp_tag *bsp, long listen
 				long index = indices[i];
 				if (index != NONE && bsp->background_sounds[index].tag == choices.elements[0].tag)
 				{
-					choices.elements[0].distance = structure_portal_distance_to_point((s_structure_bsp_tag *)bsp,
+					choices.elements[0].portal_distance = structure_portal_distance_to_point(bsp,
 						&bsp->portals[portals[i]], point);
 					if ((sound->flags & _background_sound_outside_like_next_flag) || (sound->flags & _background_sound_portal_like_next_flag))
 					{
@@ -353,7 +366,7 @@ void __stdcall sound_ambience_update_loops(s_structure_bsp_tag *bsp, long listen
 		for (long i = 0; i < count; i++)
 		{
 			s_loop_path_choice *choice = &choices.elements[i];
-			real fraction = loop_path_fraction(0.0f, bsp->background_sounds[choice->source].range, choice->distance, true);
+			real fraction = loop_path_fraction(0.0f, bsp->background_sounds[choice->source].range, choice->portal_distance, true);
 			real square = fraction * fraction;
 			real blend = loop_path_pin(square * 3.0f - fraction * square * 2.0f, 0.0f, 1.0f);
 			real scale = inside ? choice->inside : choice->outside;
@@ -368,7 +381,7 @@ void __stdcall sound_ambience_update_loops(s_structure_bsp_tag *bsp, long listen
 			target->allow_details = i == 0 && (!g_cutscene_globals ||
 				!g_cutscene_globals->is_playing || g_object_looping_sound_globals->allows_cutscene_loop_details);
 			target->cluster = choice->cluster;
-			target->priority = i;
+			target->selection_order = i;
 			target->source = choice->source;
 			target->step = elapsed / loop_path_fade_time(choice->source);
 			target->use_alternate_tracks = choice->use_alternate_tracks;
@@ -395,7 +408,7 @@ void __stdcall sound_ambience_update_loops(s_structure_bsp_tag *bsp, long listen
 			target->decibels = loop_path_logarithmic(definition->gain);
 			target->scale = 1.0f;
 			target->allow_details = true;
-			target->priority = k_maximum_heard_loops;
+			target->selection_order = k_maximum_heard_loops;
 		}
 	}
 
@@ -497,7 +510,8 @@ void __stdcall sound_ambience_update_loops(s_structure_bsp_tag *bsp, long listen
 		g_object_looping_sound_globals->indices[listener * k_ambient_indices_per_listener] = loop_path_start(g_object_looping_sounds, detail, 1.0f);
 }
 
-// The first local user that has a player, or NONE. A helper of its own to match the original's code.
+// Returns the first local slot with a player assigned, or NONE if all slots are empty.
+// This is a separate helper to match the original's code.
 PRIVATE inline long sound_first_listener()
 {
 	long first = NONE;
@@ -617,6 +631,8 @@ void __stdcall sound_listener_update_environments(real elapsed)
 							requests[i].index = tag;
 							requests[i].fade = 1.0f;
 							s_sound_portal_angles angles;
+							// The listener view starts at the camera base. Its rotation is camera->matrix.rotation
+							// at offset 0xc. The helper adds that offset itself.
 							if (index != NONE)
 								sound_portal_compute_angles((s_sound_listener_rotation *)camera,
 									bsp,
@@ -626,7 +642,7 @@ void __stdcall sound_listener_update_environments(real elapsed)
 							else
 							{
 								angles.lower_azimuth = 0.0f;
-								angles.upper_azimuth = k_full_turn;
+								angles.upper_azimuth = k_radians_per_turn;
 								angles.scale = 0.0f;
 								// Unreachable in the original. A missing index leaves tag at NONE.
 								if (tag != NONE)

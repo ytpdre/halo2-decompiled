@@ -1,8 +1,19 @@
-/* port/runtime/console.c: the console calls the game needs to start and run
-   offline: the settings it reads (language, video standard and flags, game
-   region), launch data and launching, loadable sections and the floating-point
-   state around a callback. The saved games are in save_folders.c, their
-   signatures in save_signatures.c, the map packs in map_packs.c.
+/* port/runtime/console.c implements the console calls the game needs to
+   start and run offline. It also reads the port's campaign and split-screen
+   settings and logs messages from the game.
+
+   - Start with port_XGetLanguage for language, video standard and flags,
+     game region and automatic sign-in.
+   - port_campaign_players and port_split_screen_full_detail read the
+     port's settings. port_game_note logs each message once.
+   - port_XGetLaunchInfo reads launch data. port_XLaunchNewImage handles
+     requests to start another program or open the dashboard.
+   - port_XLoadSection handles requests for loadable sections.
+   - port_XSaveFloatingPointStateForDpc saves the floating-point state
+     that the game restores after a callback.
+
+   Saved games are in save_folders.c, their signatures in save_signatures.c
+   and map packs in map_packs.c.
 
    Values the game's code shows:
    - XGetLanguage: language_from_console_setting maps 1 English, 2 Japanese, 3 German,
@@ -57,14 +68,21 @@ static DWORD port_language_of(const char *locale)
 	return 0;
 }
 
-/* the same for a list, "de:en", the most wanted first: the first language in it
-   that the game has. A locale by itself is a list of one */
+/* Return the console number of the first recognized language in a list
+   such as "de:en", or 0 if none is recognized. The player lists languages
+   in order of preference. A single locale is a list of one. */
 static DWORD port_language_wanted(const char *list)
 {
-	DWORD language = 0;
-	for (; !language && *list; list += strcspn(list, ":"), list += *list == ':')
-		language = port_language_of(list);
-	return language;
+	while (*list)
+	{
+		DWORD language = port_language_of(list);
+		if (language)
+			return language;
+		list += strcspn(list, ":");
+		if (*list == ':')
+			list++;
+	}
+	return 0;
 }
 
 /* The language: $HALO2_PORT_LANGUAGE (1-9), else the host's locale, else English
@@ -121,7 +139,8 @@ DWORD WINAPI port_XGetVideoFlags(void)
 	return port_setting_on("HALO2_PORT_WIDESCREEN") ? others | PORT_VIDEO_WIDE : others;
 }
 
-/* the game's own reading of the two (video_settings_read) */
+/* Return 1 when the game uses 50 Hz. As in video_settings_read, this
+   requires standard 3 with the 60 Hz flag clear. */
 int port_video_fifty(void)
 {
 	return port_XGetVideoStandard() == 3 && !(port_XGetVideoFlags() & 0x40);
@@ -136,7 +155,7 @@ long PORT_HOST_CALL port_campaign_players(void)
 }
 
 /* whether every window of a split screen has one player's detail
-   (include/split_screen_detail.h). The game asks once */
+   (include/split_screen_detail.h). Two of the game's files ask, each once */
 long PORT_HOST_CALL port_split_screen_full_detail(void)
 {
 	return port_setting_on("HALO2_PORT_SPLIT_SCREEN_DETAIL");
@@ -245,11 +264,12 @@ static void port_dashboard_say(const LD_LAUNCH_DASHBOARD *dashboard)
 	port_player_say_end("port runtime: ", line);
 }
 
-/* The game launches the demo player or the downloader by its PATH and, if that
-   returns, the dashboard, which has none (xbox_image_launch.cpp). The port cannot
-   run console programs, so a path returns at once. The dashboard ends the program
-   through exit with status 0, the host's way of leaving a game (the port's
-   choice).
+/* For a launch by path, set the last error to ERROR_FILE_NOT_FOUND and
+   return. For a dashboard request, end the program through exit with
+   status 0. The port cannot run console programs. The game first tries
+   the demo player or downloader by path. If that call returns, it requests
+   the dashboard with no path (xbox_image_launch.cpp). The port treats
+   this as a normal exit on the host.
 
    The log says so, with the page and the first words of the launch data (zeros
    after a demo or downloader launch). So a run's log tells this end from others,

@@ -21,12 +21,14 @@ union vector3f;
 struct s_path_node_position;
 
 /* The firing update blends the character's patterns for its current weapon.
+   A burst can start wide of the target. The return sweep moves the aim back toward the target
+   over the course of the burst.
    Times are in seconds, angles in radians and lengths in world units. */
 struct s_combat_blend_values
 {
 	real firing_rate; /* Primary shots per second. An effective rate below 0.0001 selects continuous fire. */
 	real tracking_fraction; /* Fraction of target movement applied to the aim point. */
-	real lead_fraction; /* Fraction of predicted travel during the shot. */
+	real lead_fraction; /* Fraction of the target's predicted movement during the projectile's flight added to the aim point. */
 	real origin_radius; /* Initial miss distance before the angle limits apply. */
 	real origin_angle; /* Maximum tilt from the sideways axis. */
 	real minimum_return_length;
@@ -49,19 +51,23 @@ CHECK_OFFSET(s_combat_blend_values, maximum_separation_time, 0x2c);
 /* Returns true if the actor qualifies for a chance roll for this kind of special attack.
    Direct and gunner attacks need a prop (a known object or swarm) as the firing target
    and a threat at least as high as _threat_perceived.
-   The gunner attack also requires a gunner. Delayed fire needs no firing target, a threat at least as high
-   as _threat_remembered and at least 2.5 seconds since contact. */
+   The gunner attack also requires a gunner. Delayed fire requires the actor to have no firing target.
+   The actor must still track a threat at least as high as _threat_remembered and must have lost
+   contact at least 2.5 seconds ago. */
 bool __fastcall actor_can_attempt_special_fire(long actor_index, short special_type);
 
-/* True only during a burst with a prop or point target. */
+/* Returns true if the actor is in a burst with a prop or point target.
+   A blocked firing line does not change the result. */
 bool __fastcall actor_is_firing_at_target(long actor_index);
 
 /* Returns the definition of the current weapon or null if the actor has no weapon. */
 s_weapon_definition *__fastcall actor_lookup_equipped_weapon_tag(long actor_index);
 
-/* Sets a random delay scaled by difficulty. Forced fire and a remembered or reacquiring prop clear the delay
-   and return false. A null delay alone gives zero ticks but still returns true. */
-bool __fastcall actor_start_initial_fire_delay(long actor_index, s_character_weapon_settings const *delay);
+/* Sets the wait before the first burst and returns true if the actor should enter the delay.
+   The wait is random and scales with difficulty. Forced fire and a remembered or reacquiring prop
+   clear the delay and return false. Otherwise, if weapon_settings is null, the function sets zero
+   ticks and returns true. */
+bool __fastcall actor_start_initial_fire_delay(long actor_index, s_character_weapon_settings const *weapon_settings);
 
 /* Draws the wait between bursts in seconds, scales it for the team and stores the result in ticks. */
 void __fastcall actor_set_recovery_time(long actor_index, s_combat_blend_values const *range);
@@ -70,8 +76,9 @@ void __fastcall actor_set_recovery_time(long actor_index, s_combat_blend_values 
    straight ahead. */
 void __fastcall actor_resolve_aim_direction(long actor_index, vector3f *direction);
 
-/* Copies a lone pattern or blends the first two, from the first at 0 to the second at 1. Without an active
-   weapon or a matching pattern returns false and leaves pattern_out alone. */
+/* Returns true if it writes the current weapon's firing pattern to pattern_out.
+   Copies a lone pattern or blends the first two, from the first at 0 to the second at 1.
+   Without an active weapon or a matching pattern, returns false and leaves pattern_out alone. */
 bool __fastcall actor_blend_firing_patterns(long actor_index, real blend, s_combat_blend_values *pattern_out);
 
 /* Returns true if the special attack passes its final target check.

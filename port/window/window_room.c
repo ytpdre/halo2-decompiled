@@ -18,6 +18,11 @@
    window need only wait for a save or a session to end.
    HALO2_PORT_WINDOW_CLOSE=now skips that wait.
 
+   Start at port_window_room_step. It handles a pending close first,
+   then checks the address space if the game can continue.
+   port_window_close_waits decides whether a player's close can wait
+   for the next frame.
+
    See docs/closing.md, "When the addresses run out" and "Closed in a campaign
    level". */
 
@@ -47,8 +52,9 @@ __declspec(dllimport) int __stdcall VirtualFreeEx(void *process, void *address, 
 /* Read the game type (1 campaign, 2 multiplayer, 3 menus) from the
    current game. Set the main loop's quit byte to request a normal quit.
    The game's symbols override these weak definitions. They remain zero
-   in programs linked without the game. See port/runtime/gamepad_script.c
-   for why these are definitions rather than weak references. */
+   in programs linked without the game. See
+   port/runtime/gamepad_script_levels.h for why these are definitions rather
+   than weak references. */
 volatile port_game_address port_room_options __asm__("?g_current_game@@3PAUs_current_game@@A")
 	__attribute__((weak)) = 0;
 unsigned char port_room_requests[0x54] __asm__("?main_globals@@3Us_main_globals@@A") __attribute__((weak)) = {0};
@@ -60,7 +66,7 @@ unsigned char port_room_requests[0x54] __asm__("?main_globals@@3Us_main_globals@
 
 /* The game time record holds the active flag at byte 0, the pause flag
    at byte 1 and the tick count at byte 8. A menu also has a map.
-   Linux merges this weak definition with gamepad_script.c's. Windows
+   Linux merges this weak definition with gamepad_script_levels.h's. Windows
    rejects duplicates, so use the script's definition there. */
 #ifdef _WIN32
 extern volatile port_game_address port_room_level_time __asm__("?g_game_time_globals@@3PAUs_game_time_globals@@A");
@@ -263,7 +269,9 @@ static int port_others_wait(double now)
 	return port_others.step != PORT_OTHERS_DONE;
 }
 
-/* A driver joining after startup may be asked for the reserve at once. */
+/* Register the driver's callback for address space checks and reserves.
+   If checks are already running and the game still has enough room,
+   ask the driver to hold the configured reserve now, if any. */
 void PORT_WINDOW_CALL port_window_room_driver(port_window_room_call call)
 {
 	port_room.driver = call;
@@ -394,7 +402,9 @@ static int port_close_step(double now)
 	return 1;
 }
 
-/* once a presented frame, on the presenting thread, no lock held */
+/* Advance a pending close first. Otherwise check the available address
+   space and advance any shutdown caused by a shortage.
+   Call once per presented frame on the presenting thread with no lock held. */
 void port_window_room_step(double now)
 {
 	int state, refused;
@@ -445,11 +455,18 @@ void port_window_room_step(double now)
 	}
 	else if (state == PORT_ROOM_SHARED)
 	{
-		/* After releasing the reserve, let multiplayer continue until an
-		   allocation fails or the smaller once-a-second probe fails. */
-		if (refused || (now - port_room.asked_at >= 1.0 &&
-			(port_room.asked_at = now, !port_room_fits(port_room.fits / 4 + 1))))
+		/* End multiplayer on any reported allocation failure, even one
+		   that triggers the release of the reserve on this frame.
+		   Otherwise let play continue while the smaller block still
+		   fits. Check once a second. */
+		if (refused)
 			port_room_end(now);
+		else if (now - port_room.asked_at >= 1.0)
+		{
+			port_room.asked_at = now;
+			if (!port_room_fits(port_room.fits / 4 + 1))
+				port_room_end(now);
+		}
 	}
 	else if (!port_room.campaign)
 		port_room_end(now);

@@ -8,10 +8,10 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { start_us = 300000, headset_frames = 12000 };
+enum { start_us = 300000, headset_frames = 12000, expected_buffer_frames = 4800 };
 static int token, opens, writes, started, channels;
 static enum { headset, refuse_six, wrong_channels, wrong_rate, wrong_format, surround } device;
-static int64_t given;
+static int64_t frames_written;
 atomic_int closed, played;
 #define BUILDER ((AAudioStreamBuilder *)&token)
 #define STREAM ((AAudioStream *)&token)
@@ -37,7 +37,7 @@ OPTION(Direction, aaudio_direction_t, AAUDIO_DIRECTION_OUTPUT)
 OPTION(Usage, aaudio_usage_t, AAUDIO_USAGE_GAME)
 OPTION(Format, aaudio_format_t, AAUDIO_FORMAT_PCM_I16)
 OPTION(SampleRate, int32_t, 48000)
-OPTION(BufferCapacityInFrames, int32_t, 4800)
+OPTION(BufferCapacityInFrames, int32_t, expected_buffer_frames)
 
 void AAudioStreamBuilder_setChannelCount(AAudioStreamBuilder *builder, int32_t value)
 {
@@ -110,31 +110,31 @@ aaudio_result_t AAudioStream_write(AAudioStream *stream, const void *data, int32
 		if (!started)
 			return 0;
 	}
-	given += frames;
+	frames_written += frames;
 	played += frames;
 	return frames;
 }
 
 aaudio_result_t AAudioStream_setBufferSizeInFrames(AAudioStream *stream, int32_t frames)
 {
-	assert(stream == STREAM && frames == 4800);
+	assert(stream == STREAM && frames == expected_buffer_frames);
 	return frames;
 }
 
 int64_t AAudioStream_getFramesWritten(AAudioStream *stream)
 {
 	assert(stream == STREAM);
-	return given;
+	return frames_written;
 }
 
 aaudio_result_t AAudioStream_getTimestamp(AAudioStream *stream, clockid_t clock, int64_t *place, int64_t *time)
 {
 	struct timespec now;
 	assert(stream == STREAM && clock == CLOCK_BOOTTIME);
-	if (given < headset_frames)
+	if (frames_written < headset_frames)
 		return AAUDIO_ERROR_INVALID_STATE;
 	clock_gettime(clock, &now);
-	*place = given - headset_frames;
+	*place = frames_written - headset_frames;
 	*time = now.tv_sec * 1000000000ll + now.tv_nsec;
 	return AAUDIO_OK;
 }

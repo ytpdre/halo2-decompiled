@@ -10,8 +10,9 @@ import os
 from winplay.fault_record import FAULT_SIGNALS
 from winplay.faults import ImageCode, Places, find_stop
 from winplay.follow_pad import FOLLOW_SETTING
-from winplay.image import image_files, names_missing_text
-from winplay.pad_notes import note_presses, presses_of_steps, read_progress, second_down, title_frame
+from winplay.image import image_files, image_map_path, names_missing_text
+from winplay.options import frames_requested
+from winplay.pad_notes import first_script_presses, note_presses, presses_of_steps, read_progress, second_down, title_frame
 from winplay.paths import ROOT, refuse
 from winplay.player_report import answer_text
 from winplay.report_words import listed, plural, shown
@@ -22,6 +23,7 @@ from winplay.watched import pad_spans, read_watch_table, watch_summary, watch_te
 
 NAMES_MISSING_SHOWN = 12        # the names the link left without a definition that a report names
 THREADS_SHOWN = 24
+HOLD_EXTRA_SECONDS = 2          # added to the whole seconds of the longest frame gap
 
 
 def write_table(path, keys, rows):
@@ -49,6 +51,11 @@ def then_text(then, delay):
             then["length"], then.get("rounds added", "?")) if then["rounds"] > 1 else "")
 
 
+def hold_text(seconds):
+    """Describe the first script's minimum hold without including numbered pads or the second script."""
+    return "every press held %g s or longer (first script only, no pad number, numeric or omitted hold)" % seconds
+
+
 def settings_text(s):
     """What was run, and how."""
     script = [s["script"] or "none"]
@@ -57,7 +64,7 @@ def settings_text(s):
     if s.get("script_delay_why"):
         script.append(" (%s)" % s["script_delay_why"])
     if s.get("script_hold"):
-        script.append(", every press held %g s or longer" % s["script_hold"])
+        script.append(", " + hold_text(s["script_hold"]))
     data = "yes" if s["data"] else "no"
     if s.get("xbe_beside"):
         data += "; the player's executable beside it (d: is a folder of two links, the data's maps folder and the executable), " \
@@ -93,11 +100,14 @@ def pad_text(settings, summary):
         if fp.get("found at run second") is None:
             what = "the runtime never said it reads the copy"
         else:
-            what = "it read the copy from run second %.1f%s; the harness added %d lines (%d steps%s), and the reader wrote %d " \
-                "notes of steps" % (
-                    fp["found at run second"], ", and said it follows it" if fp.get("followed") else
-                    ", but did NOT say it follows it: the lines added were never read", fp["lines added"], fp["steps added"],
-                    "; %d rounds of the second script" % fp["rounds added"] if fp.get("rounds added") else "", fp["step notes"])
+            # Older reports called action lines steps, even when a press produced two steps.
+            actions = fp["actions added"] if "actions added" in fp else fp["steps added"]
+            followed = ", and said it follows it" if fp.get("followed") else \
+                ", but did NOT say it follows it: the lines added were never read"
+            rounds = "; %d rounds of the second script" % fp["rounds added"] if fp.get("rounds added") else ""
+            what = "it read the copy from run second %.1f%s; the harness added %d %s (%d %s%s), and the reader wrote %d " \
+                "notes of steps" % (fp["found at run second"], followed, fp["lines added"], plural(fp["lines added"], "line"),
+                                    actions, plural(actions, "action"), rounds, fp["step notes"])
         return ["gamepad: port/runtime's script reader on the run's copy, which it follows (%s=1): %s" % (FOLLOW_SETTING, what)]
     return []
 
@@ -116,9 +126,8 @@ def title_text(settings, summary):
     title = summary.get("title")
     if not title:
         if settings.get("script") and settings.get("data"):
-            counted = settings.get("frames") or settings.get("every") or settings.get("at")
             lines.append("the title screen: not timed (%s)" % (
-                "the frame notes show no pause before it" if counted else
+                "the frame notes show no pause before it" if frames_requested(settings) else
                 "the run asked for no frame, and the frame notes time it"))
         return lines
     after = title.get("after the title")
@@ -144,7 +153,7 @@ def reached_text(settings, summary):
         lines.append("addresses (below 4 GB, read %d times, %g s apart): the largest free piece was %d MB at its lowest, at run "
                      "second %.0f with %d MB held; %d MB at the last read, at %.0f" % (
                          room["reads"], ROOM_EVERY, low_free, low_at, low_held, last_free, last_at))
-    if settings.get("frames") or settings.get("every") or settings.get("at"):
+    if frames_requested(settings):
         frames = "frame %s (the newest the device wrote, at %s of the run; it writes one a second at most)" % (
             r.get("frames", "?"), shown(r.get("frames_last_changed"), "%.1f s", "no time"))
     else:
@@ -189,7 +198,9 @@ def stop_line(stop):
 
 
 def stop_text(stop):
-    """That line, the callers on the stack, and the host's own record of the fault."""
+    """Return the lines that explain where and how the run stopped.
+    Include the callers on the stack and the host's fault record when available.
+    If a signal ended the run without a host record, explain why the record is missing."""
     lines = [stop_line(stop)]
     if stop.get("kind") == "crash" and stop.get("stack"):
         lines.append("  callers on the faulting thread's stack (newest first; the %d of its first words that point into the "
@@ -246,7 +257,7 @@ def lost_text(summary):
                  len(lost), len(done), " (script lines %s)" % listed([p["line"] for p in lost]) if lost else "")]
     if longest:
         lines.append("  the longest time between two frames while the script's presses came: %.1f s%s" % (
-            longest, "; --script-hold %d would hold each press across it" % (int(longest) + 2)
+            longest, "; --script-hold %d would hold each press across it" % (int(longest) + HOLD_EXTRA_SECONDS)
             if any(not p.get("lost") for p in lost) else ""))
     return lines
 
@@ -365,7 +376,7 @@ def report_again(args, play, library, name, tag):
     report = load_report(run_dir, args.out)
     settings, summary = report["settings"], report["summary"]
     if args.image:
-        image, map_file = args.image, os.path.splitext(args.image)[0] + ".map"
+        image, map_file = args.image, image_map_path(args.image)
     else:
         image, map_file, _ = image_files(args.port_out, settings.get("tag", tag), settings.get("library", library))
     old = summary.get("stop", {})
@@ -373,11 +384,11 @@ def report_again(args, play, library, name, tag):
                                 Places(map_file), settings["seconds"], old.get("why"), ImageCode(image), old.get("host record"))
     if "fault record" in old:
         summary["stop"]["fault record"] = old["fault record"]
+    # A live run can use the title time it detected during play. Here we need the saved frame notes
+    # to find it again, and the original report for the watch diagnostics.
     progress, then = read_progress(run_dir), settings.get("then") or {}
     if progress:
-        first, last = then.get("first_line"), settings.get("script_lines")
-        pressed = [p for p in presses_of_steps(summary.get("gamepad") or [])
-                   if (not first or p[2] < first) and (not last or p[2] <= last)]
+        pressed = first_script_presses(presses_of_steps(summary.get("gamepad") or []), then, settings.get("script_lines"))
         note_presses(summary, progress, pressed, title_frame(progress, second_down(pressed)) if settings.get("data") else None)
     specs, samples = read_watch_table(os.path.join(run_dir, "watch.tsv"))
     if specs:

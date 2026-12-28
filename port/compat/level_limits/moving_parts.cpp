@@ -1,10 +1,11 @@
-// The moving parts of a level that characters can walk on, such as the floor of a lift. The level numbers them, and
-// there is room for 100. A place that a character walks to is told by the number of its part, NONE for the ground.
+// Tests which moving parts the game can bind to a path and how it converts points and directions for invalid part
+// numbers. A character can walk on a moving part such as the floor of a lift. A path point gives the number of its
+// part, or NONE for the ground. There is room for 100 parts. An invalid number leaves the point or direction unchanged.
 
 #include "../../../src/path_node_bindings.cpp"
-#include "../network_limits/limits.h"
+#include "record_pool_test.h"
 
-enum { ROOM = 100, LIFT = 1 };
+enum { ROOM = k_path_node_binding_count, LIFT = 1 };
 
 s_record_pool *g_object_headers;
 
@@ -12,9 +13,10 @@ static long told;
 extern "C" void __cdecl port_game_note(char const *) { told++; }
 
 static s_path_object_node node;
-static s_pair_table table;
+static s_path_object_sector_table table;
 
-/* The object that stands behind the last number, when the lift's floor has this one. */
+/* Returns the object index in the last slot after the game tries to bind the lift's floor to slot number.
+   The last slot starts empty, with index NONE. */
 static long last_has(short number)
 {
 	node.binding_index = number;
@@ -25,7 +27,6 @@ static long last_has(short number)
 
 static void port_test(void)
 {
-	static s_record_pool objects;
 	static s_object_header_datum headers[2];
 	static s_path_object_sectors way;
 	s_pathfinding_object *lift = (s_pathfinding_object *)memory_before_a_wall(sizeof(s_pathfinding_object));
@@ -36,14 +37,13 @@ static void port_test(void)
 
 	lift->type = _object_kind_machine;
 	headers[LIFT].object = (s_object_common_datum *)lift;
-	objects.data = (byte *)headers;
-	g_object_headers = &objects;
+	g_object_headers = pool_of(headers);
 	way.has_node_bindings = true;
 	way.node_count = 1;
 	way.nodes = &node;
 	table.object_count = 1;
 	table.objects = &way;
-	g_path_node_bindings = (s_output_entry *)memory_before_a_wall(ROOM * sizeof(s_output_entry));
+	g_path_node_bindings = (s_path_node_binding *)memory_before_a_wall(ROOM * sizeof(s_path_node_binding));
 
 	limit_check(last_has(ROOM - 1) == LIFT && told == 0, "the part with number 99 has its place");
 	limit_check(path_node_point_to_world(NONE, &point, &place) && place.y == 2.0f, "a point on the ground is in the world already");

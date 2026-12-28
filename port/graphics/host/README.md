@@ -5,7 +5,10 @@
 
 The tests in `port/graphics` are written as the game calls the device: C++ in the game's own calling
 conventions. The files here are plain C for the host. They call the port's own functions, or stand
-between the port and the host's Vulkan loader. `python3 port/graphics/test.py` builds and runs them all.
+between the port and the host's Vulkan loader. `python3 port/graphics/test.py` runs these tests except
+four. [threads_test.c](threads_test.c), [storage_test.c](storage_test.c) and [watch_limits_test.c](watch_limits_test.c), which
+checks the stand-in without a driver, give their own build commands. `vulkan_test.c` runs on 64-bit Linux with
+`python3 -B port/graphics/host/vulkan_test.py`.
 
 `port/link.py` looks for C and C++ files one folder below `port/` and skips names containing
 `_test.` or `_test_`. Keeping the other helpers here keeps them out of the game too.
@@ -18,8 +21,11 @@ between the port and the host's Vulkan loader. `python3 port/graphics/test.py` b
 | `program_test.c` | random vertex programs: every faster way of the vertex stage gives the bits of the words' interpreter |
 | `stream_test.c` | a vertex stream's attributes read straight into the vertex stage's rows |
 | `limits_test.c` | the device at its limits: a vertex past the end of memory, a primitive longer than the room, no memory or thread to be had, a texture released while it is set, thousands of resets |
+| `boundaries_test.c` | when a push vertex ends, which texture levels fit in memory and when a queued draw must copy its inputs |
 | `decode_test.c` | a texture's texels as bytes against the same texels as values |
+| `stages_test.c` | texture headers, depth ramps, queued copies, channel rounding, texture levels and state counters |
 | `fraction_test.c` | every depth word to a depth buffer's fraction and back; the shaders' exact inverse and square root |
+| `half_test.c` | which of the lighter way's shaders may work in half precision, what goes wrong in the fog's ramps and in a mean of two colors where a chip works so, and how many of the game's own passes are worked out in full |
 | `wide_test.c` | the backend's record of a triangle, written four numbers at a time and one at a time, and the lighter corners against their full rule; that no pixel lies before its corners' own depth |
 | `shapes_test.c`, `code_test.c` | the two files kept from run to run, the shapes and the driver's finished code: whole, damaged, cut off, another card's |
 | `slow_test.c` | the log's lines about slow frames |
@@ -31,6 +37,7 @@ between the port and the host's Vulkan loader. `python3 port/graphics/test.py` b
 | `vulkan_watch_objects.c` | the objects a program made, and the order of the reads and writes of each |
 | `vulkan_watch_memory.c` | images, buffers and the memory under them |
 | `vulkan_watch_shaders.c` | shaders and pipelines, held to the rules; the finished code a driver keeps of them |
+| `vulkan_watch_half.c` | a chip that keeps in 16-bit floats what a shader marks for half precision |
 | `vulkan_watch_commands.c`, `vulkan_watch_draw.c` | the recorded commands: passes, barriers, clears, copies; bound pipelines and sets, draws, queries |
 | `vulkan_watch_submit.c` | what is given to the card: queue, fences, command buffers |
 | `watch_bridge.c` | what a test program asks the stand-in and tells it while it runs |
@@ -67,7 +74,8 @@ Each is the public specification's, and each is reported once a kind:
   after a wait for it ended without an answer;
 - **an image's content**: read when nothing was written to it, or after a change of layout gave it up;
 - **barriers and copies**: a part of an image, one part alone of a depth and stencil image, a layout
-  its uses do not allow, an access its stages never make, copies past an edge;
+  its uses do not allow, an access its stages never make, the compute shaders' stage on a queue that
+  runs none, copies past an edge;
 - **formats, features and extensions**: a use the card says a format has not, a shader's capability
   or a state the device was not opened with;
 - **memory**: mapped twice or past its end, bound where the requirements do not allow or in memory for
@@ -78,7 +86,8 @@ Each is the public specification's, and each is reported once a kind:
 Four rules are the port's own:
 
 - Mark each floating-point addition, subtraction, multiplication, division, vector scale and dot
-  product as a separate step. The watch skips this check for shaders marked for half precision.
+  product as a separate step. `WATCH_JOINS` leaves this check out for the lighter way, whose shaders
+  let the driver join them.
 - Avoid signed remainders. Drivers can disagree on negative operands.
 - Avoid `FMin`, `FMax` and `FClamp`. Drivers can disagree when an operand is NaN.
 - Fill every texture slot in a set bound for drawing. Some drivers inspect them all.
@@ -113,6 +122,8 @@ Unset it to turn it off. Setting it to `0` still turns it on.
 | `WATCH_NODRAW=1` | the host's driver open without its card: it makes shaders and pipelines (a line `DRIVER` counts them), nothing is drawn, every fence is over at once |
 | `WATCH_FLOAT=1`, `WATCH_NOORDER=1` | no 24-bit depth; no ordered read of the target |
 | `WATCH_LAYERS=n` | the most layers of an image |
+| `WATCH_HALF=1`, `WATCH_HALF=texels` | its shaders' results that are marked for half precision are rounded to 16-bit floats, or of those the texture reads alone; a line `HALF` counts them |
+| `WATCH_JOINS=1` | its driver may join a shader's sums and products, as the lighter way's shaders let it: not reported |
 | `WATCH_LANES=n` | how many pixels its shaders work on at once (the size of a subgroup) |
 | `WATCH_FAMILIES=a[,b]` | its queue families: `draws` (no compute), `both`, `computes`, `copies` |
 | **Its memory** | |

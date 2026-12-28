@@ -2,19 +2,13 @@
 /* What the statistics screen reads from the results of a finished multiplayer game
    (postgame_statistics.cpp). The queries answer only once the results are valid and final. The two
    functions that store the score and standing of a player or team work only before that, while the game is
-   recorded. */
+   recorded. Player and opponent numbers select result slots from 0 through 15. */
 
 #include "base_definitions.h"
 #include "globals.h"
 #include "game_results_snapshot.h"
 #include "game_results_queries.h"
 #include "game_variant_validation.h"
-
-enum
-{
-	k_minimum_result_score = -0x8000,
-	k_maximum_result_score = 0x7fff
-};
 
 /* Gets a player's count for one category of damage, or -1. statistic is 0 kills, 1 deaths, 2 betrayals,
    3 suicides, 4 shots fired, 5 shots that hit or 6 headshots. The record has 45 category slots.
@@ -25,7 +19,7 @@ long game_results_get_player_category_statistic(long player, long statistic, lon
 	long lookup_hit_value = NONE;
 	if (g_game_results.valid && g_game_results.final)
 	{
-		lookup_hit_value = (&g_game_results.counters.groups[0][s_game_results_snapshot::k_damage_counter_offset])
+		lookup_hit_value = (&g_game_results.counters.player_counters[0][s_game_results_snapshot::k_damage_counter_offset])
 			[player * (long)k_results_player_stride + statistic
 				+ category * (long)s_game_results_snapshot::k_damage_counter_stride].value;
 	}
@@ -40,7 +34,7 @@ long game_results_get_player_medal_count(long player, long medal)
 	long medal_count = NONE;
 	if (g_game_results.valid && g_game_results.final)
 	{
-		medal_count = (&g_game_results.counters.groups[0][s_game_results_snapshot::k_medal_counter_offset])
+		medal_count = (&g_game_results.counters.player_counters[0][s_game_results_snapshot::k_medal_counter_offset])
 			[player * (long)k_results_player_stride + medal].value;
 	}
 	return medal_count;
@@ -105,6 +99,7 @@ void game_results_set_team_score(long team, long score, char standing)
 	}
 }
 
+// Returns the final player score, or zero for missing, inactive or unfinished results.
 // @retail 0x00196b70
 long game_results_get_player_score(long player)
 {
@@ -116,6 +111,7 @@ long game_results_get_player_score(long player)
 	return score;
 }
 
+// Returns the final team score as a signed value, or zero if unavailable.
 // @retail 0x00196bb0
 long game_results_get_team_score(long team)
 {

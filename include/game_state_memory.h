@@ -8,6 +8,7 @@
 #include "layout_checks.h"
 #include "data_array.h"
 #include "map_file_path.h"
+#include "game_option_records.h"
 
 /* The header and game data grow from the start of the block. Video allocations grow from the end. */
 enum
@@ -35,12 +36,17 @@ struct s_arena_header
 	char version[k_game_state_version_capacity]; /* game build string */
 	dword map_identifier;
 	dword unknown12c;
-	long session_options[k_saved_game_options_words]; /* s_game_options at map start */
+	union
+	{
+		long session_options[k_saved_game_options_words]; /* copied in full at map start */
+		s_game_options options;
+	};
 	short loaded_level_part; /* structure BSP to load before restoring the state */
 	byte unknown124a[0x1288 - 0x124a];
 };
 CHECK_SIZE(s_arena_header, 0x1288);
 CHECK_OFFSET(s_arena_header, session_options, 0x130);
+CHECK_OFFSET(s_arena_header, options, 0x130);
 CHECK_OFFSET(s_arena_header, loaded_level_part, 0x1248);
 
 /* The game keeps both checkpoint headers and the allocation counters outside the block being saved.
@@ -51,13 +57,16 @@ struct s_game_state_globals
 	/* The flag stays set until the game releases storage. */
 	bool has_started_map; /* set at map start */
 	bool has_selected_save; /* a checkpoint has been selected, possibly still being written */
-	bool has_previous_save; /* the other slot was previously selected, even if its write failed */
+	bool has_previous_save; /* The other slot is eligible for a revert, even if its write failed.
+	                           Switching to the older checkpoint clears this flag. */
 	short slot; /* selected checkpoint, 0 or 1 */
 	short unknown6;
 	s_arena_header saved_headers[k_checkpoint_slot_count];
 	dword last_save_tick;
-	/* With both slots available, the fifth countdown begun less than eight game seconds after the save
-	   selects the older checkpoint. */
+	/* Counts consecutive revert countdowns that start less than eight game seconds after the save
+	   while has_selected_save and has_previous_save are both set. The fifth selects the older
+	   checkpoint and retires the newer one. A new save or a countdown that fails either condition
+	   resets the count. A failed write still counts as a selection. */
 	short quick_revert_count;
 	byte *base_address;
 	long cpu_allocation_size; /* bytes reserved from the start */
@@ -116,9 +125,10 @@ void __fastcall game_state_write_next_copy(void);
 void __fastcall game_state_restore_selected_save(dword revert_flags);
 
 /* Reads the saved game for this profile file index. A compatible header resets the network session.
-   If the running game and saved BSP match after the switch, the game rebinds local players and writes
-   a checkpoint. The console does this even if the subsequent full read fails. The port requires a
-   successful full read before checking the header. */
+   If the running game's options match, the game switches to the saved part of the level (the structure BSP).
+   If the headers then match, the game rebinds local players and writes a checkpoint.
+   The console does this even if the full read fails. The port requires a successful full read
+   before checking the header. */
 void __fastcall game_state_load_from_profile(long profile_index);
 
 /* Restores a game from a core file. Appends .bin to name and looks in d:\core unless given an absolute

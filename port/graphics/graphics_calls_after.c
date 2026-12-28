@@ -1,7 +1,10 @@
-/* port/graphics/graphics_calls_after.c: the game's calls that find the device's work done: the memory it
-   is about to write or read, resources made, taken and released, the picture's end, the device itself.
-   With a second thread for the drawing all but SetVerticalBlankCallback and GetDesc wait until every
-   queued call has run (graphics_calls.c). */
+/* port/graphics/graphics_calls_after.c handles the game's calls that need
+   the device's work to finish. They cover memory access, resource creation,
+   acquisition and release, the end of a picture and the device itself.
+   With a second drawing thread, the game's main thread waits for every
+   queued call except when it calls SetVerticalBlankCallback or GetDesc.
+   Only the main thread can wait. If another game thread tries to wait,
+   port_calls_finish reports it and returns without waiting (graphics_calls.c). */
 
 #define _GNU_SOURCE
 #include "graphics_calls_internal.h"
@@ -91,12 +94,17 @@ void __stdcall port_game_FindSurfaceWithinTexture(struct D3DPixelContainer *cont
 	port_FindSurfaceWithinTexture(container, face, level, bits, pitch, width, height, slice);
 }
 
-/* the next picture's calls are queued once its first clear is done */
-PORT_CALL_NAMED(D3DDevice_Swap, "_D3DDevice_Swap@4");
-void WINAPI port_game_D3DDevice_Swap(DWORD flags)
+/* Drain the queue and keep calls on the game thread until a clear opens it again. */
+static void port_calls_close(void)
 {
 	port_calls_finish();
 	port_calls_open = 0;
+}
+
+PORT_CALL_NAMED(D3DDevice_Swap, "_D3DDevice_Swap@4");
+void WINAPI port_game_D3DDevice_Swap(DWORD flags)
+{
+	port_calls_close();
 	port_D3DDevice_Swap(flags);
 }
 
@@ -106,24 +114,21 @@ PORT_CALL_NAMED(Direct3D_CreateDevice, "_Direct3D_CreateDevice@24");
 void WINAPI port_game_Direct3D_CreateDevice(UINT adapter, port_d3ddevtype type, void *window, DWORD flags,
 	D3DPRESENT_PARAMETERS *parameters, PORT_ADDRESS(struct D3DDevice *) *device)
 {
-	port_calls_finish();
-	port_calls_open = 0;
+	port_calls_close();
 	port_Direct3D_CreateDevice(adapter, type, window, flags, parameters, device);
 }
 
 PORT_CALL_NAMED(D3DDevice_Reset, "_D3DDevice_Reset@4");
 void WINAPI port_game_D3DDevice_Reset(D3DPRESENT_PARAMETERS *parameters)
 {
-	port_calls_finish();
-	port_calls_open = 0;
+	port_calls_close();
 	port_D3DDevice_Reset(parameters);
 }
 
 PORT_CALL_NAMED(D3DDevice_Release, "_D3DDevice_Release@0");
 void WINAPI port_game_D3DDevice_Release(void)
 {
-	port_calls_finish();
-	port_calls_open = 0;
+	port_calls_close();
 	port_second_end();
 	port_D3DDevice_Release();
 }

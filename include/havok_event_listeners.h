@@ -18,10 +18,11 @@ struct s_havok_contact_event_header
 class c_havok_world_event_listener
 {
 public:
-	virtual void slot0(void *event) = 0; /* Contact added. */
-	virtual void slot1(void *event) = 0; /* Contact or volume removed, or world destroyed. */
-	virtual void slot2(void *event) = 0; /* Contact updated, entity removed, or action, volume or constraint added. */
-	virtual void slot3(void *event) = 0; /* Entity added or constraint removed. */
+	virtual void contact_added(void *event) = 0;
+	virtual void contact_removed_or_volume_removed_or_world_destroyed(void *event) = 0;
+	/* Membership here means entity removal or the addition of an action, volume or constraint. */
+	virtual void contacts_updated_or_membership_changed(void *event) = 0;
+	virtual void entity_added_or_constraint_removed(void *event) = 0;
 };
 
 /* A world or entity keeps a list of listeners. Its size includes slots cleared during delivery. */
@@ -32,11 +33,13 @@ struct s_havok_event_listener_array
 	int capacity_and_flags; /* Capacity in pointers. The high bit marks storage the list does not own. */
 };
 
-/* The final list holds constraint listeners on the world and contact listeners on an entity.
-   The first three lists exist only on the world. Its contact listeners are separate, at offset 0xb4. */
+/* The world's constraint list and an entity's contact list start at the same offset.
+   Only the final list in this view is valid for an entity. The preceding bytes hold other
+   entity fields where the world has its action, entity and volume lists.
+   The world's own contact listeners are separate, at offset 0xb4. */
 struct s_havok_event_listener_groups
 {
-	char unknown0[0x3c];
+	char fields_before_listener_groups[0x3c];
 	s_havok_event_listener_array action_listeners;
 	s_havok_event_listener_array entity_listeners;
 	s_havok_event_listener_array volume_listeners;

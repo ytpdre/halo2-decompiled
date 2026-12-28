@@ -1,4 +1,6 @@
-"""Tests the command for the play harness and the main table produced from made-up runs."""
+"""Test the play harness command, the speed tables and the reader for the drawing log.
+Start with main_table for a made-up run and drawing_checks for the log.
+The log tests also check the queue's counts and the cost of draws by shape."""
 import json
 import os
 import re
@@ -8,7 +10,7 @@ from measure import drawing_log, folders, run_files, stages, threads
 from measure.run_tables import write_tables
 from tests import programs
 from tests.common import MAIN, check, close, made_run, read, scratch
-from tests.sampled import known_program
+from tests.sampled import sample_sites
 
 OTHER = MAIN + 1                # a made-up run's second thread
 
@@ -34,14 +36,16 @@ def harness_command():
 
 
 def main_table():
-    program, at = known_program()
-    three, one = at["speed_test_three"] + 4, at["speed_test_one"] + 4
+    sites = sample_sites()
+    if not sites:
+        return
+    program, _, three, one, mapping = sites
     # 0 to 10 s: 100 samples of the main thread; 10 to 30: 50 of it and 50 of another; the host's device beside them
     samples = [(i * 100, MAIN, three) for i in range(100)]
     samples += [(10000 + i * 400, thread, one) for thread in (MAIN, OTHER) for i in range(50)]
     frames = [(s, s * 10 if s <= 10 else 100 + (s - 10)) for s in range(31)]
     folder = made_run(
-        "main-table", samples, maps="08048000-08100000 r-xp 00000000 00:00 0 %s\n" % program,
+        "main-table", samples, maps=mapping,
         threads="milliseconds\tthread\tuser ticks\tsystem ticks\tname\n"
         "0\t1000\t0\t0\tgame\n0\t1002\t0\t0\tllvmpipe-0\n30000\t1000\t300\t0\tgame\n30000\t1002\t1500\t0\tllvmpipe-0\n",
         # (as port/link.py writes it)
@@ -98,7 +102,7 @@ def by_time():
     # 0 to 20 s: 100 samples of the main thread; 20 to 40: 100 of another, at half the frames
     frames = [(s, s * 2 if s <= 20 else 40 + (s - 20)) for s in range(41)]
     # a thread that no sample met, with 2 processor-seconds by second 20 and 10 by second 40
-    counted = "".join("%d\t%d\t%d\t0\tcounted\n" % (ms, OTHER + 1, seconds * threads.TICKS)
+    counted = "".join("%d\t%d\t%d\t0\tcounted\n" % (ms, OTHER + 1, seconds * threads.TICKS_PER_SECOND)
                       for ms, seconds in ((0, 0), (20000, 2), (40000, 10)))
     folder = made_run("by-time", [(i * 200, MAIN, 0x10) for i in range(100)] + [(20000 + i * 200, OTHER, 0x20) for i in range(100)],
                       threads="milliseconds\tthread\tuser ticks\tsystem ticks\tname\n" + counted,
@@ -128,8 +132,10 @@ def by_time():
 
 def threads_busy():
     """Each thread's busy share from the sampler's thread rows, over a part of the run, and by group."""
-    def made(*rows):
-        return {thread: {"name": name, "rows": list(rows)} for thread, name, *rows in rows}
+    def made(*records):
+        return {thread: {"name": name, "rows": readings} for thread, name, *readings in records}
+
+    ticks_per_second = 100
     name = folders.PROGRAM
     some = made((1000, name, (0, 0, None), (2000, 100, None), (4000, 200, None)),       # the main thread, 50%
                 (1001, name, (0, 0, None), (2000, 40, None), (4000, 80, None)),         # 20%
@@ -137,11 +143,12 @@ def threads_busy():
                 (1003, name, (0, 0, None), (4000, 0, None)),                            # idle
                 (1004, "llvmpipe-0", (0, 0, None), (2000, 200, None), (4000, 400, None)),       # a full processor
                 (1005, name, (4000, 0, None)))                                          # one row: left out
-    busy = threads.threads_busy(some, 0, 4, 100)
+    busy = threads.threads_busy(some, 0, 4, ticks_per_second=ticks_per_second)
     shares = [(thread, round(share, 3)) for thread, _, share, _ in busy]
     check("threads busy: each thread's share, the busiest first, one-row threads left out",
           shares == [(1004, 1.0), (1000, 0.5), (1002, 0.35), (1001, 0.2), (1003, 0.0)], shares)
-    late = {thread: round(share, 3) for thread, _, share, _ in threads.threads_busy(some, 2, 4, 100)}
+    second_half = threads.threads_busy(some, 2, 4, ticks_per_second=ticks_per_second)
+    late = {thread: round(share, 3) for thread, _, share, _ in second_half}
     check("threads busy: a part of the run alone", late.get(1002) == 0.4 and late.get(1000) == 0.5, late)
     groups = threads.busy_groups(busy, 1000)
     rounded = [row[:3] + tuple(round(x, 6) for x in row[3:7]) for row in groups]
@@ -152,7 +159,7 @@ def threads_busy():
                   (2001, name, (0, 0, 100), (2000, 60, 600), (4000, 120, 1300)),        # 30%
                   (2002, name, (0, 0, 0), (2000, 20, 200), (4000, 40, 300)),            # 7.5%
                   (2003, name, (0, 0, 0), (4000, 0, 0)))                                # idle
-    busy = threads.threads_busy(waited, 0, 4, 100)
+    busy = threads.threads_busy(waited, 0, 4, ticks_per_second=ticks_per_second)
     waits = {thread: round(waiting, 4) for thread, _, _, waiting in busy}
     check("threads busy: each thread's wait for a processor over the seconds covered",
           waits == {2000: 0.5, 2001: 0.3, 2002: 0.075, 2003: 0.0}, waits)
@@ -210,11 +217,11 @@ def queue_notes():
         return ("raster notes, waits of the device's thread: ms since the queue began %d, ms waited for every draw %d, "
                 "ms waited for a free place %d\nraster notes, threads: at work %d, ms awake %d, "
                 "ms awake without a processor %d\n" % (clock, every, place, at_work, awake, without))
-    times = drawing_log.read_notes(made_run("notes", log=notes(10000, 100, 200, 16, 1000, 10) + "other output\n" + notes(
+    snapshots = drawing_log.read_notes(made_run("notes", log=notes(10000, 100, 200, 16, 1000, 10) + "other output\n" + notes(
         50000, 1100, 4200, 24, 200000, 9000) + notes(90000, 2100, 8200, 30, 500000, 20000)))
-    check("the notes: each time's counts, in order", len(times) == 3 and times[1]["threads"] == {
-        "at work": 24, "ms awake": 200000, "ms awake without a processor": 9000}, times)
-    whole, part = ("\n".join(drawing_log.note_lines(times, span)) for span in (None, (40.0, 100.0)))
+    check("the notes: each time's counts, in order", len(snapshots) == 3 and snapshots[1]["threads"] == {
+        "at work": 24, "ms awake": 200000, "ms awake without a processor": 9000}, snapshots)
+    whole, part = ("\n".join(drawing_log.note_lines(snapshots, span)) for span in (None, (40.0, 100.0)))
     check("the notes: over a run, its last counts and the shares they come to",
           "| threads | at work | 30 |" in whole and "for a free place 9.1% of the time" in whole and
           "The drawing threads had no processor 4.0% of the time they were awake." in whole, whole)
@@ -226,14 +233,14 @@ def queue_notes():
     runs = programs.host_test("the queue's notes", "waiting_bands_test.c", [
         (2, ("notes", {"HALO2_PORT_RASTER_THREADS": "3", "HALO2_PORT_RASTER_QUEUE": "notes"}))])
     said = runs[0].text if runs else ""
-    times = drawing_log.read_notes(made_run("own-notes", log=said))
-    counts = [name for subject in times[-1].values() for name in subject] if times else []
+    snapshots = drawing_log.read_notes(made_run("own-notes", log=said))
+    counts = [name for subject in snapshots[-1].values() for name in subject] if snapshots else []
     printed = [number for line in said.splitlines() if line.startswith("raster notes, ")
                for number in re.findall(r"\d+(?=, |$)", line)]
     check("the notes: every count that the queue prints is read", len(printed) > 40 and len(counts) == len(printed) and
-          times[-1]["queue"]["draws queued"] > 400 and times[-1]["threads"]["started"] == 3,
+          snapshots[-1]["queue"]["draws queued"] > 400 and snapshots[-1]["threads"]["started"] == 3,
           "%d printed, %d read: %s" % (len(printed), len(counts), counts))
-    waits = times[-1][drawing_log.WAITS] if times else {}
+    waits = snapshots[-1][drawing_log.WAITS] if snapshots else {}
     check("the notes: of the waits of a kind, no more found draws than there were",
           waits and waits["of them with draws in the queue"] <= waits["for every draw"] and
           waits["of them for queued draws on it"] <= waits["for some memory alone"], waits)

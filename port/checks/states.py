@@ -54,7 +54,9 @@ With --levels TICKS each level of the campaign is won after so many ticks, by
 the game's own function, and the next one begins, so one run goes through them
 all; after the last the program ends. It needs more time than a run has
 otherwise: -- --seconds 1500 for 3,000 ticks a level. --map NUMBER gives them
-to the level of one map alone, and the levels before it 30 ticks each.
+to the level of one map alone, and the levels before it 30 ticks each. With
+--tour TICKS beside it the first player is put into one of the level's trigger
+volumes after another, so that its scripts run without a way to them.
 
 With --split-screen four gamepads play games of several players on one screen
 in the campaign's place, one of each of the seven types, each on another map
@@ -63,7 +65,7 @@ and over after --levels TICKS.
 With --checked nothing is compared: the same is played once, on a build with
 both checkers of run.py, and their reports are sorted as run.py does. With
 --windows that is the Windows program, with the undefined-behaviour checker
-in its smallest form (undefined.c).
+in its smallest form (undefined.c). --threads does it with the race detector.
 
 Each run also writes its whole state once, after the tick --whole names, and
 the words in which the two builds' states differ, and the two runs of one
@@ -146,7 +148,8 @@ def menus(args):
 def play_settings(args):
     """What the game is told of the play: the settings of host/states.cpp that are set, and how many a campaign takes where
     that is more than the original's two."""
-    named = {"PLAY": args.play, "LEVEL": args.levels, "MAP": args.map, "GAMES": len(MAPS) if args.split_screen else 0}
+    named = {"PLAY": args.play, "LEVEL": args.levels, "MAP": args.map, "TOUR": args.tour,
+             "GAMES": len(MAPS) if args.split_screen else 0}
     told = {"HALO2_PORT_CHECKS_STATES_" + name: str(value) for name, value in named.items() if value}
     if args.play > 2 and not args.split_screen:
         told["HALO2_PORT_CAMPAIGN_PLAYERS"] = str(args.play)
@@ -161,9 +164,11 @@ def play_words(args, name, rest):
     words += ["--seconds", str(SECONDS), "--cache", cache, "--link-arg=--source", "--link-arg=" + START]
     words += ["--data", args.data] if args.data else []
     words += ["--xbe", args.xbe] if args.xbe else []
-    # (a frame a second is drawn: the states are what is looked at)
+    # (Few frames are drawn: the states are what is looked at. Under both checkers a busy PC may need longer than a second for
+    # one, and with one due each second every tick would be drawn)
     states = checks.OUT / args.tag / (name + ".tsv")
-    words += ["--env", "HALO2_PORT_CHECKS_STATES=%s" % states, "--env", "HALO2_PORT_DRAW_FRAMES=1s"]
+    words += ["--env", "HALO2_PORT_CHECKS_STATES=%s" % states]
+    words += ["--env", "HALO2_PORT_DRAW_FRAMES=%s" % ("10s" if args.checked else "1s")]
     words += [word for setting in play_settings(args).items() for word in ("--env", "%s=%s" % setting)]
     return words + list(rest)
 
@@ -190,7 +195,7 @@ def run_command(args, name, other, rest):
 
 def checked_folder(args):
     """Where --checked leaves its reports; the build's folder under build/port has the same name."""
-    return checks.OUT / (args.tag + "-checked" + ("-windows" if args.windows else ""))
+    return checks.OUT / (args.tag + ("-threads" if args.threads else "-checked") + ("-windows" if args.windows else ""))
 
 
 def windows_image(args, tag):
@@ -231,8 +236,9 @@ def windows_play(args, name, rest, image, log, whole=None):
 
 
 def checked_command(args, rest):
-    """The one run of --checked on Linux, on a build with both checkers: (the command, its environment)."""
-    found = checks.settings(address=True, undefined=checks.UNDEFINED_DEFAULT)
+    """The one run of --checked on Linux, on a build with both checkers or with the race detector: (the command, its
+    environment)."""
+    found = checks.settings(threads=True) if args.threads else checks.settings(address=True, undefined=checks.UNDEFINED_DEFAULT)
     folder = checked_folder(args)
     build = argparse.Namespace(tag=folder.name, name=folder.name, jobs=args.jobs)
     cmd, _ = checks.play_command(build, found, folder, play_words(args, "checked", rest))
@@ -243,8 +249,7 @@ def checked(args, rest):
     """Plays once under the checkers; the status is run.py's: 1 when a finding is new."""
     folder, program_map = checked_folder(args), None
     folder.mkdir(parents=True, exist_ok=True)
-    for old in folder.glob("log.*"):
-        old.unlink()
+    checks.clear_reports(folder)
     if args.windows:
         image = checked_windows_image(args)
         program_map = image.with_suffix(".map")
@@ -323,6 +328,8 @@ def command_line():
                     "many ticks, by the game's own function, and the next begins (0: only as the play wins it)")
     ap.add_argument("--map", type=int, default=0, metavar="NUMBER", help="with --levels: only the level of this map (its "
                     "number in the summary's lines) has them, those before it are won after 30 ticks")
+    ap.add_argument("--tour", type=int, default=0, metavar="TICKS", help="with --levels: every so many ticks the first "
+                    "player is put into the level's next trigger volume (the game's log names each; 0: nobody is put anywhere)")
     ap.add_argument("--difficulty", choices=DIFFICULTIES, help="with --play 2 to 4: the campaign's difficulty (normal)")
     ap.add_argument("--split-screen", action="store_true", help="games of four players on one screen in the campaign's "
                     "place: one of each of the seven types, each on another map and ended after --levels TICKS")
@@ -335,6 +342,8 @@ def command_line():
     ap.add_argument("--checked", action="store_true", help="compare nothing: the play once, on a build with the address and "
                     "the undefined-behaviour checker, whose reports are sorted as run.py sorts them; with --windows on the "
                     "Windows program with the second checker alone, in a smaller form")
+    ap.add_argument("--threads", action="store_true", help="as --checked, on a build with the race detector in the place of "
+                    "those two (run.py --threads)")
     ap.add_argument("--flag", action="append", default=[], help="an option of the compiler's for the other build's "
                     "game files (repeatable)")
     ap.add_argument("--data", default=os.environ.get("HALO2_PORT_DRIVE_D"), help="the player's game data")
@@ -347,14 +356,19 @@ def command_line():
 
 def settled(ap, args):
     """The options with what follows from them; ends the program with a word on two that do not go together."""
+    if args.threads and args.windows:
+        ap.error("--threads: for the Linux program")
+    args.checked = args.checked or args.threads
     if args.windows and (args.game_opt or args.flag):
         ap.error("--windows: both programs are the player's, at one level and with no --flag")
     if args.checked and (args.rounded or args.game_opt or args.flag):
         ap.error("--checked: one build is played, and it is run.py's")
     if args.map and not args.levels:
         ap.error("--map: --levels says how many ticks that level gets")
-    if args.split_screen and (args.map or not args.levels):
-        ap.error("--split-screen: --levels says how many ticks a game gets, and --map is for the campaign")
+    if args.tour and not args.levels:
+        ap.error("--tour: --levels says how many ticks a level gets for it")
+    if args.split_screen and (args.map or args.tour or not args.levels):
+        ap.error("--split-screen: --levels says how many ticks a game gets, and --map and --tour are for the campaign")
     if args.difficulty and (args.split_screen or args.play < 2):
         ap.error("--difficulty: for the campaign with --play 2 to 4")
     for option, files in (("--compare", args.compare), ("--fields", args.fields)):

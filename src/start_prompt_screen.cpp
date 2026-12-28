@@ -30,15 +30,17 @@
 #include "signin_screen.h"
 #include "movie_player.h"
 #include "screen_ids.h"
+#include "window_manager_variables.h"
 
-// Requests the texture of every bitmap in a bitmap tag. A tag index of NONE does nothing.
+// Requests the texture of every bitmap in a bitmap tag, the map record that groups the images.
+// A tag index of NONE does nothing.
 // The texture request loop is inlined here to match the original's code.
 // ui_preload_bitmap_group makes an out-of-line call.
 static __forceinline void bitmap_tag_load(long tag_index)
 {
 	if (tag_index != NONE)
 	{
-		s_bitmap_tag *bitmap = (s_bitmap_tag *)g_tag_instances[tag_index & k_tag_index_mask].bytes;
+		s_bitmap_tag *bitmap = g_tag_instances[tag_index & k_tag_index_mask].bitmap;
 		long count = bitmap->bitmap_count;
 
 		for (long i = 0; i < count; i++)
@@ -49,10 +51,6 @@ static __forceinline void bitmap_tag_load(long tag_index)
 }
 
 bool online_get_accepted_game_invite(XONLINE_ACCEPTED_GAMEINVITE *invite);
-
-#if !GAME_BUILD // in the PC version this is a field of the window manager (globals.h)
-extern dword g_window_manager_time_ms;
-#endif
 
 enum
 {
@@ -65,19 +63,21 @@ enum
 class __single_inheritance c_press_start_screen;
 
 // Passes a press of the button on to a method of the screen that owns it.
+// The delegate carries the address of the button's short index as a long pointer.
+// This screen has only one button and never reads the index.
 class c_press_start_handler : public c_list_item_delegate
 {
 public:
-	typedef void (c_press_start_screen::*method_t)(s_controller_reference **controller, long *item);
+	typedef void (c_press_start_screen::*method_t)(s_controller_reference **controller, long *button_index);
 
 	c_press_start_handler(c_press_start_screen *owner, method_t method) :
 		owner(owner),
 		method(method)
 	{
 	}
-	virtual void invoke(s_controller_reference **controller, long *item)
+	virtual void invoke(s_controller_reference **controller, long *button_index)
 	{
-		(owner->*method)(controller, item);
+		(owner->*method)(controller, button_index);
 	}
 
 	c_press_start_screen *owner;
@@ -95,7 +95,7 @@ public:
 	virtual void load(void *parameters);
 	virtual screen_load_proc get_load_proc();
 
-	void handle_start(s_controller_reference **controller, long *item);
+	void handle_start(s_controller_reference **controller, long *unused_button_index);
 
 	c_menu_push_button button;
 	c_press_start_handler handler;
@@ -187,24 +187,24 @@ void c_press_start_screen::update_tree()
 	if (!window_channel_has_screen(&g_window_manager.submenu_windows[k_window_channel_shared_window]) &&
 		!widget_is_transitioning((c_widget *)this))
 	{
-		long user_index = 0;
+		long controller_index = 0;
 
 		do
 		{
-			if (TEST_FIELD_BIT(g_player_slots[user_index].signed_in))
+			if (TEST_FIELD_BIT(g_player_slots[controller_index].signed_in))
 			{
 				s_screen_parameters parameters;
 
 				parameters.unused0c = 0;
-				screen_parameters_initialize(&parameters, k_opening_flags_none, NULL, 1 << user_index,
+				screen_parameters_initialize(&parameters, k_opening_flags_none, NULL, 1 << controller_index,
 					_window_channel_menu, k_window_channel_shared_window, (long)main_menu_open);
 				parameters.load(&parameters);
 				ui_play_sound(_ui_sound_skip_start_prompt);
 				break;
 			}
-			user_index = player_slot_iterate_next(user_index);
+			controller_index = player_slot_iterate_next(controller_index);
 		}
-		while (user_index != NONE);
+		while (controller_index != NONE);
 	}
 
 	definition = screen_get_definition(this);
@@ -232,9 +232,8 @@ bool __stdcall press_start_join_invite_confirmed(void *unused)
 	return true;
 }
 
-/* Opens the profile screen or warns that online play requires a network, and always returns true.
-   As the second choice of the full drive dialog, it lets the player continue without making room.
-   The true result tells the dialog to close. */
+/* Opens the profile screen or warns that online play requires a network, and always returns true to close the dialog.
+   As the second choice of the full drive dialog, it lets the player continue without making room. */
 // @retail 0x22f3a1
 bool __stdcall press_start_sign_in(long controller_index)
 {
@@ -242,11 +241,11 @@ bool __stdcall press_start_sign_in(long controller_index)
 	return true;
 }
 
-// Handles a press of Start by offering to join a game from a recently accepted invitation.
+// Handles A or Start by offering to join a game from a recently accepted invitation.
 // Otherwise, if nobody is signed in, it offers profile selection, warns that a network is required
 // or offers a chance to free space on the drive.
 // @retail 0x22f3b5
-void c_press_start_screen::handle_start(s_controller_reference **controller, long *item)
+void c_press_start_screen::handle_start(s_controller_reference **controller, long *unused_button_index)
 {
 	XONLINE_ACCEPTED_GAMEINVITE invite;
 

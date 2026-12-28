@@ -58,14 +58,17 @@ def port_replacements(tables, built, port_built):
 def replaced_in_image(image, rows, tables, port_built, unlink):
     """Checks which replacements the linked program keeps and returns the count.
     Adds location and verdict columns to each row, leaving both blank for names not marked as replaced.
-    For a function, compares its bytes with the port's object file, ignoring the words the linker fills in.
-    For a table pointer, checks that its first word points into a symbol defined by the port's object file."""
+    When the port's object supplies a function body of known size, compare its bytes with the program's
+    and ignore the words the linker fills in. Otherwise treat the first word as a table pointer and
+    check whether it points into a symbol defined by the port's object file."""
     port_of = dict((r["file"], r["object"]) for r in port_built)
     dsyms = data_symbols(image)
     addr_of = {}
     for a, size, name in dsyms:
         addr_of.setdefault(unlink.get(name, name), a)
-    word, read, functions, objects = image_word_reader(image), image_reader(image), None, {}
+    read = image_reader(image)
+    word = image_word_reader(read)
+    functions, objects = None, {}
     kept = 0
     for r in rows:
         if not r[5].startswith("replaced"):
@@ -88,9 +91,9 @@ def replaced_in_image(image, rows, tables, port_built, unlink):
             for b in bare:
                 for place in code[1]:
                     b[place:place + 4] = bytes(4)
-            if bare[0] == bare[1]:
-                kept += 1
-            r += ["code at 0x%08x" % at, "the port's (%s)" % r[1] if bare[0] == bare[1] else "NOT the port's"]
+            matches = bare[0] == bare[1]
+            kept += matches
+            r += ["code at 0x%08x" % at, "the port's (%s)" % r[1] if matches else "NOT the port's"]
             continue
         a = addr_of.get(r[0])
         v = word(a) if a is not None else None
@@ -98,7 +101,7 @@ def replaced_in_image(image, rows, tables, port_built, unlink):
             r += ["", "not checked: the image does not hold its bytes"]
             continue
         tname, off = data_at(dsyms, v)
-        own = set(n for n, t, s in tables.get(port_of.get(r[1], ""), ()) if t not in UNDEF_TYPES)
+        own = set(n for n, t, s in tables.get(key, ()) if t not in UNDEF_TYPES)
         where = "%s%s" % (tname, "+%d" % off if off else "") if tname else "0x%08x" % v
         if tname in own:
             kept += 1

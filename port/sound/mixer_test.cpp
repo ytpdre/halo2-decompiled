@@ -1,17 +1,21 @@
-/* The mixer by short sounds on an exact clock: formats, loops and pauses, levels
-   and bins, packets that follow one another, a timed flush, places, and a sum
-   that is too loud. SPAN names each stretch of frames that was played, with its
-   first frame and its length, and test_reference.py works out what has to be in
-   it. The game's own calls are used, and CHECK judges what they answer.
+/* Tests the mixer with short sounds on an exact clock. Start at main for
+   the sequence of tests and at advance and render for how the clock moves.
+   The tests cover formats, loops and pauses, levels and bins, successive
+   packets, a timed flush, sound positions and a sum that is too loud.
+   SPAN names each stretch of frames and gives its first frame and length.
+   test_reference.py works out the expected samples. The tests use the
+   game's own calls and CHECK judges their answers.
 
      mixer_test              all of it, in one recording
-     mixer_test host         only the device, 10 ms of silence and the release: HOST
-                             gives the tries to load PulseAudio's library and
-                             whether an output is open
+     mixer_test host         opens the device, renders 481 silent frames
+                             (10 ms plus one frame) and releases the device.
+                             HOST gives the number of attempts to load
+                             PulseAudio's library and whether an output is open.
      mixer_test cut [samples] the program ends at once with the device there, as
                              if it was ended from outside; with a second word
                              after some sound */
 #include "checks.h"
+#include "sound_mixbins.h"
 #include <string.h>
 
 extern "C" void __cdecl _Exit(int);
@@ -68,7 +72,7 @@ static void play_both(WAVEFORMATEX *wave, BYTE *data, DWORD size, unsigned count
     XMEDIAPACKET packet = {data, size, &done, &status, NULL, NULL};
     s->Process(&packet, NULL);
     render(stream_name, count);
-    CHECK(test.packet_end, done == size && status == 0);
+    CHECK(test.packet_end, done == size && status == XMEDIAPACKET_STATUS_SUCCESS);
     s->Release();
 }
 
@@ -83,21 +87,25 @@ static void formats()
     play_both(&stereo8, bytes, 6, 3, "stereo8_buffer", "stereo8_stream");
     play_both(&mono16, bytes, 6, 3, "mono16_buffer", "mono16_stream");
     play_both(&stereo16, bytes, 12, 3, "stereo16_buffer", "stereo16_stream");
-    for (unsigned channels = 1; channels <= 2; ++channels) {
-        WORD align = 36 * channels;
-        XBOXADPCMWAVEFORMAT format = {{WAVE_FORMAT_XBOX_ADPCM, (WORD)channels, 48000,
-                                       (DWORD)(align * 750), align, 4, 2}, 64};
-        BYTE encoded[144] = {};
-        for (unsigned index = 0; index < 2; ++index) {
+    enum { rate = 48000, blocks_per_second = rate / adpcm_frames_per_block, blocks = 2, max_channels = 2 };
+    enum { word_bytes = 4, code_words = adpcm_bytes_per_channel / word_bytes - 1,
+           two_down = 0x99, two_up = 0x11 };
+    for (unsigned channels = 1; channels <= max_channels; ++channels) {
+        WORD align = adpcm_bytes_per_channel * channels;
+        XBOXADPCMWAVEFORMAT format = {{WAVE_FORMAT_XBOX_ADPCM, (WORD)channels, rate,
+                                       (DWORD)(align * blocks_per_second), align, 4, sizeof(WORD)}, adpcm_frames_per_block};
+        BYTE encoded[blocks * max_channels * adpcm_bytes_per_channel] = {};
+        for (unsigned index = 0; index < blocks; ++index) {
             BYTE *block = encoded + index * align;
             for (unsigned ch = 0; ch < channels; ++ch) {
                 short first = (index ? 200 : 1000) * (ch ? -1 : 1);
-                memcpy(block + 4 * ch, &first, 2);
-                for (unsigned word = 0; word < 8; ++word)
-                    memset(block + 4 * ((word + 1) * channels + ch), ch ? 0x99 : 0x11, 4);
+                memcpy(block + word_bytes * ch, &first, sizeof(first));
+                for (unsigned word = 0; word < code_words; ++word)
+                    memset(block + word_bytes * ((word + 1) * channels + ch), ch ? two_down : two_up, word_bytes);
             }
         }
-        play_both(&format.wfx, encoded, align * 2, 128, channels == 1 ? "block1_buffer" : "block2_buffer",
+        play_both(&format.wfx, encoded, align * blocks, adpcm_frames_per_block * blocks,
+                  channels == 1 ? "block1_buffer" : "block2_buffer",
                   channels == 1 ? "block1_stream" : "block2_stream");
     }
 }
@@ -110,7 +118,7 @@ static void transport()
     WAVEFORMATEX wave = pcm(16, 1, 24000);
     short points[] = {0, 1000, 3000};
     LPDIRECTSOUNDBUFFER b = buffer(&wave, points, sizeof(points));
-    b->Play(0, 0, 1);
+    b->Play(0, 0, play_looping);
     advance("loop", 7);
     IDirectSoundBuffer_Pause(b, DSBPAUSE_PAUSE);
     CHECK(test.loop_cursor, !buffer_status(b) && test_cursor(b) == 1);
@@ -142,7 +150,7 @@ static void levels()
     WAVEFORMATEX wave = pcm(16, 1, 48000);
     short tone[] = {20000, -20000};
     LPDIRECTSOUNDBUFFER b = buffer(&wave, tone, sizeof(tone));
-    b->Play(0, 0, 1);
+    b->Play(0, 0, play_looping);
     b->SetVolume(-600);
     IDirectSoundBuffer_SetHeadroom(b, 1);
     device->SetMixBinHeadroom(1, 2);
@@ -165,8 +173,8 @@ static void folds()
     WAVEFORMATEX wave = pcm(16, 1, 48000);
     short value = 10000;
     LPDIRECTSOUNDBUFFER b = buffer(&wave, &value, sizeof(value));
-    b->Play(0, 0, 1);
-    DWORD indices[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 27};
+    b->Play(0, 0, play_looping);
+    DWORD indices[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, _mixbin_reverb, _mixbin_impulse, 27};
     const char *names[] = {"left", "right", "centre", "lfe", "rear_l", "rear_r", "alt_l", "alt_r",
                            "alt_rear_l", "alt_rear_r", "room_send", "impulse_send", "unconnected_submix"};
     DSMIXBINVOLUMEPAIR pair = {};
@@ -176,7 +184,8 @@ static void folds()
         b->SetMixBins(&bins);
         render(names[i], 1);
     }
-    /* the game's own four levels for a sound it places */
+    /* The game's four speaker levels for a placed sound, plus a silent
+       send to the rooms on bin 10. */
     DSMIXBINVOLUMEPAIR four[] = {{6, -600}, {7, -1200}, {8, -300}, {9, -6400}, {10, -6400}};
     bins = (DSMIXBINS){5, four};
     b->SetMixBins(&bins);
@@ -189,13 +198,13 @@ static void folds()
     bins = (DSMIXBINS){1, &pair};
     DSBUFFERDESC desc = buffer_desc(NULL, 0);
     desc.dwFlags = DSBCAPS_FXIN2;
-    desc.dwInputMixBin = 15;
+    desc.dwInputMixBin = _mixbin_first_reverb_output;
     LPDIRECTSOUNDBUFFER bus = NULL;
     device->CreateSoundBuffer(&desc, &bus, NULL);
-    pair.dwMixBin = 6;
+    pair.dwMixBin = _mixbin_front_left;
     bus->SetMixBins(&bins);
     bus->SetVolume(-600);
-    pair.dwMixBin = 15;
+    pair.dwMixBin = _mixbin_first_reverb_output;
     pair.lVolume = -2000;
     b->SetMixBins(&bins);
     bus->Play(0, 0, 0);
@@ -214,7 +223,7 @@ static void folds()
     DSMIXBINVOLUMEPAIR sends[] = {{0, 0}, {0, 0}, {1, -2000}, {1, -6400}};
     bins = (DSMIXBINS){4, sends};
     b->SetMixBins(&bins);
-    b->Play(0, 0, 1);
+    b->Play(0, 0, play_looping);
     render("ordered", 2);
     pair = (DSMIXBINVOLUMEPAIR){0, -2000};
     bins = (DSMIXBINS){1, &pair};
@@ -255,12 +264,14 @@ static void packets()
     render("packet_start", 3);
     CHECK(test.packet_pending, !log.count && !done[0] && status[0] == XMEDIAPACKET_STATUS_PENDING);
     render("packet_edge", 1);
-    CHECK(test.packet_boundary, log.count == 1 && done[0] == sizeof(a) && !status[0] && !done[1]);
+    CHECK(test.packet_boundary, log.count == 1 && done[0] == sizeof(a) &&
+          status[0] == XMEDIAPACKET_STATUS_SUCCESS && !done[1]);
     log.stream->SetPitch(0); /* 48,000 samples a second, whatever the sound's own rate is */
     render("pitch_and_refill", 6);
     CHECK(test.refill_frames, log.count == 3 && log.frames[0] == start + 4 &&
           log.frames[1] == start + 6 && log.frames[2] == start + 9 &&
-          done[1] == sizeof(b) && done[2] == sizeof(c) && !status[1] && !status[2]);
+          done[1] == sizeof(b) && done[2] == sizeof(c) &&
+          status[1] == XMEDIAPACKET_STATUS_SUCCESS && status[2] == XMEDIAPACKET_STATUS_SUCCESS);
     log.stream->Release();
 }
 
@@ -301,14 +312,17 @@ static void short_packets()
     queue.stream->Release();
 }
 
-/* A flush that lets the envelope fall first gives the packet back 512 frames
-   later, and one for this moment at the next call. */
+/* Tests when a timed flush returns the packet. One release step delays
+   the return by 512 frames. The volume stays steady because the amplitude
+   envelope is off. A flush without a release returns the packet at the
+   next call. */
 static void timed_flush()
 {
     WAVEFORMATEX wave = pcm(16, 1, 48000);
     LPDIRECTSOUNDSTREAM s = open_stream(device, &wave, 1);
-    short data[600];
-    for (unsigned i = 0; i < 600; ++i) data[i] = 4000;
+    enum { packet_samples = 600 };
+    short data[packet_samples];
+    for (unsigned i = 0; i < packet_samples; ++i) data[i] = 4000;
     DWORD done, status;
     XMEDIAPACKET p = {data, sizeof(data), &done, &status, NULL, NULL};
     s->SetVolume(-2000);
@@ -318,8 +332,10 @@ static void timed_flush()
     envelope.dwRelease = 1;
     IDirectSoundStream_SetEG(s, &envelope);
     IDirectSoundStream_FlushEx(s, 0, DSSTREAMFLUSHEX_ASYNC | DSSTREAMFLUSHEX_ENVELOPE);
-    render("flush_deadline", 516);
-    CHECK(test.flush_boundary, done == 1024 && (LONG)status < 0 && status != XMEDIAPACKET_STATUS_PENDING);
+    enum { release_frames = 512, extra_frames = 4 };
+    render("flush_deadline", release_frames + extra_frames);
+    CHECK(test.flush_boundary, done == release_frames * sizeof(data[0]) && (LONG)status < 0 &&
+          status != XMEDIAPACKET_STATUS_PENDING);
     s->Process(&p, NULL);
     IDirectSoundStream_FlushEx(s, 0, DSSTREAMFLUSHEX_ASYNC);
     CHECK(test.zero_flush, stream_status(s) == DSSTREAMSTATUS_READY && !done &&
@@ -342,7 +358,7 @@ static void positions()
     b->SetMinDistance(2, DS3D_IMMEDIATE);
     b->SetMaxDistance(6, DS3D_IMMEDIATE);
     IDirectSoundBuffer_SetPosition(b, 10, 2, 3, DS3D_IMMEDIATE);
-    b->Play(0, 0, 1);
+    b->Play(0, 0, play_looping);
     render("coincident", 2);
     IDirectSoundBuffer_SetPosition(b, 14, 2, 3, DS3D_DEFERRED);
     render("staged_position", 2);
@@ -377,7 +393,7 @@ static void positions()
     XMEDIAPACKET packet = {data, sizeof(data), NULL, NULL, NULL, NULL};
     s->Process(&packet, NULL);
     render("voice_input", 2);
-    DSMIXBINVOLUMEPAIR pair[] = {{31, -2000}, {1, -2000}};
+    DSMIXBINVOLUMEPAIR pair[] = {{_mixbin_positional, -2000}, {_mixbin_direct_front_right, -2000}};
     DSMIXBINS bins = {2, pair};
     s->SetMixBins(&bins);
     render("voice_send_and_dry", 2);

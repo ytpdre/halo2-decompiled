@@ -14,6 +14,7 @@ HOLE_HIGH = 1.2                 # a hole counts for a unit within this of its fl
 HOLE_COAST = 0.5                # how much further than its push a unit may slide
 RATE_WALKS = 5                  # accepted walks before the current rate replaces the previous estimate
 RATE_KEPT = 12                  # recent walks used to estimate distance per read
+RATE_SAMPLE_MAX = 0.5           # cap on each accepted distance per gamepad read
 RATE_JUMP = 2.0                 # reject rates above this multiple of the estimate, e.g. when the unit is carried
 
 
@@ -50,7 +51,10 @@ class Steering:
         holes = self.ways["holes"] if self.ways and not self.ways_off and self.frame is not None else ()
         u = r.get("unit centre") if r and holes else None
         stick = move_stick_of(steps)
-        if u is None or stick is None or len(steps[0]) > 2:
+        if u is None or stick is None:
+            return steps, note
+        first_step_has_time = len(steps[0]) > 2
+        if first_step_has_time:
             return steps, note
         x, y = stick
         share = math.hypot(x, y)
@@ -100,7 +104,9 @@ class Steering:
                      words.format(left="%.2f" % left, reads="%d reads" % reads), **extra)
 
     def gained_on(self, goal, before, after, reads):
-        """(how much nearer a push of READS reads came to GOAL, how much a free walk would have)"""
+        """Return the actual and expected gains in horizontal distance toward GOAL over READS gamepad reads.
+        For a free walk, use rate_best with a minimum of 0.01 per read. Cap the expected gain at
+        the starting distance to GOAL. Unlike pace(), this estimate ignores walk_rate."""
         away = flat(before, goal)
         return away - flat(after, goal), min(away, reads * max(self.rate_best, 0.01))
 
@@ -113,7 +119,7 @@ class Steering:
         if known > 0.0 and rate > RATE_JUMP * known:
             return False
         self.rate_walks += 1
-        self.rates = (self.rates + [min(0.5, rate)])[-RATE_KEPT:]
+        self.rates = (self.rates + [min(RATE_SAMPLE_MAX, rate)])[-RATE_KEPT:]
         self.rate_best = sorted(self.rates)[-2 if len(self.rates) > 2 else -1]
         if self.rate_walks >= RATE_WALKS:
             self.rate_known = self.rate_best

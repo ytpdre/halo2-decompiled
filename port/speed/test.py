@@ -21,20 +21,20 @@ sys.path.insert(0, HERE)
 sys.path.append(os.path.dirname(HERE))
 sys.dont_write_bytecode = True
 import test_settings  # noqa: E402  (port/test_settings.py)
-from tests import common, forms, other_tables, programs, run_table, sampled, small_pcs  # noqa: E402
+from tests import common, forms, other_tables, programs, quiet_card, run_table, sampled, small_pcs  # noqa: E402
 from tests import drawing_order, drawing_pixels, drawing_reads  # noqa: E402
 
 # the C tests of the drawing, which share nothing, so several go side by side
-DRAWING = [drawing_order.named_corners, drawing_pixels.alpha_kill, drawing_pixels.unchanged_pixels,
-           drawing_pixels.colour_programs, drawing_reads.level_bound, drawing_reads.wide_reads_by_halves,
-           drawing_pixels.stipple, drawing_reads.water, drawing_reads.shadow_maps, drawing_reads.several_reads,
-           drawing_order.hidden_blocks, drawing_order.joined_draws, drawing_order.waiting_bands, drawing_pixels.one_colour,
-           drawing_reads.row_reads, drawing_pixels.half_rows]
+DRAWING = [drawing_order.named_corners, drawing_order.queued_corners, drawing_pixels.alpha_kill,
+           drawing_pixels.unchanged_pixels, drawing_pixels.colour_programs, drawing_reads.level_bound,
+           drawing_reads.wide_reads_by_halves, drawing_pixels.stipple, drawing_reads.water, drawing_reads.shadow_maps,
+           drawing_reads.several_reads, drawing_order.hidden_blocks, drawing_order.joined_draws, drawing_order.waiting_bands,
+           drawing_pixels.one_colour, drawing_reads.row_reads, drawing_pixels.half_rows]
 # and those run on the PC alone, or that hold ARM against it
 PC_ALONE = [drawing_reads.level_as_bytes, drawing_reads.wide_reads, drawing_pixels.vector_steps]
 SIDE_BY_SIDE = 4
 # the sampler first: its program is sampled while nothing else runs
-SAMPLED = [sampled.sampler, sampled.last_samples, sampled.full_disk, sampled.quiet_card, sampled.quiet_card_windows]
+SAMPLED = [sampled.sampler, sampled.last_samples, sampled.full_disk, quiet_card.quiet_card, quiet_card.quiet_card_windows]
 TOOLS = [run_table.harness_command, run_table.main_table, run_table.stages_and_owners, run_table.by_time,
          run_table.threads_busy, run_table.drawing_checks, run_table.kept_log, run_table.queue_notes, run_table.census,
          sampled.code_without_a_file, other_tables.compared, other_tables.compared_parts, other_tables.scene,
@@ -42,7 +42,7 @@ TOOLS = [run_table.harness_command, run_table.main_table, run_table.stages_and_o
          forms.means, forms.names_of_a_program, forms.memory_of_a_run, forms.work_of_the_main_thread, forms.way_of_drawing,
          forms.place_of_the_count, small_pcs.choice_of_processors, small_pcs.processors_of_their_own,
          small_pcs.finding_the_game, small_pcs.frames_in_memory, small_pcs.settings_of_a_run, small_pcs.frames_by_their_times,
-         small_pcs.windows_that_are_none]
+         small_pcs.invalid_windows_rejected]
 
 
 def side_by_side(tests):
@@ -52,8 +52,9 @@ def side_by_side(tests):
 
 
 def graphics_with(settings):
-    """port/graphics/test.py with SETTINGS (NAME=VALUE, the drawing's) unless a test sets its own.
-    Return its answer. Leave the environment, sys.argv, sys.path and test_settings.without changed."""
+    """Run port/graphics/test.py and return its exit status.
+    Apply the drawing settings in SETTINGS as NAME=VALUE pairs unless a test sets its own.
+    Leave the environment, sys.argv, sys.path and test_settings.without changed."""
     given = dict(setting.partition("=")[::2] for setting in settings)
     wrong = [name for name in given if not name.startswith(("HALO2_PORT_PIXEL_", "HALO2_PORT_RASTER_"))]
     if wrong:
@@ -96,8 +97,10 @@ def main():
     missing = [tool for tool in ("clang", "nm", "addr2line") if not common.have(tool)]
     if missing:
         sys.exit("speed test: missing: %s" % ", ".join(missing))
-    if args.arm and programs.lacks_arm():
-        sys.exit("speed test: --arm: %s (port/compat/not_x86/README.md names the packages)" % programs.lacks_arm())
+    if args.arm:
+        missing_arm = programs.lacks_arm()
+        if missing_arm:
+            sys.exit("speed test: --arm: %s (port/compat/not_x86/README.md names the packages)" % missing_arm)
     test_settings.own(common.scratch("root"))
     try:
         run_checks(args.arm, args.k)

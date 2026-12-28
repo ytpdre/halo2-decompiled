@@ -2,18 +2,21 @@
 
 from types import SimpleNamespace
 
-from winplay.driver_rules import boarding, with_rules
+from winplay.driver_rules import boarding, stretches, with_rules
+from winplay.tests.arms_worlds import SWARM
 
 HERE = (0.0, 0.0, 0.0)
 CAR, HALL, OTHER_CAR, PLAIN, YARD = 1, 0, 2, 3, 4       # indexes into Driver.goals
+BOARDING_SQUAD_9, BOARDING_SQUAD_15 = 137, 60
 
 
 class Driver:
     """What the rules find of the driver, and what they call."""
-    goals = [6089, boarding.GOAL, "board15", 6080, 10033]
+    goals = [stretches.HALL, boarding.GOAL, "board15", boarding.BEFORE, 10033]
 
     def __init__(self):
-        self.s, self.said, self.calls, self.sent = {"later": 112, "goal": CAR, "restored": {"tick": 1}}, [], [], []
+        self.s = {"later": boarding.LEVEL, "goal": CAR, "restored": {"tick": 1}}
+        self.said, self.calls, self.sent = [], [], []
 
     def log(self, line):
         self.said.append(line)
@@ -37,8 +40,8 @@ class Driver:
         return reads.get(a.record, a.place)
 
     def later_level(self):
-        return {"waits": {boarding.GOAL: (("board", (137,), ("global", 26)),),
-                          "board15": (("board", (60,), ("runs", 1)),)}}
+        return {"waits": {boarding.GOAL: (("board", (BOARDING_SQUAD_9,), ("global", 26)),),
+                          "board15": (("board", (BOARDING_SQUAD_15,), ("runs", 1)),)}}
 
     def later_sample(self, seconds, tick, reads, scripts, pos, fw):
         self.calls.append("sample")
@@ -85,10 +88,11 @@ class Driver:
 
 def parts():
     """Return fresh level lists so each test can let the rules change them."""
-    later = SimpleNamespace(LEVELS={112: {"goals": (6073, 6080, 6081, 6082, 6089), "waits": {}},
+    goals = (6073, boarding.BEFORE, 6081, stretches.ENDS, stretches.HALL)
+    later = SimpleNamespace(LEVELS={boarding.LEVEL: {"goals": goals, "waits": {}},
                                     79: {"goals": (8000,)}},
                             ALL_GOALS=())
-    return SimpleNamespace(levels=SimpleNamespace(later=later))
+    return SimpleNamespace(enemies=SimpleNamespace(SWARM=SWARM), levels=SimpleNamespace(later=later))
 
 
 def unit(*rules, **state):

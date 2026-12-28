@@ -6,7 +6,7 @@ so the driver can look up a goal without knowing its level."""
 from driver.levels import later, level3, level4, level5, level6, level7
 
 WITH_WAYS = (level3, level4, level5, level6, level7)
-BY_NUMBER = {3: level3, 4: level4, 5: level5, 6: level6, 7: level7}
+BY_NUMBER = dict(enumerate(WITH_WAYS, start=3))
 
 
 def thousand(number):
@@ -32,5 +32,5 @@ DASH, RUSH, RUSH_DRY, NO_BACK = joined("DASH"), joined("RUSH"), gathered("RUSH_D
 NO_PASSING_SHOTS = gathered("NO_PASSING_SHOTS")
 TURNED_BACK, EDGES, NO_PEN, FIGHT_FOR = gathered("TURNED_BACK"), gathered("EDGES"), gathered("NO_PEN"), \
         gathered("FIGHT_FOR")
-NO_HOP = gathered("NO_HOP")
+NO_HOP, HURRY = gathered("NO_HOP"), gathered("HURRY")
 FOR_BOTH = gathered("FOR_BOTH") + tuple(n for level in later.LEVELS.values() for n in level.get("both", ()))

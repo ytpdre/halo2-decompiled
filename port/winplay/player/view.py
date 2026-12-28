@@ -1,8 +1,12 @@
-"""port/winplay/player/view.py: the first level played: its look tests, then the walks.
+"""Direct the automated player from the first look test through the later levels, or resume a saved game.
 
-It opens with tests of the player's look (look_tests.py). After them the player walks a spiral (spiral.py) until it is near a
-control, which the device answer (device.py) goes to and uses; then a trigger volume is walked into (volume.py). Once the
-volume answer has seen another level, the level answer (level.py) plays on from there."""
+ViewAnswer.poll() starts with the look tests (look_tests.py). The player then walks a spiral (spiral.py)
+until it nears a control. The device answer (device.py) approaches and uses the control.
+The volume answer (volume.py) walks into a trigger volume. When it detects another level,
+the level answer (level.py) takes over.
+
+For a saved game, play_resumed() waits for the opening script and the level to load.
+It then runs the level answer alone."""
 
 import collections
 
@@ -11,6 +15,7 @@ from winplay.pad_scripts import STEP_READ_TICKS, step_in_ticks
 from winplay.player.common import DEVICE_FLAG, VOLUME_COUNT_SPEC
 from winplay.player.look_tests import LookTests
 from winplay.player.reverts import Reverts
+from winplay.player.saves import GAME_TICKS_PER_SECOND
 from winplay.player.spiral import Spiral
 from winplay.player.view_keeper import ViewKeeper
 
@@ -20,6 +25,11 @@ RESUME_OTHER = 5.0              # a run from a save begins in a level that is no
 
 # a read of the camera: the run's second, where the player looks from, and the way it looks
 ViewRead = collections.namedtuple("ViewRead", "second point direction")
+
+
+def release_sticks():
+    """Return the steps to centre the move stick and then the look stick."""
+    return [("stick", ["left", "0", "0"]), ("stick", ["right", "0", "0"])]
 
 
 class ViewAnswer(LookTests, Spiral, Reverts):
@@ -48,7 +58,8 @@ class ViewAnswer(LookTests, Spiral, Reverts):
 
     def begin_tests(self, phase, second):
         """From the first look test on, at the start and after a set back."""
-        self.phase = phase          # waiting, look, try, walk, device, level
+        self.phase = phase          # waiting, look, try, walk, device or level
+                                    # device also runs the volume and level answers. A saved game uses level directly.
         self.answers = 0            # look tests answered
         self.inverted = False       # the stick's way against the view's, as the last answer showed
         self.push, self.next_at = None, second  # the push that is out; when the next may come
@@ -78,7 +89,7 @@ class ViewAnswer(LookTests, Spiral, Reverts):
         """STEPS [(action, words[, time])] sent now; "+3r" means three reads after the step before, counted in ticks
         on fast frames. Returns their lines."""
         got = []
-        if 0.0 < self.frame_time < STEP_READ_TICKS / 30.0:
+        if 0.0 < self.frame_time < STEP_READ_TICKS / GAME_TICKS_PER_SECOND:
             steps = [step_in_ticks(step) for step in steps]
         for step in steps:
             self.line += 1
@@ -99,7 +110,7 @@ class ViewAnswer(LookTests, Spiral, Reverts):
         if self.note_revert(pad, now, second, samples):
             return
         if self.device and self.phase == "walk" and self.device.near(samples, second):
-            self._step(pad, now, [("stick", ["left", "0", "0"]), ("stick", ["right", "0", "0"])],
+            self._step(pad, now, release_sticks(),
                        "the spiral stops near flag %d: the device answer" % DEVICE_FLAG)
             self.push, self.phase = None, "device"
             self.device.enter(second)

@@ -6,6 +6,16 @@
    next pass on the image (port_vk_pass_on). A change of layout applies any pending clear
    first (port_vk_layout). Clears of selected colour channels use a draw (channel_clear.h). */
 
+/* Converts the game's ARGB word to RGBA for clears and draw constants.
+   Each byte divided by 255 comes back as that byte when the card writes the image. */
+PORT_VK_INLINE void port_vk_word_color(DWORD word, float out[4])
+{
+	out[0] = (float)((word >> 16) & 0xff) / 255.0f;
+	out[1] = (float)((word >> 8) & 0xff) / 255.0f;
+	out[2] = (float)(word & 0xff) / 255.0f;
+	out[3] = (float)(word >> 24) / 255.0f;
+}
+
 /* Applies the caller's video memory clear to the shadow copy during the check
    so port_vk_upload_changes sees only the game's writes. The mask selects
    the bits to take from word. */
@@ -21,6 +31,12 @@ static void port_vk_shadow_clear(struct port_vulkan_image *image, DWORD x, DWORD
 	}
 }
 
+/* Does this rectangle cover the entire image? */
+PORT_VK_INLINE int port_vk_whole_image(struct port_vulkan_image const *image, DWORD x, DWORD y, DWORD width, DWORD height)
+{
+	return x == 0 && y == 0 && width == image->width && height == image->height;
+}
+
 /* Prepares the target's image for a clear and starts recording commands if needed. Returns NULL on failure.
    When whole is set, the clear writes every part of each pixel. If it covers the entire image,
    the upload from memory or the carry buffer can be skipped unless the check needs a shadow copy. */
@@ -28,8 +44,7 @@ static struct port_vulkan_image *port_vk_clear_image(struct port_target const *t
 	DWORD height, int whole)
 {
 	struct port_vulkan_image *image = port_vk_image_of(target, 1);
-	if (image && image->memory_newer && !image->shadow && whole && x == 0 && y == 0 && width == image->width &&
-		height == image->height)
+	if (image && image->memory_newer && !image->shadow && whole && port_vk_whole_image(image, x, y, width, height))
 	{
 		image->memory_newer = 0;
 		port_vk_carry_count[PORT_CARRY_CLEARED]++;
@@ -46,6 +61,16 @@ static int port_vk_clear_covers(struct port_vulkan_image const *image, VkClearAt
 		under->offset.y >= rect->offset.y &&
 		(uint32_t)under->offset.x + under->extent.width <= (uint32_t)rect->offset.x + rect->extent.width &&
 		(uint32_t)under->offset.y + under->extent.height <= (uint32_t)rect->offset.y + rect->extent.height;
+}
+
+/* Prepares the depth image for a stencil clear. A partial clear needs the old stencil
+   values outside the rectangle, so restore them from the separate image if necessary.
+   A full clear can discard them. Returns 1 if the clear can proceed and 0 if restoration fails. */
+static int port_vk_clear_stencils(struct port_vulkan_image *image, DWORD x, DWORD y, DWORD width, DWORD height)
+{
+	if (port_vk_whole_image(image, x, y, width, height))
+		image->stencils_apart = 0;
+	return port_vk_stencils_join(image);
 }
 
 /* a rectangle of an image cleared: in the open pass, or by the next one on it */
@@ -103,15 +128,10 @@ int port_vulkan_clear(struct port_target const *target, DWORD x, DWORD y, DWORD 
 	{
 		if (width && height)
 		{
-			/* the colour word's bytes as the image's channels: each byte
-			   over 255 comes back as that byte */
 			VkClearAttachment attachment;
 			memset(&attachment, 0, sizeof(attachment));
 			attachment.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-			attachment.clearValue.color.float32[0] = (float)((color >> 16) & 0xff) / 255.0f;
-			attachment.clearValue.color.float32[1] = (float)((color >> 8) & 0xff) / 255.0f;
-			attachment.clearValue.color.float32[2] = (float)(color & 0xff) / 255.0f;
-			attachment.clearValue.color.float32[3] = (float)(color >> 24) / 255.0f;
+			port_vk_word_color(color, attachment.clearValue.color.float32);
 			port_vk_clear_rectangle(image, &attachment, x, y, width, height);
 			if (image->shadow)
 				port_vk_shadow_clear(image, x, y, width, height, 0xffffffffu, color);
@@ -122,32 +142,35 @@ int port_vulkan_clear(struct port_target const *target, DWORD x, DWORD y, DWORD 
 	return done;
 }
 
+/* The game's aspect bits differ from Vulkan's image aspect bits. */
+enum { PORT_VK_CLEAR_DEPTH = 1, PORT_VK_CLEAR_STENCIL = 2 };
+
 int port_vulkan_clear_depth(struct port_target const *target, DWORD x, DWORD y, DWORD width, DWORD height,
 	DWORD aspects, DWORD word)
 {
+	int const depth = aspects & PORT_VK_CLEAR_DEPTH, stencil = aspects & PORT_VK_CLEAR_STENCIL;
 	struct port_vulkan_image *image;
 	int done = 0;
 	pthread_mutex_lock(&port_vulkan_lock);
 	image = port_vulkan_state > 0 && port_vk_depth_format && target->depth ?
-		port_vk_clear_image(target, x, y, width, height, (aspects & 3) == 3) : NULL;
-	if (image)
+		port_vk_clear_image(target, x, y, width, height, depth && stencil) : NULL;
+	if (image && (!stencil || port_vk_clear_stencils(image, x, y, width, height)))
 	{
-		if (width && height && (aspects & 3))
+		if (width && height && (depth || stencil))
 		{
-			/* Bit 0 of aspects selects depth and bit 1 selects stencil.
-			   Convert the upper 24 bits of word to the image's depth format
+			/* Convert the upper 24 bits of word to the image's depth format
 			   (a fraction or reciprocal). The low byte holds the stencil. */
 			VkClearAttachment attachment;
 			memset(&attachment, 0, sizeof(attachment));
-			attachment.aspectMask = ((aspects & 1) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
-				((aspects & 2) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+			attachment.aspectMask = (depth ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
+				(stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
 			attachment.clearValue.depthStencil.depth = port_vk_depth_held(image, word >> 8);
 			attachment.clearValue.depthStencil.stencil = word & 0xffu;
 			port_vk_clear_rectangle(image, &attachment, x, y, width, height);
 			image->clear_depth = word >> 8;
 			if (image->shadow)
 				port_vk_shadow_clear(image, x, y, width, height,
-					((aspects & 1) ? 0xffffff00u : 0) | ((aspects & 2) ? 0xffu : 0), word);
+					(depth ? 0xffffff00u : 0) | (stencil ? 0xffu : 0), word);
 		}
 		done = image->shadow ? 2 : 1;
 	}

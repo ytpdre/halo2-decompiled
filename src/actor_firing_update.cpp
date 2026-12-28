@@ -88,6 +88,7 @@ enum
 #define k_enemy_fire_rate_scale 2.0f
 #define k_continuous_fire_rate_threshold 0.0001f
 
+// Returns the actor fields used to aim, time bursts and operate the triggers.
 static inline s_actor_combat_view *actor_combat_get(long actor_index)
 {
 	return (s_actor_combat_view *)(g_actors->data + (actor_index & k_record_pool_index_mask) * sizeof(s_actor_combat_view));
@@ -112,6 +113,7 @@ CHECK_OFFSET(s_combat_unit_view, flags, 0x134);
 CHECK_OFFSET(s_combat_unit_view, parent_seat_index, 0x1fc);
 CHECK_OFFSET(s_combat_unit_view, crouch, 0x2c4);
 
+// Looks up a unit, vehicle or weapon by object index. The seat and crouch fields apply to units.
 static inline s_combat_unit_view *combat_unit_get(long object_index)
 {
 	return (s_combat_unit_view *)((s_object_header_view *)g_object_headers->data)[object_index & k_record_pool_index_mask].object;
@@ -122,7 +124,8 @@ static inline s_combat_unit_view *combat_unit_get(long object_index)
 // Updates the actor's aim, firing state and trigger commands for this tick.
 // A pending grenade attempt takes priority over gunfire. During a burst the actor skips target
 // selection. A jolt can still clear the target if the seat interrupts fire on acceleration
-// and the unit exceeds its acceleration limit. A failed aim calculation also clears the target.
+// and the unit exceeds its acceleration limit. Failure of the first barrel's aim check
+// also clears the target.
 // A blocked firing line extends the burst by one tick.
 // @retail 0x1fc7e0
 void __stdcall actor_update_weapon_fire(long actor_index)
@@ -172,8 +175,9 @@ void __stdcall actor_update_weapon_fire(long actor_index)
 	else
 		actor_set_weapon_lowered(actor_index, actor->alert_state < k_raise_weapon_alertness);
 
-	// The range test uses the first readiness result. The actor checks again after the timers advance.
-	bool can_fire = actor_can_fire(actor_index);
+	// The range test uses the first readiness result. After the timers advance,
+	// the actor checks again for gunfire if no grenade attempt or firing ban intervenes.
+	bool could_fire_before_timer_update = actor_can_fire(actor_index);
 
 	if (actor->firing_state_ticks > 0)
 		actor->firing_state_ticks--;
@@ -267,7 +271,7 @@ void __stdcall actor_update_weapon_fire(long actor_index)
 		{
 			// Check for a special attack between bursts. The cooldown starts even if the roll fails.
 			if (settings->special_mode > _special_trigger_none && actor->firing_state != _actor_firing_burst &&
-				actor->special_cooldown_ticks <= 0 && actor->remaining_charge_count <= 0)
+				actor->special_cooldown_ticks <= 0 && actor->remaining_vehicle_charge_attempts <= 0)
 			{
 				bool has_required_barrel = true;
 
@@ -295,7 +299,7 @@ void __stdcall actor_update_weapon_fire(long actor_index)
 					{
 						// Each vehicle charge start with a gunner special weapon counts down one charge.
 						if (settings->special_type == _special_fire_gunner)
-							actor->remaining_charge_count = k_gunner_charge_count;
+							actor->remaining_vehicle_charge_attempts = k_gunner_charge_count;
 						switch (settings->special_mode)
 						{
 						case _special_trigger_hold_primary:
@@ -311,17 +315,18 @@ void __stdcall actor_update_weapon_fire(long actor_index)
 
 			if (actor->target_type > _actor_target_none)
 			{
-				/* Without a tracking view, the actor checks sight about three times a second. */
+				/* Use the visibility rating in the actor's tracking record for the prop.
+				   Without that record, or for a point target, check sight about three times a second. */
 				long sight_check_ticks = real_to_long((real)g_game_time_globals->ticks_per_second * k_fire_sight_check_seconds);
 
 				if (actor->target_type == k_actor_target_prop)
 				{
 					long prop_ref_index = actor->target.target_prop_ref_index;
-					s_prop_datum *prop = prop_ref_get(prop_ref_index);
-					s_actor_object_observation *target_state = prop_state_get_from_ref(prop);
-					s_prop_tracking_view *target_view = prop_view_get_from_node(prop);
+					s_prop_datum *prop_ref = prop_ref_get(prop_ref_index);
+					s_actor_object_observation *target_state = prop_state_get_from_ref(prop_ref);
+					s_prop_tracking_view *target_view = prop_view_get_from_node(prop_ref);
 
-					actor->target_distance = prop->distance;
+					actor->target_distance = prop_ref->distance;
 					actor_get_prop_aim_point(actor_index, prop_ref_index, &aim_position, &actor->aim_position);
 					has_aim_position = true;
 					if (target_view)
@@ -378,16 +383,19 @@ void __stdcall actor_update_weapon_fire(long actor_index)
 
 					actor->is_target_visible = visibility == _sight_clear || visibility == _sight_partial;
 					if ((actor->ignores_visibility || actor->is_target_visible || actor->uses_scatter_fire) &&
-						(actor->is_fire_forced || !can_fire || !(actor->target_distance >= settings->maximum_firing_range)) &&
-						(actor->is_fire_forced || !can_fire || !(settings->minimum_range >= actor->target_distance)))
+						(actor->is_fire_forced || !could_fire_before_timer_update ||
+							!(actor->target_distance >= settings->maximum_firing_range)) &&
+						(actor->is_fire_forced || !could_fire_before_timer_update ||
+							!(settings->minimum_range >= actor->target_distance)))
 					{
 						real tolerance;
 						vector3f forward;
 
 						allow_fire = true;
 						actor->has_valid_fire_target = true;
-						/* To start a burst, aim must be within about 14 degrees of the target.
-						   The limit widens to 45 degrees as the distance falls from 1.5 to zero. */
+						/* To start a burst, the actor must aim within about 14 degrees of the
+						   firing direction calculated for the first barrel. The limit widens
+						   to 45 degrees as the distance falls from 1.5 to zero. */
 						if (k_close_aim_distance > actor->target_distance)
 							tolerance = actor->target_distance * k_close_aim_cosine_slope + k_close_aim_cosine;
 						else
@@ -535,7 +543,8 @@ void __stdcall actor_update_weapon_fire(long actor_index)
 			real distance_squared;
 			real projectile_speed;
 
-			// Track movement since the burst began, then lead by the projected flight time.
+			// Start from the aim position saved before scatter, even on the first tick of the burst.
+			// Track movement from that position, then lead by the projected flight time.
 			path_point_get_world_position(&actor->aim_base, &actor->aim_point_base);
 			if (actor->target_type == k_actor_target_prop)
 			{

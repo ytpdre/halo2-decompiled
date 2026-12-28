@@ -21,7 +21,10 @@ enum
 enum e_dialog
 {
 	/* Leaving or quitting a game. A hopper is a matchmaking playlist.
-	   A limited hopper restricts party size. In an open hopper one party can fill the game. */
+	   A limited hopper restricts party size. In an open hopper one party can fill the game.
+	   For quit_online_game_alone and quit_open_hopper_alone, "alone" includes a party
+	   that shares one console. For quit_limited_hopper_alone and quit_network_game_alone,
+	   the party must have just one player. */
 	_dialog_quit_one_of_several_accounts = 0x07,
 	_dialog_leave_game_to_join = 0x09,
 	_dialog_quit_network_game_as_member = 0x37,
@@ -165,11 +168,14 @@ struct s_dialog_definition
 	byte unknown1e[2];
 };
 
-/* Called on every update, even during the closing animation, with the screen and its dialog ID.
-   Returning true starts the closing animation unless it has already started. */
+/* Returns true to request that the dialog close. The screen starts the closing
+   animation only if it has not already started.
+   The dialog calls this with the screen and its dialog ID on every update,
+   even during the closing animation. */
 typedef bool (__stdcall *dialog_update_callback)(c_ui_screen *screen, long dialog_id);
 
-/* called when the player chooses, with the player's controller; true closes the dialog */
+/* Returns true to close the dialog or false to leave it open.
+   The dialog passes the controller index of the player who makes the choice. */
 typedef bool (__stdcall *dialog_choice_callback)(long controller_index);
 
 /* Both screens keep their own copies of the localized text and call an optional update callback. */
@@ -181,7 +187,8 @@ public:
 	/* Refreshes the title and message and checks whether to start closing. */
 	virtual void update_tree();
 
-	/* Consumes B, Y and Back. The two-choice dialog intercepts B and Back first to select choice two. */
+	/* Returns true for B, Y and Back to handle them without making a choice.
+	   The two-choice dialog intercepts B and Back first to select choice two. */
 	virtual bool handle_event(s_widget_event *event);
 
 	/* Initializes the widget tree. Each derived screen sets up its own button or list. */
@@ -217,8 +224,10 @@ void dialog_choice_show(long channel, long dialog_id, long window_slot, short us
 void dialog_choice_show_default(long channel, long window_slot, short user_flags,
 	dialog_choice_callback first_chosen, long dialog_id);
 
-/* Takes the first match, inheriting missing strings and focus from its group. A missing ID falls back
-   to dialog 1. If that too is missing, the result has ID 1, the usual choice screen and no string list. */
+/* Fills in the dialog's string IDs, initial focus and screen from the user interface globals.
+   Uses the first matching dialog and takes missing strings and focus from its group.
+   A missing ID falls back to dialog 1. If that too is missing, the result has ID 1,
+   the usual choice screen and no string list. */
 void ui_definition_get_dialog(s_dialog_definition *definition, long dialog_id);
 
 #endif

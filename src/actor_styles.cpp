@@ -25,6 +25,7 @@ void *scenario_order_get_style(s_scenario_order *order)
 		s_loaded_scenario *scenario = g_scenario;
 		if (style_index < scenario->style_count)
 		{
+			// The scenario stores the array of style tag references as bytes.
 			s_tag_reference *style = &((s_tag_reference *)scenario->styles)[style_index];
 			if (style->tag_index != NONE)
 				result = g_tag_instances[style->tag_index & k_tag_index_mask].bytes;
@@ -59,6 +60,8 @@ void *actor_get_style(long actor_index)
 		short order_index = *(volatile short *)&squad->order_index;
 		if (order_index != NONE)
 		{
+			// This computes &g_scenario->orders[order_index]. Using the same array through
+			// order_data keeps the null test on the computed address.
 			s_scenario_order *order = (s_scenario_order *)(g_scenario->order_data +
 				order_index * (long)sizeof(s_scenario_order));
 			if (order)
@@ -69,7 +72,8 @@ void *actor_get_style(long actor_index)
 	return result;
 }
 
-// Returns the default index of the actor's style, or zero if it has none.
+// Returns the style's zero-based default choice for character settings.
+// Returns zero if the actor has no style.
 // @retail 0x272ab0
 short actor_get_style_default_index(long actor_index)
 {

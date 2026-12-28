@@ -1,25 +1,25 @@
-// Check which library function computes a speaker's gain. Both builds must call pow for a power of two because
-// exp2 is unavailable on older Windows systems.
+// Check which library function computes a speaker's gain. With or without optimization, the compiler
+// must keep the call to pow for a power of two. Older Windows systems lack exp2.
 // @with port/compat/console_results/power_of_two_library.c
 
 #include "../../../src/sound_speaker_gains.cpp"
 #include "check.h"
 
-	/* Call counts from power_of_two_library.c. */
+/* Call counts from power_of_two_library.c. */
 extern "C" int port_powers, port_powers_of_two, port_exp2s;
 
 static void port_test(void)
 {
-	static const point3f places[4] =
+	static const point3f places[] =
 	{
 		{ 1.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f },
 		{ -0.6f, 0.3f, 0.2f }, { 0.25f, -0.5f, 0.75f }
 	};
 	int calls = 0, in_range = 0;
 
-	for (int i = 0; i < 4; i++)
+	for (int i = 0; i < NUMBEROF(places); i++)
 	{
-		for (long speaker = 0; speaker < 5; speaker++)
+		for (long speaker = 0; speaker < k_sound_speaker_count; speaker++)
 		{
 			real share = sound_speaker_get_gain(&places[i], speaker, false);
 

@@ -1,4 +1,6 @@
 /* Tests the device clock between game calls and after a long pause.
+   It also measures how much CPU time the mixer takes as a room's echo fades.
+   Start at main at the end of the file. It selects play, jump or rooms.
    test_clock.py checks the samples and the figures printed here.
 
    play PAUSES (Linux and Windows) simulates slow game frames on the real
@@ -31,7 +33,6 @@
 #endif
 
 ENTRY(DirectSoundCreate, 12);
-ENTRY(DirectSoundCreateBuffer, 8);
 ENTRY(DirectSoundDoWork, 0);
 ENTRY(IDirectSound_CreateSoundStream, 16);
 ENTRY(IDirectSoundBuffer_SetBufferData, 12);
@@ -113,10 +114,11 @@ static void clock_thread(void)
     printf("CLOCK_THREAD none\n");
 }
 
+static WAVEFORMATEX stereo = {WAVE_FORMAT_PCM, 2, rate, 4 * rate, 4, 16, 0};
+
 static LPDIRECTSOUNDBUFFER buffer(int16_t *samples, unsigned frames)
 {
-    static WAVEFORMATEX format = {WAVE_FORMAT_PCM, 2, rate, 4 * rate, 4, 16, 0};
-    DSBUFFERDESC desc = {sizeof(DSBUFFERDESC), 0, 0, &format, NULL, 0};
+    DSBUFFERDESC desc = {sizeof(DSBUFFERDESC), 0, 0, &stereo, NULL, 0};
     LPDIRECTSOUNDBUFFER b = NULL;
     DirectSoundCreateBuffer(&desc, &b);
     if (b)
@@ -135,8 +137,7 @@ static DWORD done_bytes[packets], status[packets];
 
 static const char *make_sounds(struct sounds *s)
 {
-    static WAVEFORMATEX format = {WAVE_FORMAT_PCM, 2, rate, 4 * rate, 4, 16, 0};
-    DSSTREAMDESC desc = {0, packets, &format, completed, NULL, 0};
+    DSSTREAMDESC desc = {0, packets, &stereo, completed, NULL, 0};
     test_fill_pairs(first_sound, first_frames, first_left, first_right);
     test_fill_pairs(stream_sound, packets * packet_frames, stream_left, stream_right);
     test_fill_pairs(last_sound, last_frames, last_left, last_right);
@@ -280,7 +281,7 @@ static int jump(void)
         b[i] = i ? buffer(last_sound, last_frames) : buffer(first_sound, first_frames);
         if (!b[i])
             return 1;
-        IDirectSoundBuffer_Play(b[i], 0, 0, i != 0);
+        IDirectSoundBuffer_Play(b[i], 0, 0, i ? play_looping : 0);
     }
     advance(10);
     DirectSoundDoWork();
@@ -294,7 +295,8 @@ static int jump(void)
     IDirectSoundBuffer_GetStatus(b[0], &once);
     IDirectSoundBuffer_GetStatus(b[1], &round);
     printf("JUMP %llu %llu %lu %lu %llu\n", (unsigned long long)(after - before),
-           (unsigned long long)(sound_device.frame - after), (unsigned long)once & 1, (unsigned long)round & 1,
+           (unsigned long long)(sound_device.frame - after), (unsigned long)once & DSBSTATUS_PLAYING,
+           (unsigned long)round & DSBSTATUS_PLAYING,
            (unsigned long long)took);
     for (unsigned i = 0; i < voices; ++i)
         IDirectSoundBuffer_Release(b[i]);
@@ -315,13 +317,13 @@ static int rooms(LONG room_highs, float decay_highs)
     if (!image)
         return 1;
     sound_device.image = image;
-    for (DWORD effect = 8; effect <= 9; ++effect) {
+    for (DWORD effect = second_room_effect; effect <= first_room_effect; ++effect) {
         DSFX_HIGH_LEVEL_EFFECT_DESCRIPTION *d = &image->settings[effect];
         port_dsi3dl2reverb *r = &d->I3DL2Reverb;
         d->effectType = DSFX_EFFECT_TYPE_I3DL2REVERB;
         r->lRoom = -1000;
         r->lRoomHF = room_highs;
-        r->flDecayTime = effect == 9 ? 1.0f : 0.8f;
+        r->flDecayTime = effect == first_room_effect ? 1.0f : 0.8f;
         r->flDecayHFRatio = decay_highs;
         r->lReflections = -2602;
         r->flReflectionsDelay = 0.007f;
@@ -374,24 +376,21 @@ static int rooms(LONG room_highs, float decay_highs)
 
 int main(int argc, char **argv)
 {
-    if (argc > 2 && !strcmp(argv[1], "play")) {
-        int code = play(argv[2]);
-        if (code)
-            return code;
+    int code;
+    if (argc > 2 && !strcmp(argv[1], "play"))
+        code = play(argv[2]);
 #ifdef __linux__
-    } else if (argc == 4 && !strcmp(argv[1], "rooms")) {
-        int code = rooms(strtol(argv[2], NULL, 10), (float)atof(argv[3]));
-        if (code)
-            return code;
-    } else if (argc == 2 && !strcmp(argv[1], "jump")) {
-        int code = jump();
-        if (code)
-            return code;
+    else if (argc == 4 && !strcmp(argv[1], "rooms"))
+        code = rooms(strtol(argv[2], NULL, 10), (float)atof(argv[3]));
+    else if (argc == 2 && !strcmp(argv[1], "jump"))
+        code = jump();
 #endif
-    } else {
-        printf("usage: clock_test play PAUSES | rooms | jump\n");
+    else {
+        printf("usage: clock_test play PAUSES | rooms HIGHS RATIO | jump\n");
         return 2;
     }
+    if (code)
+        return code;
     printf("DONE\n");
     return 0;
 }

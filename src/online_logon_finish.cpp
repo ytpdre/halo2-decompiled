@@ -1,6 +1,7 @@
 // @flags /O2 /arch:SSE /Gr
-/* The last step of an Xbox Live logon, once its connection is up: checks the users and services, then starts
-   everything that needs the logon. */
+/* Finishes an Xbox Live sign-in or a change of signed-in users. Checks the connection, users and
+   required services. Only a new sign-in starts the shared downloads, friends service and check
+   for new content. */
 
 #include "base_definitions.h"
 #include <xtl.h>
@@ -24,7 +25,9 @@ void online_mutelists_refresh(XONLINE_USER *users);
 void voice_start_engine(void);
 long player_slot_find_online_user(XONLINE_USER *users);
 
-/* Queues the download of a file that belongs to the game itself, so the owner stays empty. */
+/* Requests a download of a file that belongs to the game itself, so the owner stays empty.
+   Zero retry flags allow both quick retries and later retries.
+   The request can skip the download if it already has nondefault data. A busy request refuses it. */
 static inline void online_file_request_receive(s_pending_request *request, long controller)
 {
 	s_online_file_owner owner;
@@ -33,10 +36,12 @@ static inline void online_file_request_receive(s_pending_request *request, long 
 	pending_message_request_receive(request, controller, owner, 0);
 }
 
-/* Checks the users and services of a new logon or of a change of users, stores the e_online_logon_status in the task
-   and returns true if all checks passed. A console that is connected can still fail them. On success refreshes the
-   mute lists and presence, starts voice and asks for the user settings. Only a new logon also asks for the three
-   shared files, starts the friends service and checks for new content. */
+/* Checks a new sign-in or a change of users and returns true if the console is connected, the user list
+   is available, no account needs management and all required services are available.
+   Stores the e_online_logon_status in the task. A connected console can still fail these checks.
+   On success, refreshes the mute lists and tells friends that signed-in users who are not guests are
+   in a menu without a session. Starts voice and requests user settings. Only a new sign-in also requests
+   the three shared files, starts the friends service and checks for new content. */
 // @retail 0x6bff0
 bool __stdcall online_logon_finish(s_online_operation_record *task)
 {
@@ -52,6 +57,8 @@ bool __stdcall online_logon_finish(s_online_operation_record *task)
 			long controller;
 
 			// A user who needs account management stops the whole sign-in.
+			// The user status _online_logon_users_need_management has the same value as
+			// the task result _online_logon_account_needs_attention.
 			if (task->type == _online_task_type_logon)
 				status = online_get_logon_users_status();
 			else
@@ -88,7 +95,7 @@ bool __stdcall online_logon_finish(s_online_operation_record *task)
 			online_presence_clear(users);
 			voice_start_engine();
 			// The three shared files use the first signed-in controller whose user is not a guest.
-// The settings request checks each signed-in user separately.
+			// The settings request checks each signed-in user separately.
 			controller = player_slot_find_online_user(users);
 			bungienet_user_settings_request_all();
 

@@ -1,13 +1,14 @@
 /* port/graphics/graphics_lod.h: a cube map's face and place, and the level
    of detail of the texture reads whose place is worked out at the pixel
    (a cube map at a direction, a flat texture or a cube map at dot
-   products, a cube map at a reflection). Written once and compiled
-   for each: graphics_plan.h includes it with each step as single-precision
-   C arithmetic (the software path; graphics_plan_levels.c and
-   graphics_pixel_lanes_levels.h once more on several pixels at once),
-   graphics_shader_lod.c with the steps in SPIR-V, the arithmetic marked
-   NoContraction in the drawing backend's exact fragment shader. So both
-   paths use the same rules to choose the face, the filter and the level.
+   products, a cube map at a reflection). The same steps compile in three forms.
+   graphics_plan.h uses single-precision C arithmetic for one pixel.
+   graphics_pixel_lanes_levels.h uses vectors for several pixels at once.
+   graphics_plan_levels.c also works on several values at once but uses
+   separate arithmetic for its plane calculations.
+   graphics_shader_lod.c emits SPIR-V and marks the arithmetic
+   NoContraction in the drawing backend's exact fragment shader.
+   Both paths use the same rules to choose the face, filter and level.
 
    The includer defines, before the include:
      LOD_T                a value: a float, a vector of floats or an instruction's id
@@ -100,15 +101,24 @@ static void LOD_FN(face_parts)(LOD_PARAM struct LOD_FN(face) const *face, LOD_T 
 		LOD_SEL(face->is_y, LOD_SEL(face->plus_y, g[1], ny), LOD_SEL(face->plus_z, g[2], nz)));
 }
 
+/* Choose the face, resolve the direction along its axes and return the reciprocal
+   of the safe major component. Keep the products in the callers so the shader
+   emits the face index before scaling the coordinates in cube_place. */
+static inline __attribute__((always_inline)) LOD_T LOD_FN(cube_projection)(LOD_PARAM LOD_T const d[3],
+	struct LOD_FN(face) *face, LOD_T parts[3])
+{
+	LOD_FN(face_of)(LOD_ARG d, face);
+	LOD_FN(face_parts)(LOD_ARG face, d, parts);
+	return LOD_OVER(face->safe);
+}
+
 /* a direction's face (0 to 5: +x, -x, +y, -y, +z, -z) and its place on
    it, 0 to 1 across and down; *valid: the direction has a size */
 static void LOD_FN(cube_place)(LOD_PARAM LOD_T const d[3], LOD_T *index, LOD_T *u, LOD_T *v, LOD_B *valid)
 {
 	struct LOD_FN(face) face;
 	LOD_T parts[3], over, one = LOD_CONST(1.0f), half = LOD_CONST(0.5f);
-	LOD_FN(face_of)(LOD_ARG d, &face);
-	LOD_FN(face_parts)(LOD_ARG &face, d, parts);
-	over = LOD_OVER(face.safe);
+	over = LOD_FN(cube_projection)(LOD_ARG d, &face, parts);
 	*index = LOD_SEL(face.is_x, LOD_SEL(face.plus_x, LOD_CONST(0.0f), one),
 		LOD_SEL(face.is_y, LOD_SEL(face.plus_y, LOD_CONST(2.0f), LOD_CONST(3.0f)),
 			LOD_SEL(face.plus_z, LOD_CONST(4.0f), LOD_CONST(5.0f))));
@@ -117,19 +127,20 @@ static void LOD_FN(cube_place)(LOD_PARAM LOD_T const d[3], LOD_T *index, LOD_T *
 	*valid = face.valid;
 }
 
-/* a cube map read at a direction: d[0] the direction, d[1] and d[2] its
-   change across one pixel in x and in y. The place on the face is the
-   part across (or down) over the part along the axis, so its change is
-   the first's change less the place times the second's change, over the
-   part along the axis; half the face's size makes it texels. */
+/* Returns the larger of the two squared distances a cube map read moves
+   in level 0 texels for one screen pixel in x or y.
+   d[0] is the direction. d[1] and d[2] are its changes in x and y.
+   On the chosen face, divide the component across or down by the
+   component along the face's axis. To find the change in this ratio,
+   subtract the ratio times the change in the denominator from the
+   change in the numerator. Divide by the denominator. Multiply by
+   half the face's width or height to get the change in texels. */
 static LOD_T LOD_FN(cube_rho)(LOD_PARAM LOD_T const d[3][3], LOD_T width, LOD_T height)
 {
 	struct LOD_FN(face) face;
 	LOD_T parts[3], over, change[2][3], place_u, place_v, half_width, half_height, texels[2][2];
 	int k;
-	LOD_FN(face_of)(LOD_ARG d[0], &face);
-	LOD_FN(face_parts)(LOD_ARG &face, d[0], parts);
-	over = LOD_OVER(face.safe);
+	over = LOD_FN(cube_projection)(LOD_ARG d[0], &face, parts);
 	place_u = LOD_MUL(parts[0], over);
 	place_v = LOD_MUL(parts[1], over);
 	half_width = LOD_MUL(width, LOD_CONST(0.5f));

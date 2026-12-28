@@ -1,6 +1,7 @@
 /* Prints numbers through the runtime's _vsnprintf for msvc_runtime_test.py, one per line.
    Each input gives the kind, format (underscores for spaces) and hexadecimal bits. On Linux each integer
-   gets the host's answer after a tab. Linux follows the same integer formatting rules as the runtime.
+   gets the host's answer after a tab. host_format translates Microsoft's size modifiers and
+   pointer format so the Linux formatter gives a comparable answer.
    The older Windows library lacks support for C99's ll modifier.
    File descriptors avoid differences between the Windows libraries' streams. */
 #include <stdarg.h>
@@ -62,7 +63,9 @@ static int next_line(char *line)
 	}
 }
 
-/* _vsnprintf can fill the buffer without terminating it. */
+/* Write length bytes to standard output and return 1 if all are written.
+   Return 0 on a write error, a negative length or a length of TEXT_SIZE
+   or more. _vsnprintf can fill the buffer without terminating it. */
 static int write_text(const char *text, int length)
 {
 	if (length < 0 || length >= TEXT_SIZE)

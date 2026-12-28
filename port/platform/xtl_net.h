@@ -1,8 +1,8 @@
 /* port: the networking part of the console's system services header, as
    the game uses it: sockets, the secure network layer (addresses, key
-   exchange, connections) and quality-of-service probes. The calls are made
-   in the files that port/online/online_native.h names and in
-   port/online/online_offline.cpp, which answers them all without the native network.
+   exchange, connections) and quality-of-service probes. The files named
+   in port/online/online_native.h implement the native calls.
+   port/online/online_offline.cpp answers them all without the native network.
    xtl.h includes this file at its end.
 
    Every layout and constant here was read from the game's own code: field
@@ -148,10 +148,11 @@ WORD __stdcall htons(WORD value);
    urgent data where the game expects a failed connection. */
 #include <stdlib.h>
 #ifndef FD_SET
+#define PORT_FD_CAPACITY 64
 typedef struct port_fd_set
 {
 	DWORD port_count;
-	long port_sockets[64];
+	long port_sockets[PORT_FD_CAPACITY];
 } fd_set;
 struct timeval
 {
@@ -161,11 +162,7 @@ struct timeval
 int __stdcall port_fd_isset(long s, fd_set *set);
 #define FD_SET(s, set) \
 	do { \
-		DWORD port_i; \
-		for (port_i = 0; port_i < (set)->port_count; port_i++) \
-			if ((set)->port_sockets[port_i] == (long)(s)) \
-				break; \
-		if (port_i == (set)->port_count && (set)->port_count < 64) \
+		if ((set)->port_count < PORT_FD_CAPACITY && !port_fd_isset((long)(s), (set))) \
 			(set)->port_sockets[(set)->port_count++] = (long)(s); \
 	} while (0)
 #define FD_ISSET(s, set) port_fd_isset((long)(s), (set))
@@ -311,7 +308,11 @@ typedef struct port_xnet_startup_params
      registered (no caller reads it).
    - XNetConnect returns 0 and XNetGetConnectStatus 2 (the state
      network_observer_answer_connect_request needs) for a known peer's secure address and for
-     127.0.0.1; for anything else, 1 and 0. */
+     127.0.0.1; for anything else, 1 and 0.
+   - XNetUnregisterInAddr closes the connection behind a secure address on the
+     console. The port's peers have none to close, and another session may still
+     use the address, so it changes nothing. It returns 0 for a known peer's
+     address and 1 for anything else (no caller reads it). */
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -327,6 +328,7 @@ int __stdcall XNetXnAddrToInAddr(const XNADDR *address, const XNKID *kid, IN_ADD
 int __stdcall XNetInAddrToXnAddr(IN_ADDR address, XNADDR *result, XNKID *kid);
 int __stdcall XNetTsAddrToInAddr(const TSADDR *address, DWORD service, const XNKID *kid, IN_ADDR *result);
 int __stdcall XNetConnect(IN_ADDR address);
+int __stdcall XNetUnregisterInAddr(IN_ADDR address);
 /* the game maps 0, 1, 2 and 3 to its own states (transport_security_get_connect_status 0x7acf0);
    only 2 lets a peer's connection request through (network_observer_answer_connect_request
    0x785d0), so offline any other value will do */
@@ -384,9 +386,10 @@ typedef struct port_xnqos
    0x7b4c0, qos_service_lookup 0x7b5e0); XNetQosListen fails, so
    session_listing_update_probe_reply leaves listening off. XNetQosRelease returns 0.
 
-   Natively, XNetQosServiceLookup (the online service's probe; there is
-   no service) returns 0 with a result that is already complete: one
-   target, not contacted, nothing pending. A nonzero return would leave
+   Natively, XNetQosServiceLookup returns 0 with a completed result for
+   one target. There is no online service, so the target is not contacted
+   and nothing is pending. The call returns 1 if the result pointer is
+   missing or the port cannot allocate a result. A nonzero return would leave
    the handle at NONE, and online_logon_update_qos_probe 0x2bb04e would start the probe
    again every frame of a connected sign-in; with this answer the game
    reads it as done, takes no measurement from it (qos_target_result
@@ -396,12 +399,14 @@ typedef struct port_xnqos
    listener per key: flag 1 starts it (0 even if the port is busy;
    session_listing_update_probe_reply needs 0), 4 sets the data to answer with (its 5, up
    to cfgQosDataLimitDiv4 0xff times 4 = 0x3fc bytes, its buffer's size),
-   8 the rate (its 9), 0x10 stops it. XNetQosLookup sends each target the
-   probes asked for (8 from network_observer_channel_probe 0x77480), one
-   after another over most of a second; for none (session_state_joining_update_lookup
-   0x6f4b0, which wants only the data) it asks again until the target
-   sends the data or says it has none. It returns
-   0 with a result whose fields fill in as the answers are read (each time
+   8 the rate (its 9), 0x10 stops it. XNetQosLookup schedules up to 16
+   probes per target over most of a second. network_observer_channel_probe
+   0x77480 asks for 8. A request for zero probes asks for data alone
+   (session_state_joining_update_lookup 0x6f4b0). The port repeats that
+   request until the target sends the data, says it has none or times out.
+   If the lookup cannot start, the call returns 1 and clears the result
+   pointer if supplied. On success it returns 0 with a result whose
+   fields fill in as the answers are read (each time
    the game polls XNetGetEthernetLinkStatus, every frame): a target
    completes if the first send fails, when all probes are answered or
    the data request is settled, or after 2 seconds,

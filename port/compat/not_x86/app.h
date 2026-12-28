@@ -53,9 +53,13 @@ extern "C" {
 #endif
 #pragma GCC visibility push(default)
 /* Settings are copied before return. On Android give absolute UTF-8
-   paths HALO2_PORT_DRIVE_D (readable folder containing maps) and
-   HALO2_PORT_ROOT (private writable folder for saves, cache and settings).
-   HALO2_PORT_XBE passes through verbatim. No content URIs or chdir.
+   paths HALO2_PORT_DRIVE_D (readable folder containing maps, or a disc
+   image) and HALO2_PORT_ROOT (private writable folder for saves, cache
+   and settings). For an image that is open already, a document of
+   Android's, HALO2_PORT_DRIVE_D is "descriptor:N": keep N open until stop
+   has returned. HALO2_PORT_CONTENT is the folder of the map packs beside
+   an image. HALO2_PORT_XBE passes through verbatim. No content URIs or
+   chdir.
    Start returns 0 when accepted, -1 on immediate failure. Poll status
    until PORT_ENDED for the final result (zero for a normal stop,
    2 for a fixed address in use, 125 for a loader or address failure).
@@ -90,13 +94,16 @@ void port_window(struct ANativeWindow *window);
    bits 0..7 are up, down, left, right, start, back, left and right stick
    clicks. Analog bytes 0..255 are A B X Y right bumper left bumper LT RT.
    Use 255 for pressed. Stick axes -32768..32767, right and up positive.
-   Apply device dead zones in the app. HALO2_PORT_GAMEPAD_SWAP_XY=1
+   Leave the sticks' dead zone to the game. touch is 1 for controls on the
+   screen, whose drags do not get the longer reach of a gamepad's sticks
+   (port/runtime/stick_reach.h). HALO2_PORT_GAMEPAD_SWAP_XY=1
    swaps X and Y in the port. HALO2_PORT_GAMEPADS=0 disables pads. */
 struct port_pad_state
 {
 	uint16_t buttons;
 	uint8_t analog[8];
 	int16_t left_x, left_y, right_x, right_y;
+	uint8_t touch;
 };
 struct port_motors { uint16_t left, right; };
 /* Any thread between start and stop. State is copied. Invalid slots
@@ -106,6 +113,13 @@ void port_pad(unsigned slot, const struct port_pad_state *state);
 struct port_motors port_rumble(unsigned slot);
 /* Return whether a film is open. A tap during a film presses A for one read. */
 int port_film(int tap);
+/* Hand on how far the phone was turned since the last call, in radians,
+   to the right and down as the player sees the picture. The player's speed
+   and directions are applied behind this call. Return 1 while the game takes
+   such turns: the settings ask for it (HALO2_PORT_TILT_AIM) and a level is
+   being played. With 0 the turn was ignored and the gyroscope can rest. Poll
+   with two zeros while it does. Any thread between start and stop. */
+int port_tilt(float right, float down);
 #endif
 #pragma GCC visibility pop
 #ifdef __cplusplus

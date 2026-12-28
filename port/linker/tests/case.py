@@ -1,4 +1,8 @@
-"""What the checks share: the names of the package under test, the compiler's commands and the test's folder."""
+"""Provide the shared tools and test folder for checks of port/link.py.
+
+Case holds one compiler's commands. Case.run supplies each check with the Case attributes
+named by its parameters and returns the failure count. Package lets checks look up names
+across linker modules and temporarily replace them in every module that uses them."""
 
 import contextlib
 import functools
@@ -7,6 +11,7 @@ import inspect
 import os
 import pkgutil
 import shutil
+import signal
 import subprocess
 import sys
 import traceback
@@ -35,6 +40,16 @@ def fresh(folder):
         shutil.rmtree(folder)
     folder.mkdir(parents=True)
     return folder
+
+
+@contextlib.contextmanager
+def interrupt_as_before():
+    """Install Python's default Ctrl+C handler for the test and restore the previous handler on exit."""
+    before = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, before if before is not None else signal.SIG_DFL)
 
 
 def failed(words):
@@ -86,17 +101,33 @@ def options_with(link, **values):
     return options
 
 
+def plain_c_command(link, folder):
+    """Return the folder's C command or the default 32-bit clang command before extra link options."""
+    return link.folder_c_command(folder) or ["clang", "--target=i686-linux-gnu"] + link.PORT_C_FLAGS
+
+
+def compile_test_object(link, command, obj, file, diagnostic, limit):
+    """Compile one test object or stop the check with the requested tail of the compiler's diagnostic."""
+    result = link.run(list(command) + ["-c", "-o", rel(obj), rel(file)])
+    if result.returncode:
+        raise SystemExit(diagnostic + result.stderr[-limit:])
+    return obj
+
+
 def built_files(link, folder, files):
     """Write and compile each (name, text, compile command) in folder. Return the linker's build records."""
     results = []
     for name, text, command in files:
         file = folder / name
         file.write_text(text)
-        q = link.run(list(command) + ["-c", "-o", rel(file.with_suffix(".o")), rel(file)])
-        if q.returncode:
-            raise SystemExit("%s does not compile: %s" % (name, q.stderr[-500:]))
-        results.append({"file": rel(file), "status": "built", "object": rel(file.with_suffix(".o"))})
+        obj = compile_test_object(link, command, file.with_suffix(".o"), file, "%s does not compile: " % name, 500)
+        results.append({"file": rel(file), "status": "built", "object": rel(obj)})
     return results
+
+
+def read_test_symbols(link, keys):
+    """Read each object's symbol table under the same repository-relative path the linker uses as its key."""
+    return {key: link.read_symbols(ROOT / key) for key in keys}
 
 
 def linked_program(link, drv, image, objects, *more):
@@ -168,10 +199,7 @@ class Case:
 
     def built(self, command, obj, file):
         """obj, made of a file by a compiler's or an assembler's command; what the tool says of a file it refuses ends the check."""
-        p = self.link.run(list(command) + ["-c", "-o", rel(obj), rel(file)])
-        if p.returncode:
-            raise SystemExit("%s does not compile:\n%s" % (rel(file), p.stderr[-2000:]))
-        return obj
+        return compile_test_object(self.link, command, obj, file, "%s does not compile:\n" % rel(file), 2000)
 
     def compiled(self, folder, name, text, flags=()):
         """The object of a text, built as a game file's."""
@@ -198,9 +226,9 @@ class Case:
     def for_linker(self, folder, objects):
         """Return objects ready to link. For Microsoft names, replace '@' because the linker reads it as a version marker.
         Choose one replacement character unused across all the objects' symbol tables.
-        Renaming removes and recreates folder and all its contents."""
+        Renaming deletes folder and everything in it, then creates an empty folder for the new copies."""
         keys = [rel(obj) for obj in objects]
-        tables = dict((key, self.link.read_symbols(ROOT / key)) for key in keys)
+        tables = read_test_symbols(self.link, keys)
         names = self.link.link_name_map(tables)[0] if self.ms_names else {}
         return self.link.rename_objects(objects, keys, tables, names, folder, 1)[0] if names else objects
 

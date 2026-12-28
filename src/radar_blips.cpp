@@ -1,7 +1,7 @@
 // @flags /O1 /Oi /arch:SSE /Gr
 /* The motion sensor keeps a list of nearby objects for each local player and draws their fading blips
    on the HUD. Player hints also use the list to check for nearby enemies and enemy vehicles with boarding seats.
-   Start at motion_sensor_sample_players, at the end, which fills the lists on every tick, and at
+   Start at motion_sensor_sample_players, at the end, which samples the lists each tick, and at
    motion_sensor_render, which draws them. */
 
 #include "object_kinds.h"
@@ -110,14 +110,8 @@ struct s_sensor_object
 	long gunner_index;
 };
 
-struct s_sensor_object_header
-{
-	byte unknown00[8];
-	s_sensor_object *object;
-};
-
-// The fields of an object's tag that the sensor reads. Creatures and units store their blip size at
-// different places in it.
+// An object's tag holds its definition. These are the fields the sensor reads from that definition.
+// Creatures and units store their blip size at different places in it.
 struct s_sensor_definition
 {
 	byte unknown00[0xbc];
@@ -146,7 +140,8 @@ real g_motion_sensor_pulse_decay_scale = 1.1f;
 /* What the size class of a blip adds to its size. */
 real g_motion_sensor_blip_size_offset_table[k_sensor_blip_size_count] = { 0.0f, -0.75f, 1.0f };
 
-#define SENSOR_OBJECT(index) (((s_sensor_object_header *)g_object_headers->data)[(index) & k_object_pool_index_mask].object)
+// The sensor view extends the common object fields with the unit and creature fields used for blips.
+#define SENSOR_OBJECT(index) ((s_sensor_object *)OBJECT_DATUM_AT(index))
 #define SENSOR_PLAYER(index) (&((s_player_datum *)g_player_records->data)[(index) & k_record_pool_index_mask])
 #define SENSOR_DEFINITION(index) ((s_sensor_definition *)g_tag_instances[(index) & k_tag_index_mask].bytes)
 
@@ -245,7 +240,7 @@ bool motion_sensor_object_moving(long object_index)
 	}
 	if (((1 << object->type) & k_object_unit_mask) && object->player_index != NONE)
 	{
-		if (speed >= ((s_unit_player_settings *)g_globals_tag->player_information)->crouched_forward * k_sensor_player_speed_scale)
+		if (speed >= g_globals_tag->zoom_settings->crouched_forward * k_sensor_player_speed_scale)
 			result = true;
 	}
 	else
@@ -435,9 +430,11 @@ done:
 	return result;
 }
 
-// Tells whether an object shows on the sensor. Units holding the primary or offhand fire control or throwing
-// a grenade before release always show.
-// Otherwise units need movement or reported motion and active camouflage hides them outside multiplayer.
+// Tells whether an object passes the sensor's visibility test. Units holding the primary or offhand fire
+// control or throwing a grenade before release always pass.
+// Otherwise a unit must move fast enough here or have a report from the player's control input that it
+// moves fast enough. The report comes from the same speed test in motion_sensor_object_moving.
+// Active camouflage hides these units outside multiplayer.
 // Creatures need movement. The script flag g_motion_sensor_shows_all_objects overrides these restrictions.
 // @retail 0x1a20e6
 long __stdcall motion_sensor_object_visible(long object_index)
@@ -499,8 +496,8 @@ void motion_sensor_reset(long local_player_index)
 		sensor->samples[i].count = 0;
 }
 
-// Sets the scale of the pulse for the current time. The pulse repeats every 2.1 seconds, and its scale falls
-// from about 14.5 to 0.4 in that time.
+// Sets the span of texture coordinates across the sensor image for the current pulse.
+// The pulse grows as the span falls from about 14.5 to 0.4. It repeats every 2.1 seconds.
 // @retail 0x1a224e
 void motion_sensor_update_pulse(void)
 {
@@ -513,6 +510,7 @@ void motion_sensor_update_pulse(void)
 		g_motion_sensor_pulse_scale = k_sensor_pulse_final_scale;
 }
 
+// Returns squared distance in the horizontal plane, ignoring height.
 PRIVATE inline real point3f_planar_distance_squared(point3f const *from, point3f const *to)
 {
 	point2f offset;
@@ -733,8 +731,10 @@ void motion_sensor_render(long local_player_index, short const *origin)
 	}
 }
 
-// Checks the nonplayer list for an enemy vehicle with a boarding seat, speed below 1.5 and distance
-// below 4 units and a direction more than 30 degrees from the player's forward direction.
+// Returns true if the nonplayer list contains an enemy vehicle that passes the distance, speed and
+// direction tests and has at least one boarding seat. The vehicle's world position must be less than
+// 4 units from the player's unit and its speed below 1.5 units per second. The direction from the unit's
+// bounds center to the vehicle's bounds center must be more than 30 degrees from the unit's forward direction.
 // @retail 0x1a2965
 bool motion_sensor_enemy_vehicle_outside_front_cone(long local_player_index)
 {
@@ -802,8 +802,8 @@ bool motion_sensor_enemy_vehicle_outside_front_cone(long local_player_index)
 	return result;
 }
 
-// Checks for enemy bipeds or vehicles within horizontal sensor range, even if they have no visible blip.
-// The hint checks skip player units and creatures.
+// Returns true if the nonplayer list contains an enemy biped or vehicle within horizontal sensor range,
+// even if it has no visible blip. The hint checks skip player units and creatures.
 // @retail 0x1a2b6b
 bool motion_sensor_enemy_nearby(long local_player_index)
 {
@@ -847,8 +847,9 @@ bool motion_sensor_enemy_nearby(long local_player_index)
 	return result;
 }
 
-// Advances the pulse, refreshes the lists and takes a new sample for each active local player. The units of
-// players are looked up on every tick, the other objects only about every half second.
+// Advances the pulse, refreshes the lists and takes a new sample for each active local player.
+// The search for player units runs every tick. The search for other objects runs about every half second.
+// Each new sample checks the listed objects again for visibility and range.
 // @retail 0x1a22b4
 void motion_sensor_sample_players(void)
 {

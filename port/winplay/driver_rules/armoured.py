@@ -5,21 +5,25 @@ grenades at it, which it fetches where they lie. With nobody else to fight, or w
 
 import collections
 import math
+import struct
 
 from winplay.driver_rules import Rule, goal_now
 from winplay.driver_rules.arms import (
     LOOK_EVERY, PLACE_AT, WALK_STEPS, WAY_TICKS, beside, lately, loose, no_nearer, since_when, step_of, straight)
 from winplay.driver_rules.stretches import NEAR
 
+EQUIPMENT_READ_SIZE = PLACE_AT + struct.calcsize("<3f")
 EQUIPMENT_KIND = 3              # the kind of what is taken up by walking over it, grenades above all, in the list of objects
 
 # which squads count as armoured. The pair in the twelfth level's last hall needs no trial: {goal: its squad}
 KNOWN = {9075: (225,), 9018: (225,), 9047: (225,)}
-BLOWS = 5                       # so many blows, none of which took more than
-BLOW_LITTLE = 0.1               # this of its body and shield together, make a squad armoured
+BLOWS = 5                       # this many close blows in one count mark a small squad as armored
+BLOW_LITTLE = 0.1               # restart the count when body and shield together fall by more than this from its first reading
 BLOWS_KEPT = 1500               # ticks after which blows without effect are forgotten
 SQUAD_MOST = 2                  # a squad of more than so many is not armoured,
 HARM = 0.3                      # nor one of which a unit lost so much between two looks
+# A missing reading usually prevents a damage report. Strength can fall outside this range.
+UNREAD_BEFORE, UNREAD_NOW = 0.0, 9.0
 BLOW_REACH = 1.0                # a blow at an enemy farther off than this may have missed, and does not count
 
 # the fight with one, in the game's lengths and ticks
@@ -37,8 +41,9 @@ RUN_PAUSE = 300                 # ticks from the end of one run to the next
 
 
 def held_up(s, handle, far, tick):
-    """Whether the straight walk to a grenade comes no nearer (no_nearer). It starts again for another grenade, and after a
-    fight on the way."""
+    """Return True if the unit stops making progress on its straight walk to a grenade.
+    Restart the progress check for a different grenade, when the tick goes backward or when more than
+    LOOK_EVERY ticks pass between checks, as can happen during a fight."""
     walk = s.get("bomb_walk")
     if not walk or walk["to"] != handle or not 0 <= tick - walk["last"] <= LOOK_EVERY:
         walk = s["bomb_walk"] = {"to": handle}
@@ -73,7 +78,8 @@ class Armoured(Rule):
             s["bomb"] = None
         elif self.looks_again("bombs_looked", tick):
             went, was = s.setdefault("bombs_went", {}), s.get("bomb")
-            near = [Grenade(handle, place) for handle, place, _ in loose(self, reads, EQUIPMENT_KIND, PLACE_AT + 12)
+            equipment = loose(self, reads, EQUIPMENT_KIND, EQUIPMENT_READ_SIZE)
+            near = [Grenade(handle, place) for handle, place, _ in equipment
                     if beside(place, pos) and not lately(went, handle, tick)]
             g = s["bomb"] = min(near, key=lambda g: math.dist(g.place, pos), default=None)
             if g and (not was or was.handle != g.handle):
@@ -97,7 +103,9 @@ class Armoured(Rule):
             self.later_go(seconds, tick, reads, pos, fw, ("foe", g.handle), {"point": tuple(g.place), "near": 0.3})
 
     def throw(self, f, tick, pos, d, a):
-        # (the driver itself keeps them for two enemies together or one with more strength than these have)
+        # Return a grenade press for an armored target in range if a grenade is ready and no friend is too close.
+        # Otherwise return None for an armored target. Leave other targets to the driver.
+        # The driver normally saves grenades for groups or for enemies stronger than these.
         s = self.s
         if a.squad not in s.get("armoured", ()):
             return super().throw(f, tick, pos, d, a)
@@ -142,8 +150,9 @@ class Armoured(Rule):
             self.note_blow(tick, pos, before)
 
     def runs_past(self, seconds, tick, pos, around, hard):
-        """With one near and nobody else to fight, or nothing in hand, on the way to a volume: a run past it, not every
-        moment."""
+        """Start a run past a nearby armored enemy toward a trigger volume and return True if the run starts.
+        Run only if there are no other nearby enemies or the unit has nothing to fire.
+        Fetch a weapon first if needed. Allow RUN_PAUSE ticks between runs."""
         s, dry = self.s, self.dry()
         one = any(a.squad in hard and math.dist(a.place, pos) <= RUN_NEAR for a in around)
         others = any(self.enemy(a.team) and a.squad not in hard and math.dist(a.place, pos) <= NEAR for a in around)
@@ -156,17 +165,22 @@ class Armoured(Rule):
         return True
 
     def note_armoured(self, tick, around):
-        """The squads found armoured: they stay so for the level, and are put into the driver's own table of those it does not
-        go up to, which it keeps by goal. One of which more than a pair is there, or that has come to harm, is not armoured
-        after all: blows had only missed it."""
+        """Return the armoured squads and update the driver's table of squads to avoid at each goal.
+        A third member or a clear loss of strength means the blows may just have missed.
+        Keep squads known to be armoured at this goal regardless of those readings."""
         s, goal, known = self.s, goal_now(self), self.parts.levels.ARMOURED
         sure = KNOWN.get(goal, ())
         s["unhurt"] = dict((k, v) for k, v in s.get("unhurt", {}).items() if 0 <= tick - v["t"] < BLOWS_KEPT)
         hard, marks, was = s.setdefault("armoured", set()), s.setdefault("armoured_at", set()), s.get("hard_left", {})
         hard.update(sure)
         left = s["hard_left"] = dict((a.record, a.left) for a in around if a.squad in hard and a.left is not None)
-        for squad in [q for q in hard if q not in sure and (sum(a.squad == q for a in around) > SQUAD_MOST or any(
-                a.squad == q and was.get(a.record, 0.0) - left.get(a.record, 9.0) >= HARM for a in around))]:
+        for squad in list(hard):
+            if squad in sure:
+                continue
+            members = [a.record for a in around if a.squad == squad]
+            if len(members) <= SQUAD_MOST and not any(
+                    was.get(record, UNREAD_BEFORE) - left.get(record, UNREAD_NOW) >= HARM for record in members):
+                continue
             hard.discard(squad)
             for g in [g for g, q in marks if q == squad]:
                 known[g] = tuple(q for q in known.get(g, ()) if q != squad)
@@ -184,6 +198,8 @@ class Armoured(Rule):
         a = next((a for a in around if a.record == f.get("target")), None)
         if not a or f.get("blows", 0) <= before or a.left is None or math.dist(a.place, pos) > BLOW_REACH:
             return
+        if not isinstance(a.squad, int):
+            return                              # (a small creature, over which blows go, or one whose squad was not read)
         v = unhurt.get(a.record)
         if not v or a.left < v["left"] - BLOW_LITTLE:
             v = unhurt[a.record] = {"n": 0, "left": a.left}

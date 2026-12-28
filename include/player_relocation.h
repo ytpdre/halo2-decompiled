@@ -11,9 +11,10 @@
 /* The late player update consumes this request after a successful move. */
 enum { k_player_teleport_effect = 0x2000 };
 
-/* A volume in the scenario that switches from one BSP to another when a player enters it. The first pair
-   of cutscene flags moves the group together. The other two give optional destinations for players
-   who need to regroup. */
+/* A volume in the scenario that switches from one BSP to another when a player enters it. A cutscene flag
+   is a placed point in the scenario with a world position and facing direction (s_cutscene_flag in
+   cutscene_points.h). The first pair moves the group together. The other two give optional destinations
+   for players who need to regroup. */
 struct s_bsp_switch_trigger
 {
 	short trigger_volume_index;
@@ -35,20 +36,25 @@ CHECK_OFFSET(s_bsp_switch_trigger, alternate_flag_index, 0xc);
 
 union point3f;
 
-/* Tries to move the player's biped near the target or to just above position. Requests an immediate
-   exit for a rider. A target attached to another object starts the search around its root.
-   Otherwise the search starts just above position, and if the player is on foot a target other than NONE
-   must have a clear path to the spot. After a move with a target the player faces the way the target's
-   root does.
+/* Returns true if it places the player's biped at a clear spot that passes the BSP switch check.
+   Requests an immediate exit for a rider. The caller must supply a position even for an attached
+   target. For an attached target the search starts around its root.
+   For a player on foot it first requires a clear path from that root, then tries again without
+   the path check. For an unattached target the search starts just above position and requires
+   a clear path from the target for a player on foot. With NONE it starts just above position
+   without a path check.
+   After a move with a target the player faces the way the target's root does.
    Returns false without a biped, if no spot is clear or if the spot would trigger another switch.
    A failed move can leave the player without a unit until the next respawn. */
-bool __fastcall player_teleport_biped(long player_index, long target_index, point3f const *position);
+bool __fastcall player_teleport_biped(long player_index, long target_object_index, point3f const *position);
 
 /* Regroups the player with the target after a BSP switch. Riders on the target's root stay in place.
-   Other riders try to bring an eligible vehicle to alternate if supplied, then request an exit if still
-   unmoved. Failed placement on foot near the target or at position requests an immediate respawn.
+   Other riders try to bring an eligible vehicle to alternate if supplied. If they do not move,
+   they request an exit. After failed vehicle placement, only the port keeps the unit for a retry
+   on foot. The console gives up the unit before requesting the exit.
+   Failed placement on foot near the target or at position requests an immediate respawn.
    A player without a unit stays put. */
 void __stdcall player_relocate_on_bsp_switch(
-	long player_index, long target_index, point3f const *position, point3f const *alternate);
+	long player_index, long target_object_index, point3f const *position, point3f const *alternate);
 
 #endif

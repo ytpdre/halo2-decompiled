@@ -59,7 +59,8 @@ dword g_animation_cache_memory;
 long g_animation_cache_memory_size;
 long g_animation_cache_page_count;
 
-// A load and the block it fills share a handle.
+// A load and the block it fills share a pool handle. The load's handle field
+// holds the separate handle of the asynchronous file read.
 s_record_pool *g_animation_cache_loads;
 s_record_pool *g_animation_cache_requests;
 /* The system time in milliseconds from which a full request array is noted again, k_requests_full_interval_ms after the
@@ -76,7 +77,7 @@ long g_animation_cache_update_count;
 	(((s_animation_cache_load *)g_animation_cache_loads->data)[(index) & k_record_pool_index_mask])
 
 void animation_cache_process_requests(void);
-long animation_cache_allocate_block(s_cache_resource *resource, long allocation_limit, bool flush);
+long animation_cache_allocate_block(s_cache_resource *resource, long allocation_limit, bool retry_with_busy_blocks);
 void animation_cache_load_begin(s_animation_cache_load *load, long name, long priority);
 bool animation_cache_load_wait(s_animation_cache_load *load);
 void __stdcall animation_cache_block_delete(long block_index);
@@ -121,8 +122,8 @@ void animation_cache_memory_dispose(void)
 	}
 }
 
-// Returns the index of the queued request for a resource, or NONE. Once the resource has a block,
-// the search skips the request queue and returns NONE.
+// Returns the handle of the queued request for a resource, or NONE if there is no request.
+// Once the resource has a block, the search skips the request queue and returns NONE.
 // @retail 0x123680
 long animation_cache_find_request(s_cache_resource *resource)
 {
@@ -156,7 +157,7 @@ void animation_cache_request_resource(s_cache_resource *resource, bool urgent)
 {
 	if (g_animation_cache_active)
 	{
-		// Predicted requests occupy the slot after urgent requests.
+		// The predicted priority is one greater than the urgent priority.
 		long priority = (urgent ? 0 : 1) + (long)_animation_priority_urgent;
 
 		if (resource->block_index == NONE)
@@ -251,6 +252,7 @@ void animation_cache_initialize(void)
 	}
 }
 
+// Releases the load and request records and the cache allocator.
 // @retail 0x123310
 void animation_cache_dispose(void)
 {
@@ -336,15 +338,17 @@ void animation_cache_update(void)
 	}
 }
 
-/* Returns a block index or NONE. If flush is set and space runs out, each of up to three retries
-   advances the clock so blocks used this tick can be freed. Blocks still loading are eligible too,
-   but animation_cache_block_delete waits for their reads before releasing them. */
+/* Returns a block index or NONE. When retry_with_busy_blocks is set and space runs out,
+   each of up to three retries advances the clock so blocks used this tick can be freed.
+   Retries ignore the busy check but keep the age check. The allocator compares times as
+   unsigned values, so a negative backdated time can still protect a block.
+   Before freeing a block that is still loading, animation_cache_block_delete waits for its read. */
 // @retail 0x1234a0
-long animation_cache_allocate_block(s_cache_resource *resource, long allocation_limit, bool flush)
+long animation_cache_allocate_block(s_cache_resource *resource, long allocation_limit, bool retry_with_busy_blocks)
 {
 	long block_index = physical_memory_allocator_reserve(g_animation_cache_physical_memory, resource->size, allocation_limit);
 
-	if (block_index == NONE && flush)
+	if (block_index == NONE && retry_with_busy_blocks)
 	{
 		long attempts;
 
@@ -487,6 +491,7 @@ void __stdcall animation_cache_block_delete(long block_index)
 	record_pool_release(g_animation_cache_loads, block_index);
 }
 
+// Returns the number of reads that have yet to finish.
 // @retail 0x123970
 long animation_cache_count_pending_loads(void)
 {
@@ -507,7 +512,8 @@ long animation_cache_count_pending_loads(void)
 	return count;
 }
 
-// This walk returns the request itself. The shared data_datum_iterator_next_called returns a boolean.
+// Advance to the next occupied slot and return its request, or NULL at the end.
+// The shared data_datum_iterator_next_called returns a boolean.
 static __forceinline byte *request_datum_iterator_next(s_data_datum_iterator *iterator)
 {
 	s_record_pool *requests = iterator->data;
@@ -533,7 +539,10 @@ static __forceinline byte *request_datum_iterator_next(s_data_datum_iterator *it
 	return result;
 }
 
-/* Starts queued animation reads, urgent requests first, unless the async task count exceeds its limit.
+/* Starts queued animation reads, urgent requests first.
+   Skip both passes if tasks_added exceeds its limit on entry. Neither pass checks it again.
+   This count includes the tasks pending at the last recount and every task submitted since,
+   even those that have finished.
    Unfinished loads and each request removed share the load limit, even if the resource already has a block.
    Requests that cannot get a block stay in the queue. */
 // @retail 0x1239d0

@@ -5,6 +5,10 @@ It builds the port with port/link.py, runs it on the user's own copy of the game
 scripts, keeps the frames asked for while the run goes, and writes a report under build/play/NAME/: the frames and
 seconds reached, the gamepad's steps, the files the game opened, and where the run stopped.
 
+Start at main. Plan turns the options into a script, a command and settings.
+With --dry-run, main shows the plan. With --report-only, it calls write_report on the previous run.
+With --clean, it removes saved data and scratch files. None of these options starts the game.
+
     python3 port/play/run.py --script campaign --xbe FILE --seconds 600 --every 10 --name first
     python3 port/play/run.py --script tutorial --xbe FILE --drive --name walk   # the driver beside it, playing on
     python3 port/play/run.py --no-data --seconds 20                 # the start-up and the frame loop only
@@ -36,8 +40,8 @@ from harness.pad_script import SCRIPTS, find_script, read_script, script_steps  
 from harness.pictures import FrameKeeper, frame_numbers  # noqa: E402
 from harness.report import report_text  # noqa: E402
 # what port/menus, port/longrun and port/winplay use of the harness, through this file
-from harness.folders import CACHE_DRIVES, cache_lock, cache_unlock, copy_saves, forget_preferences  # noqa: E402, F401
-from harness.folders import freeze_preferences, lock_holder, take_lock  # noqa: E402, F401
+from harness.folders import CACHE_DRIVES, cache_lock, copy_saves, forget_preferences  # noqa: E402, F401
+from harness.folders import freeze_preferences, lock_holder, release_lock, take_lock  # noqa: E402, F401
 from harness.network import loopback_env, online_loopback  # noqa: E402, F401
 from harness.pad_script import BUTTONS  # noqa: E402, F401
 from harness.pictures import bmp_pixels, frame_note_number  # noqa: E402, F401
@@ -76,25 +80,33 @@ class Plan:
             args.link_arg = args.link_arg + ([] if "--online-native" in args.link_arg else ["--online-native"])
             args.env = loopback_env(self.loopback) + args.env               # (a later --env of the same name wins)
         self.opens_on = folders.remembered_difficulty(args)
-        self.script, self.copy, self.drive, self.film = find_script(args.script), None, None, False
-        self.steps, problems = read_script(self.script) if self.script else ([], [])
-        if problems:
-            raise SystemExit("run.py: %s: %s" % (os.path.relpath(self.script, ROOT),
-                                                 "; ".join("line %d: %s" % p for p in problems)))
+        self.script, self.copy, self.drive = find_script(args.script), None, None
+        self.film_taps_added = False
+        self.steps = []
         if self.script:
-            self.change_script()
+            with open(self.script) as f:
+                text = f.read()
+            self.steps, problems = script_steps(text.split("\n"))
+            if problems:
+                raise SystemExit("run.py: %s: %s" % (os.path.relpath(self.script, ROOT),
+                                                     "; ".join("line %d: %s" % p for p in problems)))
+            self.change_script(text)
 
     def file(self, name):
         """The path of a file in the run's folder."""
         return os.path.join(self.run_dir, name)
 
-    def change_script(self):
+    def with_film_taps(self, text):
+        """Record whether the taps were inserted. Scripts that wait for the title screen stay unchanged."""
+        changed = script_copy.with_film(text)
+        self.film_taps_added = changed != text
+        return changed
+
+    def change_script(self, text):
         """The run's own copy of the script, where anything in it is to be changed: the kept one is never written."""
-        args = self.args
-        with open(self.script) as f:
-            kept = text = f.read()
+        args, kept = self.args, text
         # Add film taps only to scripts in port/play/scripts. port/menus can append to its own scripts during a run.
-        self.film = os.path.dirname(self.script) == os.path.abspath(SCRIPTS) and script_copy.film_files(args.data)
+        add_film_taps = os.path.dirname(self.script) == os.path.abspath(SCRIPTS) and script_copy.film_files(args.data)
         try:
             if args.difficulty:
                 text = script_copy.with_difficulty(text, args.difficulty, self.opens_on)
@@ -102,15 +114,15 @@ class Plan:
             raise SystemExit("run.py: --difficulty: %s" % e)
         if args.drive:
             try:
-                text = self.with_driver(text)
+                text = self.with_driver(text, add_film_taps)
             except ValueError as e:
                 raise SystemExit("run.py: --drive: %s" % e)
-        elif self.film:
-            text = script_copy.with_film(text)
+        elif add_film_taps:
+            text = self.with_film_taps(text)
         if text != kept or args.drive or args.difficulty:
             self.copy, self.steps = text, script_steps(text.split("\n"))[0]
 
-    def with_driver(self, text):
+    def with_driver(self, text, add_film_taps):
         """The script's text up to the driver's part, with the driver's files and options settled."""
         args, options, mod = self.args, list(self.args.drive_opt), drive_module()
         players = mod.parse_opts(options)["players"]
@@ -118,12 +130,11 @@ class Plan:
             args.env = args.env + ["HALO2_PORT_CAMPAIGN_PLAYERS=%d" % players]
         way = script_copy.MENU_SCRIPTS.get(os.path.splitext(os.path.basename(self.script))[0])
         if way and args.menus == "screens" and not any(o.startswith("menus=") for o in options):
-            text, _ = menu_cut(text)
-            self.film = False               # (the driver ends a film by itself)
+            text, _ = menu_cut(text)  # The driver ends the film itself.
             way += "-kept" if way == "shared" and args.saves_from else ""   # (two players who are there already)
             options.append("menus=" + way + (":" + args.difficulty if args.difficulty else ""))
-        if self.film:
-            text = script_copy.with_film(text)
+        elif add_film_taps:
+            text = self.with_film_taps(text)
         first, held, replaced = drive_cut(text)
         if args.keep_saves and not any(o.startswith("save_at=") for o in options):
             options.append("save_at=" + mod.SAVE_GOALS)
@@ -152,7 +163,7 @@ class Plan:
                 "link_args": args.link_arg, "online_loopback": self.loopback, "steps": len(self.steps),
                 "cache": args.cache, "saves_from": args.saves_from, "xbe": bool(args.xbe),
                 "difficulty": args.difficulty or "normal", "difficulty_asked": args.difficulty,
-                "difficulty_opens": self.opens_on, "sample": args.sample, "film_taps_added": self.film}
+                "difficulty_opens": self.opens_on, "sample": args.sample, "film_taps_added": self.film_taps_added}
         if self.drive:
             told["drive"] = {"opts": self.drive["opts"], "held": len(self.drive["held_lines"]),
                              "replaced": self.drive["replaced"]}
@@ -227,7 +238,7 @@ def ready_folder(plan, settings):
             f.write(text)
 
 
-def play(plan, settings, env):
+def play(plan, env):
     """Run link.py, remove the scratch root and return (exit status, kept frames, launch time).
     The status is None on interruption."""
     args, launched = plan.args, time.time()
@@ -286,7 +297,8 @@ def frames_kept(plan, kept):
 
 
 def frames_of_last_run(plan):
-    """The same for --report-only, from that list and the frames that are still there."""
+    """Return counts for the readable frame pictures still on disk for --report-only.
+    Get each frame's time and the reason it was kept from frames.tsv when available."""
     known, folder = {r["frame"]: r for r in outcome.read_tsv(plan.file("frames.tsv"))}, plan.file("frames")
     out = []
     for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else ():
@@ -307,9 +319,10 @@ def counted(number, second, path, why):
 
 
 def last_settings(plan):
-    """Returns the previous run's settings and script steps for --report-only.
-    Prefers followed.txt, then script.txt, over the original script. Falls back to the current plan if the
-    settings file cannot be opened."""
+    """Return the saved settings and the first available script's steps for --report-only.
+    Look for followed.txt, then script.txt, then the original script. Return an empty list if none exists.
+    A reused run folder can still contain a script copy from an earlier run.
+    Fall back to the current plan if the settings file cannot be opened."""
     try:
         with open(plan.file("settings.json")) as f:
             settings = json.load(f)
@@ -368,7 +381,7 @@ def main(argv=None):
         if args.cache:
             settings["cache_preferences"] = ready_cache(args)
         ready_folder(plan, settings)
-        status, kept, launched = play(plan, settings, run_environment(args))
+        status, kept, launched = play(plan, run_environment(args))
         if status is None:
             return STOPPED
         keep_files(plan, launched)

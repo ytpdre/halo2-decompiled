@@ -1,7 +1,9 @@
 /* A moving object leaves a ribbon of points behind each matching marker. The contrail tag controls
    how often points appear, how they move and how their width and color change with age.
    s_contrail_datum is a contrail in play, s_contrail_point_datum one of its points and
-   s_contrail_definition the tag. contrails_advance_frame does the work of each frame. */
+   s_contrail_definition the tag. Start at contrails_advance_frame for the update each frame.
+   For ribbon orientation, endpoint visibility and shader settings, start at
+   contrails_queue_all_ribbons in contrail_rendering.cpp. */
 
 #ifndef CONTRAIL_POINTS_H
 #define CONTRAIL_POINTS_H
@@ -73,7 +75,7 @@ enum e_contrail_mode
 {
 	_contrail_upright = 0,
 	_contrail_flat = 1,
-	_contrail_flat_second = 2,  /* the same */
+	_contrail_flat_second = 2,  /* Same vertices as _contrail_flat. The world renderer skips this mode. */
 	_contrail_faces_camera = 4,
 };
 
@@ -136,7 +138,7 @@ struct s_contrail_point_datum
 	char state_index; /* NONE until the first update */
 	real state_time;
 	real state_rate;
-	real scale; /* sampled at emission, interpolated between marker positions */
+	real scale; /* sampled at emission, interpolated from the newest point's scale to the contrail's current scale */
 	byte unknown10[4];
 	s_location location;
 	point3f position;
@@ -198,7 +200,7 @@ struct s_contrail_definition
 	real velocity_lower; /* launch speed range in world units per second */
 	real velocity_upper;
 	real cone_angle; /* maximum deviation from marker forward, in radians */
-	real inherited_velocity; /* multiplier on the object velocity */
+	real inherited_velocity; /* multiplier on the root object's linear velocity */
 	short mode;  /* e_contrail_mode */
 	byte unknown1a[2];
 	real u_step;  /* from point to point */
@@ -258,8 +260,8 @@ void __fastcall contrails_delete_all(void);
    Points with no previous cluster keep their saved location. */
 void contrails_update_locations(void);
 
-/* Returns a new contrail index and emits the first points if active. Returns NONE for a missing tag or
-   bitmap or a full pool. attachment_index selects the entry that names the markers to follow. */
+/* Returns a new contrail index and requests the first points if active. Returns NONE for a missing tag or
+   bitmap or a full contrail pool. attachment_index selects the entry that names the markers to follow. */
 long __fastcall contrail_create_for_attachment(long object_index, short attachment_index, long tag_index);
 
 /* Updates a contrail at its attachment for dt seconds and records that time for the frame update.
@@ -267,11 +269,14 @@ long __fastcall contrail_create_for_attachment(long object_index, short attachme
    with their newest point. Detaching stops emission and leaves the existing points to age. */
 void __fastcall contrail_update(long contrail_index, bool detach, real dt);
 
-/* Advances all contrails by one frame of dt seconds: adds points, ages and moves them, and scrolls and animates
-   the bitmap. When the object's function switches a contrail on or off, a zero-scale point tapers a ribbon
-   whose width scales. Detaching adds no such point. Emission and aging use the full dt. Scrolling and bitmap
-   animation need a positive scroll rate and use only the time left after attachment updates. Detached contrails
-   disappear when all ribbons are empty. */
+/* Advances all contrails by one frame of dt seconds. Adds points, ages and moves them, and scrolls and
+   animates the bitmap. When the object's function switches a contrail on or off, it requests one point
+   per marker at scale zero. A full pool can leave the point out. If emitted, it tapers the ribbon
+   only where width scales with the point. During a blend each state applies its own width flag.
+   Detaching adds no such point. Emission and the aging of existing points use the full dt.
+   New points enter their first state at time zero and stay in place for this update.
+   Scrolling and bitmap animation need a positive scroll rate and use only the time left after
+   attachment updates. Detached contrails disappear when all ribbons are empty. */
 void __fastcall contrails_advance_frame(real dt);
 
 /* Empties every ribbon without releasing the contrail itself. */

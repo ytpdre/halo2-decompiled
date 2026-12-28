@@ -1,12 +1,18 @@
-/* port/speed/host/sampler.c: a sampling profiler for a run of the port. run.py
-   builds it for 32-bit Linux as a shared object and loads it into the game
-   from outside (LD_PRELOAD); nothing of it is linked into the port.
+/* port/speed/host/sampler.c: This profiler samples the game's threads to find
+   where they spend processor time. run.py builds it for 32-bit Linux as a
+   shared object and loads it into the game with LD_PRELOAD. Nothing in the
+   port links to it.
 
-   Each thread gets a timer on its own processor time. At a tick the
-   interrupted thread writes down its id, the time and the address it was at
-   into a ring in memory, and a thread of the sampler's empties the ring into
-   a file every 20 ms: at most that much is lost however the run ends. So a
-   thread's samples show where its processor time went.
+   Start at speed_begin, which sets up sampling. speed_tick records a sample
+   in the interrupted thread. speed_watch calls speed_drain to write samples
+   to the file. pthread_create sets up sampling for new threads.
+
+   Each sampled thread has a timer that counts its own processor time.
+   At each tick the interrupted thread records its ID, the time and the
+   instruction address in a ring in memory. Its samples show where it spends
+   processor time. A separate thread writes samples from the ring to a file
+   and sleeps for 20 ms between passes. If the run stops abruptly, samples
+   still in the ring can be lost.
 
    The settings:
      HALO2_SPEED_SAMPLES      the file; without it the sampler does nothing
@@ -59,6 +65,7 @@ enum speed_header_word {
 	SPEED_HEADER_THOUSANDTHS,
 	SPEED_HEADER_WORDS = 16
 };
+#define SPEED_MIN_INTERVAL_US 100
 #define SPEED_DRAIN_NS 20000000 /* between two looks at the ring */
 #define SPEED_LOOK_ROUNDS 100   /* the maps and the threads are written at every 100th: 2 s */
 
@@ -87,7 +94,9 @@ static uint32_t speed_now_ms(void)
 	return (uint32_t)((now.tv_sec - speed_start.tv_sec) * 1000 + (now.tv_nsec - speed_start.tv_nsec) / 1000000);
 }
 
-/* the timer's signal, in the interrupted thread */
+/* Record a sample in the interrupted thread. Each tick claims a number
+   even if the ring is full and the sample is lost. Write the sequence
+   number last so the writer knows the sample is complete. */
 static void speed_tick(int signal_number, siginfo_t *info, void *context)
 {
 	ucontext_t *u = (ucontext_t *)context;
@@ -112,10 +121,11 @@ static void speed_tick(int signal_number, siginfo_t *info, void *context)
 	__atomic_store_n(&s->sequence, slot + 1, __ATOMIC_RELEASE);
 }
 
-/* the samples that are whole to the file, in order. A slot that is not whole
-   holds the rest up: its tick is still in progress, or was dropped and never
-   fills it. It is passed over once half a ring of ticks has come after it.
-   For one caller at a time (speed_drain) */
+/* Write complete samples to the file in order. An unfinished slot holds
+   up the rest. Its tick is still in progress or the sample was dropped
+   and the slot stays empty. Skip it once the number of ticks, starting
+   with that slot, reaches half the ring's capacity.
+   Only one caller may run this function at a time. speed_drain ensures this. */
 static void speed_drain_alone(void)
 {
 	uint32_t taken = __atomic_load_n(&speed_taken, __ATOMIC_ACQUIRE);
@@ -147,7 +157,8 @@ static void speed_drain_alone(void)
 
 static int speed_draining;
 
-/* the ring emptied by the writer's thread, or by the thread that ends the run */
+/* Try to write the available samples from the ring. The writer thread
+   and the thread that ends the run must take turns. */
 static void speed_drain(void)
 {
 	unsigned tries = 0;
@@ -249,7 +260,9 @@ static void speed_threads(FILE *rows)
 	fflush(rows);
 }
 
-/* the sampler's own thread: the ring, and now and then the maps and the threads */
+/* Write samples from the ring to the file and sleep for 20 ms between
+   passes. On the first pass and every 100 passes after that, update
+   FILE.maps and append the thread counts to FILE.threads. */
 static void *speed_watch(void *argument)
 {
 	char path[4200];
@@ -303,7 +316,8 @@ struct speed_start_of {
 	void *argument;
 };
 
-/* takes and frees ARGUMENT before calling the thread's function */
+/* Set up the new thread's sampling timer before calling its function.
+   Copy the start information from ARGUMENT and free ARGUMENT first. */
 static void *speed_thread_start(void *argument)
 {
 	struct speed_start_of of = *(struct speed_start_of *)argument;
@@ -385,8 +399,8 @@ __attribute__((constructor)) static void speed_begin(void)
 		if (strcmp(base, exe && *exe ? exe : "image-run.elf") != 0)
 			return;
 	}
-	if (interval < 100)
-		interval = 100;
+	if (interval < SPEED_MIN_INTERVAL_US)
+		interval = SPEED_MIN_INTERVAL_US;
 	strcpy(speed_path, path);
 	speed_file = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
 	if (speed_file < 0)

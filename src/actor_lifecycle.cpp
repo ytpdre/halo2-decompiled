@@ -1,5 +1,7 @@
 // @flags /O2 /arch:SSE /Gr
 // Creates actors from squad placements, equips their units, updates them each tick and removes them.
+// Nearby teammates form a clump and share records of known objects and swarms called props.
+// A dying unit can keep firing, drop supplies or spawn another actor.
 // Also handles damage, impulses, weapon trades and attached projectiles, and finds actors near a point.
 // Start at actor_update_all near the end for the tick that samples units, runs behaviors and applies controls.
 
@@ -177,24 +179,24 @@ PRIVATE __forceinline s_clump *actor_point_next_group(s_actor_point_request *req
 	if (g_ai_shared_state->active)
 	{
 		s_record_pool *pool = request->pool;
-		long index = record_pool_get_next_used_index(pool, request->datum_index + 1);
+		long index = record_pool_get_next_used_index(pool, request->slot_index + 1);
 		s_clump *group;
 		if (index != NONE)
 		{
 			group = (s_clump *)(pool->data + pool->size * index);
-			request->datum_index = index;
-			request->iterator_index = (group->salt << k_record_pool_salt_shift) | index;
+			request->slot_index = index;
+			request->datum_index = (group->salt << k_record_pool_salt_shift) | index;
 		}
 		else
 		{
-			request->datum_index = pool->maximum_count;
-			request->iterator_index = NONE;
+			request->slot_index = pool->maximum_count;
+			request->datum_index = NONE;
 			group = NULL;
 		}
 		request->clump = group;
 		if (group)
 			result = group;
-		request->group_index = request->iterator_index;
+		request->group_index = request->datum_index;
 	}
 	return result;
 }
@@ -264,6 +266,7 @@ done:
 	return (s_actor_moving *)actor;
 }
 
+// Starts the clump search before the first entry when the AI is active.
 __forceinline void actor_point_iterator_initialize(s_record_pool_iterator *iterator)
 {
 	if (g_ai_shared_state->active)
@@ -292,8 +295,9 @@ void actor_radius_iterator_initialize(s_actor_point_request *request, short team
 	request->current_clump_index = NONE;
 }
 
-// Records the strength and unit direction of an impulse on the actor if it is above the threshold of its
-// character. A zero vector counts as the world's forward axis. The direction pointer must be valid.
+// Record the strength and unit direction of an impulse above the character's threshold.
+// Use the world's forward axis if the direction is shorter than 0.0001.
+// The direction pointer must be valid.
 // @retail 0x1e28b0
 void actor_record_impulse(long actor_index, const vector3f *direction, real magnitude)
 {
@@ -309,8 +313,9 @@ void actor_record_impulse(long actor_index, const vector3f *direction, real magn
 	}
 }
 
-// Writes a unit vector along the actor's movement or, if stationary, toward its movement goal's destination.
-// Returns false for a swarm or when there is no direction to give.
+// Return true if the actor supplies a direction of length at least 0.0001 and write it as a unit vector.
+// Use the steering direction while moving or the direction to the path destination at rest.
+// Return false for a swarm, a missing direction or a direction below that length.
 // @retail 0x1e3370
 bool actor_get_movement_direction(long actor_index, void *direction_out)
 {
@@ -347,7 +352,8 @@ bool actor_get_firing_direction(long actor_index, vector3f *direction)
 {
 	// The actor index stays on the stack across the lookups to match the original's code.
 	const long *index_reference = &actor_index;
-	s_actor_moving *actor = (s_actor_moving *)(g_actors->data + (*index_reference & k_record_pool_index_mask) * sizeof(s_actor_moving));
+	s_actor_view *actor = (s_actor_view *)(g_actors->data +
+		(*index_reference & k_record_pool_index_mask) * sizeof(s_actor_view));
 	bool result = false;
 	if (actor->prop_ref_index != NONE)
 	{
@@ -355,8 +361,7 @@ bool actor_get_firing_direction(long actor_index, vector3f *direction)
 		if (view && view->threat_level > _threat_perceived &&
 			actor_behavior_find_level(*index_reference, _behavior_combat) != NONE && actor->target_type > _actor_target_none)
 		{
-			// The movement view omits the direction saved by the firing update.
-			*direction = ((s_actor_view *)actor)->combat_direction;
+			*direction = actor->combat_direction;
 			result = direction->i * direction->i + direction->j * direction->j + direction->k * direction->k > 0.0f;
 		}
 	}
@@ -364,9 +369,13 @@ bool actor_get_firing_direction(long actor_index, vector3f *direction)
 }
 #pragma inline_depth()
 
-// Decide whether this actor may update its path and tracking this tick.
-// Each tick grants at most one update of each kind across all actors.
-// The first eligible actor past both the time limit and last tick's longest unserved wait gets the update.
+// Decide separately whether this actor may retry its path search and whether it may
+// choose which props to track this tick. An actor can get both turns.
+// Give each turn to at most one actor per tick. The first eligible actor to pass
+// both tests gets the turn. Its wait must exceed half a second. It must also exceed
+// the longest wait among eligible actors that missed that turn last tick.
+// Only the path search requires actor_can_update_path_location.
+// A new movement goal can request a path without waiting for this turn.
 // @retail 0x1e3790
 void actor_schedule_periodic_updates(long actor_index)
 {
@@ -473,14 +482,12 @@ enum
 	k_vehicle_flight_bit = 12,
 	k_vehicle_strafe_bit = 13,
 	k_boarding_seat_bit = 11,
-	k_arc_differential_drive = 0,
-	k_arc_wheel_drive = 1,
-	k_arc_vehicle_type_2 = 2 /* The drive type is unidentified. */
+	k_arc_unidentified_drive = 2 /* The drive type is unidentified. */
 };
 
-/* Caches the unit's motion, body marker zone test, vehicle role, flight and airborne states,
-   vitality, combat strength and directions for facing, aiming and looking. A swarm takes its
-   motion from its creatures. */
+/* Cache the unit's motion, vehicle role, flight and airborne states, vitality, combat strength
+   and directions for facing, aiming and looking. Record whether its body marker is submerged.
+   A swarm takes its motion from its creatures. */
 // @retail 0x1e3b60
 void actor_refresh_movement_state(long actor_index)
 {
@@ -513,15 +520,17 @@ void actor_refresh_movement_state(long actor_index)
 		actor->vehicle_index = NONE;
 		motion->steering_mode = _actor_steer_unit;
 		actor->weapon_holder_index = NONE;
-		// Prefer the controlling vehicle when one vehicle carries another.
+		// The carrier is the vehicle the unit rides or the unit itself if it is a vehicle.
+		// The search for its controlling vehicle follows only parts added by a model variant.
 		long carrier = parent && parent->object_type == _object_kind_vehicle ? parent_index :
 			object->object_type == _object_kind_vehicle ? actor->unit_index : NONE;
 		if (carrier != NONE)
 		{
 			long resolved = carrier;
-			long root = object_get_controlling_parent(carrier);
-			if (((s_object_header_view *)g_object_headers->data)[root & k_object_pool_index_mask].type == _object_kind_vehicle)
-				resolved = root;
+			long controlling_parent_index = object_get_controlling_parent(carrier);
+			if (((s_object_header_view *)g_object_headers->data)[
+				controlling_parent_index & k_object_pool_index_mask].type == _object_kind_vehicle)
+				resolved = controlling_parent_index;
 			s_unit_record *carrier_object = (s_unit_record *)moving_object_get(resolved);
 			actor->vehicle_index = resolved;
 			if (carrier_object->driver_index == actor->unit_index)
@@ -545,8 +554,8 @@ void actor_refresh_movement_state(long actor_index)
 						{
 							// Only these three vehicle types steer along turning circles.
 							short vehicle_type = definition->type;
-							if (vehicle_type == k_arc_wheel_drive || vehicle_type == k_arc_differential_drive ||
-								vehicle_type == k_arc_vehicle_type_2)
+							if (vehicle_type == _vehicle_wheel_drive || vehicle_type == _vehicle_differential_drive ||
+								vehicle_type == k_arc_unidentified_drive)
 								motion->steering_mode = _actor_steer_by_arc;
 						}
 					}
@@ -567,7 +576,7 @@ void actor_refresh_movement_state(long actor_index)
 					long holder = NONE;
 					long held = unit_find_usable_weapon(parent_index, &holder);
 					if (held != NONE && actor_get_character_weapon_settings(actor_index,
-						((s_object_common_datum *)moving_object_get(held))->definition_index))
+						moving_object_get(held)->tag_index))
 					{
 						actor->is_gunner = true;
 						actor->weapon_holder_index = holder;
@@ -595,7 +604,7 @@ void actor_refresh_movement_state(long actor_index)
 		{
 			s_biped_record *unit = (s_biped_record *)moving_object_get(actor->unit_index);
 			if (unit->airborne_ticks * g_game_time_globals->seconds_per_tick >= k_airborne_delay &&
-				((s_unit_actions *)((byte *)unit + unit->actions_offset))->pose_mode == _unit_pose_none)
+				UNIT_ACTIONS_GET(unit)->pose_mode == _unit_pose_none)
 				actor->is_airborne = true;
 		}
 
@@ -688,13 +697,13 @@ void __stdcall actor_on_damage(long actor_index, word damage_type, long attacker
 			if (view)
 			{
 				if (prop->is_player_controlled)
-					view->weighted_damage_taken = amount * k_player_damage_weight + view->weighted_damage_taken;
+					view->weighted_damage_from_prop = amount * k_player_damage_weight + view->weighted_damage_from_prop;
 				else
-					view->weighted_damage_taken = amount + view->weighted_damage_taken;
+					view->weighted_damage_from_prop = amount + view->weighted_damage_from_prop;
 				view->attacker_age_ticks = 0;
 				view->is_recent_attacker = true;
 			}
-			prop->damage_dealt += amount > 1.0f ? 1.0f : amount;
+			prop->damage_to_clump += amount > 1.0f ? 1.0f : amount;
 			if (reference->state < _prop_perceived)
 				prop_ref_index = NONE;
 			/* In a vehicle, a hit from a friendly player adds 0.6 seconds of attention if the
@@ -838,6 +847,7 @@ long __stdcall actor_create_from_placement(long character_index, long squad_inde
 		s_character_definition *definition = (s_character_definition *)g_tag_instances[character_index & k_tag_index_mask].bytes;
 		long unit_index = NONE, swarm_index = NONE;
 		s_actor_creation_definition *general_settings = character_general_settings_get(character_index);
+		// Indexing squads directly changes the generated code for this optional placement.
 		s_squad_placement_definition *squad = squad_index == NONE ? NULL :
 			(s_squad_placement_definition *)(g_scenario->squad_data + (squad_index & k_record_pool_index_mask) * sizeof(s_squad_placement_definition));
 
@@ -1257,7 +1267,7 @@ long actor_spawn_on_unit_death(point3f const *point, long unit_index, long chara
 	bool cleanup_eligible = false;
 	s_actor_spawn_placement placement;
 	placement.position = *point;
-	placement.output_index = NONE;
+	placement.binding_index = NONE;
 	placement.yaw = 0.0f;
 	placement.pitch = 0.0f;
 	// The throw flag launches swarm creatures upward in random directions.
@@ -1271,6 +1281,7 @@ long actor_spawn_on_unit_death(point3f const *point, long unit_index, long chara
 		squad_index = actor->squad_index;
 		cleanup_eligible = actor->is_cleanup_eligible;
 	}
+	// The temporary placement has the layout of a squad starting location.
 	long result = actor_create_from_placement(character_index, squad_index, (s_squad_starting_location const *)&placement, false);
 	if (result != NONE)
 	{
@@ -1285,8 +1296,9 @@ long actor_spawn_on_unit_death(point3f const *point, long unit_index, long chara
 		if (actor->is_swarm && actor->swarm_index != NONE)
 		{
 			dword mask = 1;
-			s_unit_record *type_object = object;
-			mask <<= type_object->object_type;
+			// The second pointer keeps the type test separate in the original code.
+			s_unit_record *dead_unit = object;
+			mask <<= dead_unit->object_type;
 			if ((mask & k_object_biped_flag) && biped_has_stable_support(unit_index))
 			{
 				vector3f velocity;
@@ -1298,7 +1310,7 @@ long actor_spawn_on_unit_death(point3f const *point, long unit_index, long chara
 	return result;
 }
 
-// Adds an attached projectile to the props known to the actor if its configured radius is positive.
+// Try to add the attached projectile to the actor's known objects if its hazard radius is positive.
 // @retail 0x1e2930
 void __stdcall actor_on_projectile_attached(long object_index, long actor_index)
 {
@@ -1309,9 +1321,10 @@ void __stdcall actor_on_projectile_attached(long object_index, long actor_index)
 		actor_update_object_knowledge(*actor_reference, object_index, k_attached_projectile_observation, NONE, NONE, NONE);
 }
 
-// Decides and records whether the actor can update this tick. Removes a swarm actor that lost its swarm.
+// Return true if the actor can update this tick and save the result in can_update.
+// Remove a swarm actor that lost its swarm.
 // When the loaded section of the level (BSP) changes, an actor that cannot activate leaves its squad and goes to sleep.
-// Its old squad is saved for reassignment.
+// Save its old squad for reassignment.
 // @retail 0x1e35f0
 bool actor_can_update(long actor_index)
 {
@@ -1472,8 +1485,10 @@ void actor_remove_and_adjust_drops(long actor_index)
 			grenade_options->discard_chance > random_next_real(&g_random_seeds->deterministic_seed, NULL, 0))))
 			((s_unit_record *)unit)->both_grenade_counts = 0;
 
-		// Both hands use the active weapon's settings. A round count overrides the fraction,
-		// puts all rounds in the first magazine and leaves the other magazine empty.
+		// Both hands use the active weapon's settings. The fraction sets the battery charge
+		// or the first magazine's load. A round count then sets the requested total for
+		// the first magazine. Keep the loaded rounds up to that total, put the rest in
+		// reserve up to its capacity and empty the other magazine.
 		if (weapon_options)
 		{
 			for (long hand = 0; hand < k_unit_hand_count; hand++)

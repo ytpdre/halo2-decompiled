@@ -18,8 +18,12 @@ void port_visibility_clear(DWORD value);
 void port_visibility_enable(DWORD value);
 /* the test the draws count for: a number of its own for each clear, its *serial*; 0 while counting is off */
 unsigned long port_visibility_serial(void);
-/* the software path drew a draw: the pixels that passed. answer: 1 where they are the test's answer, 0 where the backend
-   drew the draw too and they are only held against its count (the check) */
+/* Records the software path's pixel count for the current test.
+   Pass answer = 1 when this count contributes to the result.
+   Pass answer = 0 when the backend also draws and the software count
+   serves only to check its result.
+   If the draw stays in the software queue, pass zero pixels. The count
+   is pending until the queue supplies it. */
 void port_visibility_software(unsigned long pixels, int answer);
 /* what became of a test's draw, for the log */
 enum
@@ -29,15 +33,19 @@ enum
 	PORT_VISIBILITY_DRAWN        /* one of the two paths drew it */
 };
 void port_visibility_draw(int what, unsigned long triangles);
-/* a draw given a vertex at a time begins, also in a frame left out: whether it is the water's
-   (water_draw_visibility_quad), whose count says if the game draws its water at all */
+/* Marks the current test as the water's when water_draw_visibility_quad begins.
+   Call this at the start of a draw given one vertex at a time, even in a skipped
+   frame. The count determines whether the game draws the water at all. */
 void port_visibility_drawing(void);
 /* the backend made a query for the test with this serial, and later read its result */
 void port_visibility_query_made(unsigned long serial);
 void port_visibility_query_read(unsigned long serial, unsigned long pixels);
-/* for the game's thread while the second one has the device (graphics_calls.c): 1 with the answer
-   D3DDevice_GetVisibilityTestResult would give where every count is in and neither check nor log
-   needs the read; else 0. The test must have ended before the calls now queued */
+/* Returns 1 with the result D3DDevice_GetVisibilityTestResult would give
+   if all counts are in and neither the check nor the log needs the read.
+   Otherwise returns 0. The game thread uses this while the second thread
+   has the device (graphics_calls.c). The caller must check that index is
+   below PORT_VISIBILITY_TESTS and that the test ends before the calls
+   now in the queue. */
 int port_visibility_counted(DWORD index, UINT *pixels, ULONGLONG *timestamp);
 
 #endif

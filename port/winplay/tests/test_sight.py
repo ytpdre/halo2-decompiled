@@ -1,8 +1,9 @@
 """port/winplay/tests/test_sight.py: enemies that the unit cannot see: behind a wall, round a corner, on another floor."""
 
-from winplay import player_report
 from winplay.player import level, stands
 from winplay.tests.support import change, check, put_back
+from winplay.tests.worlds import level_report_text
+from winplay.tests.level_worlds import with_planner
 from winplay.tests.fight_worlds import FightWatcher, SquadWorld, fire_world_run
 
 
@@ -49,13 +50,14 @@ class AmbushPlanner(SightPlanner):
 
 
 def ambush_run(out, times=stands.AMBUSH_TIMES):
-    """A stand for the end of an enemy behind something: (the world, [(second, how near the enemy was)] on ways to it, the
-    seconds the way waited for it, those the wait was given up)."""
-    planner, near, begin, step = AmbushPlanner(out), [], level.LevelAnswer.__init__, level.LevelAnswer.read_vitals
+    """Run an encounter in which the player approaches a hidden enemy and waits for it to come out.
+    Return the world, the (run second, enemy distance) samples along the approach, the run seconds when
+    each wait begins and the run seconds when the player gives up waiting."""
+    planner, near, step = AmbushPlanner(out), [], level.LevelAnswer.read_vitals
 
-    def noted(self, *a, **k):
-        begin(self, *a, **k)
-        self.planner, planner.level = planner, self
+    def begun(answer):
+        """Let the planner see when the player starts waiting for the enemy."""
+        planner.level = answer
 
     def read(self, second):
         got = step(self, second)
@@ -64,10 +66,11 @@ def ambush_run(out, times=stands.AMBUSH_TIMES):
             near.append((second, min(foes)))
         return got
     with put_back():
-        level.LevelAnswer.__init__, level.LevelAnswer.read_vitals = noted, read
+        level.LevelAnswer.read_vitals = read
         change(AMBUSH_TIMES=times)
-        w, lv = fire_world_run(watcher=FightWatcher, kind=SquadWorld, foe_until=1e9, fight=True, foe=(3.0, 7.5, 1.0),
-                               shield=1.0, foe_shield=0.0, limit=200.0)
+        w, lv = with_planner(planner, lambda: fire_world_run(
+            watcher=FightWatcher, kind=SquadWorld, foe_until=1e9, fight=True, foe=(3.0, 7.5, 1.0),
+            shield=1.0, foe_shield=0.0, limit=200.0), begun)
     return w, near, *([r["run second"] for r in lv.rows if words in r["what"]] for words in (
         "behind something: the way to it waits", "did not come out in"))
 
@@ -96,16 +99,12 @@ def level_ambush():
 
 
 def sight_run(planner, high=1.0, limit=300.0):
-    """A stand for the end of an enemy HIGH up, with this planner or none."""
-    begin = level.LevelAnswer.__init__
-
-    def noted(self, *a, **k):
-        begin(self, *a, **k)
-        self.planner = planner
-    with put_back():
-        level.LevelAnswer.__init__ = noted
-        return fire_world_run(watcher=FightWatcher, kind=SquadWorld, foe_until=1e9, fight=True, foe=(3.0, 6.5, high),
-                              shield=0.0, foe_shield=0.0, limit=limit)
+    """Run a fight in which the script waits for the enemy squad to die.
+    Set the enemy's vertical coordinate to high. Pass None to run without a planner.
+    Return the world and the level answer."""
+    return with_planner(planner, lambda: fire_world_run(
+        watcher=FightWatcher, kind=SquadWorld, foe_until=1e9, fight=True, foe=(3.0, 6.5, high),
+        shield=0.0, foe_shield=0.0, limit=limit))
 
 
 @check
@@ -113,19 +112,20 @@ def level_sight():
     """Checks that the unit asks for a way to a hidden enemy and fires its first burst more than 20 seconds later
     than it does without the planner. Once the enemy is gone the wait for the squad's end passes."""
     def first(lv):
-        return min([r["run second"] for r in lv.rows if "a burst" in r["what"]] or [1e9])
+        return min((r["run second"] for r in lv.rows if "a burst" in r["what"]), default=1e9)
     planner = SightPlanner(160)
     (w, lv), (blind, lv2) = sight_run(planner), sight_run(None)
-    got = lv.summary()["sights"]
+    summary = lv.summary()
+    requests, seen, hidden = summary["sights"]
     assert w.foe_gone is not None and blind.foe_gone is not None and [p[0] for p in w.passed] == [9, 12], (w.foe_gone, w.passed)
-    assert first(lv) > first(lv2) + 20.0 and got[0] == planner.looks and got[2] >= 159 and got[1] > 0, (
-        first(lv), first(lv2), got)
+    assert first(lv) > first(lv2) + 20.0 and requests == planner.looks and hidden >= 159 and seen > 0, (
+        first(lv), first(lv2), summary["sights"])
     hunts = [q for q in planner.ways if "box" not in q]
     assert hunts and hunts[0]["to"][:2] == [3.0, 6.5], planner.ways
-    text = "\n".join(player_report.level_text(dict(lv.summary(), rows=lv.rows)))
+    text = level_report_text(summary, lv.rows)
     assert "which enemies the unit can see" in text, text
     return "hidden for %d reads: the first burst at %.0f s (%.0f s with no such answers), a planned way to it asked for %d " \
-        "times" % (got[2], first(lv), first(lv2), len(hunts))
+        "times" % (hidden, first(lv), first(lv2), len(hunts))
 
 
 @check

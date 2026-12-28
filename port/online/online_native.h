@@ -53,7 +53,8 @@ DWORD port_mark_of(const XNADDR *address);
 DWORD port_loopback(void);
 const int port_address_others = 0x10;      /* abOnline: where a console address names the machine's other cards */
 
-/* the port base added to an address's port */
+/* Adds the base to the port in place and returns true. Port 0 stays 0.
+   If the sum exceeds 65535, returns false and leaves the port unchanged. */
 bool port_add_base(port_net_address *plain, unsigned base);
 
 /* a peer: a machine that the game sends to by a secure address of the port's */
@@ -108,8 +109,10 @@ const unsigned port_read_time = 8;
 const unsigned port_read_least = 64;
 void port_read_anew(void);                 /* a new frame: every socket may be read again */
 
-/* what others can make this machine send or play is limited: most at once,
-   and one more for every time milliseconds */
+/* Limits how often other machines can make this one send or play
+   something. port_allowed returns true and spends one unit if any
+   remain. Otherwise it returns false. The allowance holds at most
+   most units and regains one every time milliseconds. */
 struct port_allowance
 {
 	unsigned used;
@@ -120,7 +123,10 @@ bool port_allowed(port_allowance *allowance, unsigned most, unsigned time);
 const unsigned port_broadcast_most = 32;
 const unsigned port_broadcast_time = 50;
 
-/* whether another program has one of the game's ports; and the ports asked for afresh */
+/* port_is_taken returns true when a port conflict should keep the link
+   down. After a bind failure on a configured base, the first poll still
+   returns false so the game sees the link up before it tries to stop it.
+   port_ports_anew clears the recorded bind failure for a fresh start. */
 bool port_is_taken(void);
 void port_ports_anew(void);
 
@@ -130,7 +136,11 @@ void port_ports_anew(void);
 void port_probes_start(DWORD data_limit);
 void port_probes_end(void);
 
-/* every frame, and at listen and lookup too: what waits is read, and what is due is sent */
+/* port_probes_run reads waiting datagrams, completes targets and sends
+   probes that are due. The game polls the link every frame. A listen
+   update or a new lookup also runs this work.
+   port_hello sends this copy's announcement when due. The link poll
+   calls it while the transport is on. */
 void port_probes_run(void);
 void port_hello(void);
 

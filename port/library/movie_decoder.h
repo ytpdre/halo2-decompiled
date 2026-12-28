@@ -1,5 +1,7 @@
 /* Loads FFmpeg's libavcodec and libavutil once at run time for movie.c.
-   Each film has its own picture decoder and, if sound is enabled, a sound decoder. */
+   Start at film_library_ready to follow the search for the libraries.
+   Each film has its own picture decoder and, if sound is enabled, a sound decoder.
+   Start at film_picture_open and film_sound_open to see how each decoder is set up. */
 #ifndef PORT_LIBRARY_MOVIE_DECODER_H
 #define PORT_LIBRARY_MOVIE_DECODER_H
 
@@ -130,16 +132,16 @@ static int film_load_pair(const char *folder, const struct film_pair *pair)
 	return codec ? -1 : 0;
 }
 
-/* Return 1 if a pair in folder works. Set *found to 1 if a pair loads
+/* Return 1 if a pair in folder works. Set *found_unusable to 1 if a pair loads
    but lacks a required function or decoder. Leave earlier failures recorded. */
-static int film_search_folder(const char *folder, int *found)
+static int film_search_folder(const char *folder, int *found_unusable)
 {
 	for (unsigned i = 0; i < sizeof(film_pairs) / sizeof(film_pairs[0]); ++i) {
 		int result = film_load_pair(folder, &film_pairs[i]);
 		if (result > 0)
 			return 1;
 		if (result < 0)
-			*found = 1;
+			*found_unusable = 1;
 	}
 	return 0;
 }
@@ -170,8 +172,8 @@ static int film_program_folder(char *folder, size_t size)
 static const char *film_library_load(void)
 {
 	char folder[1024];
-	int found = 0;
-	if (film_program_folder(folder, sizeof(folder)) && film_search_folder(folder, &found))
+	int found_unusable = 0;
+	if (film_program_folder(folder, sizeof(folder)) && film_search_folder(folder, &found_unusable))
 		return NULL;
 #ifdef _WIN32
 	unsigned (__stdcall *system_folder)(char *, unsigned) = NULL;
@@ -179,9 +181,9 @@ static const char *film_library_load(void)
 	if (kernel)
 		*(void **)&system_folder = dlsym(kernel, "GetSystemDirectoryA");
 	unsigned length = system_folder ? system_folder(folder, sizeof(folder)) : 0;
-	if (length && length < sizeof(folder) && film_search_folder(folder, &found))
+	if (length && length < sizeof(folder) && film_search_folder(folder, &found_unusable))
 		return NULL;
-	return found ? "the avcodec and avutil files here have no decoder for the films. Put the two files that came "
+	return found_unusable ? "the avcodec and avutil files here have no decoder for the films. Put the two files that came "
 		"with the port beside the program again"
 		: "the two files of the films' decoder (avcodec and avutil, which come with the port) are not "
 		"beside the program";
@@ -192,15 +194,15 @@ static const char *film_library_load(void)
 			return NULL;
 		if (codec)
 			dlclose(codec);
-		found |= codec != NULL;
+		found_unusable |= codec != NULL;
 	}
 #ifdef __ANDROID__
-	return found ? "no film decoder in libavcodec" : "no libavcodec in the app";
+	return found_unusable ? "no film decoder in libavcodec" : "no libavcodec in the app";
 #elif defined(__APPLE__)
-	return found ? "the libavcodec here has no decoder for the films. Install Homebrew's: brew install ffmpeg"
+	return found_unusable ? "the libavcodec here has no decoder for the films. Install Homebrew's: brew install ffmpeg"
 		: "libavcodec is not here. Install it with Homebrew: brew install ffmpeg";
 #else
-	return found ? "the 32-bit libavcodec here has no decoder for the films. On Fedora install "
+	return found_unusable ? "the 32-bit libavcodec here has no decoder for the films. On Fedora install "
 		"libavcodec-freeworld.i686 from RPM Fusion, elsewhere your system's full libavcodec, the 32-bit one"
 		: "the 32-bit libavcodec is not installed. Install libavcodec60:i386 on Ubuntu 24.04 and Mint 22 "
 		"(another number on other releases and on Debian), libavcodec-free.i686 on Fedora, "
@@ -309,7 +311,10 @@ static enum film_packet_result film_send_packet(struct film_decoder *decoder, co
 	return result < 0 ? packet_rejected : packet_sent;
 }
 
-/* The next picture. 0 when there is none, or one of another size or form. */
+/* Decodes one picture and returns 1 with its three color planes in *picture.
+   The library owns the planes until the next decode.
+   Returns 0 if decoding fails, the dimensions differ from those requested,
+   the pixel format is unsupported or a plane is missing or too narrow. */
 static int film_picture_decode(struct film_decoder *decoder, const uint8_t *bytes, unsigned count, unsigned width,
 	unsigned height, struct film_picture *picture)
 {
@@ -332,8 +337,10 @@ static int film_picture_decode(struct film_decoder *decoder, const uint8_t *byte
 	return 1;
 }
 
-/* Opens the sound decoder for the film's track.
-   The film signature in tag tells the decoder how its packets are laid out. */
+/* Opens the sound decoder for the film's track and returns 1 on success.
+   On failure, closes the decoder and returns 0.
+   The sound decoder reads the film signature from its settings bytes
+   to learn how the packets are laid out. */
 static int film_sound_open(struct film_decoder *decoder, uint32_t tag, unsigned rate, unsigned channels, int cosine)
 {
 	const struct library_codec *codec;
@@ -369,15 +376,15 @@ static int16_t film_sound_sample(const struct library_frame *sound, unsigned cha
 /* The callback receives interleaved 16-bit samples. Return 0 to stop decoding. */
 typedef int (*film_sound_taker)(void *context, const int16_t *samples, unsigned frames);
 
-/* Pass at most remaining frames to take. Return 0 to end the sound.
+/* Decodes one sound packet and passes at most remaining frames to take.
+   film_file_sound has checked that the packet includes its decoded size word.
+   Returns 1 if decoding can continue or 0 to end the sound.
    A rejected packet returns 1 with no samples so the caller can supply silence. */
 static int film_sound_decode(struct film_decoder *decoder, const uint8_t *packet, unsigned bytes, unsigned channels,
 	unsigned remaining, film_sound_taker take, void *context)
 {
 	enum { batch_frames = 512 };
 	int16_t samples[batch_frames * 2];
-	if (bytes < 4)
-		return 0;
 	enum film_packet_result result = film_send_packet(decoder, packet, bytes);
 	if (result != packet_sent)
 		return result == packet_rejected;

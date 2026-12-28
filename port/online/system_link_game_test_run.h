@@ -1,7 +1,9 @@
-/* port: a copy of the game as the system link game test and the full house
-   test run it: its start-up, a frame of the game's main loop, the game's and
-   the session's state in words, the files by which the copies tell each other
-   how far they are, and the sign-in. Both tests include this file first. */
+/* port: The system link game test and the full house test use this file to
+   start and run each copy of the game. Both tests include it first.
+   Begin with start_up and main_menu_first. Follow frames into frame for one
+   pass of the main loop and pace for the wait at the end of a frame.
+   This file also handles sign-in, reports the game and session state, and
+   writes the files that tell the other copies how far this copy has come. */
 #ifndef PORT_ONLINE_SYSTEM_LINK_GAME_TEST_RUN_H
 #define PORT_ONLINE_SYSTEM_LINK_GAME_TEST_RUN_H
 
@@ -27,6 +29,7 @@
 #include "kill_volumes.h"
 #include "loading.h"
 #include "main_map_resources.h"
+#include "map_copy_pace.h"
 #include "object_markers.h"
 #include "saved_preferences.h"
 #include "online_host.h"   /* the scripted headset's push to talk and what was heard */
@@ -58,7 +61,7 @@ void main_perform_profile_save(void);
 void input_update_all(void);
 void input_apply_layouts(void);
 struct s_saved_game_location_table;
-void saved_game_storage_list_files(long memory_unit, s_saved_game_location_table *list);
+void saved_game_storage_list_files(long device_index, s_saved_game_location_table *list);
 void global_preferences_write_if_changed(void);
 void font_cache_update(void);
 long async_count_pending_tasks(void);
@@ -91,11 +94,19 @@ extern c_packet_link *g_network_packet_transport;
 /* how many machines the session has (PORT_TEST_MEMBERS, 2 by default: the
    host and one client) */
 static long members_expected = 2;
+
+/* whether this copy is the host, by the name its lines begin with: "(host) ",
+   "(client) " and so on */
+static bool this_is_the_host(void)
+{
+	return who[1] == 'h';
+}
+
 /* whether this copy is the last client: the one that comes late, goes without a word
    or plays on the second team. The host is none, whatever PORT_TEST_CLIENT says */
 static bool this_is_the_last_client(void)
 {
-	return who[1] != 'h' && port_link_test_setting_number("PORT_TEST_CLIENT", 1) == members_expected - 1;
+	return !this_is_the_host() && port_link_test_setting_number("PORT_TEST_CLIENT", 1) == members_expected - 1;
 }
 /* a client's name in its output and in its files in the shared folder:
    "client", "client2" and so on */
@@ -128,13 +139,14 @@ static bool streams_made;	/* the main menu's map is loaded, whose memory stage m
 void main_time_wait_for_vblank(void);
 extern s_connection_counter g_main_time_last_frame_vblank_count;
 
-/* The end of a frame: waits for the vertical blank that the frame asked for,
-   as render_draw_and_present_frame 0x223240 does in the game.
-   g_main_time_last_frame_vblank_count holds that blank's number
-   (main_time_advance_frame 0x12b0e0), and the port's graphics device counts
-   the blanks in g_vertical_blank_counts.current. The game's own wait
-   (main_time_wait_for_vblank 0x12b2e0) spins, so this sleeps until the next
-   blank is the one. When the count stands still it gives up after 100 ms */
+/* Paces the frame as render_draw_and_present_frame 0x223240 does in the game.
+   main_time_advance_frame 0x12b0e0 sets the target blank number in
+   g_main_time_last_frame_vblank_count. The port's graphics device counts
+   blanks in g_vertical_blank_counts.current.
+   The original main_time_wait_for_vblank 0x12b2e0 spins. The port's
+   replacement sleeps. This test polls until the count is within one blank
+   of the target or has passed it, then calls main_time_wait_for_vblank.
+   It gives up after 50 sleeps of 2 ms if the count never gets that far. */
 static void pace(void)
 {
 	for (int i = 0; i < 50; i++)
@@ -150,11 +162,9 @@ static void pace(void)
 	}
 }
 
-/* Runs one frame of the game's main loop without drawing it. Follows the order
-   of main_loop_run_frame, leaving out render_draw_and_present_frame */
-static void frame(void)
+/* Handles requests for a new map, a revert, a save or a change of program. */
+static void process_main_loop_requests(void)
 {
-	/* what was asked of the main loop: another program, a map, a checkpoint */
 	if (main_globals.exit_requests[_main_exit_request_disc_demo])
 	{
 		main_globals.exit_requests[_main_exit_request_disc_demo] = false;
@@ -185,8 +195,11 @@ static void frame(void)
 	}
 	if (main_globals.profile_save_pending)
 		main_perform_profile_save();
+}
 
-	/* the gamepads, the lists of saves, and the work beside the game */
+/* Reads the gamepads and advances storage, font and map loading work. */
+static void update_input_and_storage(void)
+{
 	input_update_all();
 	input_apply_layouts();
 	if (g_saved_game_storage_globals.is_initialized && g_saved_game_storage_cache &&
@@ -203,48 +216,58 @@ static void frame(void)
 	if (g_cache_copy_globals.done)
 		map_copy_advance_for_picture();
 	map_load_request_update();
+}
 
-	/* the network, then the world's ticks */
-	if (!g_main_loop_suspended)
+/* Advances time, exchanges network updates and runs the simulation ticks due. */
+static void advance_network_and_game(void)
+{
+	real elapsed = 0.0f;
+	long ticks = 0;
+	real dt = main_time_advance_frame();
+	real seconds = g_main_loop_suspended ? 0.0f : dt;
+
+	window_manager_update(dt);
+	bink_playback_poll_frame_and_skip(false);
+	if (g_network_subsystems_running)
 	{
-		real elapsed = 0.0f;
-		long ticks = 0;
-		real dt = main_time_advance_frame();
-		real seconds = g_main_loop_suspended ? 0.0f : dt;
-
-		window_manager_update(dt);
-		bink_playback_poll_frame_and_skip(false);
-		if (g_network_subsystems_running)
-		{
-			g_network_time_is_fixed = true;
-			g_network_time_fixed_value = GetTickCount();
-			network_link_receive(g_network_packet_transport);
-			g_network_time_is_fixed = false;
-			g_network_time_fixed_value = GetTickCount();
-		}
-		network_update_services();
-		simulation_update();
-		network_session_manager_update();
-		if (simulation_is_running())
-		{
-			game_time_compute_frame_ticks(seconds, &elapsed, &ticks);
-			player_control_submit_local_actions(seconds, elapsed);
-			game_loop_run_ticks(ticks, &elapsed);
-			network_send_frame_updates();
-			game_loop_frame_update(elapsed);
-			camera_modes_update(seconds);
-			camera_observer_update_all(seconds);
-			rumble_advance_gamepad_effects(seconds);
-		}
-		else
-		{
-			simulation_flush_watcher_changes();
-			network_send_frame_updates();
-			rumble_clear_all();
-		}
-		/* here the game draws and waits for the vertical blank: pace does the waiting */
-		sound_system_update();
+		g_network_time_is_fixed = true;
+		g_network_time_fixed_value = GetTickCount();
+		network_link_receive(g_network_packet_transport);
+		g_network_time_is_fixed = false;
+		g_network_time_fixed_value = GetTickCount();
 	}
+	network_update_services();
+	simulation_update();
+	network_session_manager_update();
+	if (simulation_is_running())
+	{
+		game_time_compute_frame_ticks(seconds, &elapsed, &ticks);
+		player_control_submit_local_actions(seconds, elapsed);
+		game_loop_run_ticks(ticks, &elapsed);
+		network_send_frame_updates();
+		game_loop_frame_update(elapsed);
+		camera_modes_update(seconds);
+		camera_observer_update_all(seconds);
+		rumble_advance_gamepad_effects(seconds);
+	}
+	else
+	{
+		simulation_flush_watcher_changes();
+		network_send_frame_updates();
+		rumble_clear_all();
+	}
+	/* here the game draws and waits for the vertical blank: pace does the waiting */
+	sound_system_update();
+}
+
+/* Runs one frame of the game's main loop without drawing it. Follows the order
+   of main_loop_run_frame, leaving out render_draw_and_present_frame */
+static void frame(void)
+{
+	process_main_loop_requests();
+	update_input_and_storage();
+	if (!g_main_loop_suspended)
+		advance_network_and_game();
 }
 
 /* one line on the game's state: its options, whether a map change is pending,
@@ -261,8 +284,10 @@ static void status(const char *label)
 
 static unsigned int last_status;	/* when frames last told the state */
 
-/* frames at the game's own pace for so many milliseconds, or until done says
-   that it is enough: whether it does. Every two seconds a line of status */
+/* Runs frames at the game's pace for up to milliseconds and reports status
+   every two seconds. Returns true as soon as done returns true.
+   Checks done once more when time runs out. Returns false if done never
+   returns true or if the caller passes NULL. */
 static bool frames(unsigned int milliseconds, bool (*done)(void))
 {
 	unsigned int start = port_link_test_milliseconds();
@@ -322,7 +347,7 @@ const char *level_get_scenario_path(long campaign_id, long map_id);
 long level_first_multiplayer_map();
 bool network_session_interface_set_map_selection(long campaign_id, long map_id, const char *string);
 bool __stdcall network_session_interface_set_variant(s_game_variant *variant);
-bool network_session_interface_start_countdown(long user_index, bool start, long countdown, long mode);
+bool network_session_interface_request_countdown_change(long user_index, bool start, long countdown, long delay_mode);
 long network_session_interface_get_members_status(long *progress);
 long map_location_get(char const *map_name);
 extern s_page_cache_allocator *g_texture_cache_physical_memory;
@@ -365,7 +390,12 @@ static bool late_asked;
    The clock is the one that all copies share (port_link_test_shared_milliseconds) */
 static bool samples_by_clock;
 
-/* a file's name with the number of the game: the second one's end in "-2" */
+/* Returns the file name for this game. For the first game it returns
+   name itself, which stays valid as long as the caller's string does.
+   For later games it appends the game number, such as "-2" for the
+   second game, to the first 48 characters of name or the whole name
+   if shorter. This copy stays valid until the fourth subsequent call
+   that appends a game number. */
 static const char *numbered(const char *name)
 {
 	static char buffer[4][64];
@@ -377,7 +407,8 @@ static const char *numbered(const char *name)
 	return out;
 }
 
-/* the name of a client's file in the shared folder: its own and what happened */
+/* Returns a shared file name made from the client's name and what happened.
+   The result stays valid until the fourth subsequent call to client_file. */
 static const char *client_file(const char *what)
 {
 	static char buffer[4][48];
@@ -416,10 +447,10 @@ static void session_status(const char *label)
 	c_network_game_session *s = session();
 	if (!s)
 		return;
-	long first = NONE, second = NONE;
+	long campaign_id = NONE, map_id = NONE;
 	byte *name = NULL;
 	if (SESSION_STATE_IS_LIVE(s->state))
-		s->get_map_selection(&first, &second, &name);
+		s->get_map_selection(&campaign_id, &map_id, &name);
 	long progress = 0;
 	long members_status = network_session_interface_get_members_status(&progress);
 	printf("%s%s: session state %ld mode %ld, members %ld (map status", who, label, s->state, s->session_mode,
@@ -427,7 +458,7 @@ static void session_status(const char *label)
 	for (long i = 0; i < s->member_count && i < 16; i++)
 		printf(" %ld/%ld", s->members[i].properties.map_load_status, s->members[i].properties.map_load_percent);
 	printf("), all %ld at %ld%%, players %ld, countdown %d %ld, map %ld %ld '%.48s', kind %ld; owner state %ld\n",
-		members_status, progress, s->player_count, (int)s->is_countdown_active, s->countdown_time, first, second,
+		members_status, progress, s->player_count, (int)s->is_countdown_active, s->countdown_time, campaign_id, map_id,
 		name ? (const char *)name : "", s->simulation_kind, g_session_lifecycle_state.state);
 	long own_progress = 0;
 	long own = network_session_interface_get_map_load_status(&own_progress);

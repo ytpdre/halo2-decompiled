@@ -86,13 +86,15 @@ CHECK_OFFSET(c_havok_world_settings_writer, contact_iteration_fraction, 0x1ac);
 CHECK_SIZE(c_havok_world_settings_writer, 0x1b0);
 
 /* Copy the world's gravity, broad phase bounds, solver settings and collision options into the snapshot.
+   The broad phase searches for bodies whose bounding boxes overlap.
    The penetration limit must be nonzero. The snapshot stores the penetration increment as a fraction
    of that limit. The destination's weld alignment limit stays unchanged. */
 void __cdecl havok_world_export_settings(
 	c_havok_world_settings_reader const *object, s_havok_world_settings_snapshot *out);
 
-/* The world updates gravity, sleep test intervals and solver settings. It recalculates the step factors
-   from a nonzero iteration count. Broad phase bounds and collision options stay unchanged. */
+/* Apply gravity, sleep test intervals and solver settings from the record to the world.
+   The solver iteration count must be nonzero. The world recalculates the step factors.
+   Broad phase bounds and collision options stay unchanged. */
 void __cdecl havok_world_apply_settings(c_havok_world_settings_writer *object, void const *record);
 
 #endif

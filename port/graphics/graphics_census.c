@@ -1,6 +1,10 @@
 /* port/graphics/graphics_census.c: measure which kinds of queued software
    draws cost the most processor time.
 
+   Start at port_census_draw. It calls port_census_key_of to describe
+   the draw and port_census_row_of to find or create the row that holds
+   its totals. port_census_write writes the report.
+
    A shape groups draws by target size, write mask, combiner count,
    texture modes, kinds, filters and layouts, fog, blend and tests.
    Each row totals triangles, pixels and the processor time spent on
@@ -104,16 +108,14 @@ static void port_census_key_of(struct port_census_key *key, struct port_target c
    fails or the table has no room for a new shape. */
 static struct port_census_row *port_census_row_of(struct port_census_key const *key)
 {
-	unsigned char const *bytes = (unsigned char const *)key;
-	unsigned hash = 2166136261u, i, probe;
+	unsigned hash, probe;
 	if (!port_census_rows)
 	{
 		port_census_rows = (struct port_census_row *)calloc(PORT_CENSUS_ROWS, sizeof(*port_census_rows));
 		if (!port_census_rows)
 			return NULL;
 	}
-	for (i = 0; i < sizeof(*key); i++)
-		hash = (hash ^ bytes[i]) * 16777619u;
+	hash = port_hash32(PORT_HASH32, key, sizeof(*key));
 	for (probe = 0; probe < PORT_CENSUS_ROWS; probe++)
 	{
 		struct port_census_row *row = &port_census_rows[(hash + probe) % PORT_CENSUS_ROWS];
@@ -143,10 +145,16 @@ static void port_census_write(void)
 	char const *path = getenv("HALO2_PORT_RASTER_CENSUS");
 	static struct port_census_row const *order[PORT_CENSUS_ROWS];
 	unsigned long long total = 0;
+	static char const suffix[] = ".part";
 	char temporary[4096];
+	size_t length;
 	unsigned n = 0, i;
 	FILE *file;
-	if (!path || !port_census_rows || strlen(path) + 8 > sizeof(temporary))
+	if (!path || !port_census_rows)
+		return;
+	length = strlen(path);
+	/* Keep the two spare bytes in the census path limit. */
+	if (length > sizeof(temporary) - sizeof(suffix) - 2)
 		return;
 	for (i = 0; i < PORT_CENSUS_ROWS; i++)
 		if (port_census_rows[i].used)
@@ -157,8 +165,8 @@ static void port_census_write(void)
 	qsort(order, n, sizeof(order[0]), port_census_order);
 	/* the path, then ".part" with its ending zero (the Windows build's
 	   headers have no strcat) */
-	memcpy(temporary, path, strlen(path));
-	memcpy(temporary + strlen(path), ".part", 6);
+	memcpy(temporary, path, length);
+	memcpy(temporary + length, suffix, sizeof(suffix));
 	file = fopen(temporary, "w");
 	if (!file)
 		return;
@@ -211,11 +219,13 @@ static void port_census_write(void)
 		remove(temporary);
 		return;
 	}
+	/* A failed rename leaves the complete .part report available. */
 	rename(temporary, path);
 }
 
-/* The caller holds the queue lock and has summed WRITTEN and COUNTS
-   across all bands. Add this draw to its shape's totals. */
+/* Adds this draw to its shape's totals and writes the report when due.
+   The caller holds the queue lock and has summed WRITTEN and COUNTS
+   across all bands. */
 void port_census_draw(struct port_pipe_draw const *d, unsigned long written, struct port_pixel_counts const *counts)
 {
 	struct port_raster_queued const *q = d->q;
@@ -227,7 +237,7 @@ void port_census_draw(struct port_pipe_draw const *d, unsigned long written, str
 	if (row)
 	{
 		row->draws++;
-		row->triangles += q->count;
+		row->triangles += q->triangles.band_list.count;
 		if (d->x1 > q->x0 && d->y1 > q->y0)
 			row->rectangle += (unsigned long long)(d->x1 - q->x0) * (d->y1 - q->y0);
 		row->written += written;

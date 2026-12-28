@@ -31,15 +31,17 @@ struct s_counter_bits
 	long bits;
 };
 
-/* At the start of a team game, the first player on each team supplies the party identity, hopper
-   level and rating if the hopper uses team parties and the identity is present. Otherwise these
-   starting entries have a zero identity and NONE for both matchmaking values. s_grs_entry_source
-   copies identity as one record. s_match_rating_entry reads standing as signed. */
+/* At map setup, each team in the starting roster gets its first player's clan ID, playlist
+   skill level and rating if the matchmaking playlist (hopper) makes each party a team
+   and the player has a clan ID. Otherwise it gets a zero identity and NONE for both
+   matchmaking values. Teams added during play skip this initialization.
+   s_grs_entry_source copies identity as one record. s_match_rating_entry reads standing as signed. */
 struct s_game_results_team_entry
 {
 	byte active;
 	byte standing;  /* 0 for first. s_match_rating_entry reads 0xff as signed NONE. */
-	short score;    /* current round score while playing, total score at the finish */
+	short score;    /* Round score clamped to 0 through 32767 during play.
+	                   Total score clamped to the signed 16-bit range at the finish. */
 	short matchmaking_level;
 	byte unknown06[2];
 	long matchmaking_rating;
@@ -121,7 +123,8 @@ struct s_counters_update
 };
 
 /* Each player has 45 statistics and 32 medal counts. Damage categories start eight counters
-   apart in the snapshot, but the update carries only seven counters per category. */
+   apart in the snapshot. The update skips each category's flag word and carries its seven
+   counters. The flag in entries says whether any of those seven counters changed. */
 struct s_counter_group_update
 {
 	byte has_statistic_changes;

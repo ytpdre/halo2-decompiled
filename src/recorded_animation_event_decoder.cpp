@@ -42,12 +42,21 @@ struct s_recorded_animation_angle_delta
 	short pitch;
 };
 
-/* The yaw and pitch of one direction, in the same measure */
+/* The yaw and pitch of one direction, in the same measure. The byte-turn helper takes
+   the pair as an array of shorts, yaw first. */
 struct s_recorded_animation_angles
 {
-	short yaw;
-	short pitch;
+	union
+	{
+		struct
+		{
+			short yaw;
+			short pitch;
+		};
+		short yaw_pitch[2];
+	};
 };
+CHECK_SIZE(s_recorded_animation_angles, 4);
 
 // Adds changes of 16 bits to a yaw and a pitch. A yaw that passes 1000 or -1000 moves back by half a turn,
 // as in recorded_animation_add_byte_angles.
@@ -112,7 +121,7 @@ PRIVATE void __stdcall recorded_animation_on_byte_turn(s_recorded_animation_dire
 	short facing = mask & k_recorded_animation_turn_facing_flag;
 	if (mask & k_recorded_animation_turn_facing_flag)
 	{
-		recorded_animation_add_byte_angles(angle_deltas, (short *)&directions->facing);
+		recorded_animation_add_byte_angles(angle_deltas, directions->facing.yaw_pitch);
 		real yaw = (real)directions->facing.yaw * k_recorded_animation_angle_to_radians;
 		real pitch = (real)directions->facing.pitch * k_recorded_animation_angle_to_radians;
 		control->facing.i = (real)(cos(yaw) * cos(pitch));
@@ -129,7 +138,7 @@ PRIVATE void __stdcall recorded_animation_on_byte_turn(s_recorded_animation_dire
 		}
 		else
 		{
-			recorded_animation_add_byte_angles(angle_deltas, (short *)&directions->aiming);
+			recorded_animation_add_byte_angles(angle_deltas, directions->aiming.yaw_pitch);
 			recorded_animation_decode_direction(&control->aiming, &directions->aiming);
 		}
 	}
@@ -147,7 +156,7 @@ PRIVATE void __stdcall recorded_animation_on_byte_turn(s_recorded_animation_dire
 		}
 		else
 		{
-			recorded_animation_add_byte_angles(angle_deltas, (short *)&directions->looking);
+			recorded_animation_add_byte_angles(angle_deltas, directions->looking.yaw_pitch);
 			recorded_animation_decode_direction(&control->looking, &directions->looking);
 		}
 	}
@@ -211,9 +220,11 @@ PRIVATE void __stdcall recorded_animation_on_short_turn(s_recorded_animation_dir
 typedef void (__stdcall *animation_event_handler)(s_recorded_animation_directions *,
 	s_playback_unit_control_view *, s_recorded_animation_event_header const *, byte const **);
 
-// Indexed by event type. Type 0 consumes a header and delay only. Type 1 ends playback and stays under the
-// cursor. Types 7 to 14 and 15 to 22 are the turns. Counted from the first of its group, the type is the mask of
-// the directions that turn.
+// The single-field readers use their own cursor types and ignore the direction and header arguments.
+// Indexed by event type. Type 0 consumes a header and delay only. Type 1 stays under the cursor and ends
+// playback only when the elapsed ticks left after earlier events equal its delay.
+// Types 7 to 14 and 15 to 22 are the turns.
+// Subtract the first type in each group to get the mask of the directions that turn.
 animation_event_handler const g_recorded_animation_event_handlers_table[k_recorded_animation_event_type_count] =
 {
 	NULL,
@@ -254,8 +265,9 @@ void __stdcall recorded_animation_read_initial_state(s_recorded_animation_direct
 }
 
 // Applies due events and returns true if playback continues.
-// Subtracts each applied event's delay from the remaining ticks. The cursor stays on the end marker.
-// Returns false only when the remaining ticks equal the marker's delay. A larger value returns true.
+// unconsumed_ticks counts elapsed ticks left after earlier events. Each applied event subtracts its delay.
+// The cursor stays on the end marker. Returns false only when unconsumed_ticks equals the marker's delay.
+// A larger value returns true.
 // @retail 0x29f0c0
 bool __stdcall recorded_animation_apply_due_events(s_recorded_animation_directions *directions,
 	s_playback_unit_control_view *control, long *unconsumed_ticks, byte const **cursor)

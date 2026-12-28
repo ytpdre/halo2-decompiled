@@ -1,5 +1,8 @@
-/* A body can sleep when its position and rotation stay close to a reference pose. The strict and relaxed
-   tests keep separate poses and update them only on failure. */
+/* A deactivator decides when physics can stop advancing a resting body.
+   The body can use a shared deactivator that keeps it awake or its own motion deactivator.
+   The motion tests allow sleep when position and rotation stay close to a reference pose.
+   The strict and relaxed tests keep separate poses and update them only on failure.
+   Game objects can override either test to keep a body awake. */
 
 #ifndef HAVOK_MOTION_DEACTIVATOR_H
 #define HAVOK_MOTION_DEACTIVATOR_H
@@ -47,7 +50,7 @@ void __cdecl havok_deactivator_free(void *block);
 class c_havok_motion_deactivator : public c_havok_deactivator_base
 {
 public:
-	REFERENCED_NEW_WITH_RELEASE(k_havok_deactivator_tag, void, havok_deactivator_free)
+	HAVOK_REFERENCED_NEW(k_havok_deactivator_tag)
 	float radius_squared; /* One quarter of the squared bounds diagonal, or -1 if there is no shape. */
 	byte unknown0c[4];
 	__m128 strict_position;
@@ -110,7 +113,7 @@ struct s_havok_body_deactivator_slot
 	union
 	{
 		c_havok_reference_counted *deactivator;
-		c_havok_deactivator_kind *kind;
+		c_havok_deactivator_kind *deactivator_for_kind_query;
 	};
 
 	/* Takes a reference to the replacement and releases the old deactivator. */

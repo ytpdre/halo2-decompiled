@@ -1,5 +1,10 @@
-/* port/runtime/gamepad_evdev_search.c: looks for gamepads among the kernel's
-   event devices, and tells the player once of one that the game cannot use. */
+/* port/runtime/gamepad_evdev_search.c: finds gamepads among Linux event
+   devices and warns the player once about pads the game cannot use.
+
+   Start with port_evdev_search for the order of the search and
+   port_evdev_try for one device. port_evdev_tell_closed handles pads the
+   player lacks permission to read. port_evdev_tell_unknown handles devices
+   whose button layout the game cannot identify. */
 
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -18,9 +23,9 @@
 
 /* The devices that a search met and the game does not have. A device is known by
    its number and its node's inode: the kernel gives the number of an unplugged
-   device to the next one, and makes the node anew. A search drops those it no
-   longer met, so the list is never longer than the folder. The backend's thread
-   alone uses it. */
+   device to the next one and creates a new node. At the end of each search,
+   the list drops devices the search did not find. It then has at most one
+   record per folder entry. Only the backend's thread uses it. */
 enum port_evdev_met_state
 {
 	PORT_EVDEV_NO_GAMEPAD,  /* it was opened, and needs no other look */
@@ -110,9 +115,10 @@ static void port_evdev_drop_unmet(void)
 	port_evdev_met_count = kept;
 }
 
-/* The gamepads and joysticks met that number their buttons in a way of their own
-   and have no line, so that nobody can say which button is which: each model
-   once. The backend's thread alone uses the list */
+/* Remember each model of gamepad or joystick whose button layout we
+   cannot identify from a controller mapping or the kernel's button codes.
+   Keep one entry per model across searches. Only the backend's thread
+   uses this list. */
 static struct { unsigned int ids; int told; } port_evdev_unknown[8];
 static int port_evdev_unknown_count;
 
@@ -138,8 +144,10 @@ static int port_evdev_any(int shown)
 	return any;
 }
 
-/* says once of each why the game does not have it, after a whole search and
-   while no gamepad is plugged in, even one that waits: a wheel may always be there */
+/* Warn once about each model with an unknown button layout. Wait until
+   a search finishes with no attached gamepad, even one waiting for a port.
+   A wheel may always be present. The list retains models from earlier
+   searches, so a device may already be unplugged when the warning appears. */
 static void port_evdev_tell_unknown(void)
 {
 	const int playing = port_evdev_any(0);
@@ -157,37 +165,18 @@ static void port_evdev_tell_unknown(void)
 	}
 }
 
-/* whether an open event device is a gamepad: it reports BTN_A and a stick or
-   a direction pad, has a line or is half a gamepad, and SDL's device lists do not leave it out.
-   The motion sensor and the touch pad of a gamepad are devices of their own with
-   the gamepad's numbers, so its line fits them too: they have none of a
-   gamepad's buttons */
-static int port_evdev_is_gamepad(int fd)
-{
-	struct port_evdev_description description;
-	int given;
-	if (!port_evdev_describe(fd, &description) || port_evdev_ignored_device(&description) ||
-		port_evdev_first_button(&description) == BTN_DIGI)
-		return 0;
-	if (port_evdev_choose_map(&description, &given) != NULL || port_evdev_which_half(&description) != PORT_EVDEV_WHOLE ||
-		(port_bit(description.keys, BTN_A) && (port_bit(description.axes, ABS_X) ||
-		port_bit(description.axes, ABS_RX) || port_bit(description.axes, ABS_HAT0X) || port_bit(description.keys, BTN_DPAD_UP))))
-		return 1;
-	port_evdev_note_unknown(&description);
-	return 0;
-}
-
 static int port_evdev_entry(const struct dirent *entry)
 {
 	return strncmp(entry->d_name, "event", 5) == 0;
 }
 
-/* ---- a gamepad that the user may not read ---- */
+/* ---- identifying gamepads by their controls ---- */
 
-/* The kernel tells everyone which keys and axes a device has, also of one that
-   only some may open: a line of numbers of this program's long, the lowest
-   codes last. It lies beside the devices' folder as the system has them
-   (/dev/input and /sys/class/input). WHAT: "key" or "abs" */
+/* Returns 1 if the kernel lists BIT among the device's keys or axes.
+   WHAT is "key" or "abs". The kernel makes these lists readable even
+   when the player cannot open the device. For devices in /dev/input the
+   lists are under /sys/class/input. Each line holds hexadecimal words
+   the size of this program's long, with the lowest codes in the last word. */
 static int port_evdev_told_bit(const char *folder, const char *entry, const char *what, int bit)
 {
 	const int bits = 8 * (int)sizeof(long);
@@ -213,13 +202,54 @@ static int port_evdev_told_bit(const char *folder, const char *entry, const char
 	return strtoul(end ? end + 1 : text, NULL, 16) >> bit % bits & 1;
 }
 
-/* Checks whether a device the game cannot open looks like a gamepad by
-   the BTN_A and stick or direction pad rule of port_evdev_is_gamepad. */
-static int port_evdev_closed_gamepad(const char *folder, const char *entry)
+/* An open device supplies its controls directly. For a closed device
+   the folder and entry locate the kernel's capability files. */
+struct port_evdev_controls
 {
-	return port_evdev_told_bit(folder, entry, "key", BTN_A) && (port_evdev_told_bit(folder, entry, "abs", ABS_X) ||
-		port_evdev_told_bit(folder, entry, "abs", ABS_RX) || port_evdev_told_bit(folder, entry, "abs", ABS_HAT0X) ||
-		port_evdev_told_bit(folder, entry, "key", BTN_DPAD_UP));
+	const struct port_evdev_description *description;
+	const char *folder, *entry;
+};
+
+/* Does the device report this button? */
+static int port_evdev_has_key(const struct port_evdev_controls *pad, int code)
+{
+	return pad->description ? port_bit(pad->description->keys, code) : port_evdev_told_bit(pad->folder, pad->entry, "key", code);
+}
+
+/* Does the device report this absolute axis? */
+static int port_evdev_has_axis(const struct port_evdev_controls *pad, int code)
+{
+	return pad->description ? port_bit(pad->description->axes, code) : port_evdev_told_bit(pad->folder, pad->entry, "abs", code);
+}
+
+/* A pad with the kernel's layout needs A and either stick or a direction pad. */
+static int port_evdev_has_controls(const struct port_evdev_controls *pad)
+{
+	return port_evdev_has_key(pad, BTN_A) && (port_evdev_has_axis(pad, ABS_X) || port_evdev_has_axis(pad, ABS_RX) ||
+		port_evdev_has_axis(pad, ABS_HAT0X) || port_evdev_has_key(pad, BTN_DPAD_UP));
+}
+
+/* Returns 1 if the open device qualifies as a gamepad. The device must
+   supply its identity, pass SDL's device lists and report at least one
+   joystick or gamepad button. It must also have a mapping, be half a
+   gamepad or report BTN_A and a stick or direction pad.
+
+   The button test rules out a gamepad's motion sensor and touch pad.
+   Each is a separate device with the gamepad's numbers, so its mapping
+   fits them too. Neither reports gamepad buttons. */
+static int port_evdev_is_gamepad(int fd)
+{
+	struct port_evdev_description description;
+	const struct port_evdev_controls controls = {&description, NULL, NULL};
+	int given;
+	if (!port_evdev_describe(fd, &description) || port_evdev_ignored_device(&description) ||
+		port_evdev_first_button(&description) == BTN_DIGI)
+		return 0;
+	if (port_evdev_choose_map(&description, &given) != NULL || port_evdev_which_half(&description) != PORT_EVDEV_WHOLE ||
+		port_evdev_has_controls(&controls))
+		return 1;
+	port_evdev_note_unknown(&description);
+	return 0;
 }
 
 /* says once of a gamepad that cannot be opened why the game does not have
@@ -231,7 +261,10 @@ static void port_evdev_tell_closed(const char *folder, const char *entry, const 
 {
 	struct port_evdev_met *met = port_evdev_find_met(status);
 	if (!met)
-		met = port_evdev_note_met(status, port_evdev_closed_gamepad(folder, entry) ? PORT_EVDEV_CLOSED_PAD : PORT_EVDEV_CLOSED);
+	{
+		const struct port_evdev_controls controls = {NULL, folder, entry};
+		met = port_evdev_note_met(status, port_evdev_has_controls(&controls) ? PORT_EVDEV_CLOSED_PAD : PORT_EVDEV_CLOSED);
+	}
 	if (!met || met->state != PORT_EVDEV_CLOSED_PAD || port_monotonic_ms() - met->since < PORT_EVDEV_CLOSED_MS || port_evdev_any(1))
 		return;
 	met->state = PORT_EVDEV_CLOSED;
@@ -253,8 +286,8 @@ static int port_evdev_is_virtual(const char *folder, const char *entry)
 	return strstr(target, "/devices/virtual/input/") != NULL;
 }
 
-/* one entry of the devices' folder, plugged in when it is a gamepad. PROGRAMS:
-   only one that a program made counts now, else only the others */
+/* Try to attach the gamepad at this directory entry. If PROGRAMS is 1,
+   consider only virtual devices. If it is 0, consider only other devices. */
 static void port_evdev_try(const char *folder, const char *entry, int programs)
 {
 	char path[1024];

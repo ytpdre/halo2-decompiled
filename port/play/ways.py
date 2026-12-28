@@ -33,6 +33,10 @@ from planner.floors import Floors, Frame, Region, movement  # noqa: E402
 from planner.map_file import level_file  # noqa: E402
 from planner.search import Grid, Search, off_point  # noqa: E402
 
+GOAL_HORIZONTAL_TOLERANCE = 0.1
+MACHINE_RADIUS_OFFSET = 4  # cull_radius in the object definition (include/object_tag_definitions.h)
+MACHINE_NOT_AUTOMATIC = 1  # k_machine_not_automatic_flag (include/machine_object_type.h)
+
 
 def numbers(text, count):
     got = tuple(float(x) for x in text.split(","))
@@ -84,10 +88,11 @@ def tell_boxes(memory, reads, frame, asked):
 def tell_machines(memory, frame, there):
     for i, (kind, script_id, at, _, flags) in enumerate(memory.machines()):
         if there(at):
-            size = memory.get(memory.type_tag(kind) + 4, "<f")
+            radius_reading = memory.get(memory.type_tag(kind) + MACHINE_RADIUS_OFFSET, "<f")
+            radius = radius_reading[0] if radius_reading else 0.0
+            opening = ", not by itself" if flags & MACHINE_NOT_AUTOMATIC else ""
             print("machine %d: type %d, script object %d, at %s, %.1f across%s" % (
-                i, kind, script_id, shown(frame.into(at)), 2.0 * size[0] if size else 0.0, ", not by itself"
-                if flags & 1 else ""))
+                i, kind, script_id, shown(frame.into(at)), 2.0 * radius, opening))
 
 
 def tell_weapons(memory, frame, there):
@@ -131,7 +136,10 @@ def ways(a, memory, reads, frame, places):
     points = [tuple(centre(box(reads, p))) if isinstance(p, int) else frame.world(p) for p in places]
     for i, (start, goal) in enumerate(zip(points, points[1:])):
         at, to = search.grid.place(start), search.grid.place(goal)
-        found, whole, _ = search.way(at, off_point(search.grid.point(to), 0.1)) if at and to else (None, False, None)
+        whole = False
+        if at and to:
+            reached = off_point(search.grid.point(to), GOAL_HORIZONTAL_TOLERANCE)
+            found, whole, _ = search.way(at, reached)
         bad += not whole
         tell_way(places[i], places[i + 1], "" if whole else "no way",
                  [frame.into(p) + (how,) for p, how in search.smooth(found)] if whole else ())
@@ -146,7 +154,9 @@ def main(argv):
     ap.add_argument("--structure", type=int, default=0)
     ap.add_argument("--region", type=lambda t: numbers(t, 6), default=(-1e6, 1e6) * 3,
                     help="x0,x1,y0,y1,z0,z1 in the start's frame")
-    ap.add_argument("--machines", type=lambda t: [int(x) for x in t.split(",")], default=[],
+    # argparse uses the converter's name in errors. Keep "<lambda>" for both options.
+    integer_list = lambda text: [int(x) for x in text.split(",")]
+    ap.add_argument("--machines", type=integer_list, default=[],
                     help="the placed machines whose shapes to add, by number")
     ap.add_argument("--frame", type=lambda t: numbers(t, 4), help="the start in the world, x,y,z,degrees, where it is "
                     "not known")
@@ -154,7 +164,7 @@ def main(argv):
     ap.add_argument("--drop", type=float, default=4.0, help="how far down a way may go over an edge")
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--weapons", action="store_true")
-    ap.add_argument("--boxes", type=lambda t: [int(x) for x in t.split(",")], default=[])
+    ap.add_argument("--boxes", type=integer_list, default=[])
     ap.add_argument("places", nargs="*", type=place)
     a = ap.parse_args(argv)
     if not a.data:

@@ -25,13 +25,21 @@ WHOLE_GAME_QUEUE_RE = re.compile(r"\bwhole_game_queue_ms\b")
 WHOLE_GAME_DEFAULT_RE = re.compile(r"\bdefault_queue_ms\s*=\s*(\d+)")
 
 
-def queue_limits(root):
-    """the least and the most milliseconds the tree's sound takes for its
-    queue (HALO2_PORT_SOUND_QUEUE_MS; port/sound/host_output.c clamps
-    other values to them), or QUEUE_LIMITS when the file cannot be read"""
+def read_host_output(root):
+    """Read the tree's sound output source or return None if it cannot be read."""
     try:
-        text = (root / "port" / "sound" / "host_output.c").read_text(errors="replace")
+        return (root / "port" / "sound" / "host_output.c").read_text(errors="replace")
     except OSError:
+        return None
+
+
+def queue_limits(root):
+    """Return the minimum and maximum sound queue lengths in milliseconds.
+    port/sound/host_output.c limits HALO2_PORT_SOUND_QUEUE_MS to this range.
+    Return QUEUE_LIMITS if the file is unreadable, either limit is missing,
+    or the minimum exceeds the maximum."""
+    text = read_host_output(root)
+    if text is None:
         return QUEUE_LIMITS
     least = re.search(r"\bleast_queue_ms\s*=\s*(\d+)", text)
     most = re.search(r"\bmost_queue_ms\s*=\s*(\d+)", text)
@@ -44,20 +52,19 @@ def output_default_queue(root):
     """Return the whole-game queue default in milliseconds.
     Return 0 if the marker is present but the number is unknown. Return
     None if the marker or source is missing and demo.py must choose."""
-    try:
-        text = (root / "port" / "sound" / "host_output.c").read_text(errors="replace")
-    except OSError:
-        return None
-    if not WHOLE_GAME_QUEUE_RE.search(text):
+    text = read_host_output(root)
+    if text is None or not WHOLE_GAME_QUEUE_RE.search(text):
         return None
     number = WHOLE_GAME_DEFAULT_RE.search(text)
     return int(number.group(1)) if number else 0
 
 
 def sound_clock(root, environment):
-    """whether the tree's sound device renders on its own clock while a
-    host output plays (port/sound/mixer.c reads SOUND_CLOCK_SETTING), and
-    the environment does not turn it off (the setting at 0)"""
+    """Return True if demo.py expects the mixer to run on its own clock
+    while a host output plays. Look for SOUND_CLOCK_SETTING in
+    port/sound/mixer.c. Treat the clock as off if the environment value
+    is exactly "0" after removing surrounding spaces.
+    Return False if the source cannot be read."""
     try:
         text = (root / "port" / "sound" / "mixer.c").read_text(errors="replace")
     except OSError:

@@ -24,7 +24,7 @@ static int port_vk_both_framebuffer(struct port_vulkan_image *image, struct port
 	views[1] = depth->view;
 	memset(&info, 0, sizeof(info));
 	info.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-	info.renderPass = port_vk_passes[PORT_VK_KEPT][PORT_VK_KEPT];
+	info.renderPass = image->stencil_bytes ? port_vk_stencil_pass : port_vk_passes[PORT_VK_KEPT][PORT_VK_KEPT];
 	info.attachmentCount = 2;
 	info.pAttachments = views;
 	info.width = image->width;
@@ -39,12 +39,15 @@ static int port_vk_both_framebuffer(struct port_vulkan_image *image, struct port
 	return 1;
 }
 
+/* Only snap coordinates strictly inside this range, in both scalar and vector code. */
+#define PORT_VK_SNAP_LIMIT 32768.0f
+
 /* Snaps a window coordinate to the software rasterizer's grid of PORT_RASTER_STEP steps per pixel,
-   with a pixel center at step zero (port_raster_snap). Multiplying by w and dividing again on the card
+   with a pixel center at step zero (port_raster_snap_corners). Multiplying by w and dividing again on the card
    can change the last bit. Starting on the grid keeps that rounding from moving an edge to the next step. */
 static float port_vk_on_step(float value)
 {
-	if (!(fabsf(value) < 32768.0f))
+	if (!(fabsf(value) < PORT_VK_SNAP_LIMIT))
 		return value;
 	return (float)lrintf((value - 0.5f) * (float)PORT_RASTER_STEP) / (float)PORT_RASTER_STEP + 0.5f;
 }
@@ -55,18 +58,9 @@ static float port_vk_on_step(float value)
    a step. Every coordinate for which the rasterizer supplies no step also fails this range test. */
 static inline float port_vk_from_step(float value, long step)
 {
-	if (!(fabsf(value) < 32768.0f))
+	if (!(fabsf(value) < PORT_VK_SNAP_LIMIT))
 		return value;
 	return (float)step / (float)PORT_RASTER_STEP + 0.5f;
-}
-
-/* a colour word to four parts, as graphics_plan.h's port_word_color */
-static void port_vk_word_color(DWORD word, float out[4])
-{
-	out[0] = (float)((word >> 16) & 0xff) / 255.0f;
-	out[1] = (float)((word >> 8) & 0xff) / 255.0f;
-	out[2] = (float)(word & 0xff) / 255.0f;
-	out[3] = (float)(word >> 24) / 255.0f;
 }
 
 /* Does the shader read four colour bytes per texel? This includes target images,
@@ -77,13 +71,16 @@ static int port_vk_texture_of_bytes(struct port_vulkan_texture const *texture)
 		(texture->depth_copy && !texture->raw_depths));
 }
 
+enum { PORT_VK_BUMP_ENV_MAP = 6 };    /* PORT_U_PUSH holds this stage's bump environment matrix. */
+
 /* Fills one uniform slot with the draw's shader constants. Each PORT_U_ offset in graphics_shader.h
    counts vectors of four floats. It uses the texture images' channel divisors when available and 255 otherwise. */
 static void port_vk_pixel_uniforms(struct port_pixel_state const *pixel, struct port_vulkan_texture *const textures[],
 	float *uniforms)
 {
 	static float const bytes[4] = { 255.0f, 255.0f, 255.0f, 255.0f };
-	int k;
+	DWORD matrices[PORT_TEXTURE_STAGES][4];
+	int have_matrices = 0, k;
 	memset(uniforms, 0, PORT_VULKAN_UNIFORM_SLOT);
 	for (k = 0; k < 8; k++)
 	{
@@ -98,9 +95,9 @@ static void port_vk_pixel_uniforms(struct port_pixel_state const *pixel, struct 
 	uniforms[4 * PORT_U_TESTS] = (float)pixel->alpha_reference;
 	uniforms[4 * PORT_U_TESTS + 1] = pixel->depth_near_test;
 	uniforms[4 * PORT_U_TESTS + 2] = pixel->depth_far;
-	/* the depth offset on w (depth 2), which the shader adds to the pixel's w;
+	/* the depth offset on w, which the shader adds to the pixel's w;
 	   on z it is in the triangle's plane already */
-	uniforms[4 * PORT_U_TESTS + 3] = pixel->depth == 2 && pixel->depth_offset ? pixel->depth_offset_units : 0.0f;
+	uniforms[4 * PORT_U_TESTS + 3] = pixel->depth == D3DZB_USEW && pixel->depth_offset ? pixel->depth_offset_units : 0.0f;
 
 	for (k = 0; k < PORT_TEXTURE_STAGES; k++)
 	{
@@ -123,11 +120,14 @@ static void port_vk_pixel_uniforms(struct port_pixel_state const *pixel, struct 
 			textures[k]->texel_bytes == PORT_VK_FOURS) ? textures[k]->divisors : bytes, uniforms);
 		uniforms[4 * PORT_U_DEPTH + k] = sampler->volume ? (float)(sampler->depth ? sampler->depth : 1) : 1.0f;
 		uniforms[4 * PORT_U_ADDRESS_W + k] = (float)sampler->address_w;
-		if (pixel->texture_modes[k] == 6)
+		if (pixel->texture_modes[k] == PORT_VK_BUMP_ENV_MAP)
 		{
-			DWORD words[PORT_TEXTURE_STAGES][4];
-			port_pixel_push_words(words);
-			memcpy(uniforms + 4 * (PORT_U_PUSH + k), words[k], sizeof(words[k]));
+			if (!have_matrices)
+			{
+				port_pixel_push_words(matrices);
+				have_matrices = 1;
+			}
+			memcpy(uniforms + 4 * (PORT_U_PUSH + k), matrices[k], sizeof(matrices[k]));
 		}
 	}
 }
@@ -165,7 +165,8 @@ static int port_vk_nothing_ready(void)
 static float port_vk_uniforms[2][PORT_VULKAN_UNIFORM_SLOT / sizeof(float)] __attribute__((aligned(64)));
 static int port_vk_uniforms_now;
 
-/* one binding of a set, to be written */
+/* Fills one request to update a descriptor binding. The caller submits the
+   request with vkUpdateDescriptorSets. */
 static void port_vk_set_writes(VkWriteDescriptorSet *write, VkDescriptorSet set, uint32_t binding, VkFlags type,
 	VkDescriptorImageInfo const *image, VkDescriptorBufferInfo const *buffer)
 {

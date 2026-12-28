@@ -1,6 +1,8 @@
 /* Tests how the port's fault handler handles external signals and a program's own abort.
    Signals sent with kill must reach the earlier handler. An abort report must omit
-   the fault address because the kernel supplies none for that signal. */
+   the fault address because the kernel supplies none for that signal.
+   Constructor priority 101 runs install before the default-priority
+   constructor in arm_faults.c saves the previous handlers. */
 #include <assert.h>
 #include <signal.h>
 #include <stdio.h>
@@ -23,7 +25,9 @@ __attribute__((constructor(101))) static void install(void)
 		signal(signals[i], receive);
 }
 
-/* Checks that a child dies from SIGABRT and that its crash report gives no fault address. */
+/* Check that the child dies from SIGABRT and that its report gives the
+   instruction address immediately after the reason for the abort.
+   There is no memory fault address to report. */
 static void check_abort(void)
 {
 	static const char words[] = "port runtime: the game crashed: its own abort, at 0x";

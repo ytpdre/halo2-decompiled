@@ -33,7 +33,12 @@ static int play_on(double seconds)
 static void part_follow(void)
 {
 	const char *name = file_of("+0 tap space\n+0 ta");
-	char lines[2200 * 13 + 1];
+	static const char tap_line[] = "+0 tap space\n";
+	static const char prefix[] = "+0 press space 3r # ";
+	enum { TAPS_PER_BATCH = 200, TAP_LENGTH = sizeof(tap_line) - 1, BATCHES = 11, LONG_LINE_LENGTH = 700 };
+	/* Two completed taps, the press and tap after an hour, and the press with a long remark. */
+	enum { EARLIER_STEPS = 5, EXPECTED_STEPS = EARLIER_STEPS + BATCHES * TAPS_PER_BATCH };
+	char lines[TAPS_PER_BATCH * TAP_LENGTH + 1];
 	int i;
 	struct port_window_status status;
 	setenv("HALO2_PORT_WINDOW_KEY_SCRIPT", name, 1);
@@ -47,45 +52,32 @@ static void part_follow(void)
 	check("follow", "lines written an hour later are made at once, one that cannot be read said by its number",
 		play_on(1) == 4 && said("line 4 left out") == 1);
 	/* a remark longer than the reader's 511 letters, its end written later */
-	memset(lines, 'x', 700);
-	memcpy(lines, "+0 press space 3r # ", 20);
-	lines[700] = 0;
+	memset(lines, 'x', LONG_LINE_LENGTH);
+	memcpy(lines, prefix, sizeof(prefix) - 1);
+	lines[LONG_LINE_LENGTH] = 0;
 	add_line(name, lines);
 	check("follow", "a step with a long remark is left until its line is whole too", play_on(1) == 0);
 	add_line(name, " x\n");
 	check("follow", "and is one step then", play_on(1) == 3 && said(" left out: ") == 1);
-	/* Append 2200 taps in batches of 200. Let each batch finish so the
-	   script can reuse its 2048 step slots (window_script.c). */
-	for (i = 0; i < 2200; i++)
-		strcpy(lines + i * 13, "+0 tap space\n");
-	for (i = 0; i < 2200; i += 200)
+	/* Append more taps than the script has slots (2048 in window_script.c).
+	   Let each batch finish so the next can reuse those slots. */
+	for (i = 0; i < TAPS_PER_BATCH; i++)
+		strcpy(lines + i * TAP_LENGTH, tap_line);
+	for (i = 0; i < BATCHES; i++)
 	{
-		char end = lines[(i + 200) * 13];
-		lines[(i + 200) * 13] = 0;
-		add_line(name, lines + i * 13);
-		lines[(i + 200) * 13] = end;
+		add_line(name, lines);
 		play_on(15);
 	}
 	port_window_read_status(&status);
-	check("follow", "a script followed for an evening has no last place", status.key_script_steps == 2205 &&
-		status.key_script_made == 2205 && status.key_script_refused == 1);
+	check("follow", "a script followed for an evening has no last place", status.key_script_steps == EXPECTED_STEPS &&
+		status.key_script_made == EXPECTED_STEPS && status.key_script_refused == 1);
 	add_line(name, "+0 close\n+0 tap space\n");
 	check("follow", "its close is the window's", play_on(1) == 0 && interrupts == 1);
 	unlink(name);
 }
 
-/* Stand in for the game globals used by window_room.c. play() writes
-   the game state at offset 8 (1 campaign, 2 multiplayer, 3 menus).
-   The window sets QUIT at offset 0x49 to ask the game to leave a level. */
-static unsigned char options[0x200];
+#include "window_test_game.h"
 unsigned char *volatile test_options __asm__("?g_current_game@@3PAUs_current_game@@A") = options;
-unsigned char test_requests[0x54] __asm__("?main_globals@@3Us_main_globals@@A");
-#define QUIT test_requests[0x49]
-
-static void play(int state)
-{
-	memcpy(options + 8, &state, sizeof(state));
-}
 
 /* Checks that closing during a campaign level lets the game leave the level
    and save before the program ends. The window close and program quit events
@@ -94,7 +86,7 @@ static void part_close_level(void)
 {
 	struct port_window_status status;
 	setenv("HALO2_PORT_WINDOW_TITLE_RATE", "1", 1);
-	play(1);
+	play(CAMPAIGN);
 	play_on(2);
 	push_cross();
 	present();
@@ -106,7 +98,7 @@ static void part_close_level(void)
 		strstr(library.title, "saving your campaign") != NULL);
 	port_window_read_status(&status);
 	check("close", "and the status gives the title as it reads", strcmp(status.title, library.title) == 0);
-	play(3);
+	play(MENUS);
 	play_on(4);
 	check("close", "the menus stand while the save is written", !interrupts);
 	play_on(4);
@@ -116,7 +108,7 @@ static void part_close_level(void)
 
 static void part_close_twice(void)
 {
-	play(1);
+	play(CAMPAIGN);
 	play_on(1);
 	push_cross();
 	play_on(1);
@@ -128,9 +120,9 @@ static void part_close_twice(void)
 
 static void part_close_elsewhere(void)
 {
-	/* In the menus the game can close immediately. The split screen
+	/* In the menus the game can close immediately. The multiplayer
 	   and opening cases run in separate processes. */
-	play(3);
+	play(MENUS);
 	play_on(1);
 	push_cross();
 	present();
@@ -139,7 +131,7 @@ static void part_close_elsewhere(void)
 
 static void part_close_shared(void)
 {
-	play(2);
+	play(MULTIPLAYER);
 	play_on(1);
 	push_cross();
 	present();
@@ -150,7 +142,7 @@ static void part_close_shared(void)
    the game presents no new frame. */
 static void part_close_loading(void)
 {
-	play(3);
+	play(MENUS);
 	play_on(1);
 	push_cross();
 	pass(0.1);
@@ -178,7 +170,7 @@ static void part_sleep(void)
 	int i, turned = 0;
 	setenv("HALO2_PORT_WINDOW_TITLE_RATE", "1", 1);
 	setenv("HALO2_PORT_WINDOW_KEY_SCRIPT", name, 1);
-	play(1);
+	play(CAMPAIGN);
 	play_on(3);
 	port_window_read_status(&before);
 	pass(8 * 3600.0); /* (the clock of Windows goes on while the PC sleeps) */
@@ -204,7 +196,7 @@ static void part_sleep(void)
 	pass(8 * 3600.0);
 	play_on(3);
 	check("sleep", "asleep while a closed level is left: it goes on being left", !interrupts && QUIT == 1);
-	play(3);
+	play(MENUS);
 	play_on(1);
 	pass(8 * 3600.0);
 	play_on(3);

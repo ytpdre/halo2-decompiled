@@ -5,8 +5,11 @@
    environment, so the checks read the same on any host:
 
      PORT_WINDOW_TEST_DEVICES="2:Made-up card;4:Made-up processor"
-         a device for each part: its type's number and its name
-         (empty, or not set: a loader with drivers that give no device)
+         Separate devices with semicolons. Give each device a single type
+         digit, a colon and a name. The loader skips names shorter than 1
+         byte or longer than 255 bytes. It takes at most 32 devices.
+         An empty or unset variable gives a loader whose drivers report
+         no devices.
      PORT_WINDOW_TEST_LOADER=refuse   no instance (no driver to load)
      PORT_WINDOW_TEST_LOADER=fault    a driver that faults as it is asked
      PORT_WINDOW_TEST_LOADER=wait     a driver that never answers
@@ -22,7 +25,12 @@
 
 #define MOST 32
 
-static struct { uint32_t type; char name[256]; } made_up[MOST];
+struct made_up_device
+{
+	uint32_t type;
+	char name[256];
+};
+static struct made_up_device made_up[MOST];
 
 static uint32_t read_devices(void)
 {
@@ -57,25 +65,28 @@ VkResult PORT_VKAPI vkCreateInstance(const VkInstanceCreateInfo *info, const voi
 	return VK_SUCCESS;
 }
 
+/* Without a buffer, report the device count. Otherwise *count is
+   the capacity on entry and the number written on return. */
 VkResult PORT_VKAPI vkEnumeratePhysicalDevices(VkInstance instance, uint32_t *count, VkPhysicalDevice *devices)
 {
-	uint32_t there = read_devices(), i;
+	const uint32_t available_count = read_devices();
+	uint32_t i;
 	if (!devices)
 	{
-		*count = there;
+		*count = available_count;
 		return VK_SUCCESS;
 	}
-	for (i = 0; i < there && i < *count; i++)
+	for (i = 0; i < available_count && i < *count; i++)
 		devices[i] = (VkPhysicalDevice)&made_up[i];
-	if (*count < there)
-		return 5;       /* the specification's word for a list cut short */
-	*count = there;
+	if (*count < available_count)
+		return VK_INCOMPLETE;
+	*count = available_count;
 	return VK_SUCCESS;
 }
 
 void PORT_VKAPI vkGetPhysicalDeviceProperties(VkPhysicalDevice device, port_vk_physical_device_properties *properties)
 {
-	uint32_t at = (uint32_t)(((char *)device - (char *)made_up) / (long)sizeof(made_up[0]));
-	properties->deviceType = made_up[at].type;
-	memcpy(properties->deviceName, made_up[at].name, sizeof(made_up[at].name));
+	const struct made_up_device *record = (const struct made_up_device *)device;
+	properties->deviceType = record->type;
+	memcpy(properties->deviceName, record->name, sizeof(record->name));
 }

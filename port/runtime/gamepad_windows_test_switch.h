@@ -1,7 +1,16 @@
-/* port/runtime/gamepad_windows_test_switch.h: part of the Windows gamepad test
-   (gamepad_windows_test.cpp): Switch Pro Controllers, read by their own reports
-   (gamepad_reports.c, gamepad_nintendo.c). The stand-in has two, and behind
-   them the halves of gamepad_windows_test_halves.h, which begin alike. */
+/* port/runtime/gamepad_windows_test_switch.h
+
+   This part of gamepad_windows_test.cpp tests how gamepad_reports.c and
+   gamepad_nintendo.c handle Switch Pro Controllers through device reports.
+
+   Start with run_switch for wired and wireless startup, controls, stick
+   calibration, lamps and motors. run_switch_silent covers missing replies
+   and calibration data. run_switch_open checks a delay while opening a pad.
+   run_switch_end checks motor stops on exit and after a crash.
+
+   The first two stand-in pads are Pro Controllers. The Joy-Con and
+   charging grip tests in gamepad_windows_test_halves.h use the remaining
+   records and share the setup and input helpers here. */
 
 static fake_switch_pad *g_switch_pads;
 
@@ -77,6 +86,9 @@ static void switch_keys(int pad, unsigned keys)
 		Sleep(5);
 }
 
+/* Expected motor steps for the game's 16-bit speeds, on whole pads and halves. */
+enum { STEP_AT_0x1000 = 12, STEP_AT_0x2000 = 18, STEP_AT_0x4000 = 37, STEP_AT_0x8000 = 69 };
+
 static bool switch_motors_reach(int pad, long left, long right)
 {
 	DWORD start = GetTickCount();
@@ -85,14 +97,17 @@ static bool switch_motors_reach(int pad, long left, long right)
 	return g_switch_pads[pad].left_step == left && g_switch_pads[pad].right_step == right;
 }
 
-/* waits until one of a pad's counts has come so far */
+/* Waits until count reaches or exceeds wanted. Returns without reporting
+   an error if TEST_STANDS_STILL milliseconds pass first. */
 static void switch_count_reaches(const volatile long &count, long wanted)
 {
 	for (DWORD start = GetTickCount(); count < wanted && GetTickCount() - start < TEST_STANDS_STILL;)
 		Sleep(2);
 }
 
-/* waits until a pad's lamps are lit so */
+/* Waits for the pad to light the requested lamps. Each bit in lamps
+   represents one lamp. Returns true if the lit lamps match that mask
+   when the wait ends. */
 static bool switch_lamps_reach(int pad, long lamps)
 {
 	DWORD start = GetTickCount();
@@ -101,7 +116,10 @@ static bool switch_lamps_reach(int pad, long lamps)
 	return g_switch_pads[pad].lamps == lamps;
 }
 
-/* a stick's place as the kernel of a Linux PC gives it */
+/* Computes the expected stick value using the Linux kernel's scale.
+   The center maps to 0 and the two ends to -32767 and 32767.
+   Scale each side separately. A small adjustment keeps floating-point
+   roundoff from losing a whole step when the result is truncated. */
 static int switch_place(int value, const int ends[3])
 {
 	const double far = value > ends[1] ?
@@ -122,6 +140,23 @@ static const struct { unsigned key; unsigned short digital; int analog; } switch
 };
 enum { SWITCH_KEYS = sizeof(switch_game_keys) / sizeof(switch_game_keys[0]) };
 
+/* Returns true if the game reads the buttons expected for this row.
+   If the read fails or the buttons differ, prints the input bits and
+   the game's digital button bits. */
+static bool switch_key_matches(HANDLE pad, int i)
+{
+	if (read_state(pad) && buttons_are(switch_game_keys[i].digital, switch_game_keys[i].analog, 0xff))
+		return true;
+	printf("NOTE wrong for the keys %06x: digital %04x\n", switch_game_keys[i].key, g_state.Gamepad.wButtons);
+	return false;
+}
+
+/* Return true if the game sees every button released. */
+static bool switch_keys_released(HANDLE pad)
+{
+	return read_state(pad) && buttons_are(0, -1, 0);
+}
+
 /* Checks each key and direction as the game reads it, then checks
    that all are released. Short reports omit the edge buttons and use
    a single direction number, so they cannot show opposing directions. */
@@ -131,13 +166,28 @@ static bool switch_buttons(HANDLE pad, int number, bool shorter)
 	for (int i = 0; i < SWITCH_KEYS - (shorter ? 6 : 0); i++)
 	{
 		switch_keys(number, switch_game_keys[i].key);
-		if (read_state(pad) && buttons_are(switch_game_keys[i].digital, switch_game_keys[i].analog, 0xff))
-			continue;
-		printf("NOTE wrong for the keys %06x: digital %04x\n", switch_game_keys[i].key, g_state.Gamepad.wButtons);
-		good = false;
+		good = switch_key_matches(pad, i) && good;
 	}
 	switch_keys(number, 0);
-	return read_state(pad) && buttons_are(0, -1, 0) && good;
+	return switch_keys_released(pad) && good;
+}
+
+/* Give each stick axis a distinct 12-bit pattern for the scale check. */
+static void make_switch_positions(int value, int places[4])
+{
+	places[0] = value;
+	places[1] = 4095 - value;
+	places[2] = value ^ 0x555;
+	places[3] = value ^ 0xaaa;
+}
+
+/* Send all four positions on one pad. The two-half test sends two axes to each pad. */
+static void set_switch_positions(int number, int value, int places[4])
+{
+	make_switch_positions(value, places);
+	for (int i = 0; i < 4; i++)
+		g_switch_pads[number].place[i] = (unsigned short)places[i];
+	switch_keys(number, 0);
 }
 
 static bool switch_sticks(HANDLE pad, int number, const int ends[4][3])
@@ -146,10 +196,8 @@ static bool switch_sticks(HANDLE pad, int number, const int ends[4][3])
 	bool good = true;
 	for (int value = 0; value < 4096; value += 13)
 	{
-		const int places[4] = {value, 4095 - value, value ^ 0x555, value ^ 0xaaa};
-		for (int i = 0; i < 4; i++)
-			one.place[i] = (unsigned short)places[i];
-		switch_keys(number, 0);
+		int places[4];
+		set_switch_positions(number, value, places);
 		if (read_state(pad) && sticks_are(
 			switch_place(places[0], ends[0]), switch_place(places[1], ends[1]),
 			switch_place(places[2], ends[2]), switch_place(places[3], ends[3])))
@@ -178,13 +226,15 @@ static bool switch_pads_there(void *library)
    window for the pad that was plugged in */
 static void __cdecl away_and_back(void)
 {
-	port_gamepad_away(15);
+	port_gamepad_away(ALL_FOUR_PORTS);
 	port_gamepad_away(0);
 }
 
-/* a pad on a cable: it says nothing by itself. Gives the game's handle. The PC
-   has a hundred other input devices, and the player is away for a moment while
-   the pad is being opened */
+/* Checks startup, lamps, buttons and sticks on a wired pad. Returns the
+   game's handle or NULL if the game cannot open the first port.
+   The pad sends nothing until asked. The PC has a hundred other input
+   devices. The player briefly switches to another program while the
+   pad opens. */
 static HANDLE check_switch_start(void *library)
 {
 	fake_switch_pad &one = g_switch_pads[0];
@@ -215,15 +265,18 @@ static void check_switch_motors(HANDLE pad)
 	Sleep(300);
 	TEST_CHECK("XInputSetState", "it is sent nothing for its motors before the game asks for a rumble", one.motor_reports == 0 && one.asked == 4);
 	rumble(pad, 0xffff, 0x4000, &feedback);
-	TEST_CHECK("XInputSetState", "a rumble: the left motor at the left speed and the right one at the right", switch_motors_reach(0, 100, 37) &&
-		one.wrong == 0);
+	TEST_CHECK("XInputSetState", "a rumble: the left motor at the left speed and the right one at the right",
+		switch_motors_reach(0, 100, STEP_AT_0x4000) && one.wrong == 0);
 	const long before = one.motor_reports;
 	DWORD start = GetTickCount();
 	switch_count_reaches(one.motor_reports, before + 20);
 	const long times = one.motor_reports - before, most = (long)(GetTickCount() - start) / 50 + 1;
 	printf("NOTE a held speed was sent %ld times in %lu ms\n", times, GetTickCount() - start);
 	TEST_CHECK("XInputSetState", "held, it is sent again and again, 20 times a second at most", times >= 20 && times <= most);
-	static const struct { WORD speed; long step; } steps[] = {{0x0100, 1}, {0x1000, 12}, {0x2000, 18}, {0x8000, 69}, {0xc000, 87}, {0x00ff, 0}};
+	static const struct { WORD speed; long step; } steps[] = {
+		{0x0100, 1}, {0x1000, STEP_AT_0x1000}, {0x2000, STEP_AT_0x2000},
+		{0x8000, STEP_AT_0x8000}, {0xc000, 87}, {0x00ff, 0}
+	};
 	bool good = true;
 	for (unsigned i = 0; i < sizeof(steps) / sizeof(steps[0]); i++)
 	{
@@ -231,20 +284,23 @@ static void check_switch_motors(HANDLE pad)
 		good = switch_motors_reach(0, steps[i].step, 100) && good;
 	}
 	TEST_CHECK("XInputSetState", "a weaker one by the pad's own steps", good && one.wrong == 0);
-	port_gamepad_away(15);
+	port_gamepad_away(ALL_FOUR_PORTS);
 	TEST_CHECK("port_gamepad_away", "with another program in front the motors stand still", switch_motors_reach(0, 0, 0));
 	port_gamepad_away(0);
 	TEST_CHECK("port_gamepad_away", "and run again behind it", switch_motors_reach(0, 0, 100));
 	port_gamepad_stop_rumble();
 	TEST_CHECK("port_gamepad_stop_rumble", "stops both motors", switch_motors_reach(0, 0, 0) && one.wrong == 0);
-	/* (until none has come for a while, for as long as that takes) */
+	/* Wait for 700 milliseconds with no new motor reports. Stop waiting
+	   after TEST_STANDS_STILL milliseconds even if reports keep coming. */
 	long stops = -1;
 	for (start = GetTickCount(); one.motor_reports != stops && GetTickCount() - start < TEST_STANDS_STILL; Sleep(700))
 		stops = one.motor_reports;
 	TEST_CHECK("XInputSetState", "a stop is sent a few times and no more", one.motor_reports == stops && one.asked == 4);
 }
 
-/* one without a cable, whose player has measured the right stick alone */
+/* Checks wireless startup, lamps, buttons, sticks and motors. The player
+   calibrates only the right stick. After the pad disconnects with its
+   motors running, it must regain its port and lamps with the motors off. */
 static void check_switch_wireless()
 {
 	static XINPUT_FEEDBACK feedback;
@@ -264,12 +320,14 @@ static void check_switch_wireless()
 	HANDLE pad = open_port(1);
 	if (!pad)
 		return;
-	const int ends[4][3] = {{620, 2101, 3490}, {555, 1987, 3333}, {410, 2011, 3777}, {401, 2077, 3696}};
+	int ends[4][3];
+	for (int axis = 0; axis < 4; axis++)
+		memcpy(ends[axis], axis < 2 ? switch_ends[axis] : switch_player[axis], sizeof(ends[axis]));
 	TEST_CHECK("XInputGetState", "its keys", switch_buttons(pad, 1, false));
 	TEST_CHECK("XInputGetState", "its left stick by the maker's measures and its right one by the player's", switch_sticks(pad, 1, ends));
 	rumble(pad, 0x2000, 0x1000, &feedback);
-	TEST_CHECK("XInputSetState", "its motors run, and the other pad's do not", switch_motors_reach(1, 18, 12) && two.wrong == 0 &&
-		one.left_step == 0 && one.right_step == 0);
+	TEST_CHECK("XInputSetState", "its motors run, and the other pad's do not",
+		switch_motors_reach(1, STEP_AT_0x2000, STEP_AT_0x1000) && two.wrong == 0 && one.left_step == 0 && one.right_step == 0);
 	/* switched off while they run, and on again */
 	XInputClose(pad);
 	switch_pad_out(1);
@@ -342,7 +400,9 @@ static void check_answering_pad_gets_a_port()
 	changes_are(0, 1);
 }
 
-/* Check that each unanswered wireless command gets three attempts. */
+/* Check the total number of startup commands sent to a silent wireless
+   pad. Four commands with three attempts each give 12 in all. The
+   counter combines the attempts for all four commands. */
 static void check_wireless_commands_get_three_attempts()
 {
 	fake_switch_pad &two = g_switch_pads[1];
@@ -384,22 +444,23 @@ static void check_motors_run_without_replies(HANDLE pad)
 	static XINPUT_FEEDBACK feedback;
 	fake_switch_pad &two = g_switch_pads[1];
 	rumble(pad, 0x8000, 0x4000, &feedback);
-	TEST_CHECK("XInputSetState", "and its motors run all the same", switch_motors_reach(1, 69, 37) && two.wrong == 0);
+	TEST_CHECK("XInputSetState", "and its motors run all the same",
+		switch_motors_reach(1, STEP_AT_0x8000, STEP_AT_0x4000) && two.wrong == 0);
 	rumble(pad, 0, 0, &feedback);
 	switch_motors_reach(1, 0, 0);
 }
 
-/* Check that short reports give positive values for up and right.
-   Each 12-bit position occupies the high bits of a 16-bit word, without calibration. */
+/* Check that the game reads up and right as positive from short reports.
+   The stand-in shifts each 12-bit position into the high bits of a
+   16-bit word and reverses Y because the report counts down as positive.
+   The game reads these positions without stick calibration. */
 static void check_short_reports_give_stick_positions(HANDLE pad, int number)
 {
 	bool good = true;
 	for (int value = 0; value < 4096; value += 65)
 	{
-		const int places[4] = {value, 4095 - value, value ^ 0x555, value ^ 0xaaa};
-		for (int i = 0; i < 4; i++)
-			g_switch_pads[number].place[i] = (unsigned short)places[i];
-		switch_keys(number, 0);
+		int places[4];
+		set_switch_positions(number, value, places);
 		good = read_state(pad) && sticks_are(
 			places[0] * 16 - 32768, places[1] * 16 - 32768,
 			places[2] * 16 - 32768, places[3] * 16 - 32768) && good;
@@ -408,7 +469,7 @@ static void check_short_reports_give_stick_positions(HANDLE pad, int number)
 }
 
 /* Test a wireless pad that sends short reports but answers no commands. */
-static void check_wireless_without_orders()
+static void check_wireless_without_replies()
 {
 	check_wireless_commands_get_three_attempts();
 	HANDLE pad = check_first_press_gets_a_port();
@@ -495,7 +556,7 @@ static int run_switch_silent(const char *, void *library)
 		return 1;
 	check_silent_pad_waits_for_a_port();
 	check_answering_pad_gets_a_port();
-	check_wireless_without_orders();
+	check_wireless_without_replies();
 	check_reporting_pad_skips_greeting();
 
 	HANDLE pad = check_read_only_pad_uses_common_measures();
@@ -537,16 +598,19 @@ static volatile long g_switch_over;
 
 static void switch_end_checks()
 {
+	/* Shutdown sends a stop and five repeats. A regular stop may already be on its way. */
+	enum { SWITCH_STOP_REPORTS = 1 + 5 };
 	for (int i = 0; i < 2; i++)
 		printf("NOTE pad %d: %ld reports, %ld wrong, %s, sent back to short reports %ld times\n", i, g_switch_pads[i].writes, g_switch_pads[i].wrong,
 			g_switch_pads[i].full ? "full" : "short", g_switch_pads[i].shortened);
 	const char *const call = g_switch_crash ? "port_windows_gamepads_motors_off" : "port_gamepad_stop_rumble";
 	TEST_CHECK(call, g_switch_crash ? "the crash report stops a Switch pad's motors before the program ends" :
 		"the program's end stops a Switch pad's motors", g_switch_pads[0].left_step == 0 && g_switch_pads[0].right_step == 0 &&
-		g_switch_pads[1].left_step == 0 && g_switch_pads[1].right_step == 0);
+		g_switch_pads[1].left_step == 0 && g_switch_pads[1].right_step == 0 &&
+		g_switch_pads[0].stop_reports >= SWITCH_STOP_REPORTS && g_switch_pads[1].stop_reports >= SWITCH_STOP_REPORTS);
 	TEST_CHECK(call, "one without a cable is told to go back to its short reports, and nothing of what they were sent was wrong",
 		g_switch_pads[1].shortened == 1 && !g_switch_pads[1].full && g_switch_pads[0].full && g_switch_pads[0].wrong == 0 && g_switch_pads[1].wrong == 0);
-	printf("done %s\n", test_failures ? "with failures" : "ok");
+	test_done();
 	_flushall();
 }
 
@@ -588,11 +652,13 @@ static int run_switch_end(const char *mode, void *library)
 		rumble(pads[0], 0x8000, 0x8000, &first);
 		rumble(pads[1], 0x8000, 0x8000, &second);
 	}
-	TEST_CHECK("XInputSetState", "both pads' motors run", pads[0] && pads[1] && switch_motors_reach(0, 69, 69) && switch_motors_reach(1, 69, 69));
+	TEST_CHECK("XInputSetState", "both pads' motors run", pads[0] && pads[1] &&
+		switch_motors_reach(0, STEP_AT_0x8000, STEP_AT_0x8000) && switch_motors_reach(1, STEP_AT_0x8000, STEP_AT_0x8000));
 	if (!g_switch_crash)
 		return 0;
 	*heard = switch_heard;
 	_flushall();
+	/* Write to an invalid address to trigger the crash handler. */
 	*(volatile int *)16 = 1;
 	return 1;
 }

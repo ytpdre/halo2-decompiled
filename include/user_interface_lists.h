@@ -37,8 +37,8 @@ enum e_actions_screen_mode
    different count.
    bind_item_row fills one row widget with the texts and pictures of the choice that it shows now. The widget's
    datum index identifies that choice's record in the pool. The record can hold the choice itself, whose number
-   can differ from the record's place in the pool. The second argument is the row's skin index, which all these
-   lists ignore.
+   can differ from the record's place in the pool. The list's skin supplies its scroll arrows and row animations.
+   The second argument is the index of that skin. All these lists ignore it.
    When the player activates a row, handler calls handle_item with the button event as a controller reference and
    a pointer to a copy of the row's datum index. user_flags selects controllers by bit.
    The original shares identical methods between lists (user_interface_list_methods.cpp). */
@@ -322,7 +322,8 @@ class c_saved_variant_menu : public c_ui_item_list
 public:
 	c_saved_variant_menu(word user_flags);
 
-	/* Commits pending edits and restores the last variant for a lobby selection. */
+	/* Fills the list and commits pending edits. For lobby selection, it focuses the last
+	   variant chosen if that variant still appears in the list. */
 	virtual void initialize();
 	/* Rebuilds the list when editing ends or the player confirms deletion of an unreadable variant. */
 	virtual void update_tree();
@@ -377,12 +378,13 @@ public:
 
 	c_ui_list_entry items[k_voice_mask_count];
 	bool saves_on_selection;  /* Pause menus save the profile as soon as the player chooses. */
-	byte unknown189[0x18c - 0x189];
+	byte padding[0x18c - 0x189];
 	c_list_item_handler handler;
 };
 
 /* Where other players' voices play. Automatic can send radio chat to the headset while nearby voices
-   come from their positions on the speakers. The other choices force speakers, force the headset or turn voice off. */
+   come from their positions on the speakers. The other choices force speakers, force the headset or turn voice off.
+   The list takes its name from the pool label "voice through tv list". */
 class c_voice_through_tv_list : public c_ui_item_list
 {
 public:
@@ -398,7 +400,7 @@ public:
 
 	c_ui_list_entry items[k_voice_output_count];
 	bool saves_on_selection;  /* Pause menus save the profile as soon as the player chooses. */
-	byte unknown289[0x28c - 0x289];
+	byte padding[0x28c - 0x289];
 	c_list_item_handler handler;
 };
 
@@ -416,7 +418,7 @@ public:
 
 	c_ui_list_entry items[k_stick_layout_count];
 	bool saves_on_selection;  /* Pause menus save the profile as soon as the player chooses. */
-	byte unknown289[0x28c - 0x289];
+	byte padding[0x28c - 0x289];
 	c_list_item_handler handler;
 };
 
@@ -436,7 +438,7 @@ public:
 
 	c_ui_list_entry items[k_visible_row_count];
 	bool saves_on_selection;  /* Pause menus save the profile as soon as the player chooses. */
-	byte unknown289[0x28c - 0x289];
+	byte padding[0x28c - 0x289];
 	c_list_item_handler handler;
 };
 
@@ -454,7 +456,7 @@ public:
 
 	c_ui_list_entry items[k_setting_row_count];
 	bool saves_on_selection;  /* Pause menus save the profile as soon as the player chooses. */
-	byte unknown189[0x18c - 0x189];
+	byte padding[0x18c - 0x189];
 	c_list_item_handler handler;
 };
 
@@ -472,7 +474,7 @@ public:
 
 	c_ui_list_entry items[k_button_layout_count];
 	bool saves_on_selection;  /* Pause menus save the profile as soon as the player chooses. */
-	byte unknown289[0x28c - 0x289];
+	byte padding[0x28c - 0x289];
 	c_list_item_handler handler;
 };
 
@@ -490,7 +492,7 @@ public:
 
 	c_ui_list_entry items[k_setting_row_count];
 	bool saves_on_selection;  /* Pause menus save the profile as soon as the player chooses. */
-	byte unknown189[0x18c - 0x189];
+	byte padding[0x18c - 0x189];
 	c_list_item_handler handler;
 };
 
@@ -508,7 +510,7 @@ public:
 
 	c_ui_list_entry items[k_setting_row_count];
 	bool saves_on_selection;  /* Pause menus save the profile as soon as the player chooses. */
-	byte unknown189[0x18c - 0x189];
+	byte padding[0x18c - 0x189];
 	c_list_item_handler handler;
 };
 
@@ -633,12 +635,12 @@ public:
 	virtual screen_load_proc get_load_proc() = 0;
 
 	bool restore_on_back;
-	byte unknown615[3];
+	byte padding[3];
 	/* a s_player_profile_settings */
 	dword settings[sizeof(s_player_profile_settings) / sizeof(dword)];
 };
 
-/* The player color screen. index says which of the four colors it edits. */
+/* The player color screen. color_slot_index says which of the four colors it edits. */
 class c_player_color_screen : public c_profile_setting_screen
 {
 public:
@@ -651,7 +653,7 @@ public:
 	virtual screen_load_proc get_load_proc();
 
 	c_choose_player_color_list list;
-	long index;
+	long color_slot_index;
 };
 
 /* The available images for the foreground or background of the profile's emblem. */
@@ -722,7 +724,7 @@ public:
 };
 
 /* The multiplayer pause menu always offers Quit, Settings and Handicap. Game rules can add Change Teams.
-   The leader can set privacy in a network game and end the game outside matchmaking. */
+   Players on the leader's console also get Squad Privacy in a network game and End Game outside matchmaking. */
 class c_mp_pause_game_list : public c_ui_item_list
 {
 public:
@@ -761,11 +763,11 @@ public:
 	c_list_item_handler handler;
 	/* set for the difficulty of a squad's campaign, clear for the solo campaign */
 	bool is_for_squad;
-	bool unknown_2a1;  /* Set to false when the menu opens. */
+	bool unused_2a1;  /* Set to false when the menu opens. */
 };
 
-/* The multiplayer map list preloads map pictures. Downloaded maps appear once a signed-in player
-   has reached the last campaign level. */
+/* The multiplayer map list preloads map pictures. Downloaded maps appear when a signed-in player's
+   profile records the last campaign level as finished or when the campaign has no levels. */
 class c_custom_game_maps_list : public c_ui_item_list
 {
 public:
@@ -773,7 +775,8 @@ public:
 
 	c_custom_game_maps_list(word user_flags);
 
-	/* Restores the previous map unless the player just chose a variant. */
+	/* Tries to restore the previous map even after a variant choice. The screen sets
+	   follows_variant_choice later in on_loaded. */
 	virtual void initialize();
 	virtual void *get_item_data() { return items; }
 	virtual long get_item_count() { return NUMBEROF(items); }
@@ -783,13 +786,15 @@ public:
 	void select_last_map();
 
 	c_ui_list_entry items[k_visible_row_count];
-	/* After variant selection, choosing a map returns without setting the squad's map. */
+	/* After variant selection, choosing a map requests a return to screen 0xb4.
+	   No screen here has that ID. The list stays open and the squad's map stays unchanged. */
 	bool follows_variant_choice;
 	c_list_item_handler handler;
 };
 
-/* The campaign menu lists levels through the first one no signed-in player has reached.
-   Squad play starts at the first cooperative level. */
+/* The campaign menu lists levels through the one after the furthest level any signed-in player
+   has finished. Squad play starts at the first cooperative level and always offers at least that level
+   if it exists. */
 class c_campaign_level_handles_list : public c_ui_item_list
 {
 public:
@@ -817,7 +822,7 @@ public:
 };
 
 /* The game type menu omits Juggernaut and Territories when online play is required.
-   With no mode selected it chooses the squad's variant. */
+   With all three mode flags clear, it opens a submenu where the player chooses the squad's variant. */
 class c_game_engine_variant_category_list : public c_ui_item_list
 {
 public:
@@ -835,7 +840,7 @@ public:
 	void select_variant_engine();
 
 	c_ui_list_entry items[k_visible_row_count];
-	bool edit_settings;  /* Opens the editor for the chosen type. */
+	bool edit_settings;  /* Opens the list of variants of the chosen game type in edit mode. */
 	bool create;  /* Creates a file and asks for a name. */
 	bool chooses_map_next;  /* A variant choice leads to the map list. */
 	c_list_item_handler handler;
@@ -936,7 +941,8 @@ public:
 };
 
 /* Campaign loading waits for the map, a full progress bar and the pause after the menu music.
-   A load failure or an open dialog makes the screen request a return once. */
+   A load failure or a dialog that is open or queued on a dialog or submenu channel makes the screen
+   request a return once. */
 class c_campaign_loading_screen : public c_ui_screen
 {
 public:
@@ -951,7 +957,8 @@ public:
 
 	/* Only _campaign_loading_chosen_map starts the selected map. */
 	long loading_mode;
-	/* A load failure or an open dialog requests a return only once. */
+	/* Records whether the screen has already requested a return after a load failure
+	   or because a dialog is open or queued. */
 	bool has_requested_return;
 };
 

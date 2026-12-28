@@ -1,5 +1,6 @@
-"""port/winplay/script_threads.py: the threads of the level's scripts, read while a run goes (--scripts).
+"""Sample the level's script threads while the game runs (--scripts).
 
+Start with ScriptReader.poll_and_sample for sampling, newest for the threads the player uses and write for the report.
 WindowsSampler from port/link.py reads the running process through the Watcher without stopping it.
 Each sample shows the script, sleep state and stack frames of each thread, innermost first. The innermost
 expression shows what a waiting thread tests. After FAULTS_MOST reader faults, sampling stops and the run continues."""
@@ -47,7 +48,6 @@ def script_expression(code, t):
     return head + ("[" + ", ".join(script_expression(code, a) for a in arguments) + "]" if arguments else "")
 
 
-
 def whole_frame(frame):
     """A frame of linker/scripts.py's Thread at its full length: (kind, number, evaluator, expression), None for what this
     kind does not have."""
@@ -65,7 +65,7 @@ class ScriptReader:
             if places and hasattr(link, "WindowsPlaceRequests") else None
         self.sampler = link.WindowsSampler(Path(map_file), every, None, (), link.ScriptBodies(None) if bodies else None,
                                            **({"requests": self.requests} if self.requests else {}))
-        self.moved = False          # whether the sampler knows where the image is
+        self.base_set = False       # whether the sampler knows where the image is
         self.faults, self.fault = 0, None
         self.shown = {}             # the live table's threads: what was last written of each
         self.drop(live)             # (a run started again begins its rows again)
@@ -96,15 +96,15 @@ class ScriptReader:
             self.fault = told_fault(e)
             return False
 
-    def poll(self, watcher, now, second):
+    def poll_and_sample(self, watcher, second):
         """Collect any pending thread locations, then sample if due.
         The monotonic clock sets the interval. The run's elapsed time, second, dates the sample."""
         s = self.sampler
         if not s.script_addrs or watcher is None or watcher.mem is None or self.faults >= FAULTS_MOST:
             return
-        if not self.moved:
+        if not self.base_set:
             s.at(watcher.base)
-            self.moved = True
+            self.base_set = True
         if self.requests:           # (the answer to the request that is out, before a new read)
             self.guarded(lambda: s.poll(watcher.pid))
         if not s.due(time.monotonic()):
@@ -187,8 +187,9 @@ class ScriptReader:
         return game_time
 
     def spans(self):
-        """Returns when each script thread was first and last seen and how often it appeared in the samples.
-        Each thread ID and script index pair gives [script, kind, first second, last second, sample count]."""
+        """Return one row for each pair of thread ID and script index, sorted by first second and then script index.
+        Each row is [script, kind, first second, last second, sample count]. The thread ID groups
+        the samples but does not appear in the row."""
         seen = {}
         for sample in self.sampler.samples:
             second, *_ = sample
@@ -202,7 +203,8 @@ class ScriptReader:
         return sorted(seen.values(), key=begun)
 
     def write(self, run_dir):
-        """The tables, as port/link.py writes them; and the report's part."""
+        """Write the sample tables with port/link.py and return the script thread summary for the report.
+        With no samples, return the reader's settings and status without writing tables."""
         s = self.sampler
         got = {"every": self.every, "reads": len(s.samples), "problem": self.problem, "faults": self.faults,
                "fault": self.fault, "bodies": s.bodies is not None}

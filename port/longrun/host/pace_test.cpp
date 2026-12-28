@@ -1,24 +1,17 @@
-/* port/longrun/host/pace_test.cpp: the frames' pace while the count of
-   vertical blanks comes round (test.py starts it just below 2^32): frames
-   that take 0 to 60 ms at the game's pace of two blanks a frame, a late one
-   shown at once. A hand-over that never comes back ends the program by its
-   alarm, and one that lasts longer than twice the pace fails, but for the time
-   in which a busy PC had no processor for it or for the blanks' thread. With an argument the program stops itself instead, as a PC's sleep
-   stops the game, and says how many blanks come at once when it goes on.
-   LONGRUN_SEED, for a run by hand, gives the frames other lengths. */
+/* This program checks frame timing as the vertical blank count wraps around.
+   test.py starts the count just below 2^32. Frames take 0 to 60 ms to prepare.
+   The game allows two blanks per frame and shows a late frame at once.
+   The test fails if D3DDevice_Swap takes more than four blanks after subtracting
+   time that either the caller or the vertical blank thread waits for a processor.
+   A 120-second alarm ends the program if the frame loop hangs.
+   With an argument, the program stops itself as a sleeping PC stops the game.
+   It reports how many blanks arrive in the first 0.2 seconds after it resumes.
+   Set LONGRUN_SEED to try other frame lengths in a manual run. */
 #include "test.h"
 
-extern "C" int __cdecl usleep(unsigned);
 extern "C" unsigned __cdecl alarm(unsigned);
 extern "C" int __cdecl raise(int);
-extern "C" char *__cdecl getenv(char const *);
-extern "C" int __cdecl atoi(char const *);
-
 extern "C" int __cdecl gettid(void);
-extern "C" void *__cdecl fopen(char const *, char const *);
-extern "C" int __cdecl fclose(void *);
-extern "C" int __cdecl fscanf(void *, char const *, ...);
-extern "C" int __cdecl sprintf(char *, char const *, ...);
 
 static volatile long blanks;
 static volatile int blanks_thread;
@@ -32,6 +25,7 @@ static void __cdecl blank(D3DVBLANKDATA *)
 /* how many blanks' time a thread has been ready to run so far and had no processor */
 static double kept_waiting(int thread)
 {
+	const double blanks_per_second = 60.0, nanoseconds_per_second = 1e9;
 	char name[64];
 	unsigned __int64 ran = 0, waited = 0;
 	sprintf(name, "/proc/self/task/%d/schedstat", thread);
@@ -41,7 +35,7 @@ static double kept_waiting(int thread)
 		fscanf(times, "%llu %llu", &ran, &waited);
 		fclose(times);
 	}
-	return (double)(__int64)waited * 60e-9;
+	return (double)(__int64)waited * (blanks_per_second / nanoseconds_per_second);
 }
 
 int main(int count, char **)

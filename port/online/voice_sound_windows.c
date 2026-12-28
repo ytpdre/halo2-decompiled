@@ -1,7 +1,11 @@
-/* port: the sound headset's microphone and earpiece on Windows (voice_sound.h,
-   "the host's own sound"): the system's default devices, through the wave calls
-   of its multimedia library. voice_sound.c has the headset itself, and
-   voice_sound_posix.c does the same for a POSIX desktop.
+/* port: This file records and plays headset sound on Windows through
+   the multimedia library's wave calls to the system's default devices
+   (voice_sound.h, "the host's own sound"). voice_sound.c has the headset
+   itself. voice_sound_posix.c handles the devices on a POSIX desktop.
+
+   Start with port_voice_device_read or port_voice_device_write to follow
+   one block of sound. Both use wave_try_open to get the first device
+   and to replace one that fails.
 
    The runtime's host layer loads the library and finds its calls
    (port_host_wave_calls, port/runtime/host_wave.h; the sound device's output
@@ -59,10 +63,12 @@ static int wave_library(void)
 #define BLOCK PORT_VOICE_CODEC_SAMPLES
 #define RECORD_BLOCKS 4
 #define PLAY_BLOCKS 3                  /* 60 ms ahead */
-#define WAVE_BLOCKS 4
+#define WAVE_BLOCKS (RECORD_BLOCKS > PLAY_BLOCKS ? RECORD_BLOCKS : PLAY_BLOCKS)
 #define WAVE_PATIENCE 2000             /* milliseconds without a mark before a device has failed */
+#define WAVE_POLL_MS 2                 /* time between checks of a block's flags */
 #define WAVE_LOOK 50                   /* the most one look counts for: a PC's sleep is not patience used */
 #define WAVE_AGAIN 2000                /* milliseconds from one try for a device to the next */
+#define WAVE_MAX_DELAY_BLOCKS 10       /* reset the clock beyond this delay while the device is missing */
 #define WAVE_BLOCK_TIME (BLOCK * 1000 / PORT_VOICE_CODEC_RATE)
 
 /* what the system works on: the opened device and its blocks */
@@ -97,8 +103,10 @@ static void wave_pause(int milliseconds)
 	nanosleep(&pause, NULL);
 }
 
-/* waits until the block's flags, under the mask, are as wanted; 0, or -1
-   when they are not after the patience */
+/* Waits for the masked flags to equal wanted. Returns 0 on a match
+   or -1 after WAVE_PATIENCE milliseconds of waiting. Each check counts
+   at most WAVE_LOOK milliseconds so a sleeping PC does not use up
+   the timeout. */
 static int wave_wait(const struct port_wave_block *block, unsigned long mask, unsigned long wanted)
 {
 	unsigned int waited = 0, before = port_net_milliseconds();
@@ -107,7 +115,7 @@ static int wave_wait(const struct port_wave_block *block, unsigned long mask, un
 		unsigned int now;
 		if (waited >= WAVE_PATIENCE)
 			return -1;
-		wave_pause(2);
+		wave_pause(WAVE_POLL_MS);
 		now = port_net_milliseconds();
 		waited += now - before < WAVE_LOOK ? now - before : WAVE_LOOK;
 		before = now;
@@ -115,8 +123,10 @@ static int wave_wait(const struct port_wave_block *block, unsigned long mask, un
 	return 0;
 }
 
-/* every block asked back at once and let go, and the device closed. The system
-   may still write to a block that it keeps, so the memory is then left to it */
+/* Asks for all the blocks back at once, releases each prepared block
+   and tries to close the device. If a block times out or the close fails,
+   the whole stream stays allocated. The system may still write to a
+   block it keeps. */
 static void wave_stream_close(struct wave_stream *stream, int record)
 {
 	int i, kept = 0;
@@ -130,7 +140,7 @@ static void wave_stream_close(struct wave_stream *stream, int record)
 		if (!(wave_flags(block) & PORT_WAVE_PREPARED))
 			continue;
 		/* after one block times out, no more are waited for */
-		if ((wave_flags(block) & PORT_WAVE_OUT) && (kept || wave_wait(block, PORT_WAVE_OUT, 0)))
+		if ((wave_flags(block) & PORT_WAVE_IN_QUEUE) && (kept || wave_wait(block, PORT_WAVE_IN_QUEUE, 0)))
 			kept = 1;
 		if (record)
 			wave->in_unprepare(stream->device, block, sizeof(*block));
@@ -152,7 +162,7 @@ static struct wave_stream *wave_stream_open(int record)
 	if (!stream)
 		return NULL;
 	memset(&format, 0, sizeof(format));
-	format.kind = 1;
+	format.kind = PORT_WAVE_PLAIN;
 	format.channels = 1;
 	format.rate = PORT_VOICE_CODEC_RATE;
 	format.bytes_a_second = PORT_VOICE_CODEC_RATE * 2;
@@ -193,12 +203,13 @@ static void wave_lost(struct port_voice_device *device)
 	port_voice_device_tell(device->record, port_voice_device_lost, &device->told);
 }
 
-/* asks for a device when it is time to: 1 with one, else 0 after the time of one
-   block. The headset's own thread asks, the first time too: a wireless headset
+/* Tries to open the device when due and returns 1 on success. Otherwise
+   it waits until the next block is due, if necessary, and returns 0.
+   The headset's own thread asks, the first time too: a wireless headset
    that changes over to its microphone holds the open up for seconds, and the
    game's thread must not wait for that. After a loss the first ask is two seconds
    later, as between any two */
-static int wave_none(struct port_voice_device *device)
+static int wave_try_open(struct port_voice_device *device)
 {
 	unsigned int now = port_net_milliseconds();
 	if (!device->tried || now - device->asked >= WAVE_AGAIN)
@@ -217,7 +228,7 @@ static int wave_none(struct port_voice_device *device)
 	}
 	/* the blocks keep their pace, unless this thread was held far longer */
 	device->due += WAVE_BLOCK_TIME;
-	if ((int)(device->due - now) < -10 * WAVE_BLOCK_TIME)
+	if ((int)(device->due - now) < -WAVE_MAX_DELAY_BLOCKS * WAVE_BLOCK_TIME)
 		device->due = now;
 	while ((int)(device->due - now) > 0)
 	{
@@ -228,7 +239,7 @@ static int wave_none(struct port_voice_device *device)
 }
 
 /* Allocates the headset's recording or playback device. The first block
-   tries to open the system's default device through wave_none. */
+   tries to open the system's default device through wave_try_open. */
 struct port_voice_device *port_voice_device_open(int record, const char *what)
 {
 	struct port_voice_device *device;
@@ -245,12 +256,12 @@ struct port_voice_device *port_voice_device_open(int record, const char *what)
 
 int port_voice_device_read(struct port_voice_device *device, short *samples, int count)
 {
-	struct wave_stream *stream = device->stream;
+	struct wave_stream *stream;
 	struct port_wave_block *block;
 	unsigned long recorded;
 	if (!device->record || count != BLOCK)
 		return -1;
-	if (stream || wave_none(device))
+	if (device->stream || wave_try_open(device))
 	{
 		stream = device->stream;
 		block = &stream->blocks[stream->next];
@@ -275,16 +286,16 @@ int port_voice_device_read(struct port_voice_device *device, short *samples, int
 
 int port_voice_device_write(struct port_voice_device *device, const short *samples, int count)
 {
-	struct wave_stream *stream = device->stream;
+	struct wave_stream *stream;
 	struct port_wave_block *block;
 	if (device->record || count != BLOCK)
 		return -1;
-	if (!stream && !wave_none(device))
+	if (!device->stream && !wave_try_open(device))
 		return 0;
 	stream = device->stream;
 	block = &stream->blocks[stream->next];
 	/* a block that was handed over comes back with the mark */
-	if (!wave_wait(block, PORT_WAVE_OUT, 0))
+	if (!wave_wait(block, PORT_WAVE_IN_QUEUE, 0))
 	{
 		memcpy(stream->samples[stream->next], samples, sizeof(stream->samples[0]));
 		if (((wave_flags(block) & PORT_WAVE_PREPARED) || !wave->out_prepare(stream->device, block, sizeof(*block))) &&

@@ -16,27 +16,31 @@ import subprocess
 
 
 def callers_prefix():
-    """The Wine folder that programs start in without a word on it"""
+    """Return the caller's Wine prefix as a Path.
+    Use WINEPREFIX if set and nonempty. Otherwise use ~/.wine."""
     return pathlib.Path(os.environ.get("WINEPREFIX") or os.path.expanduser("~/.wine"))
 
 
-def own_prefix(of, folder):
-    """A Wine folder for one test: the registry of OF copied, its drive C: linked. It has a Wine server of its own"""
-    of, folder = pathlib.Path(of), pathlib.Path(folder)
-    shutil.rmtree(folder, ignore_errors=True)
-    (folder / "dosdevices").mkdir(parents=True)
+def own_prefix(source, destination):
+    """Replace the destination folder with a Wine prefix for one test and return its path.
+    The test has its own copy of the source registry and its own Wine server.
+    A link lets it share the source prefix's drive C:."""
+    source, destination = pathlib.Path(source), pathlib.Path(destination)
+    shutil.rmtree(destination, ignore_errors=True)
+    (destination / "dosdevices").mkdir(parents=True)
     for name in ("system.reg", "user.reg", "userdef.reg", ".update-timestamp"):
-        shutil.copy2(of / name, folder / name)
-    (folder / "drive_c").symlink_to((of / "drive_c").resolve())
-    (folder / "dosdevices" / "c:").symlink_to("../drive_c")
-    (folder / "dosdevices" / "z:").symlink_to("/")
-    return folder
+        shutil.copy2(source / name, destination / name)
+    (destination / "drive_c").symlink_to((source / "drive_c").resolve())
+    (destination / "dosdevices" / "c:").symlink_to("../drive_c")
+    (destination / "dosdevices" / "z:").symlink_to("/")
+    return destination
 
 
 @contextlib.contextmanager
 def kept_up(wine, env):
-    """Keeps the server of ENV's folder there from the first program to the last. A server that starts anew starts Windows's
-    services with it, and they are programs too"""
+    """Keep the Wine server for the prefix in env running throughout the test.
+    Restarting the server also starts Windows services. These extra programs
+    can change the display readings."""
     with subprocess.Popen([wine, "cmd", "/c", "pause"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL) as waits:
         waits.stdout.read(1)        # (it asks for a key: the services are there)

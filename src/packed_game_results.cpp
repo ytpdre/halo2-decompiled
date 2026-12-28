@@ -22,7 +22,8 @@ enum
 	k_packed_medal_capacity = 48,
 	k_packed_damage_category_capacity = 64,
 	k_packed_damage_category_statistic_capacity = 16,
-	// The upload copies more counters than the record reserves for one category.
+	// The upload copies 45 shorts starting at the first of seven counters.
+	// The destination reserves space for only 16 shorts per category.
 	k_packed_damage_category_copy_count = 45
 };
 
@@ -48,6 +49,8 @@ struct s_result_name
 	dword words[sizeof(((s_player_profile *)0)->name) / sizeof(dword)];
 };
 
+// The upload skips menu setting 0x0e and the bytes up to setting 0x0f.
+// What 0x0e controls is unknown.
 struct s_vr_source
 {
 	long variant_header;
@@ -57,12 +60,12 @@ struct s_vr_source
 	long round_limit;
 	long score_limit;
 	long round_time_limit;
-	byte unknown58[0x74 - 0x58];
+	byte skipped_menu_setting_0e_and_gap[0x74 - 0x58];
 	long menu_setting_0f;                      /* 0 through 16, default 16. What it sets is unknown. */
 	long living_player_limit;
 	long starting_lives;
 	long respawn_time;
-	byte unknown84[0xd4 - 0x84];
+	byte skipped_respawn_shield_team_and_vehicle_settings[0xd4 - 0x84];
 	byte map_pickup_palette;
 	byte weapon_respawn_rate;
 	byte primary_starting_weapon;
@@ -141,13 +144,14 @@ struct s_pgd_source
 	short score;
 };
 
-// The upload copies these blocks of s_player_profile whole, including the 16-byte gamertag.
+// The upload copies the 16-byte gamertag and the furthest levels at each difficulty.
+// It skips the last campaign level and last playlist between them.
 struct s_ppr_source
 {
-	byte unknown00[8];
+	byte skipped_profile_header[8];  // Includes the profile flags.
 	s_result_name name;
 	s_result_gamertag gamertag;
-	byte unknown58[0xec - 0x58];
+	byte skipped_campaign_and_playlist_settings[0xec - 0x58];
 	s_result_campaign_levels furthest_levels;
 	s_con_source controller_settings;
 	byte unknown104[0x118 - 0x104];
@@ -276,10 +280,11 @@ CHECK_SIZE(s_pcn_source, sizeof(s_player_properties));
 CHECK_OFFSET(s_pcn_source, playlist_access_level, offsetof(s_player_properties, access_level));
 CHECK_SIZE(s_pgd_source, sizeof(s_game_results_player_view));
 CHECK_SIZE(s_ppr_source, sizeof(s_player_profile));
-CHECK_OFFSET(s_ppr_source, controller_settings, offsetof(s_player_profile, type_flags));
+CHECK_OFFSET(s_ppr_source, controller_settings, offsetof(s_player_profile, controller_flags));
 CHECK_SIZE(s_packed_clc, (int)k_packed_level_result_size);
 
-/* The next two make empty records, as packed_con_write and packed_pap_write do without a source. */
+/* Clear the controller settings and appearance records and give each its tags.
+   packed_con_write and packed_pap_write do the same when given no source. */
 static inline void packed_con_clear(s_packed_con *packed)
 {
 	memset(packed, 0, sizeof(s_packed_con));
@@ -416,7 +421,7 @@ void packed_ppr_write(s_ppr_source const *source, s_packed_ppr *packed)
 struct s_result_profile_slot
 {
 	dword flags;
-	byte unknown004[0x14];
+	byte skipped_slot_identity[0x14];
 	s_ppr_source profile;
 	long profile_index;
 };
@@ -427,11 +432,11 @@ CHECK_OFFSET(s_result_profile_slot, profile_index, offsetof(s_player_slot_view, 
 // campaign_advance_to_next_map passes a snapshot starting at s_current_game::game_type.
 struct s_clc_source
 {
-	byte unknown000[0x14];
+	byte skipped_game_type_through_random_state[0x14];
 	long campaign_id;
 	long map_id;
 	s_result_map_path map_path;
-	byte unknown120[0x12a - 0x120];
+	byte skipped_starting_bsp_and_flags[0x12a - 0x120];
 	short difficulty;
 	byte is_cooperative;
 };
@@ -451,6 +456,7 @@ inline long local_profile_next(long index)
 	return next;
 }
 
+// Writes the empty tagged profile for a controller without a saved profile.
 static inline void packed_ppr_clear(s_packed_ppr *packed)
 {
 	memset(packed, 0, sizeof(s_packed_ppr));
@@ -460,6 +466,8 @@ static inline void packed_ppr_clear(s_packed_ppr *packed)
 	packed->end = 'eppr';
 }
 
+// Returns a view of the controller slot with its profile divided into the blocks the upload copies.
+// Returns null for NONE.
 inline s_result_profile_slot *local_profile_slot_get(long index)
 {
 	s_result_profile_slot *slot = NULL;
@@ -518,7 +526,10 @@ void packed_clc_write(s_clc_source const *source, s_packed_clc *packed)
 }
 
 /* The player rows come first, followed by player pairs and team statistics.
-   Each damage category in a player row starts with a flag word followed by seven counters. */
+   Each damage category starts with a flag byte and a second byte of unknown purpose.
+   Seven counters follow these two bytes. The packer copies the flag and starts its
+   counter copy at the first counter. That copy runs into later categories and picks
+   up both of their leading bytes. */
 struct s_damage_category_stats_source
 {
 	byte category_flag;
@@ -586,6 +597,8 @@ struct s_packed_sta
 
 #pragma pack(pop)
 
+// Copies a run of 16-bit words and records its length in the upload.
+// For damage categories the run includes bytes from later records.
 static inline void packed_shorts_write(long *packed_count, short *packed, short const *source, long count)
 {
 	long i;
@@ -671,8 +684,10 @@ struct s_grs_mac_source
 	byte extra_machine_flag;  /* The host sends this bit after the two host flags. */
 };
 
-// Like s_match_player_rating_collection, the upload starts at g_game_results.valid.
-// The packer also needs the rules, events and machine addresses.
+// The packer reads a source record that starts at g_game_results.valid, just as
+// s_match_player_rating_collection does. The packer also needs the rules, events
+// and machine addresses. The upload itself starts with 'bgrs' and omits the
+// valid, final and is_incomplete flags.
 struct s_grs_source
 {
 	byte valid;

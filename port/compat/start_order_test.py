@@ -31,8 +31,12 @@ import sys
 import tempfile
 from pathlib import Path
 
+from same_code import CONSTRUCTOR_PREFIX, elf_sections
+
 ROOT = Path(__file__).resolve().parents[2]
 TRACE_ME, CONTINUE, NO_RANDOM_PLACES = 0, 7, 0x0040000
+BREAKPOINT = b"\xcc"
+COMPARE_BLOCK_BYTES = 4096
 LIBC = ctypes.CDLL(None, use_errno=True)
 LIBC.ptrace.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
 
@@ -43,22 +47,43 @@ SMALL = {
 }
 
 
+def start_traced(path):
+    """Starts the program with this one as its tracer, fixed addresses, no output and none of the port's settings.
+    Returns its process number; it stops at its first instruction."""
+    process = os.fork()
+    if process:
+        return process
+    LIBC.personality(NO_RANDOM_PLACES)
+    LIBC.ptrace(TRACE_ME, 0, None, None)
+    nothing = os.open(os.devnull, os.O_RDWR)
+    for stream in range(3):
+        os.dup2(nothing, stream)
+    os.execve(path, [str(path)], {name: value for name, value in os.environ.items()
+                                  if not name.startswith(("HALO2", "DISPLAY", "WAYLAND"))})
+
+
+def read_at(memory, address, size):
+    """SIZE bytes of a traced program's memory."""
+    memory.seek(address)
+    return memory.read(size)
+
+
 class Program:
     """A 32-bit Linux program: its bytes, its list of start-up functions and its variables."""
 
     def __init__(self, path, game):
         self.data = Path(path).read_bytes()
-        # Read the ELF section table offset, entry size, count and section name table index.
-        at, = struct.unpack_from("<I", self.data, 32)
-        width, count, names = struct.unpack_from("<HHH", self.data, 46)
-        heads = [struct.unpack_from("<10I", self.data, at + width * i) for i in range(count)]
-        section_name = lambda h: self.data[heads[names][4] + h[0]:
-                                           self.data.index(b"\0", heads[names][4] + h[0])].decode()
-        array = next(h for h in heads if section_name(h) == ".init_array")
-        self.at = array[4]
-        self.order = list(struct.unpack_from("<%dI" % (array[5] // 4), self.data, self.at))
-        self.places = [(h[3], h[5]) for h in heads if section_name(h) in (".data", ".bss")]
-        functions, self.variables, sizes = {}, [], {}
+        sections, names = elf_sections(self.data)
+
+        def section_name(section):
+            start = sections[names].offset + section.name
+            return self.data[start:self.data.index(b"\0", start)].decode()
+
+        array = next(s for s in sections if section_name(s) == ".init_array")
+        self.init_array_offset = array.offset
+        self.order = list(struct.unpack_from("<%dI" % (array.size // 4), self.data, self.init_array_offset))
+        self.data_ranges = [(s.address, s.size) for s in sections if section_name(s) in (".data", ".bss")]
+        functions, self.variables = {}, []
         for line in subprocess.run(["nm", "-S", path], capture_output=True, text=True, check=True).stdout.splitlines():
             row = line.split()
             if row[-2] in "tT":
@@ -67,7 +92,6 @@ class Program:
                     self.main = int(row[0], 16)
             elif row[-2] in "dDbB":
                 self.variables.append((int(row[0], 16), row[-1]))
-                sizes[row[-1]] = int(row[1], 16) if len(row) == 4 else 0
         self.variables.sort()
         self.starts = [a for a, _ in self.variables]
         self.slots = [i for i, a in enumerate(self.order) if re.match(game, functions.get(a, ""))]
@@ -79,41 +103,30 @@ class Program:
         order, data = list(self.order), bytearray(self.data)
         for slot, other in zip(self.slots, turn):
             order[slot] = self.order[self.slots[other]]
-        struct.pack_into("<%dI" % len(order), data, self.at, *order)
+        struct.pack_into("<%dI" % len(order), data, self.init_array_offset, *order)
         path.write_bytes(data)
         path.chmod(0o755)
-        process = os.fork()
-        if not process:
-            LIBC.personality(NO_RANDOM_PLACES)
-            LIBC.ptrace(TRACE_ME, 0, None, None)
-            nothing = os.open(os.devnull, os.O_RDWR)
-            for stream in range(3):
-                os.dup2(nothing, stream)
-            os.execve(path, [str(path)], {k: v for k, v in os.environ.items()
-                                          if not k.startswith(("HALO2", "DISPLAY", "WAYLAND"))})
+        process = start_traced(path)
         begun, passed = False, 0
         while True:
             _, status = os.waitpid(process, 0)
             if not os.WIFSTOPPED(status):
                 raise SystemExit("the program ended before main (status %#x)" % status)
-            if os.WSTOPSIG(status) == signal.SIGTRAP:
+            signal_number = os.WSTOPSIG(status)
+            if signal_number != signal.SIGTRAP:
+                passed = signal_number      # the program's own: it gets it
+            else:
                 with open("/proc/%d/mem" % process, "rb+", 0) as memory:
-                    memory.seek(self.main)
-                    if begun and memory.read(1) == b"\xcc":
-                        found = []
-                        for start, size in self.places:
-                            memory.seek(start)
-                            found.append((start, memory.read(size)))
+                    if begun and read_at(memory, self.main, 1) == BREAKPOINT:
+                        found = [(start, read_at(memory, start, size)) for start, size in self.data_ranges]
                         os.kill(process, signal.SIGKILL)
                         os.waitpid(process, 0)
                         return found
                     # Each exec replaces the image and removes the breakpoint.
                     # Install it again if the port restarts before main.
                     memory.seek(self.main)
-                    memory.write(b"\xcc")
+                    memory.write(BREAKPOINT)
                 begun, passed = True, 0
-            else:
-                passed = os.WSTOPSIG(status)
             LIBC.ptrace(CONTINUE, process, None, ctypes.c_void_p(passed))
 
     def differ(self, one, other):
@@ -122,10 +135,14 @@ class Program:
         or to the first variable if none starts that low."""
         names = set()
         for (start, a), (_, b) in zip(one, other):
-            for i in range(0, len(a), 4096):
-                if a[i:i + 4096] != b[i:i + 4096]:
-                    names |= {self.variables[max(bisect.bisect_right(self.starts, start + j) - 1, 0)][1]
-                              for j in range(i, min(i + 4096, len(a))) if a[j] != b[j]}
+            for i in range(0, len(a), COMPARE_BLOCK_BYTES):
+                end = min(i + COMPARE_BLOCK_BYTES, len(a))
+                if a[i:end] == b[i:end]:
+                    continue
+                for j in range(i, end):
+                    if a[j] != b[j]:
+                        index = bisect.bisect_right(self.starts, start + j) - 1
+                        names.add(self.variables[max(index, 0)][1])
         return names
 
 
@@ -151,6 +168,18 @@ def compare(path, folder, game, what):
     return found, count
 
 
+def build_small(folder):
+    """Build a program whose first constructor reads a variable set by the second."""
+    sources = []
+    for name, text in SMALL.items():
+        source = Path(folder) / (name + ".cpp")
+        source.write_text(text)
+        sources.append(source)
+    program = Path(folder) / "small"
+    subprocess.run(["clang", "-m32", "-O0", "-no-pie", "-o", program] + sources, check=True)
+    return program
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--tag", required=True, help="the folder under build/port whose program to run")
@@ -159,16 +188,11 @@ def main():
         print("no program at %s: link one first (port/link.py --compiler clang --tag TAG)" % path)
         return 2
     with tempfile.TemporaryDirectory() as folder:
-        for name, text in SMALL.items():
-            (Path(folder) / (name + ".cpp")).write_text(text)
-        small = Path(folder) / "small"
-        subprocess.run(["clang", "-m32", "-O0", "-no-pie", "-o", small] + [Path(folder) / (n + ".cpp") for n in SMALL],
-                       check=True)
-        found, _ = compare(small, folder, "_GLOBAL__sub_I_", "a small program with a need")
+        found, _ = compare(build_small(folder), folder, CONSTRUCTOR_PREFIX, "a small program with a need")
         if "first" not in found:
             print("FAIL: the small program's need was not found")
             return 1
-        found, count = compare(path, folder, "_GLOBAL__sub_I_", "the game")
+        found, count = compare(path, folder, CONSTRUCTOR_PREFIX, "the game")
     good = not found and count > 1
     print("%s: the order of the files' start-up code %s" % (("ok", "does not matter") if good else ("FAIL", "matters")))
     return 0 if good else 1

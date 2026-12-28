@@ -1,7 +1,9 @@
 // @flags /O2 /arch:SSE /Gr
 /* Limits each fog layer, blends the layers by the viewer's depth and chooses how to draw them.
-   fog_state_compute_for_view in fog_view_state.cpp calls the functions in this order: fog_state_validate_layers,
-   fog_state_blend_by_plane_depth, fog_state_validate_sheets, fog_state_choose_mode. */
+   The first two layers thicken with distance. The third has the same amount at every distance.
+   Plane fog fills one side of a plane or an entire region. It mixes with the third layer to make flat fog.
+   Start with fog_state_compute_for_view in fog_view_state.cpp. It calls fog_state_validate_layers,
+   fog_state_blend_by_plane_depth, fog_state_validate_sheets and fog_state_choose_mode in that order. */
 
 #include "base_definitions.h"
 #include "real_math_types.h"
@@ -12,10 +14,9 @@
 #include "fog_records.h"
 #include "value_limits.h"
 
-/* A view of consecutive fields in s_fog_state. For the plane, start is plane_full_distance and
-   end is plane_full_depth. The actual plane_start_distance is stored separately.
-   Only color and amount belong to the third layer. fog_state_choose_mode and
-   fog_state_validate_layers take them so, to match the original's code. */
+/* A view of consecutive fields in s_fog_state. Only the first two layers use start and end.
+   For plane fog and the third layer, fog_state_choose_mode and fog_state_validate_layers
+   use this view only for color and amount to match the original's code. */
 struct s_fog_layer
 {
 	color3f color;
@@ -70,7 +71,9 @@ void fog_state_validate_sheets(s_fog_state *fog)
 
 	if (fog->maximum_sheet_amount == 0.0f)
 	{
-		color3f const *black = (color3f const *)((byte const *)g_color_argb_black + offsetof(color4f, red));
+		// The shader exposes g_color_opaque_black as a vector after alpha.
+		// The pointer load matches the original code.
+		color3f const *black = &((color4f const *)g_color_argb_black)->rgb;
 
 		fog->sheet_color = *black;
 		fog->secondary_sheet_color = *black;
@@ -81,9 +84,11 @@ void fog_state_validate_sheets(s_fog_state *fog)
 	}
 }
 
-// Chooses an e_fog_mode. At full depth with both distance layers faded out, the plane fog can use
-// an empty layer. An opaque plane fog can also replace a layer that starts at or beyond the greater
-// of the plane's full distance and full depth. Moving the fog clears its plane amount and viewer depth.
+// Returns the e_fog_mode that tells the renderer how to draw the view's fog.
+// At full depth with both distance layers faded out, an empty layer can draw the plane fog.
+// Opaque plane fog can also replace a layer that starts at or beyond the greater of the
+// plane's full distance and full depth. When a layer takes over, the function clears
+// the plane amount and viewer depth and sets layers_fraction to 1 so the layer shows in full.
 // @retail 0x130de0
 long fog_state_choose_mode(s_fog_state *fog)
 {
@@ -107,7 +112,7 @@ long fog_state_choose_mode(s_fog_state *fog)
 			FOG_LAYER(fog, first_layer).color = FOG_LAYER(fog, plane).color;
 			FOG_LAYER(fog, first_layer).amount = FOG_LAYER(fog, plane).amount;
 			FOG_LAYER(fog, first_layer).start = fog->plane_start_distance;
-			FOG_LAYER(fog, first_layer).end = FOG_LAYER(fog, plane).start;
+			FOG_LAYER(fog, first_layer).end = fog->plane_full_distance;
 		}
 		else if (FOG_LAYER(fog, second_layer).amount == 0.0f)
 		{
@@ -115,20 +120,20 @@ long fog_state_choose_mode(s_fog_state *fog)
 			FOG_LAYER(fog, second_layer).color = FOG_LAYER(fog, plane).color;
 			FOG_LAYER(fog, second_layer).amount = FOG_LAYER(fog, plane).amount;
 			FOG_LAYER(fog, second_layer).start = fog->plane_start_distance;
-			FOG_LAYER(fog, second_layer).end = FOG_LAYER(fog, plane).start;
+			FOG_LAYER(fog, second_layer).end = fog->plane_full_distance;
 		}
 		else if (FOG_LAYER(fog, plane).amount == 1.0f)
 		{
 			// An opaque plane can also replace a layer hidden beyond it.
-			real opaque_distance = FOG_LAYER(fog, plane).start > FOG_LAYER(fog, plane).end ?
-				FOG_LAYER(fog, plane).start : FOG_LAYER(fog, plane).end;
+			real opaque_distance = fog->plane_full_distance > fog->plane_full_depth ?
+				fog->plane_full_distance : fog->plane_full_depth;
 			if (FOG_LAYER(fog, first_layer).start >= opaque_distance)
 			{
 				result = _fog_mode_plane_as_first_layer;
 				FOG_LAYER(fog, first_layer).color = FOG_LAYER(fog, plane).color;
 				FOG_LAYER(fog, first_layer).amount = FOG_LAYER(fog, plane).amount;
 				FOG_LAYER(fog, first_layer).start = fog->plane_start_distance;
-				FOG_LAYER(fog, first_layer).end = FOG_LAYER(fog, plane).start;
+				FOG_LAYER(fog, first_layer).end = fog->plane_full_distance;
 			}
 			else if (FOG_LAYER(fog, second_layer).start >= opaque_distance)
 			{
@@ -136,7 +141,7 @@ long fog_state_choose_mode(s_fog_state *fog)
 				FOG_LAYER(fog, second_layer).color = FOG_LAYER(fog, plane).color;
 				FOG_LAYER(fog, second_layer).amount = FOG_LAYER(fog, plane).amount;
 				FOG_LAYER(fog, second_layer).start = fog->plane_start_distance;
-				FOG_LAYER(fog, second_layer).end = FOG_LAYER(fog, plane).start;
+				FOG_LAYER(fog, second_layer).end = fog->plane_full_distance;
 			}
 		}
 		// Once a layer draws the fog the separate plane pass is unnecessary.
@@ -150,9 +155,11 @@ long fog_state_choose_mode(s_fog_state *fog)
 	return result;
 }
 
+// Returns a pointer to the three channels of g_color_opaque_black.rgb.
+// The shader reads the same channels as a vector. The pointer load matches the original code.
 static __forceinline color3f const *fog_black(void)
 {
-	return (color3f const *)((byte const *)g_color_argb_black + offsetof(color4f, red));
+	return &((color4f const *)g_color_argb_black)->rgb;
 }
 
 /* Limits a layer's color, keeps its end beyond its start and clears a layer that is too faint. */
@@ -208,8 +215,8 @@ void fog_state_validate_layers(s_fog_state *fog)
 		FOG_LAYER(fog, plane).color.red = PIN(FOG_LAYER(fog, plane).color.red, 0.0f, 1.0f);
 		FOG_LAYER(fog, plane).color.green = PIN(FOG_LAYER(fog, plane).color.green, 0.0f, 1.0f);
 		FOG_LAYER(fog, plane).color.blue = PIN(FOG_LAYER(fog, plane).color.blue, 0.0f, 1.0f);
-		FOG_LAYER(fog, plane).start = k_fog_nearly_zero > FOG_LAYER(fog, plane).start ? k_fog_nearly_zero : FOG_LAYER(fog, plane).start;
-		FOG_LAYER(fog, plane).end = k_fog_nearly_zero > FOG_LAYER(fog, plane).end ? k_fog_nearly_zero : FOG_LAYER(fog, plane).end;
+		fog->plane_full_distance = k_fog_nearly_zero > fog->plane_full_distance ? k_fog_nearly_zero : fog->plane_full_distance;
+		fog->plane_full_depth = k_fog_nearly_zero > fog->plane_full_depth ? k_fog_nearly_zero : fog->plane_full_depth;
 		// The tag's start only decides whether the interval is usable. The fade itself starts
 		// at one eighth of the end distance.
 		if (!fog->uses_fallback_fade)
@@ -230,8 +237,8 @@ void fog_state_validate_layers(s_fog_state *fog)
 	if (FOG_LAYER(fog, plane).amount == 0.0f)
 	{
 		FOG_LAYER(fog, plane).color = *fog_black();
-		FOG_LAYER(fog, plane).start = 0.0f;
-		FOG_LAYER(fog, plane).end = 0.0f;
+		fog->plane_full_distance = 0.0f;
+		fog->plane_full_depth = 0.0f;
 		fog->fade_start_distance = 0.0f;
 		fog->fade_end_distance = 0.0f;
 	}
@@ -271,14 +278,16 @@ __forceinline real fog_pin_unit(real value)
 
 // Computes the viewer's depth in the plane fog, blends the sheet settings and mixes the plane
 // fog with the third layer. Height above the plane controls how much of the first two layers
-// returns. A whole-cluster fog gives full depth. Otherwise a cluster that fails the fog test
-// gives zero depth below the plane.
+// returns. A cluster is a region of the level. Fog that fills the entire cluster gives full
+// depth. Otherwise the viewer gets zero depth below the plane if the cluster fails the fog test.
 // @retail 0x1305d0
 void fog_state_blend_by_plane_depth(point3f const *point, long cluster_index, s_fog_state *fog, bool fills_cluster)
 {
 	if (fog->plane_amount > 0.0f)
 	{
-		// Below the plane, the fog test accepts any fog for NONE and all clusters under the override.
+		// Below the plane, the fog test accepts any fog when plane_tag_index is NONE.
+		// The all_clusters flag in g_fog_cluster_flags accepts every cluster.
+		// A missing cluster always fails the test.
 		if (fills_cluster)
 		{
 			fog->plane_distance = 0.0f - fog->plane_full_depth;

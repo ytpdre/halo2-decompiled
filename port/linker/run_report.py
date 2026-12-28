@@ -1,4 +1,7 @@
-"""run.txt: how a run ended and what it reached."""
+"""Write run.txt to show how a run ends and what it reaches.
+
+Start with Report.say_end. The other say methods add findings to the report.
+Report.write writes the summary and rows and returns the summary."""
 
 import re
 import shutil
@@ -9,12 +12,11 @@ from .common import from_root, plural
 from .fault_report import (
     FAULT_RE, RUNTIME_STOP_RE, fault_description, frame_chain, runtime_overflow_words, runtime_overflows, short_place
 )
-from .objects import symbol_at
 from .progress import progress_summary
 from .run_endings import SIGNAL_END_LINE_RE, STOP_EXIT, TIME_GRACE, TIME_LINE_RE, TIME_SIGNAL, TIME_STATUS
 from .run_files import companion_file, drive_summary, files_summary, frame_numbers, remove_run_files, traced_files, write_run_log
 from .run_names import RunNames
-from .run_threads import WAIT_WORDS, census_summary, census_thread_words
+from .run_threads import census_summary, census_thread_words, linux_thread_state
 from .sample_report import write_samples
 
 # the lines of the program's own that a report quotes
@@ -43,7 +45,7 @@ def time_end_note(ended, errs, where=None):
     if tl and status == TIME_STATUS:
         return "then it ended through exit with the exit-time functions (exit %d, %.1f s after the signal; " \
             "%s)" % (status, ended["seconds"], "the standard error got %d line%s after the exit began, the last: "
-                     "%r" % (len(after), "" if len(after) == 1 else "s", after[-1][:160])
+                     "%r" % (len(after), plural(len(after)), after[-1][:160])
                      if after else "nothing on the standard error after the exit began")
     name = where or (lambda a: "0x%08x" % a)
     later = list(FAULT_RE.finditer(errs, tl.end())) if tl else []
@@ -93,7 +95,8 @@ class Report:
             "the run was interrupted (Ctrl+C) after %.0f s" % interrupted
 
     def row(self, *cells):
-        self.rows.append(tuple(cells) + ("",) * (5 - len(cells)))
+        """Fill any unused columns of the five-column run report with empty strings."""
+        self.rows.append(cells + ("",) * (5 - len(cells)))
 
     def end(self, kind, words):
         """How the run ended: one kind, in a word or two, and the note's words."""
@@ -110,18 +113,22 @@ class Report:
         """Yield possible callers from stack words that look like return addresses.
         The byte before a return address belongs to the call. Some addresses may be stale."""
         for word in words:
-            name, offset = symbol_at(self.names.syms, word - 1)
-            if name is not None and offset < 0x100000 and not name.startswith("port_link_") and \
-                    any(low < word <= high for low, high in self.names.ranges):
+            name = self.names.caller_symbol(word)
+            if name is not None and not name.startswith("port_link_"):
                 yield self.where(word - 1)
+
+    def missing_caller(self, call):
+        """Name the call site just before a missing function's return address, or leave it blank if absent."""
+        address = call.group(4)
+        return self.where(int(address, 16) - 1) if address else ""
 
     def say_missing(self):
         """Add missing-function reports in call order and return the last match, or None.
         With --run-through, a returning stand-in reports only its first call.
-        run-order.tsv includes any rows already in the report."""
+        run-order.tsv includes only missing-function rows, numbered from one."""
         calls = list(MISSING_RE.finditer(self.run.err))
         for call in calls:
-            self.row("missing", *call.group(1, 2, 3), self.where(int(call.group(4), 16) - 1) if call.group(4) else "")
+            self.row("missing", *call.group(1, 2, 3), self.missing_caller(call))
         if self.args.run_through:
             platform = [call.group(2) for call in calls if call.group(1) == "platform"]
             self.notes.append("the run went through %d missing functions (%d platform; first: %s)" % (
@@ -132,7 +139,9 @@ class Report:
         return calls[-1] if calls else None
 
     def say_end(self):
-        """What ended the run: a missing function, a fault, a signal, the time limit, Ctrl+C or its own exit."""
+        """Report a missing function, a fault, a signal, the time limit, Ctrl+C or the program's own exit.
+        Without a fault report, this method treats a missing status as a timeout or interrupt.
+        A failed start also leaves status unset, but leaves run.ended empty."""
         run, last = self.run, self.say_missing()
         self.overflows = runtime_overflows(run.err)
         for o in self.overflows:
@@ -144,10 +153,11 @@ class Report:
         goes_on = self.args.run_through and last is not None and \
             any(f[0] == last.group(3) and f[3] is not None for f in self.link.functions)
         if last is not None and run.status == STOP_EXIT and not goes_on:
+            caller = self.missing_caller(last)
             self.end("missing function", "the run stopped at %s: %s (%s)%s" % (
                 "a missing function whose stand-in cannot return" if self.args.run_through else "the first missing function",
                 last.group(2), last.group(1),
-                ", called from " + self.where(int(last.group(4), 16) - 1) if last.group(4) else ""))
+                ", called from " + caller if caller else ""))
         elif fault:
             self.say_fault(fault)
         elif run.status is None:
@@ -200,13 +210,11 @@ class Report:
             for frame in self.code_on_stack(words):
                 if frames[-1:] != [frame]:
                     frames.append(frame)
-            doing = "running" if call is None else "running (read with the run stopped)" if call == -1 else \
-                WAIT_WORDS.get(call, "in system call %d" % call)
+            doing = linux_thread_state(call, "running (read with the run stopped)")
             short = doing
             if place is not None:
                 doing += " at %s" % self.where(place)
-                name, offset = symbol_at(self.names.syms, place)
-                above = self.host_frames(words) if name is None or offset >= 0x100000 else []
+                above = [] if self.names.in_code(place) else self.host_frames(words)
                 short = doing + (", from %s" % " <- ".join(above[:2]) if above else "")
                 doing += ", from %s" % " <- ".join(above) if above else ""
             self.row("thread", "%d%s" % (thread, " (main)" if is_main else ""), doing, " <- ".join(frames[:24]),
@@ -241,9 +249,9 @@ class Report:
             words += "; first through exit (port/link/time_limit.c), so the exit-time functions registered after main started ran"
         refused = list(RUNTIME_STOP_RE.finditer(self.run.err))
         if refused:
-            what, of, caller = refused[-1].groups()
+            what, object_address, caller = refused[-1].groups()
             words += "; the port runtime refused %s of %s, called from %s" % (
-                what, self.names.data_where(int(of, 16)), self.where(int(caller, 16) - 1))
+                what, self.names.data_where(int(object_address, 16)), self.where(int(caller, 16) - 1))
         if self.overflows:
             words += "; the port runtime wrote a stack overflow's line first: %s (run.txt's overflow rows)" % (
                 runtime_overflow_words(self.overflows[-1], self.where))
@@ -264,6 +272,7 @@ class Report:
 
     def say_progress(self, unread):
         fields, rows = self.run.fields, self.run.progress
+        # Unlike the Windows report, write the headings even if the run ended before the first reading.
         if fields:
             self.link.list("progress.tsv", ["seconds"] + [f[0] for f in fields],
                            (["%.2f" % seconds] + list(values) for seconds, values in rows))

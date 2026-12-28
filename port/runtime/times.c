@@ -30,11 +30,18 @@
 #define PORT_UNIX_EPOCH_SECONDS 11644473600LL
 #define PORT_UNITS_PER_SECOND 10000000LL
 
-/* Discard fractions of 100 ns. The game compares stored file times
-   for exact equality (font_loading.cpp). */
+/* Convert Unix seconds and nanoseconds to a count of 100 ns intervals
+   since 1601-01-01 UTC. Discard fractions of an interval because the
+   game compares stored file times for exact equality (font_loading.cpp). */
 uint64_t port_file_time_from_unix(int64_t seconds, long nanoseconds)
 {
 	return (uint64_t)((seconds + PORT_UNIX_EPOCH_SECONDS) * PORT_UNITS_PER_SECOND + nanoseconds / 100);
+}
+
+/* Return whole seconds since 1970, negative for earlier dates. */
+static int64_t port_file_time_to_unix_seconds(uint64_t value)
+{
+	return (int64_t)(value / PORT_UNITS_PER_SECOND) - PORT_UNIX_EPOCH_SECONDS;
 }
 
 uint64_t port_file_time_now(void)
@@ -113,7 +120,7 @@ PORT_EXPORT(FileTimeToLocalFileTime, "_FileTimeToLocalFileTime@8");
 BOOL WINAPI port_FileTimeToLocalFileTime(const FILETIME *time, FILETIME *local_time)
 {
 	uint64_t value = port_file_time_load(time);
-	int64_t seconds = (int64_t)(value / PORT_UNITS_PER_SECOND) - PORT_UNIX_EPOCH_SECONDS;
+	int64_t seconds = port_file_time_to_unix_seconds(value);
 	port_file_time_store(local_time,
 		value + (uint64_t)((int64_t)port_local_offset(seconds) * PORT_UNITS_PER_SECOND));
 	return TRUE;
@@ -125,7 +132,7 @@ PORT_EXPORT(FileTimeToSystemTime, "_FileTimeToSystemTime@8");
 BOOL WINAPI port_FileTimeToSystemTime(const FILETIME *time, SYSTEMTIME *system_time)
 {
 	uint64_t value = port_file_time_load(time);
-	time_t seconds = (time_t)((int64_t)(value / PORT_UNITS_PER_SECOND) - PORT_UNIX_EPOCH_SECONDS);
+	time_t seconds = (time_t)port_file_time_to_unix_seconds(value);
 	struct tm parts;
 	if (!gmtime_r(&seconds, &parts))
 	{

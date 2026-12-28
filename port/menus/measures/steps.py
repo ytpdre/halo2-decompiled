@@ -7,7 +7,7 @@ from measures.campaign import campaign_step
 from measures.carrying import drop_thing, outlast_round, pick_up, run_ahead
 from measures.endings import judge_end, judge_standings, same_end_as_others
 from measures.fights import (
-    FightForHits, FightForLives, FightWithoutHarm, end_own_lives, fire_rounds, strike_for_points)
+    FightForHits, FightForLives, FightForPoints, FightWithoutHarm, end_own_lives, fire_rounds, strike_for_spite)
 from measures.flags import bring_home, send_home
 from measures.game import has_teams, player_at, read_game, values_of_game, weapon_choices
 from measures.hill import stand_in_hill
@@ -16,10 +16,10 @@ from measures.layout import PLAYERS_MOST
 from measures.markers import watch_markers
 from measures.results import ROWS, ROW_COUNT, ROW_SIZE, ROW_STANDING
 from measures.rules import clock_within, is_grown, judge_level
-from measures.variant_steps import judge_variant
+from measures.variant import variant_values
+from measures.variant_steps import compare_played_variant, previous_settings
 from measures.vehicles import board_vehicle, drive_vehicle
 from runner import ROOT
-from runner.facts import VARIANT_ENGINE
 from runner.memory import read_block, read_word
 
 
@@ -69,13 +69,14 @@ def game_holds(probe, name):
     most = probe.now + 10
     yield lambda: is_grown(probe) or probe.now > most
     got = read_game(probe.mem, probe.at)
-    before = [r for r in probe.results if r.get("what") in ("puts", "kept") and r["variant"] == name]
-    now = {"what": "plays", "variant": name, "bytes": got["variant"][VARIANT_ENGINE:].hex()}
-    probe.said((judge_variant(now, before) if before else []) + judge_level(probe, got, weapon_choices(ROOT)))
+    before = previous_settings({"what": "plays", "variant": name}, probe.results)
+    verdicts = [] if before is None else compare_played_variant(variant_values(got["variant"]), before)
+    probe.said(verdicts + judge_level(probe, got, weapon_choices(ROOT)))
 
 
 def game_over(probe):
-    """{game near over}: waits until the game is over."""
+    """Wait up to 90 seconds for {game near over}, then check again after one second.
+    Treat the game as over when its finish flag is set or the game can no longer be read."""
     most = probe.now + 90      # (a machine that is gone is missed after 22 s)
 
     def over():
@@ -103,12 +104,14 @@ LOOKS = {"ends": game_ends, "places": game_places, "round": game_round, "holds":
 # what the step's player does in it, with a whole number of its own
 DEEDS = {"dies": end_own_lives, "kills": lambda probe, lives: FightForLives(probe, lives).run(),
          "spares": lambda probe, seconds: FightWithoutHarm(probe, seconds).run(),
-         "hits": lambda probe, hits_wanted: FightForHits(probe, hits_wanted).run(), "strikes": strike_for_points,
-         "spites": lambda probe, lives: strike_for_points(probe, lives, spites=True), "fires": fire_rounds,
+         "hits": lambda probe, hits_wanted: FightForHits(probe, hits_wanted).run(),
+         "strikes": lambda probe, lives: FightForPoints(probe, lives).run(), "spites": strike_for_spite,
+         "fires": fire_rounds,
          "runs": run_ahead, "takes": pick_up, "stands": stand_in_hill, "drops": drop_thing, "returns": send_home,
          "scores": bring_home, "extends": outlast_round,
-         "primes": lambda probe, seconds: arm_bomb(probe, seconds, whole=False),
-         "arms": lambda probe, points: arm_bomb(probe, points, whole=True), "marks": watch_markers,
+         "primes": lambda probe, seconds: arm_bomb(probe, seconds, "falls"),
+         "plants": lambda probe, seconds: arm_bomb(probe, seconds, "planted"),
+         "arms": lambda probe, points: arm_bomb(probe, points, "gone off"), "marks": watch_markers,
          "boards": board_vehicle, "drives": drive_vehicle}
 # the steps outside a lobby's game
 OTHERS = {"session": wait_for_session, "film": watch_idle_film, "page": results_page_shown, "campaign": campaign_step}

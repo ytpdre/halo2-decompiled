@@ -20,28 +20,31 @@ intptr_t __cdecl _get_osfhandle(int file);
 
 #if defined(PORT_PC_CHECK_GAME)
 
-/* The test's game: what the check starts in the place of the game's program.
-   It ends with status 9 when a setting is missing that the check must give
-   it, and otherwise with 1, since the made files are no whole copy of the
-   game, which is no fault of the start's. Like an older program of the
-   port's it makes a folder for the disc where the saves are. Words of
-   PORT_PC_CHECK_PC change it:
-     game-fault   it ends at a fault
-     game-second  its second start does (the file PORT_PC_CHECK_MARK tells)
-     game-stuck   it does not end
-     game-map     it finds a map that is cut short
-     game-xbe     it finds an executable that is not the game's
-     game-shut    it finds one that it may not open
-     game-packs   it finds map packs, one with a fault, and nothing else is wrong */
+/* Stands in for the game's program when the check starts it.
+   Returns 9 if a required setting is missing or the data check or window
+   setting has the wrong value. Normally returns 1 because the test files
+   are an incomplete copy of the game. That result means startup worked.
+   Like an older version of the port, it creates a folder for the disc
+   inside the saves folder.
+   PORT_PC_CHECK_PC selects these cases.
+     game-fault   The program crashes.
+     game-second The program crashes on its second start. The file named
+                 by PORT_PC_CHECK_MARK records the first start.
+     game-stuck   The program never exits.
+     game-map     A map file is too short.
+     game-xbe     The executable is not the game's.
+     game-shut    The executable cannot be opened.
+     game-packs   One map pack has a fault. Everything else passes and
+                  the program returns 0. */
 int __cdecl main(int count, char **words)
 {
 	const char *how = port_setting("PORT_PC_CHECK_PC"), *look = port_setting("HALO2_PORT_DATA_CHECK"), *window = port_setting("HALO2_PORT_WINDOW");
 	const char *mark = port_setting("PORT_PC_CHECK_MARK"), *root = port_setting("HALO2_PORT_ROOT");
+	const char *drive = port_setting("HALO2_PORT_DRIVE_D");
 	char folder[1200];
 	(void)count;
 	(void)words;
-	if (!look || strcmp(look, "1") || !window || strcmp(window, "0") || !port_setting("HALO2_PORT_WINDOWS_SECONDS") || !root ||
-		!port_setting("HALO2_PORT_DRIVE_D"))
+	if (!look || strcmp(look, "1") || !window || strcmp(window, "0") || !port_setting("HALO2_PORT_WINDOWS_SECONDS") || !root || !drive)
 		return 9;
 	mkdir(root, 0777);
 	snprintf(folder, sizeof(folder), "%s\\d", root);
@@ -60,7 +63,7 @@ int __cdecl main(int count, char **words)
 		FAULT();
 	if (how && strstr(how, "game-map"))
 		fprintf(stderr, "port link: game data: the file %s\\maps\\one.map is cut short: 5 of its 9 bytes are "
-			"there. Copy it again.\n", getenv("HALO2_PORT_DRIVE_D"));
+			"there. Copy it again.\n", drive);
 	if (how && strstr(how, "game-xbe"))
 		fprintf(stderr, "port link: game data: the game's executable, default.xbe, is not one this program can read. Copy it "
 			"again.\n");
@@ -72,7 +75,7 @@ int __cdecl main(int count, char **words)
 			"port runtime: map packs: fault: pack 2: the file of one of its maps is missing. Copy the pack again. The folder: "
 			"%s\\content\\a pack\n"
 			"port runtime: map packs: pack 1: patch.lvl has 185340 bytes; 1 map file. The folder: %s\\content\\one\n",
-			getenv("HALO2_PORT_DRIVE_D"), getenv("HALO2_PORT_DRIVE_D"));
+			drive, drive);
 		return 0;
 	}
 	return 1;
@@ -85,13 +88,17 @@ int __cdecl main(int count, char **words)
    (there is no gamepad), "pad-still" (its motors take no speed), "pad-low"
    (its battery is low), and the words of listed_pads, each of which puts a pad
    into the list that the library does not know. */
-static int pad_has(const char *word) { return port_setting("PORT_PC_CHECK_PC") && strstr(port_setting("PORT_PC_CHECK_PC"), word); }
+static int pad_has(const char *word)
+{
+	const char *settings = port_setting("PORT_PC_CHECK_PC");
+	return settings && strstr(settings, word);
+}
 
-unsigned long __stdcall stand_in_state(unsigned long port, void *state)
+unsigned long __stdcall stand_in_state(unsigned long port, struct port_winpad_state *state)
 {
 	if (port || pad_has("pad-none"))
 		return NOT_CONNECTED;
-	memset(state, 0, 16);
+	memset(state, 0, sizeof(*state));
 	return 0;
 }
 
@@ -112,19 +119,35 @@ static const struct
 	{"pad-grip", "\\\\?\\HID#VID_057E&PID_200E#7", 0x057e, 0x200e}};
 #define LISTED_PADS (sizeof(listed_pads) / sizeof(listed_pads[0]))
 
-unsigned int __stdcall stand_in_devices(void **list, unsigned int *count, unsigned int size)
+/* Windows raw input records consumed by port_host_other_gamepads in host_windows.c. */
+struct port_input_device
+{
+	void *device;
+	unsigned long kind;
+};
+
+struct port_input_device_told
+{
+	unsigned long size, kind, maker, model, version;
+	unsigned short page, use;
+	unsigned long rest[2];
+};
+
+enum { INPUT_HID = 2, DESKTOP_PAGE = 1, GAMEPAD_USE = 5 };
+
+unsigned int __stdcall stand_in_devices(struct port_input_device *list, unsigned int *count, unsigned int size)
 {
 	unsigned int have = 0, i;
 	for (i = 0; i < LISTED_PADS; i++)
 	{
 		if (!pad_has(listed_pads[i].word))
 			continue;
-		if (size != 8 || (list && *count <= have))
+		if (size != sizeof(*list) || (list && *count <= have))
 			return (unsigned int)-1;
 		if (list)
 		{
-			list[2 * have] = (void *)(i + 1);
-			list[2 * have + 1] = (void *)2; /* neither a mouse nor a keyboard */
+			list[have].device = (void *)(i + 1);
+			list[have].kind = INPUT_HID;
 		}
 		have++;
 	}
@@ -140,13 +163,14 @@ unsigned int __stdcall stand_in_devices(void **list, unsigned int *count, unsign
 unsigned int __stdcall stand_in_device(void *device, unsigned int what, void *data, unsigned int *size)
 {
 	const unsigned int which = (unsigned int)device - 1;
-	unsigned long told[8] = {sizeof(told), 2, 0, 0, 0x100, 5ul << 16 | 1}; /* (5 and 1: a gamepad) */
+	struct port_input_device_told told = {
+		.size = sizeof(told), .kind = INPUT_HID, .version = 0x100, .page = DESKTOP_PAGE, .use = GAMEPAD_USE};
 	unsigned int length = sizeof(told);
-	const void *from = told;
+	const void *from = &told;
 	if (which >= LISTED_PADS)
 		return (unsigned int)-1;
-	told[2] = listed_pads[which].maker;
-	told[3] = listed_pads[which].model;
+	told.maker = listed_pads[which].maker;
+	told.model = listed_pads[which].model;
 	if (what == DEVICE_NAME)
 	{
 		from = listed_pads[which].name;
@@ -182,6 +206,7 @@ unsigned long __stdcall stand_in_battery(unsigned long port, unsigned char kind,
      *  no new start helps: the program is told that it has made them all
      +  nothing is mapped, and the program is told that a library of that name
         made it start again */
+#define PORT_AGAIN_MOST "20" /* retry limit in places_windows.c, as text for the environment */
 #define PROGRAM_STARTS 1             /* the callback's reason */
 #define PAGES_READ_ONLY 2
 #define VIEW_TO_READ 4
@@ -196,15 +221,16 @@ static void __stdcall stand_in_sits(void *image, unsigned long reason, void *unu
 	void *kernel = dlopen("kernel32.dll", RTLD_NOW), *mapping = NULL;
 	char path[1200], told[1300];
 	size_t length = set ? strlen(set) : 0;
-	int file, kind;
+	int file, suffix;
 	(void)image;
 	(void)unused;
 	if (reason != PROGRAM_STARTS || !length || length >= sizeof(path) || port_setting("HALO2_PORT_START_AGAIN"))
 		return;
-	kind = set[length - 1];
-	snprintf(path, sizeof(path), "%.*s", (int)(length - (kind == '*' || kind == '+')), set);
-	name = strrchr(path, '\\') ? strrchr(path, '\\') + 1 : path;
-	if (kind == '+')
+	suffix = set[length - 1];
+	snprintf(path, sizeof(path), "%.*s", (int)(length - (suffix == '*' || suffix == '+')), set);
+	name = strrchr(path, '\\');
+	name = name ? name + 1 : path;
+	if (suffix == '+')
 	{
 		snprintf(told, sizeof(told), "HALO2_PORT_START_AGAIN=1 the library %s sits there", name);
 		_putenv(told);
@@ -217,8 +243,8 @@ static void __stdcall stand_in_sits(void *image, unsigned long reason, void *unu
 		mapping = make((void *)_get_osfhandle(file), NULL, PAGES_READ_ONLY, 0, 0, NULL);
 	if (mapping)
 		view(mapping, VIEW_TO_READ, 0, 0, 0, (void *)GRAPHICS_SECOND_PLACE);
-	if (kind == '*')
-		_putenv("HALO2_PORT_START_AGAIN=20 other memory of the program sits there");
+	if (suffix == '*')
+		_putenv("HALO2_PORT_START_AGAIN=" PORT_AGAIN_MOST " other memory of the program sits there");
 }
 #pragma section(".CRT$XLC", read)
 __declspec(allocate(".CRT$XLC")) __attribute__((used)) void (__stdcall *const stand_in_sits_first)(void *, unsigned long, void *) =

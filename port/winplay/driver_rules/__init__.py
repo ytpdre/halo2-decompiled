@@ -3,18 +3,19 @@
 Each module has a class, a Rule, whose methods stand before the driver's own and hand on to them by super(). with_rules()
 makes a class of the driver's with those that fit it.
 
-They are for the driver's later levels. s is the driver's own state there: "goal" the number of the goal it is at,
-"later_step" how far it has come in that goal's list of steps, "actors" the units it reads, each an Actor of
-driver/enemies.py, and "rounds" what is left in the weapon in hand and in the other one. driver/state.py lists the
-driver's own keys, and KEYS those that the rules add."""
+All but level_view.py and no_swarm_fight.py are for the driver's later levels. s is the driver's own state there: "goal" the
+number of the goal it is at, "later_step" how far it has come in that goal's list of steps, "actors" the units it reads, each
+an Actor of driver/enemies.py, and "rounds" what is left in the weapon in hand and in the other one. driver/state.py lists
+the driver's own keys, and KEYS those that the rules add."""
 
 import functools
 import math
 
 ARM = 1.6                       # an enemy so near is struck at before the way goes on
 
-# what the rules keep in s besides the driver's own keys: the modules that write each, and what it holds; _at is a tick, as in
-# driver/state.py (port/play/tests/driver_state.py compares the list with the code)
+# For each key the rules add to s, give the module that writes it and the value it holds.
+# Times are in game ticks unless stated otherwise, as in driver/state.py.
+# port/play/tests/driver_state.py compares this list with the code.
 KEYS = {
     # ---- armoured enemies
     "armoured": ("armoured", "the squads found armoured, for the level"),
@@ -52,7 +53,7 @@ KEYS = {
     "ride_mark": ("checkpoint", "(tick, place) that its way since then is measured from"),
     # ---- the runs through a level
     "clearing": ("stretches", "{goal, since, last, beyond}: the wait before a goal until nobody is near"),
-    # ---- the twelfth level's last fight
+    # ---- the fifteenth level's last fight
     "climbing": ("last_fight", "{places, at}: the way out from under the walkway, and the place gone to now"),
     "climb_until": ("last_fight", "the tick its jump ends"),
     "leap_until": ("last_fight", "the tick a jump over a block ends"),
@@ -60,6 +61,7 @@ KEYS = {
     "other_way": ("last_fight", "(tick, way): until then it goes that way round, past what held it"),
     "ring_at": ("last_fight", "(tick, place, jumps): where it stands on the ring since then, None while it stands to look"),
     "at_floor": ("last_fight", "the unit's place on the round floor, None off it"),
+    "chief_still_since": ("last_fight", "(tick, position) when the last opponent began standing still"),
     "window_open": ("last_fight", "whether the opponent could be hurt, as last told"),
     "floor_told_at": ("last_fight", "the tick the log was last told of both places"),
 }
@@ -75,7 +77,8 @@ class Rule:
 
     @classmethod
     def begin(cls, parts):
-        """Changes the driver's tables where the rule has to; False where it has no use there after all."""
+        """Prepare the driver's tables if needed and return True to include the rule.
+        Return False if the rule does not apply to this driver."""
         return True
 
 
@@ -86,8 +89,10 @@ def has_part(parts, name):
 
 
 def with_rules(driver, parts, rules):
-    """The class DRIVER with those of RULES that fit it before it, the last of them first of all.
-    PARTS is its package, whose tables the rules may change."""
+    """Return the driver class with the rules it supports.
+    Skip rules already present, rules with missing requirements and rules whose begin() returns False.
+    The last rule added gets the first call. Each super() continues through the rules toward the original driver.
+    PARTS is the driver's package. The rules may change its tables."""
     for rule in rules:
         if not issubclass(driver, rule) and all(hasattr(driver, n) for n in rule.USES) and \
                 all(has_part(parts, n) for n in rule.NEEDS) and rule.begin(parts):
@@ -108,7 +113,7 @@ def goal_now(driver):
 
 
 def stand_still(driver, *more):
-    """What waits in the script dropped, both sticks let go, and then the lines MORE."""
+    """Cancel pending script commands, release both sticks and then send the commands in MORE."""
     driver.send(["+0 drop", "+0 stick left 0 0", "+0 stick right 0 0", *more])
 
 
@@ -118,14 +123,16 @@ def at_arm(driver, pos, but=()):
 
 
 def leave_fight(driver, tick, why):
-    """The driver's fight ended, if there is one, for the unit has something else to do: False, as its fight() says that."""
+    """End any active fight because the unit has something else to do.
+    Return False from fight() so the driver can continue with another action."""
     if (driver.s.get("fight") or {}).get("on"):
         driver.fight_end(tick, why)
     return False
 
 
 def no_way_back(driver):
-    """The driver's way back for its shield dropped, and that forward again: False, as its shield() says that."""
+    """Cancel the retreat to recover the shield and the return trip.
+    Return False from shield() so the driver can continue with another action."""
     for k in ("retreat", "return"):
         driver.s.pop(k, None)
     return False

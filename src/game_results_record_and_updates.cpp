@@ -1,7 +1,10 @@
 // @flags /O2 /Ob1 /Gr
 /* The results of a multiplayer game: starting them, keeping them up to date and closing them, and the
    updates in which the host sends the changes to the other machines. Start at game_results_start, at the end.
-   The game loop calls game_results_update each running tick. game_results_build_update compares snapshots. */
+   The game loop calls game_results_update each running tick. game_results_build_update compares snapshots.
+   The statistic table below sets both the limits on each counter and the bits used to send it.
+   game_results_list_players_and_teams sorts the final standings for display.
+   The event recorder also uses player_get_body_position here to locate players for kills and objective events. */
 
 #include "base_definitions.h"
 #include "globals.h"
@@ -36,10 +39,6 @@
 
 enum
 {
-	_result_games_played = 0,
-	k_first_damage_range = k_results_statistic_count,
-	k_first_pair_range = k_first_damage_range + k_results_category_statistics,
-	k_first_medal_range = k_first_pair_range + k_results_pair_statistics,
 	k_result_time_bits = k_stream_dword_bits,
 	k_result_standing_bits = 5,
 	k_result_score_bits = 16,
@@ -48,7 +47,6 @@ enum
 	k_result_machine_address_bits = sizeof(s_machine_address) * k_stream_bits_per_byte,
 	k_no_result_machine = 0xff,
 	k_no_result_standing = 0xff,
-	k_maximum_result_score = 0x7fff,
 	k_pair_copy_passes = 2,
 
 	// Each team spans three rows in the short array used to store its level.
@@ -61,7 +59,8 @@ enum
 #define RESULT_DAMAGE_COUNTER(category) \
 	((long)s_game_results_snapshot::k_damage_counter_offset + (category) * (long)s_game_results_snapshot::k_damage_counter_stride)
 
-// Byte addressing keeps the original indexed load when the connection check is inlined.
+// Reads observer->channels[index].state. Byte addressing keeps the original indexed load
+// when the connection check is inlined.
 #define RESULTS_CHANNEL_STATE(observer, index) \
 	(*(long *)((byte *)(observer) + (index) * (long)sizeof(s_network_observer_channel) \
 		+ (long)offsetof(s_network_observer, channels) + (long)offsetof(s_network_observer_channel, state)))
@@ -167,64 +166,73 @@ s_counter_bits g_game_results_statistic_table[k_results_range_count] =
 	{ "unused8", 0, 0, 1023, 10 }
 };
 
-// Adds to a statistic for a player, a team or both, held within the limits of that statistic. -1
-// leaves the player or the team out. Does nothing while recording is disabled or locked.
+// Player slots for the counters run from 0 through 15, without the high bits of a player index.
+
+// Adds to a statistic for a player, a team or both, within the limits of that statistic.
+// Pass a player slot from 0 through 15 without the high bits of the player index.
+// Pass -1 to leave the player or team out. Does nothing while recording is disabled or locked.
+// Add, set and peek index the counters as one long row. The player counter is
+// player_counters[player_slot][statistic_index]. The team counter is
+// team_counters[team_index][statistic_index].
 // @retail 0x001967d0
-void game_results_add_statistic(long player_index, long team_index, long statistic_index, long delta)
+void game_results_add_statistic(long player_slot, long team_index, long statistic_index, long delta)
 {
 	if (g_game_results.enabled && !g_game_results.locked)
 	{
 		long minimum = g_game_results_statistic_table[statistic_index].minimum;
 		long maximum = g_game_results_statistic_table[statistic_index].maximum;
-		if (player_index != NONE)
+		if (player_slot != NONE)
 		{
 			s_game_results_counter *counter =
-				&g_game_results.counters.all[player_index * (long)k_results_player_stride + statistic_index];
+				&g_game_results.counters.all[player_slot * (long)k_results_player_stride + statistic_index];
 			counter->value = PIN(counter->value + delta, minimum, maximum);
 		}
 		if (team_index != NONE)
 		{
 			s_game_results_counter *counter =
-				&g_game_results.counters.counters[0][team_index * (long)k_results_statistic_count + statistic_index];
+				&g_game_results.counters.team_counters[0][team_index * (long)k_results_statistic_count + statistic_index];
 			counter->value = PIN(counter->value + delta, minimum, maximum);
 		}
 	}
 }
 
-// Sets a statistic for a player, a team or both, held within the limits of that statistic. -1 leaves the
-// player or the team out. Does nothing while recording is disabled or locked.
+// Sets a statistic for a player, a team or both, within the limits of that statistic.
+// Pass a player slot from 0 through 15 without the high bits of the player index.
+// Pass -1 to leave the player or team out. Does nothing while recording is disabled or locked.
 // @retail 0x001968b0
-void game_results_set_statistic(long player_index, long team_index, long statistic_index, long value)
+void game_results_set_statistic(long player_slot, long team_index, long statistic_index, long value)
 {
 	if (g_game_results.enabled && !g_game_results.locked)
 	{
 		long minimum = g_game_results_statistic_table[statistic_index].minimum;
 		long maximum = g_game_results_statistic_table[statistic_index].maximum;
-		if (player_index != NONE)
+		if (player_slot != NONE)
 		{
 			s_game_results_counter *counter =
-				&g_game_results.counters.all[player_index * (long)k_results_player_stride + statistic_index];
+				&g_game_results.counters.all[player_slot * (long)k_results_player_stride + statistic_index];
 			counter->value = value < minimum ? minimum : (value > maximum ? maximum : value);
 		}
 		if (team_index != NONE)
 		{
 			s_game_results_counter *counter =
-				&g_game_results.counters.counters[0][team_index * (long)k_results_statistic_count + statistic_index];
+				&g_game_results.counters.team_counters[0][team_index * (long)k_results_statistic_count + statistic_index];
 			counter->value = value < minimum ? minimum : (value > maximum ? maximum : value);
 		}
 	}
 }
 
-// Reads a player or team statistic even before the results are final. The team takes precedence if both are given.
+// Reads a player or team statistic even before the results are final.
+// Pass a player slot from 0 through 15 without the high bits of the player index.
+// Pass -1 to leave the player or team out. The team takes precedence if both are given.
 // Unlike add, set and get, this takes the statistic before the team.
 // @retail 0x00196960
-long game_results_peek_statistic(long player_index, long statistic_index, long team_index)
+long game_results_peek_statistic(long player_slot, long statistic_index, long team_index)
 {
 	long result = NONE;
-	if (player_index != NONE)
-		result = g_game_results.counters.all[player_index * (long)k_results_player_stride + statistic_index].value;
+	if (player_slot != NONE)
+		result = g_game_results.counters.all[player_slot * (long)k_results_player_stride + statistic_index].value;
 	if (team_index != NONE)
-		result = g_game_results.counters.counters[0][team_index * (long)k_results_statistic_count + statistic_index].value;
+		result = g_game_results.counters.team_counters[0][team_index * (long)k_results_statistic_count + statistic_index].value;
 	return result;
 }
 
@@ -243,6 +251,7 @@ void game_results_take_snapshot(s_game_results_snapshot *record)
 	record->is_final = g_game_results.final;
 	memcpy(record->players, game_results_get_player_view(0), sizeof(record->players));
 	// Player totals, head-to-head counts and team totals form one contiguous block.
+	// In the snapshot, groups holds the player rows and counters holds the team rows.
 	memcpy(record->groups, &g_game_results.counters, sizeof(g_game_results.counters));
 	memcpy(record->entries, g_game_results.teams, sizeof(record->entries));
 	memcpy(record->addresses, g_game_results.addresses, sizeof(record->addresses));
@@ -481,7 +490,9 @@ byte game_results_update_decode(s_bitstream *stream, void *results)
 		}
 	}
 
-	// Validate each counter against the range for its kind.
+		// Check each counter against its range. After a check fails, the decoder
+		// finishes reading that list but skips later lists without consuming their bits.
+		// It can then read counter data as flags. The update fails in either case.
 	for (i = 0; i < (long)k_results_slot_count; i++)
 	{
 		s_counter_group_update *group = &update->groups[i];
@@ -653,6 +664,7 @@ void __stdcall game_results_build_update(
 	}
 
 	// Compare the three groups of player counters independently.
+	// The comparison takes writable pointers but only writes to the update.
 	for (i = 0; i < (long)k_results_slot_count; i++)
 	{
 		update->groups[i].has_statistic_changes = game_results_counters_find_changes(
@@ -711,6 +723,7 @@ void __stdcall game_results_build_update(
 	}
 }
 
+// Copies only the counters marked as changed, leaving the other totals intact.
 static inline void game_results_counters_apply_changes(
 	s_game_results_counter *counters, long count, s_game_results_counter const *update)
 {
@@ -920,23 +933,25 @@ long game_results_find_machine(s_address_table *table, byte const *address)
 	return result;
 }
 
-// Gets a player or team statistic once the results are final, or -1. The team takes precedence if both are given.
+// Returns a player or team statistic once the results are valid and final, or -1.
+// Pass a player slot from 0 through 15 without the high bits of the player index.
+// Pass -1 for the team to read the player statistic. The team takes precedence if both are given.
 // @retail 0x1969a0
-long game_results_get_statistic(long player_index, long team_index, long statistic_index)
+long game_results_get_statistic(long player_slot, long team_index, long statistic_index)
 {
 	long result = NONE;
 	if (g_game_results.valid && g_game_results.final)
 	{
-		result = game_results_peek_statistic(player_index, statistic_index, team_index);
+		result = game_results_peek_statistic(player_slot, statistic_index, team_index);
 	}
 	return result;
 }
 
 // Finds the machine in the results that is marked as the host of the game, or -1.
 // @retail 0x199290
-long game_results_find_host_machine(byte *results)
+long game_results_find_host_machine(byte *results_from_valid)
 {
-	s_address_table *view = (s_address_table *)results;
+	s_address_table *view = (s_address_table *)results_from_valid;
 	long result = NONE;
 	dword index;
 
@@ -955,6 +970,8 @@ long game_results_find_host_machine(byte *results)
 }
 
 // Match setup reads team and rating fields within the configuration of s_game_results_player_view.
+// The configuration follows s_player_settings_block. When each party is a team, the first
+// player's clan ID supplies the team identity if present.
 // Roster changes use s_result_player_identity for the signed address index.
 struct s_game_results_player
 {
@@ -964,10 +981,12 @@ struct s_game_results_player
 	byte unknown0e[2];
 	struct
 	{
-		byte unknown00[0x70];
+		byte name_appearance_and_group_title[offsetof(s_player_settings_block, team_index) -
+			sizeof(g_network_empty_identifier)];
 		byte team_identity[sizeof(g_network_empty_identifier)];
 		char team_index;
-		byte unknown7d[0xb];
+		byte handicap_through_rated_playlist[offsetof(s_player_settings_block, adjusted_skill_level) -
+			offsetof(s_player_settings_block, handicap)];
 		short adjusted_skill_level;
 		short hopper_skill_level;
 		long rating_points;
@@ -984,12 +1003,15 @@ CHECK_LAYOUT(offsetof(s_game_results_player, configuration.hopper_skill_level) =
 CHECK_LAYOUT(offsetof(s_game_results_player, configuration.rating_points) ==
 	offsetof(s_game_results_player, configuration) + offsetof(s_player_settings_block, rating_points));
 
-// Read g_game_results.players[index] with the team and rating fields of s_game_results_player.
+// g_game_results.players[index] begins at the active flag, four bytes into the entry.
+// Its standing, spare byte and score occupy the first four bytes of the next entry.
+// For the last player they occupy the four bytes after the last entry.
+// s_game_results_player names the team and rating fields.
+// RESULT_PLAYER_AT(slot)->standing is g_game_results.players[slot].standing.
 // This lookup must start at the whole results object even when the console names the player records separately.
-#define RESULT_PLAYER_AT(index) \
-	((s_game_results_player *)((s_game_results_player_view *)((byte *)g_game_results.player_records.entries + \
-		(long)k_results_player_view_offset) + (index)))
+#define RESULT_PLAYER_AT(index) ((s_game_results_player *)&g_game_results.players[(index)])
 
+// The player and machine views both start at valid, after the recorder's private fields.
 struct s_results_players_view
 {
 	byte before_players[offsetof(s_game_results, players) - offsetof(s_game_results, valid)];
@@ -1020,15 +1042,16 @@ static inline s_player_datum *machine_player_try_get(long index)
 	return 0;
 }
 
-// Notes which machine each player is on, removes the machines without players and adds those that are
-// missing.
+// Updates each player's machine index and adds missing machines.
+// Frees machine slots that no active results record references. A vacant player slot can still
+// have an active results record that keeps its machine in the table.
 // @retail 0x199310
-void game_results_update_player_machines(byte *results)
+void game_results_update_player_machines(byte *results_from_valid)
 {
 	s_machine_addresses machines =
 		*(s_machine_addresses *)((s_players_globals *)g_local_player_assignments)->machine_addresses;
-	s_results_players_view *view = (s_results_players_view *)results;
-	s_address_table *table = (s_address_table *)results;
+	s_results_players_view *view = (s_results_players_view *)results_from_valid;
+	s_address_table *table = (s_address_table *)results_from_valid;
 	dword used_machine_mask = 0;
 	long i;
 	dword j;
@@ -1070,10 +1093,10 @@ long network_observer_find_channel_by_machine(
 	s_network_observer *observer, long owner, s_machine_address const *address);
 
 /* Returns true if this is a team game and the team is marked as participating.
-   The next function reads the team's current round score, or NONE if unavailable.
-   These helpers do the same as game_engine_team_is_active and statborg_get_team_score.
+   The statborg holds the player and team scores.
+   These helpers do the same as game_engine_team_has_participated and statborg_get_team_score.
    They are inline to match the original's code. */
-static __forceinline bool game_results_team_is_in_game(long team)
+static __forceinline bool game_results_team_has_participated(long team)
 {
 	bool result = false;
 
@@ -1084,11 +1107,12 @@ static __forceinline bool game_results_team_is_in_game(long team)
 	return result;
 }
 
+// Returns the team's current round score, or NONE if unavailable.
 static __forceinline long game_results_read_running_team_score(long team)
 {
 	long result = NONE;
 
-	if (game_engine_statborg_inline() && game_engine_is_team_variant() && game_results_team_is_in_game(team))
+	if (game_engine_statborg_inline() && game_engine_is_team_variant() && game_results_team_has_participated(team))
 	{
 		result = game_engine_statborg_inline()->teams[team].round_score;
 	}
@@ -1113,7 +1137,7 @@ void game_results_update(void)
 		long team = 0;
 		while (team < (long)k_results_slot_count)
 		{
-			if (game_engine_team_is_active(team))
+			if (game_engine_team_has_participated(team))
 			{
 				if (!g_game_results.teams[team].active)
 				{
@@ -1154,11 +1178,12 @@ void game_results_update(void)
 						}
 					}
 				}
-				g_game_results.counters.groups[index][_result_games_played].value = 1;
+				g_game_results.counters.player_counters[index][k_games_played_stat].value = 1;
 			}
 		}
 
 		// Refresh whole-game standings and discard the tie bit.
+		// The low word of each player index selects the results slot.
 		if ((bool)((game_engine_multiplayer_state()->flags >> (long)_scores_changed_bit) & 1))
 		{
 			s_score_display ranking;
@@ -1177,7 +1202,8 @@ void game_results_update(void)
 			}
 			for (rank = 0; rank < ranking.player_count; rank++)
 			{
-				RESULT_PLAYER_AT(ranking.players[rank] & k_player_slot_mask)->standing = ranking.player_ranks[rank] / 2;
+				g_game_results.players[ranking.players[rank] & k_player_slot_mask].standing =
+					ranking.player_ranks[rank] / 2;
 			}
 		}
 
@@ -1367,13 +1393,13 @@ CHECK_LAYOUT(sizeof(s_game_results_counter) * k_results_pair_statistics == sizeo
 
 // Returns the player in a slot or null, like machine_player_try_get. The global pool is used directly here to
 // match the lookup in the original's roster loop.
-static inline s_player_datum *record_player_try_get(long index)
+static inline s_player_datum *record_player_try_get(long player_slot)
 {
 	s_player_datum *result = 0;
 
-	if (index != NONE && index >= 0 && index < g_player_records->high_water_index)
+	if (player_slot != NONE && player_slot >= 0 && player_slot < g_player_records->high_water_index)
 	{
-		s_player_datum *player = (s_player_datum *)(g_player_records->data + g_player_records->size * index);
+		s_player_datum *player = (s_player_datum *)(g_player_records->data + g_player_records->size * player_slot);
 
 		if (player->identifier != 0)
 			result = player;
@@ -1381,6 +1407,7 @@ static inline s_player_datum *record_player_try_get(long index)
 	return result;
 }
 
+// Returns true if the player keys match. This identifies a player who moves to another roster slot.
 static inline bool record_identifier_equal(void const *first, void const *second)
 {
 	return memcmp(first, second, sizeof(t_player_key)) == 0;
@@ -1398,39 +1425,38 @@ void game_results_rearrange_players(void)
 		long player_for_old_slot[k_results_slot_count];
 		dword pairs[k_results_slot_count][k_results_slot_count];
 		s_result_player_identity previous_players[k_results_slot_count];
-		s_game_results_counter previous_groups[k_results_slot_count][k_results_player_stride];
+		s_game_results_counter previous_player_counters[k_results_slot_count][k_results_player_stride];
 		s_result_player_identity *current_players = (s_result_player_identity *)game_results_get_player_view(0);
 		dword (*current_pairs)[k_results_slot_count] =
 			(dword (*)[k_results_slot_count])g_game_results.counters.pairs;
-		s_result_event *sample =
-			(s_result_event *)(*(s_game_results_event_words (*)[k_results_event_capacity])g_game_results.samples);
+		s_result_event *sample = (s_result_event *)g_game_results.samples;
 		s_result_player_identity *player_record;
-		long player_index;
-		long slot;
+		long current_slot;
+		long previous_slot;
 		long i;
 		long j;
 
-		// Match old slots to new player indices in both directions.
+		// The two tables map between previous and current roster slots in both directions.
 		for (i = 0; i < (long)k_results_slot_count; i++)
 		{
 			old_slot_for_player[i] = NONE;
 			player_for_old_slot[i] = NONE;
 		}
-		for (player_index = 0; player_index < (long)k_results_slot_count; player_index++)
+		for (current_slot = 0; current_slot < (long)k_results_slot_count; current_slot++)
 		{
-			s_player_datum *player = record_player_try_get(player_index);
+			s_player_datum *player = record_player_try_get(current_slot);
 
 			if (player)
 			{
-				for (slot = 0; slot < (long)k_results_slot_count; slot++)
+				for (previous_slot = 0; previous_slot < (long)k_results_slot_count; previous_slot++)
 				{
-					if (game_results_get_player_view(slot)->active &&
-						record_identifier_equal(player->key, game_results_get_player_view(slot)->identity))
+					if (game_results_get_player_view(previous_slot)->active &&
+						record_identifier_equal(player->key, game_results_get_player_view(previous_slot)->identity))
 					{
-						if (player_for_old_slot[slot] == NONE)
+						if (player_for_old_slot[previous_slot] == NONE)
 						{
-							player_for_old_slot[slot] = player_index;
-							old_slot_for_player[player_index] = slot;
+							player_for_old_slot[previous_slot] = current_slot;
+							old_slot_for_player[current_slot] = previous_slot;
 						}
 						break;
 					}
@@ -1440,16 +1466,16 @@ void game_results_rearrange_players(void)
 
 		// Move returning players by identity and initialize newcomers.
 		memcpy(previous_players, current_players, sizeof(previous_players));
-		player_index = 0;
+		current_slot = 0;
 		do
 		{
-			s_player_datum *player = record_player_try_get(player_index);
+			s_player_datum *player = record_player_try_get(current_slot);
 
 			if (player)
 			{
-				player_record = &current_players[player_index];
+				player_record = &current_players[current_slot];
 
-				if (old_slot_for_player[player_index] == NONE)
+				if (old_slot_for_player[current_slot] == NONE)
 				{
 					player_record->active = true;
 					memcpy(player_record->identity, player->key, sizeof(player_record->identity));
@@ -1459,24 +1485,24 @@ void game_results_rearrange_players(void)
 				}
 				else
 				{
-					*player_record = previous_players[old_slot_for_player[player_index]];
+					*player_record = previous_players[old_slot_for_player[current_slot]];
 				}
 			}
-			player_index++;
+			current_slot++;
 		}
-		while (player_index < (long)k_results_slot_count);
+		while (current_slot < (long)k_results_slot_count);
 
 		// Move player statistics with their owners.
-		memcpy(previous_groups, g_game_results.counters.groups, sizeof(previous_groups));
-		for (player_index = 0; player_index < (long)k_results_slot_count; player_index++)
+		memcpy(previous_player_counters, g_game_results.counters.player_counters, sizeof(previous_player_counters));
+		for (current_slot = 0; current_slot < (long)k_results_slot_count; current_slot++)
 		{
-			s_game_results_counter *group = g_game_results.counters.groups[player_index];
+			s_game_results_counter *player_row = g_game_results.counters.player_counters[current_slot];
 
-			if (old_slot_for_player[player_index] == NONE)
-				memset(group, 0, sizeof(g_game_results.counters.groups[player_index]));
+			if (old_slot_for_player[current_slot] == NONE)
+				memset(player_row, 0, sizeof(g_game_results.counters.player_counters[current_slot]));
 			else
-				memcpy(group, previous_groups[old_slot_for_player[player_index]],
-					sizeof(g_game_results.counters.groups[player_index]));
+				memcpy(player_row, previous_player_counters[old_slot_for_player[current_slot]],
+					sizeof(g_game_results.counters.player_counters[current_slot]));
 		}
 
 		// Each matchup follows both players to their new slots.
@@ -1495,6 +1521,7 @@ void game_results_rearrange_players(void)
 		}
 
 		// Remap player indices in recorded events and clear unmatched indices.
+		// The recorder copies each event as whole words. Here s_result_event exposes the two player slots.
 		for (i = 0; i < (long)k_results_event_capacity; i++, sample++)
 		{
 			char *player = sample->players;
@@ -1555,7 +1582,7 @@ void game_results_mark_active_teams(void)
 
 		for (team = 0; team < (long)k_results_slot_count; team++)
 		{
-			if (game_engine_team_is_active(team) && !g_game_results.teams[team].active)
+			if (game_engine_team_has_participated(team) && !g_game_results.teams[team].active)
 			{
 				g_game_results.teams[team].active = true;
 			}
@@ -1603,8 +1630,9 @@ static inline bool results_machine_is_connected(byte const *address)
 	return result;
 }
 
-/* Starts the results when a map begins: clears them and, in a multiplayer game, fills in the hopper (the settings
-   of a matchmaking playlist), the rules, the players, the teams and the machines from the options of the game.
+/* Initializes the results when a map begins. Clears the results block even if no multiplayer engine is active.
+   With an active engine, fills in the hopper (the settings of a matchmaking playlist), the rules, the players,
+   the teams and the machines from the game options.
    Recording starts too, except on distributed clients, which receive results from the host. */
 // @retail 0x195a40
 void game_results_start(void)
@@ -1616,8 +1644,8 @@ void game_results_start(void)
 	{
 		s_current_game const *options = g_current_game;
 
-		g_game_results.round_id_low = options->id_a;
-		g_game_results.round_id_high = options->id_b;
+		g_game_results.round_id_low = options->game_id_low;
+		g_game_results.round_id_high = options->game_id_high;
 
 		// The hopper supplies the matchmaking restrictions and localized names.
 		g_game_results.hopper_index = options->hopper_index;
@@ -1639,13 +1667,14 @@ void game_results_start(void)
 		}
 
 		// The original stores both halves again after the hopper calls.
-		g_game_results.round_id_low = options->id_a;
-		g_game_results.round_id_high = options->id_b;
+		g_game_results.round_id_low = options->game_id_low;
+		g_game_results.round_id_high = options->game_id_high;
 
 		// Keep the original rules, map and starting roster.
 		memcpy(g_game_results.options, options->variant_header, sizeof(g_game_results.options));
 		g_game_results.map_id = options->map_id;
 		memcpy(g_game_results.map_path, options->map_path, sizeof(g_game_results.map_path));
+		// The full configuration extends past the configuration array in the ordinary view.
 		for (dword i = 0; i < (long)k_results_slot_count; i++)
 		{
 			s_game_options_player const *player = &options->players[i];
@@ -1670,11 +1699,11 @@ void game_results_start(void)
 		{
 			for (dword i = 0; i < (long)k_results_slot_count; i++)
 			{
-				s_game_results_player *record = (s_game_results_player *)&g_game_results.players[i];
+				s_game_results_player_view *record = &g_game_results.players[i];
 
 				if (record->active)
 				{
-					long team = record->configuration.team_index;
+					long team = record->team_index;
 
 					if (team != NONE && !g_game_results.teams[team].active)
 					{
@@ -1684,18 +1713,20 @@ void game_results_start(void)
 						entry->standing = k_no_result_standing;
 						entry->score = 0;
 						memset(entry->identity, 0, sizeof(entry->identity));
-						// Write the level through the first of the team's three rows of four shorts to match the original's code.
+						// Both writes below set entry->matchmaking_level. They use the first of the team's
+						// three rows of four shorts to match the original's code.
 						long row = team * (long)k_rows_per_team;
 						entry->matchmaking_rating = NONE;
 						((short (*)[k_team_row_columns])g_game_results.teams)[row][k_team_level_column] = NONE;
+						// The extended view names the clan ID and rating fields within the settings.
 						if (g_game_results.uses_team_parties &&
-							memcmp(record->configuration.team_identity, g_network_empty_identifier,
+							memcmp(((s_game_results_player *)record)->configuration.team_identity, g_network_empty_identifier,
 								sizeof(g_network_empty_identifier)) != 0)
 						{
-							memcpy(entry->identity, record->configuration.team_identity, sizeof(entry->identity));
-							entry->matchmaking_rating = record->configuration.rating_points;
+							memcpy(entry->identity, ((s_game_results_player *)record)->configuration.team_identity, sizeof(entry->identity));
+							entry->matchmaking_rating = ((s_game_results_player *)record)->configuration.rating_points;
 							((short (*)[k_team_row_columns])g_game_results.teams)[row][k_team_level_column] =
-								record->configuration.hopper_skill_level;
+								((s_game_results_player *)record)->configuration.hopper_skill_level;
 						}
 					}
 				}

@@ -45,14 +45,20 @@ int __stdcall XNetStartup(const XNetStartupParams *parameters)
 	return 0;
 }
 
-/* XNetCleanup also completes every QoS result still pending (the game has
-   released them all by then, qos_attempts_release_all 0x7b430) and closes the QoS
-   socket */
+/* Stops the transport, clears the machine and key tables, finishes
+   pending QoS results, closes the QoS socket and returns 0.
+   The game already releases all its QoS results by this point
+   (qos_attempts_release_all 0x7b430).
+   The transport may stop because the port gives up its host address
+   for a new one. Reloading the settings makes the next frame look for
+   the new address without waiting for the next one-second check.
+   A system link list opened without a network stays empty. */
 int __stdcall XNetCleanup(void)
 {
 	port_transport_on = false;
 	port_machines_end();
 	port_probes_end();
+	port_net_reload();
 	return 0;
 }
 

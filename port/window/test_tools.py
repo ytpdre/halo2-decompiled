@@ -1,5 +1,8 @@
-"""port/window/test_tools.py: what the window's tests share: where they build, the runs asked for by name, a program's run and
-its settings, and the words that both systems' runs are given and are read by."""
+"""port/window/test_tools.py supplies build paths, run settings, input scripts and output checks
+for the Linux and Windows window tests.
+Start with asked_for to see which runs the user selects, environment to see how a Linux run
+is set up and run to see how a command is logged. keys_scripts makes the two input scripts.
+key_states_differ compares the gamepad readings from two runs."""
 
 import ast
 import os
@@ -42,7 +45,9 @@ CHANGES = "lefttrigger:f, White : V, rightstick:mouseright, blak:b"
 
 
 def changes_check(lines, where):
-    """the log's lines of the changes mode"""
+    """Checks the log for the changes mode and returns (PASS or FAIL, where, message).
+    PASS requires exactly one rejected binding, "blak:b", with a list of valid buttons,
+    and a line naming the changed default map with 33 bindings."""
     slips = [line for line in lines if ' is left out: ' in line]
     ok = len(slips) == 1 and slips[0].startswith('port window: map: "blak:b" is left out: ') and "a, b, x, y, black" in slips[0] and \
         any('map "default, changed" (33 bindings)' in line for line in lines)
@@ -53,6 +58,8 @@ def changes_check(lines, where):
 # the script modes' gamepad script: start held for 60 of the game's reads, after
 # the first 30 (by reads and not by the clock, so a busy PC changes nothing)
 SCRIPT_LINES = "# the window test's gamepad script\n30r   press start-button 60r\n"
+# one that takes all four ports, so that none is left for the keyboard and mouse
+SCRIPT_FOUR_PADS = "".join("30r   %spress start-button 60r\n" % pad for pad in ("", "pad 2 ", "pad 3 ", "pad 4 "))
 
 
 # the walk key (docs/controls.md "Your own keys"): what a held key of the
@@ -195,12 +202,14 @@ ONLY = []
 ONLY_USED = set()
 PARTS = ("demo", "made-up", "windows-room", "windows-map", "screen")
 # a run another run is held against
-ONLY_NEEDS = {"keys+own": "keys-dummy", "keys": "keys-dummy"}
+ONLY_NEEDS = {"keys+own": "keys-dummy"}
 
 
 def asked_for(name, whole=False):
-    """whether the run NAME was asked for; whole: a part of several runs,
-    wanted too when one of its runs was named"""
+    """Return True if the user selects this run or another selected run needs it.
+    With no selection, every run qualifies. With whole=True, a part also
+    qualifies when the user names one of its runs.
+    Record matching selections in ONLY_USED so test.py can report unknown names."""
     if not ONLY:
         return True
     used = [only for only in ONLY if name == only or name.startswith((only + "-", only + "+")) or
@@ -246,12 +255,14 @@ def windows_cc(probe):
 
 
 def copy_demo(tree):
-    """the demo modules in a made-up tree, leaving out the tests"""
+    """the demo modules in a made-up tree, leaving out the tests, and the tool that knows a disc image"""
     folder = tree / "port" / "window"
     folder.mkdir(parents=True, exist_ok=True)
     for file in WINDOW.glob("demo*.py"):
         if "_test" not in file.name:
             shutil.copy(file, folder / file.name)
+    (tree / "tools").mkdir(exist_ok=True)
+    shutil.copy(ROOT / "tools" / "xiso_extract.py", tree / "tools")
 
 
 def environment(mode, extra):
@@ -309,13 +320,14 @@ EVENTS_RE = re.compile(r"^port window: the events by part since the last line: a
                        r"asked [\d.]+, found empty [\d.]+, messages handled [\d.]+, the window kept [\d.]+, the "
                        r"gamepad state [\d.]+, the title [\d.]+ ms a frame \(messages \d+ input, \d+ window, \d+ "
                        r"other\); at the reads \((\d+) takings\) ")
-# the frame rate in the window's lines of counts ("N frames shown (R a
-# second over the last K)") and the rate mode's own account of the same
-# frames (window_test_counts.h, mode_rate)
+# Read the window's frame rate from "N frames shown (R a second over
+# the last K)". RATE_NOTE_RE in test.py reads the test program's timing
+# for the same frames (window_test_counts.h, mode_rate).
 RATE_RE = re.compile(r"^port window: (\d+) frames shown \(([\d.]+) a second over the last (\d+)\)")
-# the frame's line in the counts ("frame N, T s after the window opened:
-# W x H, L of P pixels not black, checksum C") and the summary mode's own
-# account of each frame (window_test_counts.h, mode_summary)
+# Read the window's line for one frame ("frame N, T s after the window
+# opened: W x H, L of P pixels not black, checksum C"). SUMMARY_NOTE_RE
+# in test.py reads the test program's description of each frame
+# (window_test_counts.h, mode_summary).
 FRAME_RE = re.compile(r"^port window: frame (\d+), ([\d.]+) s after the window opened: (\d+) x (\d+), "
                       r"(\d+) of (\d+) pixels not black, checksum ([0-9a-f]{8})$")
 

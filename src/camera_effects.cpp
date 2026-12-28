@@ -2,8 +2,9 @@
 /* Handles screen fades, flashes, damage indicators, camera kicks, shakes and controller rumble.
    Start at camera_effects_update for each tick and camera_effects_on_damage for a hit.
    camera_effects_apply_motion moves the view for damage or a scripted shake.
-   This file also holds the names of the seven camera modes in g_camera_mode_name_table. */
+   This file also holds seven camera names in g_camera_mode_name_table. */
 
+#include "angles.h"
 #include "object_kinds.h"
 #include "projection_storage.h"
 #include "player_datum.h"
@@ -13,6 +14,9 @@
 #include "x87_round.h"
 #include "globals.h"
 #include "damage.h"
+#include "damage_report.h"
+#include "tag_links.h"
+#include <stddef.h>
 #include <math.h>
 #include <string.h>
 #include "sound_sources.h"
@@ -26,6 +30,7 @@
 #include "curve_tables.h"
 #include "vector_magnitudes.h"
 #include "random_numbers.h"
+#include "random_fraction.h"
 #include "vector_angle_and_perpendicular.h"
 #include "object_queries.h"
 #include "simulation_entity_create.h"
@@ -40,10 +45,13 @@
 #include "matrix_products.h"
 #include "game_loop.h"
 #include "local_players.h"
+#include "port_differences.h"
 
 enum
 {
 	k_damage_indicator_full = 0xff,
+	k_hit_flash_priority = 1,
+	k_teleporter_warning_flash_priority = 2,
 
 	/* g_scenario->flags: a campaign map starts out of white and not out of black */
 	k_scenario_starts_white_flag = 0x80,
@@ -55,7 +63,8 @@ enum
 	k_camera_shake_active_flag = 1 << 0,
 	k_camera_shake_fading_out_flag = 1 << 1,
 
-	/* A new flash can show even with zero ticks left. A new kick or shake starts at full strength. */
+	/* A new flash can show even with zero ticks left. A new kick or shake skips the fade and priority
+	   scaling. The wave still scales a new shake. */
 	k_camera_new_flash_flag = 1 << 0,
 	k_camera_new_kick_flag = 1 << 1,
 	k_camera_new_shake_flag = 1 << 2
@@ -66,7 +75,7 @@ enum
 
 byte g_screen_fade_uses_scenario_color;
 /* the e_screen_flash_blend of each type of flash; type 0 is no flash */
-short g_camera_effects_flash_type_table[7] =
+short g_camera_effects_flash_type_table[_screen_flash_tint + 1] =
 {
 	_screen_flash_off,
 	_screen_flash_alpha,
@@ -77,7 +86,9 @@ short g_camera_effects_flash_type_table[7] =
 	_screen_flash_tint
 };
 
-/* The names of the seven camera modes. They are stored in this way to match the original's data. */
+/* These seven camera names are stored in this way to match the original's data.
+   Their order differs from both e_camera_control_mode and e_camera_view_type in camera_modes.h.
+   Nothing in the game reads this table. */
 extern __declspec(align(4)) char const g_camera_following_mode_name[] = "following";
 
 struct s_camera_mode_names
@@ -100,7 +111,7 @@ extern s_camera_mode_names const g_camera_mode_name_storage =
 	"orbiting",
 };
 
-char const *g_camera_mode_name_table[7] =
+char const *g_camera_mode_name_table[] =
 {
 	g_camera_following_mode_name,
 	g_camera_mode_name_storage.orbiting,
@@ -111,6 +122,7 @@ char const *g_camera_mode_name_table[7] =
 	g_camera_mode_name_storage.synchronized_camera,
 };
 
+// Tests whether a local slot has an assigned player. NONE counts as empty.
 static __forceinline bool local_player_present(long index)
 {
 	bool result = false;
@@ -123,7 +135,6 @@ static __forceinline bool local_player_present(long index)
 }
 
 #define k_damage_indicator_seconds 0.25f
-#define k_full_turn 6.2831855f
 
 // Runs the effects for one tick. The damage indicators of each local player fade in about a quarter second,
 // and players who are not there lose their effects. damage_direction_intensity is a byte that can wrap around
@@ -203,7 +214,9 @@ void camera_effects_update(void)
 				{
 					g_rumble_state->entries[index].base_left_motor = 0.0f;
 					g_rumble_state->entries[index].base_right_motor = 0.0f;
-					memset(&slot->fading_left_motor, 0, 4 * sizeof(real)); /* to fading_angle */
+					/* Clear both motor levels, the distance and the angle. */
+					memset(&slot->fading_left_motor, 0,
+						offsetof(s_player_camera_effects, shake_fade_ticks) - offsetof(s_player_camera_effects, fading_left_motor));
 				}
 			}
 		}
@@ -286,7 +299,7 @@ void camera_effects_warn_of_damage(long local_index, real scale)
 		shake.duration = 1.0f;
 		shake.wave_period = 1.0f;
 		request.type = _screen_flash_alpha;
-		request.priority = 2;	/* above the flash of a hit */
+		request.priority = k_teleporter_warning_flash_priority;	/* above the flash of a hit */
 		request.duration = 1.0f;
 		request.amount = scale;
 		request.color = *(s_screen_flash_color const *)g_color_argb_white;
@@ -499,7 +512,7 @@ void camera_effects_request_flash(s_screen_flash_request *request, s_player_came
 	{
 		return;
 	}
-	if (g_camera_effects_flash_type_table[request->type] == 0)
+	if (g_camera_effects_flash_type_table[request->type] == _screen_flash_off)
 	{
 		return;
 	}
@@ -510,13 +523,17 @@ void camera_effects_request_flash(s_screen_flash_request *request, s_player_came
 	slot->flags |= k_camera_new_flash_flag;
 }
 
-// Starts a kick, a short push of a local player's view by a hit. A new kick wins with a higher priority, or with a
-// longer duration at equal priority. The first test, which also lets it through once the last kick has ended, compares
-// a duration in seconds with a count of ticks, as in the original.
+#define k_camera_kick_length_squared_tolerance 0.0001f
+
+// Starts a kick, a short push of a local player's view by a hit. A higher priority wins. At equal priority,
+// a new kick wins if it lasts longer than the time left on the old one.
+// The first test compares the new duration in seconds with the remaining tick count, as in the original.
+// If the duration exceeds that count, even a lower priority wins. This also admits a kick of positive
+// duration once the old one ends.
 // The push goes along the horizontal angle from the player's facing to the hit direction, with a random offset
 // perpendicular to it. Nothing happens if the facing or the hit direction has no horizontal part.
 // @retail 0x154df0
-void camera_effects_request_kick(long index, s_camera_kick_settings *settings, s_player_camera_effects *slot,
+void camera_effects_request_kick(long local_index, s_camera_kick_settings *settings, s_player_camera_effects *slot,
 	vector3f *direction, real priority)
 {
 	real remaining_ticks = (real)slot->kick_ticks;
@@ -524,23 +541,25 @@ void camera_effects_request_kick(long index, s_camera_kick_settings *settings, s
 	if (settings->duration > remaining_ticks || priority > slot->kick_priority ||
 		(priority >= slot->kick_priority && settings->duration > g_game_time_globals->seconds_per_tick * remaining_ticks))
 	{
-		vector3f w;
-		vector3f v;
+		vector3f horizontal_facing;
+		vector3f horizontal_hit_direction;
 
-		v = *direction;
-		v.k = 0.0f;
-		vector3f_normalize_get_length(&v);
+		horizontal_hit_direction = *direction;
+		horizontal_hit_direction.k = 0.0f;
+		vector3f_normalize_get_length(&horizontal_hit_direction);
 
-		s_player_control_view *view = g_player_control_globals->entries + index;
+		s_player_control_view *view = g_player_control_globals->entries + local_index;
 		s_view_angles angles = view->angles;
 
-		direction_from_angles(&w, angles.yaw, angles.pitch);
-		w.k = 0.0f;
-		vector3f_normalize_get_length(&w);
+		direction_from_angles(&horizontal_facing, angles.yaw, angles.pitch);
+		horizontal_facing.k = 0.0f;
+		vector3f_normalize_get_length(&horizontal_facing);
 
-		if (fabs(length_sq3f(&v) - 1.0f) < 0.0001f && fabs(length_sq3f(&w) - 1.0f) < 0.0001f)
+		if (fabs(length_sq3f(&horizontal_hit_direction) - 1.0f) < k_camera_kick_length_squared_tolerance &&
+			fabs(length_sq3f(&horizontal_facing) - 1.0f) < k_camera_kick_length_squared_tolerance)
 		{
-			real angle = vector2f_signed_angle_between((vector2f const *)&w, (vector2f const *)&v);
+			real angle = vector2f_signed_angle_between(
+				(vector2f const *)&horizontal_facing, (vector2f const *)&horizontal_hit_direction);
 
 			slot->kick = *settings;
 			slot->kick_priority = priority;
@@ -553,7 +572,7 @@ void camera_effects_request_kick(long index, s_camera_kick_settings *settings, s
 
 			real scale = random_real_between(&g_random_seeds->seed, __FILE__, __LINE__, slot->kick.smallest_offset,
 				slot->kick.largest_offset);
-			real rotation = random_real_between(&g_random_seeds->seed, __FILE__, __LINE__, 0.0f, k_full_turn);
+			real rotation = random_real_between(&g_random_seeds->seed, __FILE__, __LINE__, 0.0f, k_radians_per_turn);
 			cross3f_staged(&slot->kick_direction, g_real_math_up3d, &slot->kick_side_offset);
 			vector3f_normalize_get_length(&slot->kick_side_offset);
 
@@ -582,6 +601,8 @@ void camera_effects_request_shake(s_camera_shake_settings *settings, s_player_ca
 	}
 }
 
+// Returns the local player's last view, or NULL if the index is NONE or no level part is loaded.
+// The original makes a separate call to look up the player's view here.
 __declspec(noinline) s_camera_observer_view *camera_observer_player_get_view_state(long index);
 
 /* s_damage_screen_response::type. Any other type is for all players. */
@@ -604,14 +625,24 @@ enum
 /* Both the flash amount and the duration in seconds must exceed this threshold. */
 #define k_least_flash_amount 0.05f
 
+#define k_long_hit_flash_threshold 0.5f
+#define k_long_hit_flash_seconds 0.8f
+#define k_long_hit_flash_amount 0.6f
+#define k_shield_hit_flash_green 0.6f
+#define k_shield_hit_flash_blue 0.8f
+#define k_shield_hit_flash_seconds 0.2f
+#define k_body_hit_flash_seconds 0.3f
+#define k_short_hit_flash_amount 0.3f
+
 // Shows a hit to a local player: a screen flash, rumble, a kick and a shake of the view, a sound, and the indicators
 // that tell where it came from. The first response of the damage tag that suits the player's shields supplies the
 // rumble and a sound track. The color and timing of the flash are set here, blue for shields and red otherwise.
-// owner points to an s_damage_owner (damage_report.h). Its second long, read below by a cast, is object_index, the
-// object that a directional hit came from.
+// flash_scale controls the flash. feedback_scale controls the rumble and sets the priority of the kick and shake.
+// That priority also scales the motion after the first tick.
+// The damage callback passes the owner and kick direction as untyped pointers.
 // @retail 0x153d10
 void __stdcall camera_effects_on_damage(long user_index, long tag_index, void *owner, void *direction, long unused,
-	real scale, real feedback_scale, bool directional)
+	real flash_scale, real feedback_scale, bool directional)
 {
 	long local_index = user_index;
 	if (local_index == NONE)
@@ -619,7 +650,7 @@ void __stdcall camera_effects_on_damage(long user_index, long tag_index, void *o
 		return;
 	}
 	s_damage_definition *definition =
-		(s_damage_definition *)g_tag_instances[tag_index & 0xffff].bytes;
+		(s_damage_definition *)g_tag_instances[tag_index & k_tag_index_mask].bytes;
 	s_player_camera_effects *slot = &g_camera_effects_globals->slots[local_index];
 
 	/* the flash and the rumble */
@@ -645,8 +676,8 @@ void __stdcall camera_effects_on_damage(long user_index, long tag_index, void *o
 						{
 							request.color.alpha = 1.0f;
 							request.color.rgb.i = 0.0f;
-							request.color.rgb.j = 0.6f;
-							request.color.rgb.k = 0.8f;
+							request.color.rgb.j = k_shield_hit_flash_green;
+							request.color.rgb.k = k_shield_hit_flash_blue;
 						}
 						else
 						{
@@ -656,26 +687,26 @@ void __stdcall camera_effects_on_damage(long user_index, long tag_index, void *o
 							request.color.rgb.k = 0.0f;
 						}
 						/* A flash longer than half a second gets a stronger 0.8-second flash unless the player
-					   is in a seat. Otherwise the flash lasts 0.2 seconds with shields or 0.3 without.
-					   Both branches give a hit priority 1, below the teleporter warning. */
-						if (request.duration > 0.5f && unit->parent_seat_index == NONE)
+						   is in a seat. Otherwise the flash lasts 0.2 seconds with shields or 0.3 without.
+						   Both branches give a hit priority 1, below the teleporter warning. */
+						if (request.duration > k_long_hit_flash_threshold && unit->parent_seat_index == NONE)
 						{
-							request.duration = 0.8f;
-							request.amount = 0.6f;
-							request.priority = 1;
+							request.duration = k_long_hit_flash_seconds;
+							request.amount = k_long_hit_flash_amount;
+							request.priority = k_hit_flash_priority;
 							request.type = _screen_flash_alpha;
 							request.curve = _transition_curve_square_root;
 						}
 						else
 						{
-							request.duration = has_shields ? 0.2f : 0.3f;
-							request.amount = 0.3f;
-							request.priority = 1;
+							request.duration = has_shields ? k_shield_hit_flash_seconds : k_body_hit_flash_seconds;
+							request.amount = k_short_hit_flash_amount;
+							request.priority = k_hit_flash_priority;
 							request.type = _screen_flash_alpha;
 							request.curve = _transition_curve_linear;
 						}
 						camera_effects_request_flash(&request, slot,
-							curve_evaluate_transition(scale, _transition_curve_fourth_root));
+							curve_evaluate_transition(flash_scale, _transition_curve_fourth_root));
 					}
 					rumble_player_play_effect(local_index, tag_index, i, feedback_scale);
 					sound_effect_start_damage_track(tag_index, i);
@@ -693,8 +724,9 @@ void __stdcall camera_effects_on_damage(long user_index, long tag_index, void *o
 		s_sound_request request;
 		request.location.distance_mode = _sound_distance_from_point;
 		request.location.flags = 0;
-		/* clears spatialization and requested_spatialization, which share this byte */
-		((byte *)&request.location)[3] = 0;
+		/* One byte after distance_mode holds both spatialization and requested_spatialization.
+		   A single store clears both four-bit fields. */
+		((byte *)&request.location)[(long)offsetof(s_sound_source_location, distance_mode) + 1] = 0;
 		request.location.scale = 1.0f;
 		request.location.gain = 0;
 		request.object_index = NONE;
@@ -706,7 +738,7 @@ void __stdcall camera_effects_on_damage(long user_index, long tag_index, void *o
 	}
 
 	/* the indicators that show from where the damage came */
-	if (directional && ((long *)owner)[1] != NONE)
+	if (directional && ((s_damage_owner const *)owner)->object_index != NONE)
 	{
 		if (definition->hit_rules & k_damage_shows_from_below_flag)
 		{
@@ -723,18 +755,24 @@ void __stdcall camera_effects_on_damage(long user_index, long tag_index, void *o
 		{
 			unit_index = NONE;
 		}
-		if (object_try_get(unit_index, k_object_unit_mask) && object_try_get(((long *)owner)[1], (dword)NONE))
+		if (object_try_get(unit_index, k_object_unit_mask) &&
+			object_try_get(((s_damage_owner const *)owner)->object_index, (dword)NONE))
 		{
 			s_camera_observer_view *state = camera_observer_player_get_view_state(local_index);
 			if (state)
 			{
-				point3f origin, target;
-				unit_locate_head(unit_index, &origin);
-				object_get_world_position(((long *)owner)[1], &target);
+				point3f player_head, damage_source;
+				unit_locate_head(unit_index, &player_head);
+				object_get_world_position(((s_damage_owner const *)owner)->object_index, &damage_source);
 				s_camera_observer_view *axes = state;
 				vector3f const *forward = &axes->forward;
 				vector3f const *up = &axes->up;
-				vector3f delta = { target.x - origin.x, target.y - origin.y, target.z - origin.z };
+				vector3f delta =
+				{
+					damage_source.x - player_head.x,
+					damage_source.y - player_head.y,
+					damage_source.z - player_head.z
+				};
 				vector3f cross;
 				vector3f relative;
 				/* Project the vector from the player's head to the damage source onto right, forward and up.
@@ -792,9 +830,19 @@ void __stdcall camera_effects_on_damage(long user_index, long tag_index, void *o
    The cast is there to match the original's code. */
 static inline real camera_shake_random_fraction(dword *seed)
 {
-	return (real)(_random(seed, 0, 0) * (1.f / 65535.f));
+	return (real)(_random(seed, 0, 0) * (1.f / k_random_word_maximum_real));
 }
 
+/* A number from -1 to 1 for one axis of a shake. In the PC version the caller has drawn it, for three axes at once. */
+#define SHAKE_FRACTION PORT_OR_CONSOLE(shake, (camera_shake_random_fraction(&random->seed) * 2.0f - 1.0f))
+PORT_ONLY(static inline real camera_shake_draw_shared_fraction(dword *seed)
+{
+	_random(seed, 0, 0);
+	_random(seed, 0, 0);
+	return camera_shake_random_fraction(seed) * 2.0f - 1.0f;
+})
+
+// Sets the position in z, y, x order.
 static inline void point3f_set_coordinates(point3f *point, real x, real y, real z)
 {
 	point->z = z;
@@ -830,9 +878,10 @@ static __forceinline void matrix4x3_from_axis_angle(transform4x3f *matrix, vecto
 	matrix->position.x = 0.0f;
 }
 
-// Moves the camera of a local player by its effects. While a script shakes the camera, the player's kick and
-// shake are left out. New kicks and shakes have their full strength. The script's distances for x
-// and y change places, as in the original.
+// Moves the local player's camera for a scripted shake, a hit or a teleporter warning.
+// A scripted shake takes the place of the player's kick and shake. New kicks and shakes skip the fade
+// and priority scaling. The wave still scales a new shake. The script's distances for x and y change
+// places, as in the original.
 // @retail 0x1546f0
 void __stdcall camera_effects_apply_motion(long local_index, transform4x3f *matrix)
 {
@@ -868,35 +917,20 @@ void __stdcall camera_effects_apply_motion(long local_index, transform4x3f *matr
 		}
 		s_random_globals *random = g_random_seeds;
 		g_rumble_state->shake_scale = amount;
-#if GAME_BUILD
-		/* The original draws three random numbers before it reads any of them, so the three angles share the
-		   last one, and so do the three offsets. The PC version keeps that; the code below would give each
-		   axis a number of its own when built for the PC. */
-		_random(&random->seed, 0, 0);
-		_random(&random->seed, 0, 0);
-		real shake = camera_shake_random_fraction(&random->seed) * 2.0f - 1.0f;
-		matrix4x3_from_euler_angles(shake * camera_effects->shake_angles[0] * amount,
-			shake * camera_effects->shake_angles[1] * amount,
-			shake * camera_effects->shake_angles[2] * amount, &transform);
-		point3f pos_offset;
-		_random(&random->seed, 0, 0);
-		_random(&random->seed, 0, 0);
-		shake = camera_shake_random_fraction(&random->seed) * 2.0f - 1.0f;
-		point3f_set_coordinates(&pos_offset, shake * camera_effects->shake_distance.y * amount,
-			shake * camera_effects->shake_distance.x * amount,
-			shake * camera_effects->shake_distance.z * amount);
-#else
+		// The original draws three random numbers before it reads any of them, so the three angles share the last one, and
+		// so do the three offsets. Another compiler would give each axis a number of its own.
+		PORT_ONLY(real shake = camera_shake_draw_shared_fraction(&random->seed);)
 		matrix4x3_from_euler_angles(
-			(camera_shake_random_fraction(&random->seed) * 2.0f - 1.0f) * camera_effects->shake_angles[0] * amount,
-			(camera_shake_random_fraction(&random->seed) * 2.0f - 1.0f) * camera_effects->shake_angles[1] * amount,
-			(camera_shake_random_fraction(&random->seed) * 2.0f - 1.0f) * camera_effects->shake_angles[2] * amount,
+			SHAKE_FRACTION * camera_effects->shake_angles[0] * amount,
+			SHAKE_FRACTION * camera_effects->shake_angles[1] * amount,
+			SHAKE_FRACTION * camera_effects->shake_angles[2] * amount,
 				&transform);
 		point3f pos_offset;
+		PORT_SET(shake, camera_shake_draw_shared_fraction(&random->seed));
 		point3f_set_coordinates(&pos_offset,
-			(camera_shake_random_fraction(&random->seed) * 2.0f - 1.0f) * camera_effects->shake_distance.y * amount,
-			(camera_shake_random_fraction(&random->seed) * 2.0f - 1.0f) * camera_effects->shake_distance.x * amount,
-			(camera_shake_random_fraction(&random->seed) * 2.0f - 1.0f) * camera_effects->shake_distance.z * amount);
-#endif
+			SHAKE_FRACTION * camera_effects->shake_distance.y * amount,
+			SHAKE_FRACTION * camera_effects->shake_distance.x * amount,
+			SHAKE_FRACTION * camera_effects->shake_distance.z * amount);
 		real_point3d_set(&transform.position, pos_offset.x, pos_offset.y, pos_offset.z);
 		matrix4x3_concatenate(matrix, &transform, matrix);
 	}
@@ -935,7 +969,7 @@ void __stdcall camera_effects_apply_motion(long local_index, transform4x3f *matr
 			transform.position.z = slot->kick_side_offset.k * amount + offset.k;
 			matrix4x3_concatenate(matrix, &transform, matrix);
 		}
-		/* the shake of a hit */
+		/* the shake of a hit or a teleporter warning */
 		if (slot->shake_ticks > 0 || (slot->flags & k_camera_new_shake_flag))
 		{
 			transform4x3f transform = *g_real_math_identity_matrix4x3;
@@ -962,8 +996,9 @@ void __stdcall camera_effects_apply_motion(long local_index, transform4x3f *matr
 			real distance = raw_distance > 0.0f ? raw_distance : 0.0f;
 			real raw_angle = slot->shake.angle * scale;
 			real angle = raw_angle > 0.0f ? raw_angle : 0.0f;
-			/* An extra shake that fades out while its motors keep their levels. Nothing in the game starts one:
-			   shake_fade_ticks is only ever cleared. */
+			/* An extra shake fades out while its motors keep their levels. Nothing in the game starts one.
+			   camera_effects_update counts down any positive shake_fade_ticks and clears the motor levels
+			   and motion when the count reaches zero. */
 			if (slot->shake_fade_ticks > 0)
 			{
 				real fade = (real)slot->shake_fade_ticks * time->seconds_per_tick * k_extra_shake_share_per_second;

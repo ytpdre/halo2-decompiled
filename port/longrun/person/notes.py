@@ -24,12 +24,12 @@ class Notes:
         self.events = self.table("events", "second", "utc", "what", "map", "tick", "state", "screens")
         self.stops = self.table(
             "stops", "second", "utc", "lap", "place", "map", "tick", "ticks a second",
-            "buffers heard", "looping", "streams", "held", "buffers", "streams made",
+            "buffers heard", "looping", "streams", "held", "buffers", "total streams",
             "own memory KB", "files", "threads", "mappings", "processor s", "load",
             "settings", "picture", "addresses MB", "largest free piece MB")
         self.rooms = self.table("room", "second", "utc", "addresses MB", "largest free piece MB", "pieces", "load")
         self.holds = self.table("holds", "second", "what holds the addresses", "size of a piece", "pieces", "MB")
-        self.room_at, self.holds_at = -99.0, -999.0
+        self.room_at = self.holds_at = float("-inf")
         self.now, self.lap, self.pictures = 0.0, 0, 0
         self.said, self.history = None, []
 
@@ -51,16 +51,16 @@ class Notes:
     def measure_room(self):
         """Record address use every ten seconds. Break it down by kind every two minutes,
         or every 30 seconds when the largest free block is below 200 MB."""
-        got = addresses.pieces(getattr(getattr(self.game, "memory", None), "pid", -1))
-        if not got:
+        mappings = addresses.pieces(getattr(getattr(self.game, "memory", None), "pid", -1))
+        if not mappings:
             return
-        taken, free = addresses.room(got)
+        taken, free = addresses.room(mappings)
         self.room_at = self.now
-        self.rooms.write("%.0f\t%s\t%d\t%d\t%d\t%s\n" % (self.now, utc(), taken, free, len(got), load()))
+        self.rooms.write("%.0f\t%s\t%d\t%d\t%d\t%s\n" % (self.now, utc(), taken, free, len(mappings), load()))
         self.rooms.flush()
         if self.now - self.holds_at >= (30 if free < 200 else 120):
             self.holds_at = self.now
-            for (kind, size), (count, total) in sorted(addresses.kinds(got).items(), key=lambda k: -k[1][1]):
+            for (kind, size), (count, total) in sorted(addresses.kinds(mappings).items(), key=lambda k: -k[1][1]):
                 self.holds.write("%.0f\t%s\t%s\t%d\t%.1f\n" % (self.now, kind, size, count, total / 2.0 ** 20))
             self.holds.flush()
 
@@ -102,10 +102,15 @@ class Notes:
             return "-"
         return name
 
+    @staticmethod
+    def words_of(slot):
+        """Format look speed, inversion and vibration settings, or a dash for a signed-out player."""
+        return "/".join(str(v) for v in slot) if slot else "-"
+
     def stop(self, place):
-        """One of the places measured each time round."""
+        """Record the measurements for PLACE in stops.tsv on each lap. Keep a copy of the frame if available."""
         g, pid = self.game, self.game.memory.pid
-        settings = " ".join("-" if s is None else "%s/%s/%s" % s for s in g.slots)
+        settings = " ".join(self.words_of(slot) for slot in g.slots)
         words = ["%.0f" % self.now, utc(), self.lap, place, g.map or "-", g.tick, self.rate(),
                  *g.sounds(), *addresses.process(pid), load(),
                  settings, self.picture(place), *addresses.room(addresses.pieces(pid))]

@@ -29,8 +29,8 @@ s_saved_game_storage_globals g_saved_game_storage_globals;
 s_saved_game_initialization_state g_saved_game_storage_initialization;
 
 // Starts saved game storage in the current language and asks for a first scan of the hard disk.
-// Also creates the directory of g_saved_game_hdmu_map_path if it is missing. The saves themselves lie on the
-// drive that memory_unit_get_drive_letter gives.
+// Also tries to create the directory of g_saved_game_hdmu_map_path if it is missing. Startup continues
+// if that fails. The saves themselves lie on the drive that memory_unit_get_drive_letter gives.
 // @retail 0x215690
 void saved_game_storage_initialize(void)
 {
@@ -415,9 +415,9 @@ PRIVATE byte const g_saved_game_image[k_saved_game_image_size] =
 	0x07, 0x19, 0xa4, 0x08, 0xf8, 0xff, 0xff, 0xff, 0x06, 0x19, 0xa5, 0x08, 0xeb, 0xff, 0xff, 0xff,
 };
 
-/* Writes the dashboard image into a game variant's save directory and returns whether that worked. Saves of
-   other types get no image and return true. The directory is the first field of a location and the only field
-   used here, so slot allocation passes its directory buffer directly. */
+/* Returns true if it writes and closes the dashboard image in a game variant's save directory or if the
+   save needs no image. Only variants get an image. The directory is the first field of a location and
+   the only field used here, so slot allocation passes its directory buffer directly. */
 // @retail 0x216f80
 bool saved_game_file_write_save_image(long type, s_saved_game_file_location *location)
 {
@@ -432,7 +432,7 @@ bool saved_game_file_write_save_image(long type, s_saved_game_file_location *loc
 	{
 		char path[k_saved_game_path_capacity];
 		path[0] = 0;
-		strncpy(path, location->name, sizeof(path));
+		strncpy(path, location->directory, sizeof(path));
 		path[sizeof(path) - 1] = 0;
 		string_append_suffix(path, "SaveImage.xbx");
 		s_file_location file;

@@ -12,10 +12,10 @@ enum { k_default_campaign_level = 1 };
 
 struct s_player_properties;
 
-/* Gives what the session needs to know of the slot's player: the user ID (XUID) and the player's
-   properties, such as the name, colors and team. Starts with the session's current properties or
-   defaults, then fills in the slot's settings. Either output may be NULL.
-   Keeps an unassigned team as NONE and clamps other team numbers to 0 through 16. */
+/* Gets the slot's user ID (XUID) and builds the player's properties for the session, including
+   the name, colors and team. Either output may be NULL. A non-null xuid must have room for
+   a full XUID. Starts with the session's current properties or defaults, then fills in the
+   slot's settings. Keeps an unassigned team as NONE and clamps other team numbers to 0 through 16. */
 void __fastcall player_slot_get_session_record(long index, dword *xuid, s_player_properties *record);
 
 /* Sends the slot's record and voice flags only if it has a session user. */
@@ -80,10 +80,12 @@ void __fastcall player_slot_set_presence(
    file index. Only the preferences store NONE. */
 void __fastcall player_slots_set_campaign_level(long map_id);
 
-/* Notes in the slot's profile that it holds a saved campaign game, if the profile has a file index. */
+/* Sets the saved campaign flag if the profile has a file index.
+   The caller can set it before the campaign save finishes. */
 void __fastcall player_slot_mark_campaign_saved(long index);
 
-/* Tells whether the slot's profile notes a saved campaign game. Returns false without a file index. */
+/* Returns true if the profile has a file index and its saved campaign flag is set.
+   This does not establish that the save has finished. */
 bool __fastcall player_slot_has_saved_campaign(long index);
 
 /* Writes the furthest known campaign level to best_map_id and its difficulty to best_difficulty.
@@ -94,13 +96,15 @@ void __fastcall player_slot_get_furthest_level(long index, long *best_map_id, lo
 /* Returns the furthest campaign level among signed-in profiles with file indices, or NONE. */
 long __fastcall player_slots_get_furthest_level(void);
 
-/* Opens the screen where the player chooses a profile, or a dialog when online play is required and the
-   network is not running. An online choice can lead to account selection or a passcode prompt.
-   If transport has stopped by then, the screen closes without signing in. */
+/* Opens the screen where the player chooses a profile. If the window manager requires online play
+   and the network is down, it shows a warning instead. Set online to request online sign-in after
+   profile selection. This can lead to account selection or a passcode prompt. If the network has
+   stopped by then, the screen closes without signing in. */
 void __fastcall player_slot_open_profile_screen(long controller, bool online);
 
 /* Loads the saved profile and opens the account picker if already logged on or if the network is running
-   and no slot is signed in. Otherwise the slot signs in locally. */
+   and no slot is signed in. Otherwise it tries to sign in locally. Local sign-in requires a successful
+   profile load and a file index. */
 void __fastcall player_slot_sign_in_profile(long controller, long profile_index);
 
 /* Ends the logon, signs every slot out and leaves both network sessions. */
@@ -114,8 +118,9 @@ bool __fastcall player_slot_can_use_voice(long index);
    Only online account holders start a new lookup, whose results player_slots_update collects. */
 void __fastcall player_slot_refresh_clan(long index);
 
-/* Sends button presses and directions from the connected controllers to the menus. The first new button
-   press ends the scan. Held directions repeat after 250 milliseconds.
+/* Sends button presses and directions from connected controllers to the menus.
+   The first new button press outside the directional pad ends the scan.
+   Directions allow the scan to continue and repeat after 250 milliseconds when held.
    Pass the window manager time in milliseconds. */
 void __fastcall controllers_update_menu_input(dword time);
 
@@ -128,7 +133,8 @@ void __fastcall player_slot_clear_online_user(long index);
 /* Clears the online user, session user, profile and name when the player signs out. */
 void __fastcall player_slot_sign_out(long index);
 
-/* Saves the changed profile of each signed-in slot and waits for the writes. The unsaved flags stay set. */
+/* Saves changed profiles of signed-in slots with file indices and waits for the writes.
+   The unsaved flags stay set. */
 void __fastcall player_slots_save_changed_profiles(void);
 
 /* Starts saves for changed profiles in signed-in slots. request_group is the address of the
@@ -139,7 +145,8 @@ void __fastcall player_slots_start_saving_profiles(long request_group);
    default map. */
 void __fastcall player_slot_apply_gamepad_settings(long index);
 
-/* Returns the controller index for 0 through 3 and the shared window for any other value. */
+/* Returns the index of the controller's window. Controllers 0 through 3 have windows with the
+   same numbers. Any other value selects the shared window. */
 long __fastcall controller_get_window_index(long controller);
 
 /* Gets the campaign level chosen last. Uses the first signed-in profile's level, or the default level
@@ -151,8 +158,9 @@ long __fastcall player_slots_get_campaign_level(void);
    it. */
 void __fastcall controller_flag_for_reconnect(long index);
 
-/* Opens the dialog that asks a player to plug a required controller back in. Only the first one flagged
-   for it can open the dialog. Opening it pauses the campaign and its sound if game time is running. */
+/* Requests the dialog that asks a player to plug a required controller back in.
+   Only the flagged controller with the lowest index can request the dialog.
+   The request pauses the campaign and its sound unless game time is already paused. */
 void __fastcall controller_reconnect_dialog_update(void);
 
 /* Gets the scenario path of the level that player_slots_get_campaign_level gives, or an empty string. */

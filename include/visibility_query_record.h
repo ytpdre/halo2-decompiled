@@ -1,5 +1,8 @@
 /* A visibility query stores the clusters, geometry instances, objects and lights that a camera sees,
-   a light reaches or an object may cast a shadow on. */
+   a light reaches or an object may cast a shadow on. A cluster is a region of the level.
+   A portal search records the parts of the camera view that reach each cluster through openings
+   between regions. The starting cluster gets the whole view. A search by the level's visibility
+   bits gives each cluster the whole view. A sphere search supplies no view volumes. */
 
 #ifndef VISIBILITY_QUERY_RECORD_H
 #define VISIBILITY_QUERY_RECORD_H
@@ -37,7 +40,9 @@ enum
 	_visibility_query_keeps_all_bit = 7,
 	/* Keeps items that fail the distance or frustum test. Camera queries use the level's visibility bits. */
 	k_visibility_query_keeps_all_flag = 1 << _visibility_query_keeps_all_bit,
-	k_visibility_query_always_uses_portals_flag = 0x100,  /* even for a reach of less than 3 units */
+	/* With cameras, use portals even for a reach of less than 3 units.
+	   A camera query that keeps all items still uses the level's visibility bits. */
+	k_visibility_query_always_uses_portals_flag = 0x100,
 	k_visibility_query_has_plane_flag = 0x200,
 	k_visibility_query_only_colliding_machines_flag = 0x400,  /* restricts only the colliding partition of ordinary clusters */
 
@@ -114,8 +119,8 @@ struct s_visibility_query
 		c_entry_list *lists[k_visibility_list_count];
 		struct
 		{
-			s_masked_list *visible;   /* the clusters in the camera view, for the weather and the decals */
-			s_masked_list *filtered;  /* The renderer uses these lights for lighting and lens flares. */
+			s_masked_list *clusters;  /* the clusters in the camera view, for the weather and the decals */
+			s_masked_list *lights;    /* The renderer uses these lights for lighting and lens flares. */
 		} legacy_lists;
 	};
 	/* One byte per level cluster gives its position in context, or -1 if absent.
@@ -139,7 +144,9 @@ struct s_visibility_query
 	real plane_offset;  /* added to the first camera's near plane distance */
 	plane3f plane;
 	s_volume_overlap_records overlaps;
-	/* the camera's query, for a light or a shadow that only matters where the camera sees it, or NULL */
+	/* The camera query used to filter a light or shadow query, or NULL.
+	   A missing cluster can exclude its geometry. An object or instance missing from the
+	   camera's list can still enter the results with its lighting and shadow flags clear. */
 	s_visibility_query *filter;
 	s_visibility_query_sizes sizes;
 
@@ -150,8 +157,8 @@ struct s_visibility_query
 		bool ignores_first_person);
 };
 CHECK_SIZE(s_visibility_query, 0x2ae0);
-CHECK_OFFSET(s_visibility_query, legacy_lists.visible, 0xc);
-CHECK_OFFSET(s_visibility_query, legacy_lists.filtered, 0x10);
+CHECK_OFFSET(s_visibility_query, legacy_lists.clusters, 0xc);
+CHECK_OFFSET(s_visibility_query, legacy_lists.lights, 0x10);
 CHECK_OFFSET(s_visibility_query, flags, 0x21c);
 CHECK_OFFSET(s_visibility_query, overlaps, 0x2a98);
 CHECK_OFFSET(s_visibility_query, sizes, 0x2ad4);

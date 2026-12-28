@@ -51,6 +51,7 @@ __forceinline real actor_vehicle_clamp_input(real input)
 // Rotates a direction about a unit axis by an angle in radians.
 __forceinline void actor_vehicle_rotate_direction(vector3f const *direction, vector3f const *axis, real angle, vector3f *result)
 {
+	// rotation_axis and axis refer to the same vector, as in the original calculation.
 	vector3f const *rotation_axis = axis;
 	real sine = (real)sin(angle);
 	real cosine = (real)cos(angle);
@@ -72,6 +73,7 @@ void actor_vehicle_turn_toward(long actor_index, long object_index, real yaw_off
 {
 	s_actor_view *actor = actor_get(actor_index);
 	s_character_vehicle_entry const *limits = actor_get_character_vehicle_entry(actor_index, object_get(object_index)->tag_index);
+	// The angle and dot product routines take the two horizontal components as a vector2f.
 	real desired_yaw = vector2f_signed_angle_between((vector2f const *)current_facing, (vector2f const *)desired_direction);
 	desired_yaw += yaw_offset;
 	if (limits->yaw_scale > 0.0f)
@@ -82,7 +84,8 @@ void actor_vehicle_turn_toward(long actor_index, long object_index, real yaw_off
 	else if (desired_yaw > yaw_limit)
 		desired_yaw = yaw_limit;
 
-	// Limit the change from the heading command at the start of this tick.
+	// Reuse yaw_offset for the change from the yaw command at the start of this tick.
+	// Limit that change, then add the previous yaw back to get the new command.
 	yaw_offset = desired_yaw - actor->previous_yaw;
 	yaw_limit = k_radians_per_turn;
 	if (limits->maximum_yaw_change > 0.0f)
@@ -115,7 +118,7 @@ void actor_vehicle_face_aim(long actor_index, long object_index, point2f const *
 	}
 	desired_direction = actor->forward;
 turn:
-	actor_vehicle_turn_toward(actor_index, object_index, 0.0f, current_facing, (point2f *)&desired_direction, facing_out);
+	actor_vehicle_turn_toward(actor_index, object_index, 0.0f, current_facing, &desired_direction.xy, facing_out);
 }
 
 /* Express the horizontal movement in the vehicle's frame.
@@ -132,23 +135,27 @@ __forceinline void planar_vector_in_forward_frame(vector3f const *vector, vector
 	result->k = 0.0f;
 }
 
-// Flattens a direction onto the ground plane, makes it unit length and returns the length it had there.
+// Flatten the direction onto the ground plane, normalize it and return its original horizontal length.
+// Below 0.0001, leave the horizontal components unscaled and return zero.
 __forceinline real actor_vehicle_normalize_heading(vector3f *heading)
 {
 	heading->k = 0.0f;
 	return normalize3d(heading);
 }
 
-// Drives forward unless a separate aim or nearby goal requires a different facing, or the turn scores
-// below 0.9 for clearance. In those cases the vehicle can strafe toward the waypoint while turning.
-// Both flag arguments can retain their incoming values.
+// Choose between driving forward and strafing toward the waypoint while turning.
+// Strafe if the driver keeps a separate aim or comes within the distance set for a goal facing override.
+// A forward turn with a clearance score below 0.9 also switches the driver to strafing.
+// Arrival sets reached_waypoint. Steering can clear is_blocked. Both flags can retain their incoming values.
+// The movement axis stays forward even when the throttle requests sideways travel.
 // @retail 0x29cbb0
 void actor_update_strafing_vehicle(long actor_index, long object_index, vector3f const *waypoint_offset, vector3f *facing_out,
 	short *movement_axis_out, vector3f *throttle_out, bool *is_blocked, bool *reached_waypoint, short pass)
 {
 	s_actor_view *actor = actor_get(actor_index);
-	s_slot_object_view *object = object_get(object_index);
-	long tag_index = object->tag_index;
+	// The vehicle record adds traction and time in the air to the common object fields.
+	s_vehicle_record *object = (s_vehicle_record *)object_get(object_index);
+	long tag_index = object->definition_index;
 	s_character_vehicle_entry const *settings = actor_get_character_vehicle_entry(actor_index, tag_index);
 	bool should_jump = false;
 	bool has_next_direction = false;
@@ -162,22 +169,22 @@ void actor_update_strafing_vehicle(long actor_index, long object_index, vector3f
 		actor->previous_yaw = actor->steering_yaw;
 		actor->previous_forward_throttle = actor->forward_throttle;
 	}
-	if (object->type == _object_kind_vehicle)
+	if (object->object_type == _object_kind_vehicle)
 	{
 		// Airborne vehicles request a jump and stop driving. Below 0.7 traction, grounded vehicles
 		// also request a jump. If the up vector's vertical component is below 0.8, they try to
 		// move three world units into the lean.
-		if (((s_vehicle_record *)object)->airborne_ticks > 0)
+		if (object->airborne_ticks > 0)
 		{
 			should_jump = true;
 			actor->is_moving = false;
 		}
-		else if (k_jump_traction_threshold > ((s_vehicle_record *)object)->traction_fraction)
+		else if (k_jump_traction_threshold > object->traction_fraction)
 		{
 			should_jump = true;
-			if (k_recovery_up_threshold > ((s_object_common_datum *)object)->up.k)
+			if (k_recovery_up_threshold > object->up.k)
 			{
-				direction = ((s_object_common_datum *)object)->up;
+				direction = object->up;
 				direction.k = 0.0f;
 				if (vector3f_normalize_get_length(&direction) > 0.0f)
 				{
@@ -220,7 +227,7 @@ void actor_update_strafing_vehicle(long actor_index, long object_index, vector3f
 		if (arrived)
 		{
 			actor->forward_throttle = 0.0f;
-			actor_vehicle_face_aim(actor_index, object_index, (point2f *)&forward, &facing);
+			actor_vehicle_face_aim(actor_index, object_index, &forward.xy, &facing);
 			*reached_waypoint = true;
 		}
 		else
@@ -325,13 +332,14 @@ void actor_update_strafing_vehicle(long actor_index, long object_index, vector3f
 			{
 				long path_index = actor->path_index;
 				// The waypoint offset is measured in bytes to match the original's code.
+				// The turn uses just x and y of each position.
 				long path_entry_byte_offset = path_index * (long)sizeof(s_actor_point_entry);
 				turn_adjustment = actor_get_turn_adjustment(actor_index, object_index, (short)!is_last_waypoint,
-					(point2f const *)((byte *)&actor->path_entries[0].point + path_entry_byte_offset),
-					(point2f const *)&position, (point2f const *)&next_direction, obstacles);
+					(point2f const *)((byte *)&actor->path_entries[0].point.point + path_entry_byte_offset),
+					(point2f const *)&position, &next_direction.xy, obstacles);
 			}
 			actor_vehicle_turn_toward(actor_index, object_index, turn_adjustment,
-				(point2f *)&forward, (point2f *)&facing, &facing);
+				&forward.xy, &facing.xy, &facing);
 			real throttle_scale = 1.0f;
 			if (travel_mode == _travel_strafe)
 				throttle = movement;
@@ -341,9 +349,9 @@ void actor_update_strafing_vehicle(long actor_index, long object_index, vector3f
 				real speed_scale = actor_get_path_speed_scale(actor_index, object_index, (point2f *)&position,
 					(vector2f *)&path_direction, (vector2f *)&facing, (vector2f *)&forward,
 					has_next_direction ? (vector2f *)&next_direction : NULL, distance, travel_mode != _travel_forward);
-				real facing_speed = ((s_object_common_datum *)object)->linear_velocity.k * facing.k;
-				facing_speed += ((s_object_common_datum *)object)->linear_velocity.j * facing.j;
-				facing_speed += ((s_object_common_datum *)object)->linear_velocity.i * facing.i;
+				real facing_speed = object->linear_velocity.k * facing.k;
+				facing_speed += object->linear_velocity.j * facing.j;
+				facing_speed += object->linear_velocity.i * facing.i;
 				real full_throttle_speed = settings->full_throttle_speed;
 				real correction_gain;
 				if (full_throttle_speed > 0.0f)
@@ -388,7 +396,7 @@ void actor_update_strafing_vehicle(long actor_index, long object_index, vector3f
 	else
 	{
 		actor->forward_throttle = 0.0f;
-		actor_vehicle_face_aim(actor_index, object_index, (point2f *)&forward, &facing);
+		actor_vehicle_face_aim(actor_index, object_index, &forward.xy, &facing);
 	}
 
 	// Even when strafing, keep the forward axis and send sideways motion through throttle.

@@ -1,11 +1,17 @@
 /* port/runtime/gamepad_twice_test.cpp: one gamepad that is there twice, as
    itself and as a device a program made, on the Linux backend
    (gamepad_evdev_twice.c). No real pad is needed. A stand-in's input events
-   come through a socket, or it is a pty in the folder that the backend
+   come through a socket, or it is a pseudo-terminal (pty) in the folder that the backend
    searches, and this test answers what the backend asks of it by ioctl
    (test.py has the linker's --wrap hand those calls over, HOST_IOCTL). The
-   test chooses the time that each event carries, so no result depends on how
-   busy the PC is.
+   test sets each event's timestamp, so a busy PC cannot change the time
+   between two presses in the event records. The test still gives the
+   backend a limited time to report each change.
+
+   Start at main for the order of the checks. The first run tests the
+   device search, then uses timed presses to tell a copy from another
+   player's pad. Some checks leave pads connected for the next check.
+   The backend also remembers which ports the pads had.
 
    A second run ("taken", HALO2_PORT_TEST_MODE) has a program's pad beside the
    real one, which the program has closed to everybody else. test.py then looks
@@ -13,19 +19,17 @@
 
 #include "test.h"
 #include "test_root.h"
+#include "test_event.h"
 #include "host_input.h"
 
-extern "C" int __cdecl write(int fd, const void *data, unsigned int size);
 extern "C" int __cdecl close(int fd);
 extern "C" int __cdecl open(const char *path, int flags, ...);
-extern "C" int __cdecl setenv(const char *name, const char *value, int overwrite);
 extern "C" char *__cdecl getenv(const char *name);
 extern "C" int __cdecl mkdir(const char *path, unsigned int mode);
 extern "C" int __cdecl unlink(const char *path);
 extern "C" int __cdecl symlink(const char *target, const char *path);
 extern "C" long __cdecl readlink(const char *path, char *buffer, unsigned long size);
 extern "C" int __cdecl snprintf(char *buffer, unsigned long size, const char *format, ...);
-extern "C" int __cdecl socketpair(int domain, int type, int protocol, int fds[2]);
 #ifdef PORT_ARM64_32
 typedef long long host_time;
 #else
@@ -37,9 +41,9 @@ extern "C" int __cdecl ptsname_r(int fd, char *buffer, unsigned long size);
 extern "C" int __cdecl creat(const char *path, unsigned int mode);
 extern "C" int __cdecl access(const char *path, int mode);
 
+/* Linux open flags. */
+enum { HOST_O_RDWR = 02, HOST_O_NOCTTY = 0400 };
 enum { EV_SYN = 0, EV_KEY = 1, EV_ABS = 3, BTN_A = 0x130, BTN_B = 0x131, ABS_X = 0, ABS_HAT0Y = 0x11, WAITS = -2 };
-
-#include "test_event.h"
 
 /* a stand-in: a socket's end, or the pty its descriptor names */
 struct stand_in
@@ -77,7 +81,7 @@ extern "C" int __cdecl TEST_PASTE(__wrap_, HOST_IOCTL)(int fd, unsigned long req
 	if (number == 0x4502) /* who it is */
 	{
 		unsigned short *id = (unsigned short *)argument;
-		id[0] = 3, id[1] = pad->vendor, id[2] = pad->product, id[3] = 1;
+		id[0] = HOST_BUS_USB, id[1] = pad->vendor, id[2] = pad->product, id[3] = 1;
 		return 0;
 	}
 	if (number == 0x45a0) /* its events carry the steady clock */
@@ -107,17 +111,21 @@ static stand_in *make(unsigned short vendor, unsigned short product)
 	return pad;
 }
 
-/* plugs one in by its stream; the port, WAITS, or -1 */
+/* Connects a stand-in through a socket and returns its port number.
+   WAITS means the backend accepts the stream but has no port for it yet.
+   The backend closes an accepted stream when it ends. Only -1 leaves
+   the stream with the caller. */
 static int plug(stand_in *pad)
 {
-	int pair[2];
-	socketpair(1, 1, 0, pair);
+	const int fd = open_event_stream(&pad->end);
+	if (fd < 0)
+		return -1;
+	/* A new stream can reuse the descriptor of a disconnected pad. */
 	for (int k = 0; k < g_pad_count; k++)
-		if (g_pads[k].fd == pair[0])
+		if (g_pads[k].fd == fd)
 			g_pads[k].fd = -1;
-	pad->fd = pair[0];
-	pad->end = pair[1];
-	return port_evdev_attach(pair[0]);
+	pad->fd = fd;
+	return port_evdev_attach(fd);
 }
 
 /* the steady clock in milliseconds */
@@ -135,8 +143,10 @@ static void send(stand_in *pad, unsigned short type, unsigned short code, long v
 	write(pad->end, events, sizeof(events));
 }
 
-/* the ports the game is told of within so many milliseconds; it stops early
-   once it has WANT_IN and WANT_OUT, unless both are zero */
+/* Collects insertions in g_in and removals in g_out for up to MOST
+   milliseconds. Returns true if both masks match WANT_IN and WANT_OUT
+   exactly. Stops at the first match unless both wanted masks are zero.
+   The caller can inspect both masks even when the result is false. */
 static DWORD g_in, g_out;
 static bool told(DWORD want_in, DWORD want_out, long most)
 {
@@ -174,6 +184,18 @@ static bool a_in(int port, bool down)
 	return right;
 }
 
+/* whether the game's next read of a port has A down and the one after it up:
+   the press was over before the pad had the port */
+static bool one_press_in(int port)
+{
+	HANDLE pad = XInputOpen(XDEVICE_TYPE_GAMEPAD, port, XDEVICE_NO_SLOT, NULL);
+	XINPUT_STATE first, second;
+	const bool read = pad && SUCCEEDED(XInputGetState(pad, &first)) && SUCCEEDED(XInputGetState(pad, &second));
+	if (pad)
+		XInputClose(pad);
+	return read && first.Gamepad.bAnalogButtons[0] == 0xff && second.Gamepad.bAnalogButtons[0] == 0;
+}
+
 static bool plays(int port)
 {
 	HANDLE pad = XInputOpen(XDEVICE_TYPE_GAMEPAD, port, XDEVICE_NO_SLOT, NULL);
@@ -193,8 +215,8 @@ static void both(stand_in *pad, stand_in *copy, long when, long later)
 
 static const char *const g_call = "port_evdev_attach";
 
-/* the folders of the devices and of the kernel's list of them; the first is
-   the one that is searched */
+/* Creates the device folders under ROOT and tells the backend to search
+   ROOT/dev/input. ROOT/sys/class/input holds the kernel's list of devices. */
 static void made_folders(const char *root)
 {
 	static const char *const folders[] = {"/dev", "/dev/input", "/sys", "/sys/class", "/sys/class/input"};
@@ -213,7 +235,7 @@ static void made_folders(const char *root)
 static void lay_down(const char *root, stand_in *pad, const char *name, const char *place)
 {
 	char path[300];
-	pad->end = open("/dev/ptmx", 0402);
+	pad->end = open("/dev/ptmx", HOST_O_RDWR | HOST_O_NOCTTY);
 	unlockpt(pad->end);
 	ptsname_r(pad->end, pad->file, sizeof(pad->file));
 	snprintf(path, sizeof(path), "%s/sys/class/input/%s", root, name);
@@ -236,8 +258,11 @@ static void searched(const char *root)
 		lay_down(root, make(0x045e, (unsigned short)(0x1000 + k)), kinds[k].name, kinds[k].place);
 }
 
-/* event5 as a gamepad that this user may not read, by a device that no plain
-   user may; whether there is one */
+/* Sets up event5 as a gamepad this user cannot read. Returns false if
+   /dev/mem is missing or this user can read it. Otherwise it writes the
+   gamepad's capabilities, links event5 to /dev/mem and returns true.
+   This test needs a real device even on ARM64. Only gamepad_test.cpp
+   links the stat wrapper that makes a file look like one. */
 static bool closed(const char *root)
 {
 	static const char *const parts[] = {"", "/device", "/device/capabilities"};
@@ -302,7 +327,8 @@ static void check_copy(stand_in *pad, stand_in *copy)
 	for (int i = 0; i < 20; i++)
 		both(pad, copy, t + i * 200, 4 + i % 3);
 	TEST_CHECK(g_call, "twenty presses that both have bring no second player", a_in(0, false) && nothing_told());
-	/* (each time until the press could be seen to be the copy's own) */
+	/* Wait long enough after each press for the backend to give the copy
+	   a port if it finds no matching input from the real pad. */
 	t = now() + 1000;
 	send(copy, EV_KEY, BTN_A, 1, t);
 	send(pad, EV_KEY, BTN_A, 1, t + 20);
@@ -342,21 +368,32 @@ static void check_another_pad(stand_in *pad, stand_in *copy)
 	told(0, 1, 3000);
 }
 
-/* two pads that play in the first two ports: friends, or one pad and its copy */
+/* Send one matching press and collect any port changes before the next.
+   The copy keeps only one press waiting for a match. */
+static void matching_press(stand_in *pad, stand_in *copy, long start, int round, DWORD &in, DWORD &out)
+{
+	both(pad, copy, start + round * 200, 6 + round % 4);
+	told(0, 0, 8);
+	in |= g_in;
+	out |= g_out;
+}
+
+/* Checks how the backend tells two players from one player with a copy.
+   Both pads start with ports. Varying delays between presses keep them
+   separate. A steady delay identifies the copy. The real pad then takes
+   the copy's port so the player keeps playing there. */
 static void check_distances(stand_in *pad, stand_in *copy)
 {
 	const long t = now() + 3000; /* (ahead, so that no pause of this test makes a press late) */
+	/* Stay within the 150 ms matching window but vary the delay by
+	   more than the 40 ms spread allowed for a copy. */
+	enum { delay_range_ms = 140 };
 	for (int i = 0; i < 30; i++)
-		both(pad, copy, t + i * 200, i * 37 % 140);
+		both(pad, copy, t + i * 200, i * 37 % delay_range_ms);
 	TEST_CHECK(g_call, "two players who press together, now closer and now further apart, stay two", a_in(0, false) && nothing_told());
 	DWORD in = 0, out = 0;
-	for (int i = 0; i < 200 && !(in == 2 && out == 3); i++) /* (one by one: the copy keeps only one press waiting for a match) */
-	{
-		both(pad, copy, t + 10000 + i * 200, 6 + i % 4);
-		told(0, 0, 8);
-		in |= g_in;
-		out |= g_out;
-	}
+	for (int i = 0; i < 200 && !(in == 2 && out == 3); i++)
+		matching_press(pad, copy, t + 10000, i, in, out);
 	TEST_CHECK(g_call, "but many presses in a row at one distance: it is the same pad, which goes on in the player's port", in == 2 && out == 3);
 	send(pad, EV_KEY, BTN_A, 1, now());
 	TEST_CHECK(g_call, "and is read there", a_in(1, true) && !plays(0));
@@ -379,6 +416,7 @@ static void check_program_first(void)
 	send(copy, EV_KEY, BTN_A, 1, now() - 1000);
 	send(copy, EV_KEY, BTN_A, 0, now() - 900);
 	TEST_CHECK(g_call, "it plays again with its next press once the real one is gone", told(2, 0, 3000));
+	TEST_CHECK(g_call, "and the game has that press too, though it is over by then", one_press_in(1));
 	pad = make(0x045e, 0x02ea);
 	port = plug(pad);
 	TEST_CHECK(g_call, "a real pad that comes later has a port of its own, so a friend does not take the player's", port == 0 && told(1, 0, 3000));
@@ -437,8 +475,10 @@ static void check_kept_after_another(stand_in *in_port[4])
 	told(0, 1, 3000);
 }
 
-/* a program's pad that plays, a friend's, and last the one that the program's is a copy of. The friend presses a few
-   times just when the player does */
+/* Checks that the real pad takes its copy's port and the friend's pad
+   keeps its own. The copy plays first. The friend's pad connects next,
+   then the real pad. The friend presses at the same time as the player
+   for a few rounds. */
 static void check_friend(void)
 {
 	stand_in *asleep = make(0x045e, 0x0b20), *copy = make(0x28de, 0x11ff), *friends = make(0x045e, 0x0b13), *pad = make(0x045e, 0x0b20);
@@ -450,9 +490,9 @@ static void check_friend(void)
 	g_in = 0;
 	for (int i = 0; i < 300 && !g_in; i++) /* (it has a port once its press was looked at) */
 		told(0, 0, 10);
-	const DWORD first = g_in;
-	const int second = plug(friends), third = plug(pad);
-	ready = ready && first && second >= 0 && third >= 0 && told(1u << second | 1u << third, 0, 3000);
+	const DWORD copy_mask = g_in;
+	const int friend_port = plug(friends), real_port = plug(pad);
+	ready = ready && copy_mask && friend_port >= 0 && real_port >= 0 && told(1u << friend_port | 1u << real_port, 0, 3000);
 	const long t = now() + 3000; /* (ahead, so that no pause of this test makes a press late) */
 	DWORD in = 0, out = 0;
 	for (int i = 0; i < 200 && !(in && out); i++)
@@ -462,13 +502,10 @@ static void check_friend(void)
 			send(friends, EV_KEY, BTN_A, 1, t + i * 200 + 3);
 			send(friends, EV_KEY, BTN_A, 0, t + i * 200 + 83);
 		}
-		both(pad, copy, t + i * 200, 6 + i % 4);
-		told(0, 0, 8);
-		in |= g_in;
-		out |= g_out;
+		matching_press(pad, copy, t, i, in, out);
 	}
 	TEST_CHECK(g_call, "a friend who presses just then too keeps the port, and the player's own pad has the player's",
-		ready && in == first && out == (first | 1u << third) && plays(second));
+		ready && in == copy_mask && out == (copy_mask | 1u << real_port) && plays(friend_port));
 }
 
 int main()

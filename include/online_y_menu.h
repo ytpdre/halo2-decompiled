@@ -1,5 +1,8 @@
 /* Pressing Y on Xbox Live opens the friends, clan and recent players tabs. They share the
-   signed-in player's pending messages. */
+   signed-in player's pending messages. c_online_y_menu_screen owns the tabs and their lists.
+   Start at c_online_y_menu_screen::load for how the menu sets up the three tabs.
+   See c_y_menu_tab_bar::handle_event for how the player moves between them.
+   The friends and clan lists also supply the recipient buffers for outgoing messages. */
 
 #ifndef ONLINE_Y_MENU_H
 #define ONLINE_Y_MENU_H
@@ -32,7 +35,7 @@ public:
 	/* Fill the row from its record only on the current tab.
 	   Clear the row if its record cannot be found. */
 	virtual void bind_item_row(c_ui_widget *item, long unused) = 0;
-	/* Write the number of pending messages to count. */
+	/* Return the menu's pending messages and write their number to count. */
 	virtual void *get_items(long *count) = 0;
 
 	long controller_index;
@@ -52,7 +55,8 @@ public:
 	virtual long get_item_count();
 	virtual void *get_items(long *count);
 
-	/* Select a friend or open the keyboard for a new friend request on the empty row. */
+	/* Open a message from the selected friend or, if none qualifies, the friend's actions.
+	   Skip clan invitations. The empty row opens the keyboard for a new friend request. */
 	void handle_item(s_controller_reference **controller, long *datum_index);
 
 	/* the gamertag typed into the virtual keyboard */
@@ -60,7 +64,7 @@ public:
 	c_ui_list_entry items[k_y_menu_row_count];
 	long item_count; /* Last pool count used to assign rows, or NONE before the first update. */
 	/* the ids of the friends that a message goes to, filled in by the friends options screen */
-	byte entries[k_message_recipient_limit][sizeof(XUID)];
+	byte recipient_ids[k_message_recipient_limit][sizeof(XUID)];
 	c_list_item_handler handler;
 };
 
@@ -74,12 +78,14 @@ public:
 	virtual void initialize();
 	virtual void update_tree();
 	virtual void bind_item_row(c_ui_widget *item, long unused);
-	/* Both lists share these three accessors in the original. */
+	/* Return the row widgets, their count and the menu's pending messages, respectively.
+	   The friends and clan lists share these three accessors in the original. */
 	virtual void *get_item_data() { return items; }
 	virtual long get_item_count() { return NUMBEROF(items); }
 	virtual void *get_items(long *count);
 
-	/* Select a member. The empty row offers an invitation or clan creation when allowed. */
+	/* Open a message from the selected clan member or, if none qualifies, the member's actions.
+	   Skip friend requests. The empty row offers an invitation or clan creation when allowed. */
 	void handle_item(s_controller_reference **controller, long *reference_index);
 
 	/* the gamertag typed into the virtual keyboard */
@@ -87,7 +93,7 @@ public:
 	c_ui_list_entry items[k_y_menu_row_count];
 	long item_count; /* Last pool count used to assign rows, or NONE before the first update. */
 	/* the ids of the members that a message goes to, filled in by the clan options screen */
-	byte entries[k_message_recipient_limit][sizeof(XUID)];
+	byte recipient_ids[k_message_recipient_limit][sizeof(XUID)];
 	c_list_item_handler handler;
 };
 
@@ -99,9 +105,10 @@ public:
 	/* Show cached appearance and current session and voice status only while this tab is open. */
 	virtual void bind_item_row(c_ui_widget *item, long unused);
 
-	/* the original shares the code of c_actions_list here */
+	/* Return the reusable row widgets. The original shares this code with c_actions_list. */
 	virtual void *get_item_data() { return items; }
-	/* the original shares the code of c_y_menu_friends_list here */
+	/* Return the number of row widgets, including empty rows.
+	   The original shares this code with c_y_menu_friends_list. */
 	virtual long get_item_count() { return NUMBEROF(items); }
 
 	/* Open a pending game invitation or, if none exists, the player's actions.
@@ -142,7 +149,9 @@ public:
 	   B, Y and Back close the menu. Pass other events to the base screen. */
 	virtual bool handle_event(s_widget_event *event);
 	virtual void load(void *parameters);
-	/* the original shares the code of c_postgame_team_standings_tab here, for all three tabs */
+	/* Return screen_load_none, which opens nothing and returns null. The menu creates
+	   the tabs itself. The original shares this code with c_postgame_team_standings_tab
+	   for all three tabs. */
 	virtual screen_load_proc get_load_proc() { return screen_load_none; }
 
 	long controller_index;
@@ -159,7 +168,7 @@ public:
 	   X opens clan options if the user's clan record is cached and otherwise plays the error sound.
 	   B, Y and Back close the menu. Pass other events to the base screen. */
 	virtual bool handle_event(s_widget_event *event);
-	/* the original shares the code of the friends tab here */
+	/* Initialize the tab and its child widgets. The original shares this code with the friends tab. */
 	virtual void load(void *parameters) { c_ui_widget::initialize(); }
 	virtual screen_load_proc get_load_proc() { return screen_load_none; }
 
@@ -173,8 +182,10 @@ class c_y_menu_recent_players_screen : public c_y_menu_tab_screen
 public:
 	c_y_menu_recent_players_screen(long channel, long window_slot, word user_flags);
 
+	/* Close the menu and return true for B, Y and Back.
+	   Pass other events, including X, to the base screen and return its result. */
 	virtual bool handle_event(s_widget_event *event);
-	/* the original shares the code of the friends tab here */
+	/* Initialize the tab and its child widgets. The original shares this code with the friends tab. */
 	virtual void load(void *parameters) { c_ui_widget::initialize(); }
 	virtual screen_load_proc get_load_proc() { return screen_load_none; }
 
@@ -190,13 +201,18 @@ public:
 
 	virtual c_ui_text_base *widget_get_text_buffer() { return 0; }
 	virtual void initialize();
-	/* Consume Left and Right, wrapping past hidden tabs. Forward other events to the widget. */
+	/* Move between tabs and return true if the tab bar or the base widget handles the event.
+	   Left and Right skip hidden tabs and wrap at the ends. Both count as handled even if
+	   focus stays put. When focus is set, at least one tab must be visible.
+	   Forward other events to the base widget. */
 	virtual bool handle_event(s_widget_event *event);
 
 	c_ui_widget *focused;
 };
 
-/* The menu owns all three tabs, the pending messages and, in voice mail mode, a voice pool. */
+/* The menu owns all three tabs and the pending messages. In voice mail mode, it allocates
+   a pool of memory for the voice engine when the menu opens and releases it when the menu
+   is destroyed. */
 class c_online_y_menu_screen : public c_ui_screen
 {
 public:
@@ -218,8 +234,8 @@ public:
 	virtual void load(void *parameters);
 	virtual screen_load_proc get_load_proc();
 
-	/* True for the visible tab. The three lists have their own checks in
-	   y_menu_friends_list_is_current, y_menu_clan_list_is_current and
+	/* Return true if tab is the tab that has focus. The three lists have their own
+	   checks in y_menu_friends_list_is_current, y_menu_clan_list_is_current and
 	   y_menu_recent_players_list_is_current. */
 	bool tab_is_current(c_ui_screen *tab)
 	{

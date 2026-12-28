@@ -10,17 +10,16 @@
 #include "actor_behavior.h"
 #include "command_scripts.h"
 #include "props.h"
+#include "swarm.h"
+#include "port_differences.h"
 
 enum
 {
-	_behavior_priority_none = 0,
-	_behavior_priority_high = 3,
-	_swarm_order_command_script = 7,
 	_swarm_target_type_none = 0
 };
 
-/* The level of the actor's behavior stack that runs the given type, or NONE. Kept out of line to match the
-   original's code. */
+/* Returns the first level of the actor's behavior stack that matches the given type, starting at the root,
+   or NONE if there is no match. Kept out of line to match the original's code. */
 __declspec(noinline) short actor_behavior_find_level(long actor_index, short type);
 
 // @retail 0x1a6fe0
@@ -49,7 +48,7 @@ short actor_behavior_find_level(long actor_index, short type)
    A finished script or one without a thread selects the at-rest behavior.
    The volatile read of result matches the original's code. */
 // @retail 0x1b2e80
-short __stdcall actor_behavior_command_script_choose(long actor_index, short level, long candidate_slot)
+short __stdcall actor_behavior_command_script_choose(long actor_index, short level, long candidate_slot_address)
 {
 	s_actor_view *actor = actor_get(actor_index);
 	short result = _behavior_at_rest;
@@ -65,15 +64,11 @@ short __stdcall actor_behavior_command_script_choose(long actor_index, short lev
 			(g_actor_behavior_handler_table[type]->mask & g_actor_behavior_state_mask) == g_actor_behavior_state_mask &&
 			(g_actor_behavior_allowed_types[type >> k_behavior_type_word_shift] &
 				(1 << (type & k_behavior_type_bit_mask))) && child->state == _slot_running &&
-#if GAME_BUILD
-			/* Pass the whole address so the child evaluator can fill in the candidate slot. */
-			g_actor_behavior_handler_table[type]->evaluate_argument(actor_index, child, candidate_slot) ==
-				g_actor_behavior_result_continue)
-#else
-			/* The original call reads just the first byte of the address as a bool. */
-			g_actor_behavior_handler_table[type]->evaluate(actor_index, child, *(bool *)&candidate_slot) ==
-				g_actor_behavior_result_continue)
-#endif
+			/* Ask the child whether to continue. Some evaluators also write parameters for a replacement.
+			   The PC version passes the full candidate slot address. The original passes just the first
+			   byte of the address as a bool. */
+			g_actor_behavior_handler_table[type]->PORT_OR_CONSOLE(evaluate_argument, evaluate)(actor_index, child,
+				PORT_OR_CONSOLE(candidate_slot_address, *(bool *)&candidate_slot_address)) == g_actor_behavior_result_continue)
 		{
 			result = g_actor_behavior_result_continue;
 		}
@@ -82,7 +77,7 @@ short __stdcall actor_behavior_command_script_choose(long actor_index, short lev
 	}
 	if (!state->child_active)
 	{
-		short status = command_script_step_behavior(actor_index, candidate_slot, actor->active_command_script_index, &result);
+		short status = command_script_step_behavior(actor_index, candidate_slot_address, actor->active_command_script_index, &result);
 		if (status == _script_step_finished || status == _script_step_no_thread)
 		{
 			state->finished = true;
@@ -91,7 +86,7 @@ short __stdcall actor_behavior_command_script_choose(long actor_index, short lev
 		else if (*(short const volatile *)&result != _behavior_at_rest)
 			state->child_active = true;
 	}
-	if (result != 0 && actor->swarm_index != NONE)
+	if (result != _behavior_empty && actor->swarm_index != NONE)
 	{
 		actor->swarm_order_type = _swarm_order_command_script;
 		actor->swarm_target_index = NONE;
@@ -100,18 +95,18 @@ short __stdcall actor_behavior_command_script_choose(long actor_index, short lev
 	return result;
 }
 
-// Give an active command script high priority.
+// Returns high priority for an active command script and zero otherwise.
 // @retail 0x1b2da0
 short __stdcall actor_behavior_command_script_priority(long actor_index)
 {
-	short result = _behavior_priority_none;
+	short result = k_actor_priority_none;
 
 	if (actor_get(actor_index)->active_command_script_index != NONE)
-		result = _behavior_priority_high;
+		result = k_actor_priority_high;
 	return result;
 }
 
-// Start the script ready to choose its first child.
+// Prepares the command script behavior to choose its first child and always returns true.
 // @retail 0x1b2de0
 bool __stdcall actor_behavior_command_script_start(long actor_index, s_slot *slot)
 {
@@ -139,7 +134,7 @@ void __stdcall actor_behavior_command_script_stop(long actor_index, s_slot *slot
 /* Returns continue while the actor has an active command script, or NONE to end the behavior.
    Losing the script marks it finished so the stop callback skips suspension. */
 // @retail 0x1b2e40
-short __stdcall actor_behavior_command_script_evaluate(long actor_index, s_slot *slot, bool candidate_slot)
+short __stdcall actor_behavior_command_script_evaluate(long actor_index, s_slot *slot, bool candidate_slot_byte)
 {
 	s_command_script_behavior_state *state = (s_command_script_behavior_state *)slot;
 	short result = g_actor_behavior_result_continue;

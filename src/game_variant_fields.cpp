@@ -1,6 +1,8 @@
 // @flags /O1 /arch:SSE /Gr
 // The variant menus use this table to read and write settings by index. Presets and game type defaults
 // use it to override individual settings in s_game_variant.
+// Each function in the table gives the byte offset and storage type of one field. For flags it also
+// gives the bit number. The menu reads and writes through a pointer of the selected type.
 // Start at game_variant_read_menu_option and game_variant_set_setting, at the end.
 
 #include "base_definitions.h"
@@ -37,7 +39,7 @@ void __stdcall game_variant_time_limit_field(long *type, long *offset, u_variant
 void __stdcall game_variant_map_reset_field(long *type, long *offset, u_variant_field_parameter *parameter);
 void __stdcall game_variant_tiebreaker_field(long *type, long *offset, u_variant_field_parameter *parameter);
 void __stdcall game_variant_optional_team_field(long *type, long *offset, u_variant_field_parameter *parameter);
-// The effects of settings 0x0e and 0x0f on play are unknown.
+// Locate the integer fields for menu settings 0x0e and 0x0f. Their effects on play are unknown.
 void __stdcall game_variant_setting_0e_field(long *type, long *offset, u_variant_field_parameter *parameter);
 void __stdcall game_variant_setting_0f_field(long *type, long *offset, u_variant_field_parameter *parameter);
 void __stdcall game_variant_living_players_field(long *type, long *offset, u_variant_field_parameter *parameter);
@@ -182,11 +184,12 @@ void __stdcall game_variant_score_limit_field(long *type, long *offset, u_varian
 	parameter->scale = 1.0f;
 }
 
+// Locates the time limit in seconds for each round.
 // @retail 0x236b34
 void __stdcall game_variant_time_limit_field(long *type, long *offset, u_variant_field_parameter *parameter)
 {
 	*type = _variant_long;
-	*offset = offsetof(s_game_variant, round_time_limit);  // Seconds per round.
+	*offset = offsetof(s_game_variant, round_time_limit);
 	parameter->scale = 1.0f;
 }
 
@@ -464,14 +467,16 @@ void __stdcall game_variant_carrier_camouflage_field(long *type, long *offset, u
 	parameter->bit = _variant_carrier_camouflage_bit;
 }
 
+// Locates the number of seconds needed to arm the bomb.
 // @retail 0x236f8e
 void __stdcall game_variant_bomb_arming_field(long *type, long *offset, u_variant_field_parameter *parameter)
 {
 	*type = _variant_short;
-	*offset = offsetof(s_game_variant, flag.bomb_arming_time);  // Seconds to charge the bomb.
+	*offset = offsetof(s_game_variant, flag.bomb_arming_time);
 	parameter->scale = 1.0f;
 }
 
+// Locates the delay between planting the bomb and the explosion.
 // @retail 0x236fb5
 void __stdcall game_variant_bomb_fuse_field(long *type, long *offset, u_variant_field_parameter *parameter)
 {
@@ -527,8 +532,9 @@ void __stdcall game_variant_objective_overtime_field(long *type, long *offset, u
 	parameter->bit = _variant_objective_overtime_bit;
 }
 
-// Identifies a flag for Slayer bonuses, lone hill control, Oddball vehicle use or the motion sensor of the
-// Juggernaut, depending on mode.
+// Identifies a flag for Slayer bonuses, uncontested hill scoring, Oddball vehicle use or the
+// Juggernaut's motion sensor, depending on the mode. Uncontested scoring requires exactly one
+// team in the hill, or exactly one player in a game without teams.
 // @retail 0x23708e
 void __stdcall game_variant_slayer_bonus_field(long *type, long *offset, u_variant_field_parameter *parameter)
 {

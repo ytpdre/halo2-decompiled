@@ -61,8 +61,9 @@ extern "C" int port_frame_left_out;  /* graphics_frames.h */
 
 static int test_failures;
 
-/* the end of a test's main: the backend gives its device back here, as the
-   game's exit has it do, before any exit-time function runs */
+/* Releases the Vulkan device and returns 1 if the test has any failures, 0 otherwise.
+   Call this at the end of main so the backend releases its device before any exit
+   handler runs, as it does when the game exits. */
 static inline int test_end(void)
 {
 	port_vulkan_end();
@@ -80,8 +81,9 @@ static inline int test_end(void)
 		} \
 	} while (0)
 
-/* writes a pattern over a block and reads it back (memory the game will
-   write must be real) */
+/* Returns true if the block is nonnull and every byte reads back as written.
+   The test overwrites the block with a pattern and leaves it there.
+   Memory the game writes must have real storage. */
 static inline bool test_writable(void *block, unsigned long size, unsigned char seed)
 {
 	unsigned char *bytes = (unsigned char *)block;

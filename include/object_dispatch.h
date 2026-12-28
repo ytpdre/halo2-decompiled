@@ -20,8 +20,8 @@ enum { k_object_type_hierarchy_size = 16 };
    function queries stop at the first answer.
    Per-object callbacks take the object index first. adjust_placement runs before allocation and takes the
    placement alone.
-   Two files fill in this table through a layout of their own: object_base_type.cpp takes the callbacks as a
-   pointer array (s_object_base_type_definition), and garbage.cpp groups the slots that it leaves empty
+   Several files use their own layouts for this table. For example, object_base_type.cpp takes the callbacks
+   as a pointer array (s_object_base_type_definition), and garbage.cpp groups the slots that it leaves empty
    (s_garbage_type_definition_view). */
 struct s_object_type_definition
 {
@@ -51,48 +51,56 @@ struct s_object_type_definition
 		};
 	};
 
-	/* A false result tells the caller to undo creation. The last two arguments are the addresses
+	/* Sets up the new object for this type and returns true on success.
+	   A false result tells the caller to undo creation. The last two arguments are the addresses
 	   of the placement and a flag the type can set to report a memory shortage. */
 	bool (__stdcall *create)(long object_index, long placement, long out_of_memory_address);
 	/* places the object from its scenario datum */
 	void (__stdcall *place)(long object_index, long scenario_datum);
 	/* Devices release their private power and position groups here (device_release_groups). */
 	void (__stdcall *release_groups)(long object_index);
-	/* called once the new object is fully set up */
+	/* Lets the type finish setting up the new object after it enters the physics world.
+	   The base type creates the objects specified by the model variant. */
 	void (__stdcall *finish_creation)(long object_index);
 	void (__stdcall *remove_object)(long object_index);
-	/* true when the tick update must keep the object awake */
+	/* Updates the object for this tick and returns true if it must stay awake. */
 	bool (__stdcall *update)(long object_index);
-	/* the second update of a tick, after the physics and after the node matrices are rebuilt */
+	/* Runs the second update of a tick after physics and any rebuild of the node matrices. */
 	void (__stdcall *late_update)(long object_index);
 	/* Tests cluster visibility and returns true if the machine has portals to test.
 	   Only machines are asked. clusters points to a bit vector. visible points to a bool that the
 	   caller initializes to false. The machine sets it to true if either side of a portal is visible. */
 	bool (__stdcall *test_cluster_visibility)(long object_index, long clusters, long visible);
-	/* true when the type has the named function value; *enabled tells whether it is on */
+	/* Looks up the named function value and returns true if this type recognizes the name.
+	   A recognized function can be off. *enabled tells whether it is on. */
 	bool (__stdcall *query_function_value)(long object_index, long name, real *value, bool *enabled);
-	/* the object gained or lost its simulation entity */
+	/* Tell the type when the object gains or loses the simulation entity that shares its state
+	   over the network. Both callbacks run while the object still holds the entity index. */
 	void (__stdcall *attach_simulation_entity)(long object_index);
 	void (__stdcall *detach_simulation_entity)(long object_index);
-	/* An object or player is being removed. */
+	/* Tell every object which object or player is being removed so it can drop its references. */
 	void (__stdcall *on_object_removed)(long object_index, long deleted_object_index);
 	void (__stdcall *on_player_removed)(long object_index, long player_index);
-	/* Its purpose is unknown. The unit table puts a function here that ignores all three arguments. */
-	void (__stdcall *callback_60)(long, long, long);
-	/* the object's parent was destroyed by damage; true keeps the news from the object's own children */
+	/* Ignores all three arguments in the unit table. The purpose of this callback is unknown. */
+	void (__stdcall *unknown_callback_60)(long, long, long);
+	/* Handles the destruction of the object's parent by damage and returns true if the caller
+	   should skip notifying this object's own children. */
 	bool (__stdcall *on_parent_destroyed)(long object_index);
 	/* The type can adjust the proposed position and axes before the move. Omitted vectors have address zero. */
 	void (__stdcall *adjust_move)(long object_index, long position, long forward, long up);
-	/* the animation's node orientations, the root matrix and the node matrices are ready to be adjusted */
+	/* Adjusts the sampled node orientations before pose blending. The root callback then adjusts
+	   the first matrix before the game builds the other node matrices. The last callback can
+	   change the finished array of matrices. */
 	void (__stdcall *adjust_node_orientations)(long object_index, long node_mask, long node_count,
 		long orientations);
 	void (__stdcall *adjust_root_matrix)(long object_index, long matrices);
 	void (__stdcall *adjust_node_matrices)(long object_index, long node_count, long nodes);
-	/* the object's physics was detached */
+	/* Tells the type that the object's physics has been detached. */
 	void (__stdcall *on_physics_detached)(long object_index);
-	/* a sound started playing on the object */
+	/* Tells the type which sound starts playing on the object.
+	   sound_tag_index identifies the definition and sound_index identifies the playing sound. */
 	void (__stdcall *on_sound_started)(long object_index, long sound_tag_index, long sound_index);
-	/* Its purpose is unknown. The tables that fill it put a function here that ignores its argument. */
+	/* Ignores its argument in every table that supplies this callback. Its purpose is unknown. */
 	void (__stdcall *callback_80)(dword);
 
 	/* base type first and this type last, followed by NULL */

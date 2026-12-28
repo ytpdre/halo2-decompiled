@@ -17,7 +17,6 @@
 
 struct s_havok_material_body;
 struct s_havok_cd_body;
-struct s_havok_component_contact_view;
 
 // The surface index and flags are read only for a single collision surface (shape type 0x18).
 class c_havok_impact_shape_view
@@ -58,7 +57,7 @@ long __stdcall havok_component_record_contact_and_impact(void *listener, bool is
 	havok_entity_get_body_indices(other_body, &other_component_index, &other_rigid_body_index);
 	s_havok_component *component = havok_component_get(component_index);
 	long result = NONE;
-	if (!TEST_FIELD_BIT(component->outside_world_flags & k_havok_component_outside_world_flag))
+	if (!TEST_FIELD_BIT(component->remaining_flags & k_havok_component_outside_world_flag))
 	{
 		long added_index;
 		s_havok_component *other_component = other_component_index == NONE ? NULL : havok_component_get(other_component_index);
@@ -81,7 +80,7 @@ long __stdcall havok_component_record_contact_and_impact(void *listener, bool is
 		long other_shape_key = havok_cd_body_shape_key_get((s_havok_cd_body const *)other_side);
 		added_index = NONE;
 		if (TEST_FIELD_BIT(component->tracks_contacts))
-			// The bits of mass_scale occupy the unused contact_data argument.
+			// The pointer argument unused_mass_scale_bits carries the bit pattern of mass_scale.
 			added_index = havok_component_contact_add(component, contact_id, *(void const **)&mass_scale,
 				other_shape_key, other_surface_index, other_object_index, other_surface_flags,
 				own_body, other_body, friction, restitution, own_material.m_index, other_material.m_index);
@@ -89,7 +88,7 @@ long __stdcall havok_component_record_contact_and_impact(void *listener, bool is
 		if (result != NONE)
 		{
 			s_havok_component_contact *contact = &component->contacts.data[result];
-			havok_component_update_contact((s_havok_component_contact_view *)contact, contact_manager,
+			havok_component_update_contact(contact, contact_manager,
 				true, is_second_body, component_index, havok_entity_rigid_body_index_get(own_body));
 
 			// The updated position and normal identify an impact on either component.

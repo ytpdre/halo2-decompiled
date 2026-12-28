@@ -68,7 +68,9 @@ enum
 	_block_codes
 };
 
-/* The stream passes opaque to both memory callbacks. Size is in bytes per element. */
+/* The stream passes opaque to both memory callbacks. The allocator reserves count times size bytes.
+   Usually size gives the bytes per element. For the decoding tables, count gives the bytes per entry
+   and size gives the number of entries. */
 typedef void *(__stdcall *block_allocate)(void *opaque, long count, long size);
 typedef void (__stdcall *block_free)(void *opaque, void *address);
 
@@ -82,11 +84,17 @@ struct s_block_state
 	union
 	{
 		dword stored_left; /* Bytes left in an uncompressed block. */
+		/* A dynamic block starts with 14 bits that give the counts of literal and length
+		   codes, distance codes and code length codes. A temporary Huffman tree decodes
+		   the lengths of the literal, length and distance codes.
+		   The console saves the counts, the next length index and the tree here.
+		   The PC version keeps them in the allocated workspace in read_trees
+		   (port/library/blocks.c). */
 		struct
 		{
-			dword table;
+			dword packed_code_counts; /* Holds the three code counts packed into 14 bits. The decoding tables use the separate allocation below. */
 			dword index;
-			dword *lengths;
+			dword *lengths; /* Temporary code lengths freed on reset in either tree mode. */
 			dword depth;
 			void *tree;
 		} trees;
@@ -98,7 +106,7 @@ struct s_block_state
 	dword last; /* Set for the final block. */
 	dword bit_count;
 	dword bit_buffer;
-	void *tables; /* The decoder keeps this workspace across resets. */
+	void *tables; /* Allocated workspace for decoding tables, retained across resets. */
 	byte *window;
 	byte *window_end; /* Points just past the last byte. */
 	byte *read;

@@ -1,0 +1,194 @@
+"""Exercise the sound tests' failure reports and boundaries without a device or a compiler.
+
+    python3 port/sound/sound_checks_test.py
+"""
+import math
+from pathlib import Path
+import struct
+import sys
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+sys.path.append(str(Path(__file__).resolve().parents[1]))  # port/probe.py and port/test_settings.py
+from test_bench import Recording, c_source_names, linux_link_command
+from test_build import LINK
+from test_clock import device_problems, sound_problems, split_devices, threads_match
+from test_levels import first_audible_frame
+from test_lost_hosts import LOST_FRAMES, UNANSWERED, Steps, found_line, left_behind, lost_device, lost_line, write_held_up
+from test_numbers import count_returns, decay_time
+from test_outputs import check_silent_outputs, mixer_through, replay_problems, start_follow_tests
+from test_queue import Drifted, reported, sent_in_order, split_dry_spells
+from test_reference import PHASE_UNIT, check_spans, interpolated_tone
+from test_runs import Checks, LONGEST_HOLD_UP_US, OutputRun, numbered, wrapped_product_modulo
+from test_speakers import first_nonzero
+from test_windows import WindowsBench
+
+
+class SoundChecks(unittest.TestCase):
+    def test_link_order(self):
+        command = linux_link_command("test", ["driver.o", "device.o"], ["sound_now", "free"])
+        self.assertEqual(command, LINK + ["-Wl,--wrap=sound_now", "-Wl,--wrap=free", "-o", "test",
+                                          "driver.o", "device.o", "-lpthread", "-lm", "-ldl"])
+
+    def test_device_sources(self):
+        folder = SimpleNamespace(glob=lambda pattern: map(Path, ("waits.c", "waits_test.c", "outputs_test_wave.c",
+                                                                 "voice_source.c", "buffer.c")))
+        self.assertEqual(c_source_names(folder), ["buffer", "voice_source", "waits"])
+        self.assertEqual(c_source_names(folder, omit=("voice_source",)), ["buffer", "waits"])
+
+    def test_only_incomplete_sounds_count_as_cut(self):
+        a, b, c = (bytes([i]) * 48 for i in range(1, 4))
+        with patch("test_clock.clock_sounds", return_value={"a": a, "b": b, "c": c}):
+            self.assertEqual(sound_problems(b + a + c), (["the sounds out of order"], 0))
+            self.assertEqual(sound_problems(a + a + b + c[:43]), (["a twice", "c not whole (10 of 12 frames)"], 1))
+            self.assertEqual(sound_problems(b"")[1], 3)
+
+    def test_unsigned_product_wraps_before_remainder(self):
+        self.assertEqual(wrapped_product_modulo(65536, 65537, 1000), 536)
+
+    def test_optional_clock_change(self):
+        cases = ((0, 60, "off", None), (-1000, 120, "on", "asleep:60"))
+        bench = SimpleNamespace(start=lambda name, args: args)
+        with patch("test_outputs.FOLLOW_CASES", cases):
+            self.assertEqual(start_follow_tests(bench), [(cases[0], [0, 60, "off"]),
+                                                         (cases[1], [-1000, 120, "on", "asleep:60"])])
+
+    def test_device_cut_stops_at_last_matching_frame(self):
+        minimum = 450 * 48  # 450 ms on the first device
+        first, second, third = b"aaaa" * (minimum + 1), b"aaab", b"cccc"
+        cut = first[:-4]
+        self.assertEqual(device_problems(cut, 1, first), ([], minimum))
+        self.assertTrue(device_problems(cut[:-4], 1, first)[0])
+        self.assertTrue(device_problems(first, 1, first)[0])
+        with patch("test_clock.order_sounds", return_value={1: first, 2: second, 3: third}):
+            self.assertEqual(split_devices(cut + second + third), [cut, second, third])
+
+    def test_threads(self):
+        for live in (True, False):
+            self.assertTrue(threads_match(["none"] * 3, live))
+            self.assertFalse(threads_match(["1", "2", "3"], live))
+            self.assertEqual(threads_match(["1", "2", "2"], live), live)
+            self.assertEqual(threads_match(["1", "1", "1"], live), not live)
+
+    def test_first_audible_frame(self):
+        result = SimpleNamespace(stdout="", stderr="")
+        for data, first in ((b"", 0), (bytes(8), 2), (struct.pack("<4h", 0, 0, 0, -1), 1)):
+            self.assertEqual(first_audible_frame(Recording(result, data, 2)), first)
+
+    def test_first_sample_on_one_speaker(self):
+        self.assertEqual(first_nonzero([]), 0)
+        self.assertEqual(first_nonzero([0, 0]), 2)
+        self.assertEqual(first_nonzero([0, -1]), 1)
+
+    def test_output_lost_during_second_write(self):
+        run = SimpleNamespace(stdout=["OPEN 1 1 0 2", "WROTE 1 0 480 1", "WROTE 1 480 960 0"],
+                              numbers=lambda: [], counts=lambda kind: (0, 0), stderr=[])
+        steps = Steps(run, "alsa")
+        steps.expect_active_writes()
+        self.assertEqual(steps.problems, ["opened, then active: [True, True, False], not [True, True, True]"])
+
+    def test_playback_through_second_write(self):
+        writes = ["WROTE 1 0 48001 1", "WROTE 1 48001 48003 1"]
+        for frames, whole, passes in (([], False, False), ([0, 48002], False, False), ([1, 48002], False, True),
+                                      ([1, 48002], True, False), ([48001], False, False), ([48001, 48002], True, True)):
+            run = SimpleNamespace(stdout=writes, numbers=lambda: frames, counts=lambda kind: (0, 0), stderr=[])
+            steps = Steps(run, "alsa")
+            steps.plays_through_second_write(whole)
+            self.assertEqual(not steps.problems, passes, (frames, whole))
+
+    def test_held_write_with_and_without_a_third_device(self):
+        lines = ["OPEN 1 1 0 2", "WROTE 1 0 2 1", "CLOSE 1 3000", "OPEN 2 0 0 2"]
+        for plays in (False, True):
+            third = ["OPEN 3 1 0 2", "WROTE 3 2 4 1"] if plays else []
+            run = SimpleNamespace(stdout=lines + third, numbers=lambda: [0, 1, 2, 3] if plays else [0, 1],
+                                  counts=lambda kind: (0, 0), stderr=[left_behind("alsa"), UNANSWERED])
+            steps = Steps(run, "alsa")
+            write_held_up(steps, plays)
+            self.assertEqual(steps.problems, [])
+
+    def test_only_zero_drops_on_the_selected_output_are_allowed(self):
+        counts = "sound: alsa output: 2 underruns, 0 frames dropped"
+        with patch.object(OutputRun, "taken", return_value=None):
+            run = OutputRun("", counts, Path("unused"), 0)
+        self.assertEqual(reported(run, "alsa"), [])
+        self.assertEqual(reported(run, "pulse"), ["said " + counts])
+        run.stderr.append(counts.replace("0 frames", "1 frames"))
+        self.assertEqual(reported(run, "alsa"), ["said " + " | ".join(run.stderr)])
+
+    def test_off_reports_an_open_output_once(self):
+        check = Checks("outputs")
+        off = SimpleNamespace(stderr=[], value=lambda key: ["1"])
+        nowhere = SimpleNamespace(stderr=[
+            "sound: no output named nowhere, using silence. HALO2_PORT_SOUND_OUTPUT takes auto, pulse or alsa"])
+        runs = SimpleNamespace(check=check, run=lambda output, *args: off if output == "off" else nowhere)
+        check_silent_outputs(runs)
+        self.assertEqual(len(check.results), 2)
+        self.assertEqual(check.failed, ["off is silence, and nothing is said of it: an output opened"])
+
+    def test_mixer_replay_rejects_a_bad_wave_header(self):
+        bench = SimpleNamespace(start=lambda *args, **kwargs: SimpleNamespace(finish=lambda: None))
+        with patch.object(Path, "exists", return_value=True), patch.object(Path, "read_bytes", return_value=bytes(48)):
+            with self.assertRaisesRegex(RuntimeError, "no wave file"):
+                mixer_through(bench, None, "alsa")
+
+    def test_return_threshold(self):
+        self.assertEqual(count_returns([], 0), 0)
+        self.assertEqual(count_returns([1000, -100, 10, -11, 0], 1), 2)
+
+    def test_decay_stops_at_first_drop(self):
+        # Halve the amplitude every 50 ms. A later loud return must not change the fit.
+        step = 50 * 48
+        heard = [0] * (100 * 48) + [16] * step + [8] * step + [4] * step
+        expected = 60 * .05 / (20 * math.log10(2))
+        self.assertAlmostEqual(decay_time(heard, 0), expected)
+        self.assertAlmostEqual(decay_time(heard + [0] * step + [16] * step, 0), expected)
+
+    def test_device_gap_counts_only_missing_frames(self):
+        run = SimpleNamespace(stderr=[lost_line("alsa"), found_line("alsa")], stdout=[], value=lambda key: ["1"],
+                              calls=["gone 2"], numbers=lambda: [0, 1, 5, 5],
+                              write_problems=lambda: [], write_text=lambda: "")
+        _, problems = lost_device(run, "alsa", "write")
+        self.assertEqual(problems, ["4 frames taken, gaps [(2, 3), (3, -1)]",
+                                    f"the last frame taken is [5], not {LOST_FRAMES - 1}"])
+
+    def test_replay_reports_frames_before_calls(self):
+        run = SimpleNamespace(data=numbered(1), plain_calls=lambda: ["close 1"])
+        for kind in ("alsa", "pulse", "windows"):
+            self.assertEqual(replay_problems(run, kind, numbered(2)), ["other frames from 1 on", "calls ['close 1']"])
+
+    def test_numbered_frames(self):
+        self.assertEqual(sent_in_order(SimpleNamespace(data=b""), 0), [])
+        run = SimpleNamespace(data=numbered(2) + numbered(1))
+        self.assertEqual(sent_in_order(run, 3), ["3 frames taken of 3, the first wrong one 2"])
+
+    def test_repeats_corrections_and_skips(self):
+        run = SimpleNamespace(numbers=lambda: [0, 0, 1, 5, 7], counts=lambda kind: (0, 3),
+                              spells=lambda kind: [], stderr=[])
+        seen = Drifted(run, "alsa", 0)
+        self.assertEqual((seen.repeated, seen.left_out, seen.skipped), (1, 1, 3))
+        self.assertEqual(seen.skips, [(2, 1)])
+
+    def test_dry_spells_at_limit(self):
+        short = (LONGEST_HOLD_UP_US - 1, 0, 0, 0)
+        long = (LONGEST_HOLD_UP_US, 0, 0, 0)
+        self.assertEqual(split_dry_spells([]), ([], []))
+        self.assertEqual(split_dry_spells([long, short, long]), ([long, long], [short]))
+
+    def test_interpolation_preserves_fractions(self):
+        self.assertEqual(interpolated_tone(16 * PHASE_UNIT + PHASE_UNIT // 1024), 0.5)
+        self.assertEqual(interpolated_tone(32 * PHASE_UNIT + PHASE_UNIT // 2), 8192 - 256)
+
+    def test_first_wrong_frame_can_be_zero(self):
+        results = {}
+        check_spans(results.__setitem__, ["SPAN a 0 2", "SPAN b 2 1"], [(0, 1), (3, 0), (0, 1)],
+                    {"a": [(0, 0), (0, 0)], "b": [(0, 0)]}, tolerance=1, exact=("a",))
+        self.assertEqual(results, {"a": ["frame 0 is (0, 1), not (0, 0)"], "b": []})
+
+    def test_windows_object_name(self):
+        bench = SimpleNamespace(folder=Path("obj"), build=lambda command: None, port_cc=[])
+        self.assertEqual(WindowsBench.compile(bench, "sound/file.name.c"), Path("obj/file.name.obj"))
+
+
+if __name__ == "__main__":
+    unittest.main()

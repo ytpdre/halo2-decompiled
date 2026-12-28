@@ -1,5 +1,7 @@
 /* The physics model tag maps an object's nodes to rigid bodies, links and joints.
-   Each body names its collision shape by a block type and an index within that block. */
+   Each body names its collision shape by a block type and an index within that block.
+   Shapes also name materials. A material can select the rules for a phantom, a volume
+   that tracks overlapping objects and can push them. */
 
 #ifndef PHYSICS_MODEL_BLOCKS_H
 #define PHYSICS_MODEL_BLOCKS_H
@@ -8,6 +10,7 @@
 #include "layout_checks.h"
 
 struct s_physics_rigid_body;
+struct s_physics_model_node;
 struct s_physics_entry;
 
 /* A shape's user value points back to its tag element. The material lookup reads this prefix. */
@@ -32,14 +35,15 @@ struct s_physics_model_material
 CHECK_SIZE(s_physics_model_material, 0xc);
 CHECK_OFFSET(s_physics_model_material, phantom_force_index, 8);
 
-/* s_havok_phantom_force_definition::flags. The phantom carries bipeds: the first contact makes its object the
-   carrier of a biped. */
+/* This bit in s_havok_phantom_force_definition::flags lets the phantom's object carry bipeds.
+   On first contact it becomes the biped's carrier if the biped has no carrier yet. */
 #define k_phantom_rule_sets_biped_carrier_flag 0x01000000
 
 /* A phantom tracks objects that overlap its volume and can push them. These settings determine which
-   objects it accepts and how it pushes them. The phantom checks the highest level among the other
-   object's rigid bodies against its allowed range. Level 0 skips that test. The exclusions in flags
-   still apply by object type, player control and depletion. */
+   objects it accepts and how it pushes them. Each rigid body has a numeric level. The game also uses
+   body levels to choose collision layers for crates and obstacle priorities for pathfinding.
+   The phantom checks the highest body level of the other object against its allowed range.
+   Level 0 skips that test. The exclusions in flags still apply by object type, player control and depletion. */
 struct s_havok_phantom_force_definition
 {
 	dword flags;
@@ -89,9 +93,10 @@ struct s_physics_model_region
 CHECK_SIZE(s_physics_model_region, 0xc);
 CHECK_OFFSET(s_physics_model_region, permutations, 8);
 
-/* The loaded physics model: its bodies, the links and joints between them and the shapes, one block for each
-   kind. Insertion scales the strict and relaxed distance and angle limits
-   for putting a body to sleep. Each entry links two nodes or a node and the world.
+/* The loaded physics model holds bodies, links, joints and a block for each kind of shape.
+   When a body enters the physics world, the two sleep scales adjust the strict and relaxed
+   limits on distance and angle. These limits help decide when the body moves little enough
+   to stop simulating its motion. Each entry links two nodes or a node and the world.
    A link can hold bodies together even with no joints. */
 struct s_shape_block_table
 {
@@ -125,7 +130,7 @@ struct s_shape_block_table
 	byte unknownc0[4];
 	s_physics_model_region *regions;
 	long node_count;
-	byte *nodes;
+	s_physics_model_node *physics_nodes;
 	byte unknownd0[0xe8 - 0xd0];
 	s_impact_tag_block limited_hinges;
 	s_impact_tag_block ball_and_socket_joints;
@@ -158,7 +163,7 @@ CHECK_OFFSET(s_shape_block_table, hinges, 0xb0);
 CHECK_OFFSET(s_shape_block_table, ragdolls, 0xb8);
 CHECK_OFFSET(s_shape_block_table, regions, 0xc4);
 CHECK_OFFSET(s_shape_block_table, node_count, 0xc8);
-CHECK_OFFSET(s_shape_block_table, nodes, 0xcc);
+CHECK_OFFSET(s_shape_block_table, physics_nodes, 0xcc);
 CHECK_OFFSET(s_shape_block_table, limited_hinges, 0xe8);
 CHECK_OFFSET(s_shape_block_table, ball_and_socket_joints, 0xf0);
 CHECK_OFFSET(s_shape_block_table, springs, 0xf8);

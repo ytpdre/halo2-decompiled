@@ -10,6 +10,7 @@
 #include "sound_speaker_gains.h"
 #include "layout_checks.h"
 #include "base_definitions.h"
+#include "tag_links.h"
 
 /* What the source of a loop asks for. */
 enum e_looping_sound_request
@@ -31,13 +32,13 @@ enum e_looping_sound_request_flag
 enum e_looping_sound_definition_flag
 {
 	_looping_sound_hard_to_see_flag = 0x1,	/* poor visibility in clusters with this background sound */
-	_looping_sound_plays_once_flag = 0x2,	/* one permutation (variation of a sound), and then the end */
+	_looping_sound_plays_once_flag = 0x2,	/* end after the current permutation (variation of a sound) unless the track advances to another phase */
 	_looping_sound_fades_others_flag = 0x4,	/* starting by tag calls looping_sound_fade_detached_sources */
 	_looping_sound_stays_positioned_flag = 0x8,	/* also on the local player's own unit */
 	_looping_sound_object_controller_flag = 0x10,	/* the loops of an object share a controller */
 	_looping_sound_synchronized_flag = 0x20,	/* its tracks start together */
 	_looping_sound_not_positional_flag = 0x40,
-	_looping_sound_shared_flag = 0x80,	/* all sources in the world play a single loop */
+	_looping_sound_shared_flag = 0x80,	/* sources positioned in the world or relative to a listener share one loop */
 	k_looping_sound_needs_controller_flags =
 		_looping_sound_object_controller_flag | _looping_sound_synchronized_flag
 };
@@ -84,26 +85,19 @@ struct s_looping_track_definition
 	dword base_gain;	/* decibels, stored as the bits of a real */
 	real fade_in_duration;
 	real fade_out_duration;
-	long start_group;
-	long start_sound_index;
-	long loop_group;
-	long loop_sound_index;
-	long end_group;
-	long end_sound_index;
-	long alternate_loop_group;
-	long alternate_loop_sound_index;
-	long alternate_end_group;
-	long alternate_end_sound_index;
+	s_tag_reference start_sound;
+	s_tag_reference loop_sound;
+	s_tag_reference end_sound;
+	s_tag_reference alternate_loop_sound;
+	s_tag_reference alternate_end_sound;
 	short speaker_mode;	/* c_sound_effects::add_source_mixbins */
 	short unknown3e;
-	long alternate_start_group;
-	long alternate_start_sound_index;
-	long alternate_transition_group;
-	long alternate_transition_sound_index;
+	s_tag_reference alternate_start_sound;
+	s_tag_reference alternate_transition_sound;
 	real crossfade_duration;
 	real alternate_fade_out_duration;
 };
-CHECK_OFFSET(s_looping_track_definition, loop_sound_index, 0x20);
+CHECK_OFFSET(s_looping_track_definition, loop_sound.tag_index, 0x20);
 CHECK_OFFSET(s_looping_track_definition, speaker_mode, 0x3c);
 CHECK_SIZE(s_looping_track_definition, 0x58);
 
@@ -172,7 +166,7 @@ void __fastcall looping_sound_controller_release(long index);
 /* Advances each pooled controller's random sequence by one step. */
 void __fastcall looping_sound_controllers_update(void);
 
-/* Returns true if the shared pool of up to 128 playing loops was allocated. */
+/* Allocates and initializes the shared pool of up to 128 playing loops and returns true if allocation succeeds. */
 bool __fastcall looping_sounds_initialize(void);
 
 /* Allocates the controller pool and a separate fallback in game state and returns true when both are available. */
@@ -189,13 +183,14 @@ void __fastcall looping_sound_controllers_synchronize(bool resuming_playback);
 /* Finds the new leaf and cluster for each loop positioned in the world after a structure change. */
 void __fastcall looping_sound_update_locations(void);
 
-/* Updates every loop's gain, pitch ranges and detail sounds. Gain and detail sounds follow the sound clock.
-   Only a source update drops stale loops and selects new pitch ranges. */
+/* Updates the pitch scale and schedules detail sounds on the sound clock.
+   Only a source update drops stale loops, selects pitch ranges and adjusts the gains of overlapping ranges. */
 void __fastcall looping_sounds_update(bool sources_updated);
 
-/* Fills in the channel settings and effects that one-shot sounds and looping tracks have in common. The caller
-   sets the pitch, gain, speaker mode and controller. The sound class sets the speaker routing. A shared loop
-   supplies its own four speaker gains. The effect takes the sound's age in whole seconds along with its scale
+/* Fills in the channel settings and effects that one-shot sounds and looping tracks have in common.
+   The caller clears the settings and effects before filling them in. The caller also sets the pitch,
+   gain, speaker mode and controller. The sound class sets the speaker routing. A shared loop supplies
+   its own four speaker gains. The effect takes the sound's age in whole seconds along with its scale
    and direction. */
 void __fastcall sound_voice_build_channel_properties(
 	short voice_index, s_looping_track_sound *sound, s_looping_channel_spatialization const *spatialization,
@@ -208,19 +203,22 @@ void __fastcall looping_sound_feed_voice(
 
 /* Starts, continues or ends a loop and returns true when the source can stop updating it.
    A definition index of NONE always returns true. The definition and source identifier select the loop.
+   For a shared definition, sources positioned in the world or relative to a listener use the marked
+   definition index in place of the source identifier.
    controller_owner_key groups tracks for synchronization. state is an e_looping_sound_request,
    flags are e_looping_sound_request_flag bits and sound_flags are e_sound_flag bits.
-   A nonzero fade_duration in seconds replaces the normal ending. */
+   When the loop begins to end, a nonzero fade_duration in seconds replaces the normal ending.
+   Repeated end requests leave that choice alone. */
 bool __fastcall looping_sound_start_or_continue(
 	long definition_index, dword sound_flags, long identifier, long controller_owner_key,
 	s_sound_source_location *source, long state, dword flags, real fade_duration);
 
-struct s_sound_source_location;
-
 /* Loops with the same owner share a controller, which lets their sounds start together.
    last_source_update_phase holds the low bit of the source update count from the last Doppler update.
-   synch_count counts sounds still waiting to queue their first chunk or stop. When the count reaches
-   zero, synch_playback distinguishes a group already started from one ready for a new start. */
+   synch_count counts sounds the group still waits for. A sound normally leaves the count when it queues
+   its first chunk or stops. A one-shot on a looping track leaves the count only when it stops.
+   Each decrease clears synch_playback. At zero the group starts together at frame end and sets the flag again.
+   On resuming after a pause only groups with the flag set and no sounds waiting restart. */
 class c_synchronized_sound_group
 {
 public:

@@ -1,5 +1,7 @@
-/* port/runtime/windows/start_watch.h: what a run can be watched by (start.c), each by a setting: a time limit that ends the
-   program with a list of its threads, the same list on request, and a line for each thread as it starts and ends. */
+/* port/runtime/windows/start_watch.h lets start.c report thread activity and limit how long the program runs.
+   Start with port_start_watchers for the time limit, the request file and the number of stack words
+   to report per thread. The time limit lists the threads and ends the program.
+   Start with port_seen_threads_start for the fourth setting, which logs thread starts and ends. */
 #ifndef PORT_WINDOWS_START_WATCH_H
 #define PORT_WINDOWS_START_WATCH_H
 
@@ -13,11 +15,12 @@
 /* set by the time limit's thread once it runs, and by its fallback's */
 static volatile int port_watchdog_running, port_fallback_running;
 
-/* the fallback, started before the places are read: should the places
-   not be done in PORT_PLACES_SECONDS (a thread held still that never
-   gives its registers), or the exit-time functions after them not in
-   PORT_TIME_FALLBACK_SECONDS, the process ends at once with the time
-   limit's status, saying which */
+/* Ends a timed run if the thread report or the exit handlers take too long.
+   This thread starts before the report and allows PORT_PLACES_SECONDS
+   for it to finish. A suspended thread may never supply its registers.
+   Once the report finishes, the exit handlers have PORT_TIME_FALLBACK_SECONDS.
+   If either limit expires, this thread reports which one and ends the
+   process immediately with the time limit's status. */
 static void __cdecl port_time_fallback(void *unused)
 {
 	char text[160], *at = text;
@@ -48,11 +51,23 @@ static void __cdecl port_time_fallback(void *unused)
 	port_end_process(PORT_TIME_STATUS);
 }
 
+/* Starts a watcher and waits up to two seconds for it to signal that it runs.
+   Returns 0 only if creation failed. Wine can fault if exit races a thread's start. */
+static int port_begin_and_wait(void (__cdecl *thread)(void *), void *argument, const volatile int *running)
+{
+	int waited;
+	if (_beginthread(thread, 0, argument) == (unsigned long)-1)
+		return 0;
+	for (waited = 0; waited < 2000 && !__atomic_load_n(running, __ATOMIC_SEQ_CST); waited++)
+		SleepEx(1, 0);
+	return 1;
+}
+
 static void __cdecl port_watchdog(void *seconds)
 {
 	char text[160], *at = text;
 	long none = 0;
-	int waited;
+	int guarded;
 	__atomic_store_n(&port_watchdog_running, 1, __ATOMIC_SEQ_CST);
 	SleepEx((unsigned long)(size_t)seconds * 1000u, 0);
 	/* a crash's report is being written: it ends the program, with its
@@ -73,23 +88,17 @@ static void __cdecl port_watchdog(void *seconds)
 	   once (no lock: a thread of the game's may hold one) and exit. Should
 	   the thread not start, the places are read with no guard, and the
 	   process ends at once after them */
-	if (_beginthread(port_time_fallback, 0, 0) == (unsigned long)-1)
+	guarded = port_begin_and_wait(port_time_fallback, 0, &port_fallback_running);
+	/* Let a request finish its list first, for up to two seconds. */
+	port_places_take(2000);
+	port_main_thread_place();
+	port_threads_places(0, 0);
+	if (!guarded)
 	{
-		port_places_take(2000);
-		port_main_thread_place();
-		port_threads_places(0, 0);
 		port_motors_off();
 		_flushall();
 		port_end_process(PORT_TIME_STATUS);
 	}
-	/* Let the fallback thread start before exit for the same reason as
-	   the exit watchdog. */
-	for (waited = 0; waited < 2000 && !__atomic_load_n(&port_fallback_running, __ATOMIC_SEQ_CST); waited++)
-		SleepEx(1, 0);
-	/* a request's list being written is let finish (two seconds at most) */
-	port_places_take(2000);
-	port_main_thread_place();
-	port_threads_places(0, 0);
 	__atomic_store_n(&port_places_done, 1, __ATOMIC_SEQ_CST);
 	port_motors_off();
 	exit(PORT_TIME_STATUS);
@@ -130,6 +139,54 @@ static void __cdecl port_requests(void *path)
 		SleepEx(0xfffffffful, 0);
 }
 
+/* ---- the threads of a game that shows no new picture (port/link/standstill.c) ---- */
+
+/* Write a thread's place and its callers. There is no line for one that is in no function of the program, unless it is
+   the main thread. */
+static void port_standstill_thread(unsigned long id)
+{
+	static struct port_registers registers __attribute__((aligned(16)));
+	struct port_thread_context place = {0};
+	uint32_t callers[PORT_REPORT_FRAMES];
+	char text[300 + PORT_REPORT_FRAMES * 11], *at = text;
+	const char *why;
+	void *thread = port_thread_hold(id, &registers, &place, &why);
+	int found;
+	if (!thread)
+		return; /* it has ended */
+	found = port_thread_callers(&registers, place.esp, place.stack_top, callers);
+	port_thread_go_on(thread);
+	if (!found && id != port_main_thread_id)
+		return;
+	at = port_text(at, "port windows: at the standstill thread ");
+	at = port_hex(at, id);
+	at = port_text(at, id == port_main_thread_id ? " (the main thread) was at " : " was at ");
+	at = port_hex(at, place.eip);
+	at = port_text(at, " ");
+	at = port_text_whose(at, place.eip);
+	at = port_text(at, " (image base ");
+	at = port_hex(at, (unsigned long)__ImageBase);
+	at = port_text(at, "); callers");
+	at = found ? port_text_addresses(at, callers, found) : port_text(at, " (none found)");
+	at = port_text(at, "\n");
+	*at = 0;
+	port_say(text);
+}
+
+/* Write the place of each thread that is in a function of the program (host_faults.h). */
+void __cdecl port_windows_threads_places(void)
+{
+	long count, i;
+	if (!port_places_take(2000))
+		return;
+	/* (after a crash or the time limit the list of the threads is theirs) */
+	count = __atomic_load_n(&port_places_owner, __ATOMIC_SEQ_CST) || __atomic_load_n(&port_crash_thread, __ATOMIC_SEQ_CST) ?
+		0 : port_threads_list(0);
+	for (i = 0; i < count; i++)
+		port_standstill_thread(port_place_ids[i]);
+	__atomic_store_n(&port_places_busy, 0, __ATOMIC_SEQ_CST);
+}
+
 /* ---- the threads as they start ---- */
 
 /* the threads kept (later ones get their lines once the setting is on) */
@@ -166,10 +223,13 @@ static void port_seen_say(struct port_seen_thread *seen)
 	port_say(text);
 }
 
-/* the thread-local callback: reason 1 the image's load (on the main
-   thread), 2 a thread's start, 3 a thread's end. A thread's information
-   block holds its id at 0x24, its stack's top at 4 and the lowest address
-   reserved for its stack at 0xe0c */
+/* Records thread starts and logs starts and ends when logging is on.
+   Before startup reads the setting, the callback saves up to
+   PORT_SEEN_THREADS starts for later reporting. It does not save ends.
+   Windows calls this thread-local callback with reason 1 when the image
+   loads on the main thread, 2 when a thread starts and 3 when one ends.
+   A thread's information block holds its ID at 0x24, its stack's top at 4
+   and the lowest address reserved for its stack at 0xe0c. */
 static void __stdcall port_thread_seen(void *image, unsigned long reason, void *reserved)
 {
 	struct port_seen_thread own, *seen = &own;
@@ -180,13 +240,11 @@ static void __stdcall port_thread_seen(void *image, unsigned long reason, void *
 		return;
 	if (reason == 3)
 	{
-		unsigned long id;
 		char text[60], *at = text;
 		if (__atomic_load_n(&port_seen_lines, __ATOMIC_SEQ_CST) != 1)
 			return;
-		__asm__ volatile("movl %%fs:0x24, %0" : "=r"(id));
 		at = port_text(at, "port windows: ended thread ");
-		at = port_hex(at, id);
+		at = port_hex(at, port_thread_id());
 		at = port_text(at, "\n");
 		*at = 0;
 		port_say(text);
@@ -196,7 +254,7 @@ static void __stdcall port_thread_seen(void *image, unsigned long reason, void *
 	if (place < PORT_SEEN_THREADS)
 		seen = &port_seen[place];
 	seen->claimed = 0;
-	__asm__ volatile("movl %%fs:0x24, %0" : "=r"(seen->id));
+	seen->id = port_thread_id();
 	__asm__ volatile("movl %%fs:4, %0" : "=r"(seen->top));
 	__asm__ volatile("movl %%fs:0xe0c, %0" : "=r"(seen->low));
 	seen->main = reason == 1;
@@ -229,17 +287,6 @@ static void port_seen_threads_start(void)
 
 /* ---- all of it, by the settings ---- */
 
-/* a thread of the start-up's own, begun and waited for until it runs (*RUNNING,
-   two seconds at most): main is not called before */
-static void port_begin_and_wait(void (__cdecl *thread)(void *), void *argument, const volatile int *running)
-{
-	int waited;
-	if (_beginthread(thread, 0, argument) == (unsigned long)-1)
-		return;
-	for (waited = 0; waited < 2000 && !__atomic_load_n(running, __ATOMIC_SEQ_CST); waited++)
-		SleepEx(1, 0);
-}
-
 /* Starts the requested watchers that report the threads' places on request or at a time limit.
    Returns the limit in seconds, zero or less for none. */
 static long port_start_watchers(void)
@@ -259,9 +306,7 @@ static long port_start_watchers(void)
 		port_begin_and_wait(port_requests, (void *)request, &port_requests_running);
 	if (seconds > 0)
 	{
-		/* the main thread, for the report at the limit: 0x2 suspend and
-		   resume, 0x8 read the registers, 0x40 query */
-		port_main_thread = OpenThread(0x0000004aul, 0, port_main_thread_id);
+		port_main_thread = OpenThread(port_thread_report_access, 0, port_main_thread_id);
 		__asm__ volatile("movl %%fs:4, %0" : "=r"(port_main_stack_high));
 		port_begin_and_wait(port_watchdog, (void *)(size_t)seconds, &port_watchdog_running);
 	}

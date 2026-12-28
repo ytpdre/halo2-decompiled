@@ -7,7 +7,7 @@
 #include "base_definitions.h"
 #include "actor_datum.h"
 #include "unit_record.h"
-#include "simulation_objects.h"
+#include "damage.h"
 #include "globals.h"
 #include "vocalization_conditions.h"
 #include "vocalization_records.h"
@@ -25,6 +25,7 @@
 #include "units.h"
 
 // What a dialogue rule can ask of the source or the target of an event.
+// A unit can be a character or a vehicle. An actor supplies a unit's AI.
 enum e_vocalization_object_condition
 {
 	_dialogue_any_object = 0,
@@ -44,22 +45,22 @@ enum e_vocalization_object_condition
 	_dialogue_postcombat = 14,
 	_dialogue_postcombat_light_losses = 15,
 	_dialogue_postcombat_heavy_losses = 16,
-	_dialogue_player_representation_0 = 17,
-	_dialogue_player_representation_1 = 18,
-	_dialogue_actor_team_6 = 19,
+	// The names follow the heads-up display (HUD) styles in first_person_users.h.
+	// Dialogue tests the model index directly.
+	_dialogue_standard_hud_player_model = 17,
+	_dialogue_alternate_hud_player_model = 18,
+	_dialogue_heretic_actor = 19,
 	_dialogue_high_base_strength = 20,
 	_dialogue_only_driver_or_gunner = 21,
 	_dialogue_voice_bit_clear = 22,
 	_dialogue_voice_bit_set = 23,
-	_dialogue_projectile_reports_21_or_22 = 24
+	_dialogue_projectile_reports_grenade_damage = 24
 };
 
 enum
 {
 	k_dialogue_voice_flag = 1,
-	k_dialogue_actor_team_6 = 6,
-	k_projectile_report_21 = 0x15,
-	k_projectile_report_22 = 0x16
+	k_dialogue_heretic_team = 6
 };
 
 #define k_unspecified_object_weight 0.8f
@@ -162,10 +163,10 @@ bool __stdcall vocalization_is_object_match(short condition, long object_index, 
 			result = actor != NULL;
 			break;
 		case _dialogue_living_biped:
-			result = object->object_type == _object_kind_biped && !TEST_FIELD_BIT(((s_object_view *)object)->body_depleted);
+			result = object->object_type == _object_kind_biped && !TEST_FIELD_BIT(object->body_depleted);
 			break;
 		case _dialogue_dead_biped:
-			result = object->object_type == _object_kind_biped && TEST_FIELD_BIT(((s_object_view *)object)->body_depleted);
+			result = object->object_type == _object_kind_biped && TEST_FIELD_BIT(object->body_depleted);
 			break;
 		case _dialogue_vehicle_except_turret:
 			result = object->object_type == _object_kind_vehicle && !vocalization_is_turret(object_index);
@@ -222,8 +223,9 @@ bool __stdcall vocalization_is_object_match(short condition, long object_index, 
 			}
 			break;
 
-		// Pool casualties and members across the actor's side. Light losses are below 20 percent,
-		// heavy losses at least 80 percent. The general postcombat rule accepts any loss rate.
+		// A clump groups nearby actors on one team. Losses include all clumps on the actor's side.
+		// Casualties below 20 percent of current membership count as light, at least 80 percent
+		// as heavy. The general postcombat rule accepts any loss rate.
 		case _dialogue_postcombat:
 			if (actor)
 			{
@@ -252,7 +254,9 @@ bool __stdcall vocalization_is_object_match(short condition, long object_index, 
 			break;
 
 		// Some lines depend on player appearance, team or character strength.
-		case _dialogue_player_representation_0:
+		// The two player tests accept model 0 with the standard HUD or model 1 with the
+		// alternate HUD. The multiplayer models 2 and 3 share those HUD styles but fail both tests.
+		case _dialogue_standard_hud_player_model:
 			if (unit)
 			{
 				long player_index = unit->controlling_player;
@@ -260,7 +264,7 @@ bool __stdcall vocalization_is_object_match(short condition, long object_index, 
 					result = dialogue_player_representation(player_index) == k_first_player_representation;
 			}
 			break;
-		case _dialogue_player_representation_1:
+		case _dialogue_alternate_hud_player_model:
 			if (unit)
 			{
 				long player_index = unit->controlling_player;
@@ -268,9 +272,9 @@ bool __stdcall vocalization_is_object_match(short condition, long object_index, 
 					result = dialogue_player_representation(player_index) == k_second_player_representation;
 			}
 			break;
-		case _dialogue_actor_team_6:
+		case _dialogue_heretic_actor:
 			if (actor)
-				result = actor->team == k_dialogue_actor_team_6;
+				result = actor->team == k_dialogue_heretic_team;
 			break;
 		case _dialogue_high_base_strength:
 			if (actor)
@@ -327,15 +331,15 @@ bool __stdcall vocalization_is_object_match(short condition, long object_index, 
 			}
 			break;
 
-		// Test for the two grenade damage reports, 21 and 22. Compare the entire reporting byte.
+		// The dialogue test compares the entire reporting byte for both grenade kinds.
 		// Projectile damage uses only its low six bits for the attack category.
-		case _dialogue_projectile_reports_21_or_22:
+		case _dialogue_projectile_reports_grenade_damage:
 			if (object->object_type == _object_kind_projectile)
 			{
 				s_projectile_definition *definition =
 					(s_projectile_definition *)g_tag_instances[object->definition_index & k_tag_index_mask].bytes;
-				if (definition->damage_reporting_type == k_projectile_report_21 ||
-					definition->damage_reporting_type == k_projectile_report_22)
+				if (definition->damage_reporting_type == _damage_nonsticky_grenade ||
+					definition->damage_reporting_type == _damage_sticky)
 					result = true;
 			}
 			break;

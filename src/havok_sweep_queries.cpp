@@ -1,4 +1,8 @@
 // @flags /O2 /GL- /GX
+// The sweep keeps the low and high endpoints of each box sorted on each axis.
+// A slot is a position in one of these lists. Each box stores six slots, two per axis.
+// Each grid cell record marks a boundary between intervals on x. It lists the boxes
+// that overlap a box one grid step wide at that boundary.
 // Bounds queries return overlapping owners (havok_sweep_query_bounds) or build sorted endpoint lists
 // for later casts (havok_sweep_collect_endpoints). havok_sweep_reorder_boxes sorts the boxes along x
 // while preserving references to them. The two functions at the top are helpers, the search for a
@@ -8,13 +12,15 @@
 #include <new>
 #include "havok_sweep_sorting.h"
 
+enum { k_havok_sweep_linear_scan_limit = 16 };
+
 // Returns the first entry whose key is at least as large as the target. Halves the search range until
 // its span is at most 16 entries, then scans forward. The scan can pass end and stops at the latest at
-// the sentinel.
+// the sentinel, the final entry whose key is at least as large as any search key.
 // @retail 0x2dfec0
 s_havok_sweep_sort_entry *c_havok_sweep_endpoint_search::first_not_below(s_havok_sweep_sort_entry *begin, s_havok_sweep_sort_entry *end, unsigned short key) const
 {
-	while (end - begin > 16)
+	while (end - begin > k_havok_sweep_linear_scan_limit)
 	{
 		s_havok_sweep_sort_entry *middle = begin + ((end - begin) >> 1);
 		if (middle->key < key)
@@ -114,20 +120,23 @@ struct s_havok_endpoint_list
 		data[size] = endpoint;
 		size++;
 	}
-	void append_from(s_havok_sweep_axis const &from, s_havok_sweep_box const &box, int slot)
+
+	// Appends the lower or upper endpoint selected for this axis.
+	void append_from(s_havok_sweep_axis const &from, s_havok_sweep_box const &box, int slot_selector)
 	{
-		append(from.data[box.slots[slot]]);
+		append(from.data[box.slots[slot_selector]]);
 	}
 };
 
 // The three axes share the storage immediately following the list headers.
 struct s_havok_overlap_endpoints
 {
-	s_havok_endpoint_list axes[3];
+	s_havok_endpoint_list axes[k_havok_sweep_axis_count];
 	s_havok_sweep_endpoint storage[1];
 };
 
-// Rounds lower endpoints down to even values and upper endpoints up to odd values.
+// Converts the query bounds to six sweep endpoints. After quantization, clearing the low bit
+// makes lower endpoints even and setting it makes upper endpoints odd.
 __forceinline void havok_sweep_quantize_query_bounds(c_havok_axis_sweep const *sweep, s_havok_bounds const &box, s_havok_bounds16 &out)
 {
 	s_havok_quantized_corner lower;
@@ -222,13 +231,15 @@ __forceinline void havok_sweep_find_endpoint_boxes(c_havok_axis_sweep *sweep, s_
 		s_havok_sweep_endpoint *endpoint = sweep->axes[0].data + 1;
 		if (sweep->boundary_count)
 		{
-			// Reconstruct the overlaps at the preceding cell's lower endpoint.
-			// The scan will pick up boxes that start inside the cell when it reaches them.
+			// Start at the grid boundary at or below the query's lower x bound.
+			// Mark the boundary box and the boxes on its list. Clear the marks for boxes
+			// that start between its endpoints. The scan starts just after the lower
+			// endpoint and marks those boxes when it reaches their starts.
 			int const low_x = box.low[0];
-			int const slot = low_x >> (k_havok_sweep_coordinate_bits - sweep->cell_shift);
-			if (slot > 0)
+			int const cell_index = low_x >> (k_havok_sweep_coordinate_bits - sweep->cell_shift);
+			if (cell_index > 0)
 			{
-				s_havok_sweep_grid_cell *cell = &sweep->cells[slot - 1];
+				s_havok_sweep_grid_cell *cell = &sweep->cells[cell_index - 1];
 				havok_sweep_toggle_box_bit(bits, cell->box);
 				unsigned short *held = cell->boxes.data;
 				for (int remaining = havok_sweep_list_count(cell->boxes) - 1; remaining >= 0; remaining--)
@@ -301,7 +312,7 @@ __forceinline void havok_sweep_find_endpoint_boxes(c_havok_axis_sweep *sweep, s_
 		(words * sizeof(long) + k_havok_sweep_alignment_mask) & ~k_havok_sweep_alignment_mask);
 }
 
-// Skips the leading sentinel and sorts the next count endpoints.
+// Sorts count endpoints by coordinate, leaving the leading sentinel in place.
 __forceinline void havok_sweep_sort_collected_endpoints(s_havok_sweep_endpoint *entries, int count)
 {
 	s_havok_endpoint_order order = {};
@@ -325,7 +336,7 @@ void c_havok_axis_sweep::havok_sweep_collect_endpoints(s_havok_bounds const *bou
 	{
 		s_havok_sweep_endpoint *storage = lists->storage;
 		long const capacity = found.size * 2 + 2;
-		for (int axis = 0; axis < 3; axis++)
+		for (int axis = 0; axis < k_havok_sweep_axis_count; axis++)
 		{
 			new (&lists->axes[axis]) s_havok_endpoint_list(storage + axis * capacity, capacity);
 		}
@@ -336,6 +347,7 @@ void c_havok_axis_sweep::havok_sweep_collect_endpoints(s_havok_bounds const *bou
 	lists->axes[0].append(sentinel);
 	lists->axes[1].append(sentinel);
 	lists->axes[2].append(sentinel);
+	// In box mode the temporary list holds box addresses as machine words.
 	s_havok_sweep_box **kept = (s_havok_sweep_box **)found.data;
 	for (long remaining = found.size - 1; remaining >= 0; remaining--)
 	{
@@ -348,7 +360,7 @@ void c_havok_axis_sweep::havok_sweep_collect_endpoints(s_havok_bounds const *bou
 		kept++;
 	}
 	s_havok_endpoint_list *list = lists->axes;
-	for (int axis = 3; axis != 0; axis--)
+	for (int axis = k_havok_sweep_axis_count; axis != 0; axis--)
 	{
 		havok_sweep_sort_collected_endpoints(list->data, list->size - 1);
 		list++;
@@ -400,7 +412,7 @@ inline void havok_sweep_sort_box_keys(s_havok_sweep_sort_entry *entries, int cou
 	}
 }
 
-// Keeps the sentinel at index zero and orders the other boxes by their lower x coordinates.
+// Orders the boxes by their lower x coordinates and keeps the sentinel at index zero.
 // The old indices map to new ones in every owner, grid cell and endpoint.
 // @retail 0x2e3b00
 void c_havok_axis_sweep::havok_sweep_reorder_boxes()
@@ -452,7 +464,7 @@ void c_havok_axis_sweep::havok_sweep_reorder_boxes()
 			cell.boxes.data[j] = (unsigned short)remap.data[cell.boxes.data[j]];
 		}
 	}
-	for (long axis = 0; axis < 3; axis++)
+	for (long axis = 0; axis < k_havok_sweep_axis_count; axis++)
 	{
 		s_havok_sweep_endpoint *endpoint = axes[axis].data;
 		for (long i = 0; i < havok_sweep_list_count(axes[axis]); i++, endpoint++)

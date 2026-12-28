@@ -146,8 +146,11 @@ PORT_HALVES __m256i port_halves_sll_epi32(__m256i v, __m128i n)
 {
 	return port_halves_bothi(_mm_sll_epi32(port_halves_lowi(v), n), _mm_sll_epi32(port_halves_highi(v), n));
 }
-/* Makes a mask with bit n set in each lane (0 <= n <= 31).
-   Adding n to the exponent of 1.0f gives 2^n before conversion to an integer. */
+/* Make a mask with bit n set in each lane (0 <= n <= 31).
+   Adding n to the exponent of 1.0f gives 2^n. For n = 31 the result
+   exceeds the signed integer range. The x86 conversion returns
+   0x80000000 in that case, exactly the mask we need. graphics_neon.h
+   gives the same result on ARM. */
 PORT_HALVES __m128i port_halves_bit(__m128i n)
 {
 	return _mm_cvttps_epi32(_mm_castsi128_ps(_mm_add_epi32(_mm_slli_epi32(n, 23), _mm_set1_epi32(0x3f800000))));
@@ -188,7 +191,8 @@ PORT_HALVES __m128i port_halves_picks(__m128i at)
 		_mm_setr_epi8(0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12));
 	return _mm_add_epi8(at, _mm_set1_epi32(0x03020100));
 }
-/* Each shuffle reads one half. Adding 0x70 sets the high bit for indices
+/* Returns the 16 bytes that picks selects from the 32 bytes of v.
+   Each shuffle reads one half. Adding 0x70 sets the high bit for indices
    16 to 31. Subtracting 0x10 sets it for indices 0 to 15. A shuffle gives
    zero for those bytes, so only the selected half contributes to the OR. */
 PORT_HALVES __m128i port_halves_pick(__m256i v, __m128i picks)

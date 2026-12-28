@@ -23,6 +23,11 @@ DRY = {"alsa": "underrun", "pulse": "dry", "windows": "dry"}
 NOT_IN_PLAIN_CALLS = ("underrun", "dry", "recover", "pause", "restart", "late", "pace", "least")
 
 
+def wrapped_product_modulo(i, step, modulus):
+    """Multiply as unsigned 32-bit C integers before taking the remainder."""
+    return (i * step & 0xffffffff) % modulus
+
+
 def numbered(count):
     """Return COUNT stereo frames as bytes. The left sample holds the low 15 bits of the frame
     number and the right sample holds the rest. Numbering starts at zero."""
@@ -92,13 +97,22 @@ class OutputRun:
                 return int(match[1]), int(match[2])
         return 0, 0
 
-    def said_more(self, kind, dropped="0"):
-        """Whether it said anything but counts of underruns and DROPPED frames (a pattern)"""
-        return any(not re.fullmatch(rf"sound: {kind} output: \d+ underruns, {dropped} frames dropped", line)
+    def has_unexpected_messages(self, kind):
+        """Return True for any message except KIND's underrun counts with zero dropped frames."""
+        return any(not re.fullmatch(rf"sound: {kind} output: \d+ underruns, 0 frames dropped", line)
                    for line in self.stderr)
 
+    def said(self):
+        """The lines it said, but for a busy machine's underruns that lost no frame"""
+        return [line for line in self.stderr
+                if not re.fullmatch(r"sound: \w+ output: \d+ underruns, 0 frames dropped", line)]
+
     def write_problems(self, a_thousand=False):
-        """The mixer's writes, by the line WRITES: how many, the longest, those over LONGEST_WRITE_US"""
+        """Return problems with the mixer's write times or a missing or incomplete WRITES line.
+        WRITES gives the write count, the longest time and the count over LONGEST_WRITE_US.
+        Allow one slow write per hundred, or per thousand if A_THOUSAND is true. Always allow at least one.
+        A write that reaches LONGEST_WRITE_EVER_US always fails the check.
+        """
         if len(self.value("WRITES") or ()) != 3:
             return ["no WRITES line"]
         count, longest, slow = map(int, self.value("WRITES"))
@@ -190,8 +204,10 @@ class Checks:
         self.results[self.key(label)] = label + (": " + "; ".join(problems) if problems else ""), not problems
 
     def key(self, label):
-        """What a check asks, without what it measured: of "host: question (case): answer (numbers)" the first two and the
-        case, and how many asked the same before it"""
+        """Return the key that matches this check across runs.
+        Keep up to two fields separated by ': ' before the first opening parenthesis.
+        Append the first parenthesized text that contains no digits.
+        Pair the result with the number of earlier checks that give the same text."""
         question, case = ": ".join(label.split("(")[0].split(": ")[:2]), re.search(r"\((\D*?)\)", label)
         asked = question.strip() + (case[1] if case else "")
         return asked, sum(earlier == asked for earlier, _ in self.results)
@@ -205,9 +221,10 @@ class Checks:
         return [line for line, good in self.results.values() if not good]
 
     def take(self, later, held_up):
-        """The part was run again, since the PC had held programs up for HELD_UP seconds. A check that failed and passes in
-        LATER has passed, and one that only LATER came to counts as it went there. An end by an exception, which LATER does
-        not have, counts no more when nothing in LATER failed"""
+        """Merge the results of LATER after the PC delays programs for HELD_UP seconds.
+        Keep earlier passes and replace failures that pass in LATER. Add checks that only LATER reaches.
+        If nothing fails in LATER, also clear earlier failures that have no matching check in LATER.
+        This includes an exception that ends the earlier run but does not recur."""
         for key, (line, good) in list(self.results.items()):
             if not good and later.results.get(key, ("", not later.failed))[1]:
                 del self.results[key]

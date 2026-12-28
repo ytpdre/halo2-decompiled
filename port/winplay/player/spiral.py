@@ -4,11 +4,12 @@ near by."""
 from winplay.geometry import distance
 
 WALK_LEGS = (4, 4, 8, 8, 12, 12, 16, 16, 20, 20, 24, 24)   # the seconds of its walks
-WALK_TURN = 0.5                 # seconds of a full turn right after each
+WALK_TURN = 0.5                 # base seconds to hold the look stick fully right after each walk
 
 
 class Spiral:
-    """The walks and the turns between them. push: {"kind", "began", "ends"}."""
+    """Track the walks and the turns between them.
+    Each push has "kind" and "ends". A walk also has "began"."""
 
     def fresh(self):
         self.begin_spiral()

@@ -1,5 +1,8 @@
-/* Run the Android backend with a headless surface. On selected frames
-   copy the finished swapchain image before the presentation engine gets it. */
+/* Test Android drawing and window removal on a Vulkan surface without a display.
+   Start at main for failed window and swapchain setup and the choice of image sizes.
+   check tests timeouts, reopening and removal while the driver holds a frame.
+   For each filter, picture copies the finished swapchain image before presentation
+   and compares it with the software drawing. */
 #define _GNU_SOURCE
 #define VK_USE_PLATFORM_ANDROID_KHR
 #include <vulkan/vulkan.h>
@@ -110,12 +113,12 @@ static VkResult swapchain(VkDevice device, const VkSwapchainCreateInfoKHR *info,
 }
 
 static uint32_t acquired;
-static VkResult skip;
+static VkResult acquire_error;
 static VkResult acquire(VkDevice device, VkSwapchainKHR chain, uint64_t timeout, VkSemaphore semaphore,
 	VkFence fence, uint32_t *index)
 {
-	if (skip)
-		return skip;
+	if (acquire_error != VK_SUCCESS)
+		return acquire_error;
 	VkResult result = vkAcquireNextImageKHR(device, chain, timeout, semaphore, fence, index);
 	if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)
 		acquired = *index;
@@ -143,20 +146,16 @@ static VkResult finish(VkCommandBuffer commands)
 	if (readback)
 	{
 		VkImage image = view.images[acquired];
-		VkImageMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-			.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-			.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-			.image = image, .subresourceRange = colour};
-		vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-			0, 0, NULL, 0, NULL, 1, &barrier);
+		transition(commands, image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 		VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
 			.imageExtent = {view.extent.width, view.extent.height, 1}};
-		vkCmdCopyImageToBuffer(commands, image, barrier.newLayout, readback, 1, &copy);
-		barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-		barrier.dstAccessMask = 0;
-		barrier.oldLayout = barrier.newLayout;
-		barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+		vkCmdCopyImageToBuffer(commands, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &copy);
+		/* Unlike the presenter's last transfer, the copy reads the image. */
+		VkImageMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+			.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+			.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.image = image, .subresourceRange = colour};
 		vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
 			0, 0, NULL, 0, NULL, 1, &barrier);
 	}
@@ -238,37 +237,84 @@ static void picture(unsigned width, unsigned height, int filter)
 	free(pixels);
 }
 
+enum { small_width = 5, small_height = 3, small_pitch = 4 * small_width };
+
+/* Present the small test frame and return whether the window accepted it. */
+static int show_small_frame(const unsigned char *pixels, struct port_window_picture *picture)
+{
+	return port_window_library_backend.show(pixels, small_width, small_height, small_pitch, picture);
+}
+
 static void check(int window_width, int window_height, unsigned width, unsigned height)
 {
 	ANativeWindow window = {window_width, window_height, 0, 0};
-	unsigned char small[4 * 5 * 3] = {0};
+	unsigned char small[small_pitch * small_height] = {0};
 	struct port_window_picture p;
 	port_window(&window);
 	/* A timeout leaves the surface open for the filter tests below. */
-	skip = VK_TIMEOUT;
-	assert(!port_window_library_backend.show(small, 5, 3, 20, &p));
-	skip = VK_SUCCESS;
+	acquire_error = VK_TIMEOUT;
+	assert(!show_small_frame(small, &p));
+	acquire_error = VK_SUCCESS;
 	assert(view.extent.width == (unsigned)window_width && view.extent.height == (unsigned)window_height);
 	for (int filter = PORT_WINDOW_NEAREST; filter <= PORT_WINDOW_SHARP; filter++)
 		picture(width, height, filter);
-	skip = VK_ERROR_OUT_OF_DATE_KHR;
-	assert(!port_window_library_backend.show(small, 5, 3, 20, &p));
+	acquire_error = VK_ERROR_OUT_OF_DATE_KHR;
+	assert(!show_small_frame(small, &p));
 	assert(!view.device && window.refs == 1);
-	skip = VK_SUCCESS;
+	acquire_error = VK_SUCCESS;
 	/* Reuse both slots and detach without any readback waits. */
 	for (int i = 0; i < 8; i++)
 	{
 		small[0]++;
-		assert(port_window_library_backend.show(small, 5, 3, 20, &p));
+		assert(show_small_frame(small, &p));
 	}
 	/* The app gets its window back while the driver keeps a frame, and the surface goes once it is done. */
 	keeps_frames = 1;
-	assert(!port_window_library_backend.show(small, 5, 3, 20, &p));
+	assert(!show_small_frame(small, &p));
 	port_window(NULL);
 	assert(view.device && window.refs == 1);
 	keeps_frames = 0;
-	assert(!port_window_library_backend.show(small, 5, 3, 20, &p));
+	assert(!show_small_frame(small, &p));
 	assert(!view.device && !window.refs && window.hints == 2);
+}
+
+/* The player's two choices for the picture: how much the game shows, and whether it keeps its shape on the screen. */
+enum shown { NORMAL, WIDE };
+enum shape { FITTED, STRETCHED };
+
+/* Draw the game's frame on one screen in the shape that the player chose, and check where its picture lies. */
+static void check_choice(enum shown shown, enum shape shape, const struct port_window_picture *expected)
+{
+	struct port_window_picture place;
+	port_window_view.wide = shown == WIDE;
+	port_window_view.stretched = shape == STRETCHED;
+	port_window_fit(640, 480, expected->area_width, expected->area_height, &place);
+	assert(!memcmp(&place, expected, sizeof(place)));
+	check(expected->area_width, expected->area_height, 640, 480);
+	port_window_view.wide = port_window_view.stretched = 0;
+}
+
+/* What the player can choose for the picture, on screens of 20:9, 16:9 and 4:3. The wide one is 16:9 on each, whole and
+   as large as fits, with bars where the screen has another shape. The normal and the wide one, stretched, fill each.
+   No dot of these screens lies exactly between two of the frame's, where the filter that takes the nearest one could
+   take either. */
+static void choices(void)
+{
+	static const struct port_window_picture wide[] = {
+		{2560, 1152, 256, 0, 2048, 1152},
+		{2048, 1152, 0, 0, 2048, 1152},
+		{2048, 1536, 0, 192, 2048, 1152}
+	};
+	for (unsigned i = 0; i < sizeof(wide) / sizeof(*wide); i++)
+	{
+		const unsigned width = wide[i].area_width, height = wide[i].area_height;
+		const struct port_window_picture whole_screen = {width, height, 0, 0, width, height};
+		check_choice(WIDE, FITTED, &wide[i]);
+		check_choice(NORMAL, STRETCHED, &whole_screen);
+		check_choice(WIDE, STRETCHED, &whole_screen);
+	}
+	puts("PASS the wide picture is 16:9 on screens of 20:9, 16:9 and 4:3");
+	puts("PASS stretched, the normal and the wide picture fill the same three screens");
 }
 
 int main(void)
@@ -287,7 +333,7 @@ int main(void)
 	port_window(&rotated);
 	reject_chain = 1;
 	assert(!open_surface(&rotated));
-	assert(!view.chain);
+	assert(!view.chain && !view.count && !view.ready);
 	port_window(NULL);
 	assert(!view.device && !rotated.refs);
 	reject_chain = 0;
@@ -298,6 +344,7 @@ int main(void)
 	check(192, 72, 32, 24);
 	check(43, 29, 79, 59);
 	check(2992, 1344, 640, 480);
+	choices();
 	port_window_view.whole = 1;
 	check(173, 121, 40, 30);
 	puts("PASS acquire timeout, out of date, reopen, repeated submissions, frame resize and detach");

@@ -42,13 +42,16 @@ put your value behind the `=` and start the game again:
 | Setting | Values, and what they do | By itself |
 | --- | --- | --- |
 | **Your files (`runtime/`, `library/`, `link/`)** | | |
-| `HALO2_PORT_DRIVE_D` | the folder that holds your copy's `maps` folder, and beside that `bink`, the films' folder; it is only read. Or the image of your disc, whose files are copied once. The start files find it themselves: they ask you and remember it |  |
+| `HALO2_PORT_DRIVE_D` | the folder that holds your copy's `maps` folder, and beside that `bink`, the films' folder; it is only read. Or the image of your disc, which has to stay where it is. The start files find it themselves: they ask you and remember it |  |
+| `HALO2_PORT_COPY_IMAGE` | where your copy is the image of your disc, `1`: its files are copied once, 4 to 5 GB, into the folder `d` with the saves, and the game plays from those; `0`: it plays straight from the image; unset: the same, and the question after you chose an image has the choice. A copy is better for an image on a slow drive or on one that you unplug |  |
+| `HALO2_PORT_CONTENT` | the folder with your map packs, where the game plays straight from an image; unset: `d/content` with the saves |  |
 | `HALO2_PORT_XBE` | your copy's executable, where it is not `default.xbe` in that folder |  |
 | `HALO2_PORT_ROOT` | the folder for saves and the copies of the maps. In the settings file it moves those and not the file itself |  |
 | `HALO2_PORT_DRIVE_U`, `HALO2_PORT_DRIVE_Z` | one of the console's drives in a folder of its own: `U` has the profiles and saved games, `Z` the copies of the maps; any other letter goes too |  |
 | **The window and the graphics card (`window/`, `graphics/`, `runtime/`)** | | |
 | `HALO2_PORT_WINDOW_FULLSCREEN` | `1`: full screen from the start; `0`: a window. In the game F11 or Alt+Enter switches | `0` |
 | `HALO2_PORT_WIDESCREEN` | `1`: the wide picture, 16:9, as on a console set to widescreen: a level shows more to the sides, its scenes have no black bars, and two players on one screen sit side by side. The menus, the letters and the films become a third wider. `0`: the normal picture, 4:3 | `0` |
+| `HALO2_PORT_WINDOW_FIT` | how the picture lies in the window or on the whole screen, `any`: in its own shape and as large as fits, with black bars where there is room left over; `whole`: the same, but only whole multiples of the frame, so that its dots stay even; `stretch`: over all of it, whatever its shape, so that no bars stay around the picture and things look wider or taller. The app for Android has `stretch` on its page Settings | `any` |
 | `HALO2_PORT_SPLIT_SCREEN_DETAIL` | `1`: in split screen walls and surfaces are drawn in full detail far away too, and vehicles and machines have their light in every window, as with one player; costs a little speed (with three players 2 in a hundred more work for the pictures of a canyon in the campaign, and 11 where a great machine stood in all three windows). `0`: as on the console, where walls get flat and paler from some way off, and a machine can be one flat shape in the second window | `0` |
 | `HALO2_PORT_GRAPHICS` | what draws, `vulkan`: the graphics card, which the start files ask for; `software`: the processor, many times slower | `software` |
 | `HALO2_PORT_VULKAN_DEVICE` | which graphics card, by a part of its name, where the PC has more than one |  |
@@ -68,6 +71,10 @@ put your value behind the `=` and start the game again:
 | `HALO2_PORT_GAMEPADS` | `0`: no gamepad of the PC is looked for | `1` |
 | `HALO2_PORT_GAMEPAD_SWAP_XY` | `1`: X and Y the other way round; `0`: never; unset: as each kind of pad needs it |  |
 | `HALO2_PORT_GAMEPAD_MAP`, `HALO2_PORT_GAMEPAD_MAP_FILE` | lines for a pad of another layout, in the form of SDL's list of game controllers; the same in a file |  |
+| **Aiming by tilting a phone (`android/`)** | | |
+| `HALO2_PORT_TILT_AIM` | on a phone with a gyroscope, `always`: turning the phone turns the view by the same angle, beside touch or a gamepad; `zoomed`: only while the player is zoomed in; `off`: never, and the gyroscope stays off. The app's own page, Settings, goes before these four | `off` |
+| `HALO2_PORT_TILT_AIM_SPEED` | its speed, 0.1 to 10: at `1` the view turns as far as the phone, at `2` twice as far. Zoomed in, that is as much smaller as the picture is magnified | `1` |
+| `HALO2_PORT_TILT_AIM_INVERT_HORIZONTAL`, `HALO2_PORT_TILT_AIM_INVERT_VERTICAL` | `1`: left and right are swapped; the same for up and down. The look inversion in the game's menu does not count here | `0` |
 | **The campaign on one screen (`runtime/`)** | | |
 | `HALO2_PORT_CAMPAIGN_PLAYERS` | Experimental: `3` or `4` players in a campaign on one screen; `2`: the original game. The levels are made for two. All begin together and come along where a script moves the first two, and the computer's friends know all of them. Where a level has machines for two alone, as in the seventh level's flight, three and four wait until one of the two gets out. No later level was played to its end by more than two | `2` |
 | **The log (`runtime/`)** | | |
@@ -84,7 +91,6 @@ set.
 | --- | --- | --- |
 | **The window and the picture in it (`window/`, `graphics/`)** | | |
 | `HALO2_PORT_WINDOW_SCALE` | the window's size in frames, 1 to 16; `auto`: the largest that fits, which the start files take | `1` |
-| `HALO2_PORT_WINDOW_FIT` | `whole`: only whole multiples of the frame, `any`: as large as the window holds | `any` |
 | `HALO2_PORT_WINDOW_FILTER` | the picture where it is no whole multiple: `nearest`, `linear` (soft) or `sharp` | `nearest` |
 | `HALO2_PORT_WINDOW_VSYNC` | `1`: each frame waits for the display's refresh, against tearing | `0` |
 | `HALO2_PORT_WINDOW_TITLE_RATE` | `1`: the frames a second in the window's title. The start files turn it on | `0` |
@@ -225,6 +231,7 @@ These have no line in `settings_table.h`, so the log does not name them.
 | `HALO2_PORT_CHECKS_STATES_PLAY` | read by the same game, set by `states.py --play PADS`: how many gamepads play in a level by the tick, 1 to 4 (unset: none) |
 | `HALO2_PORT_CHECKS_STATES_LEVEL` | read by the same game, set by `states.py --levels TICKS`: after so many ticks of a campaign level it is won and the next begins, and after the last one the program ends; a game of several players is over after as many (unset: never) |
 | `HALO2_PORT_CHECKS_STATES_MAP` | read by the same game, set by `states.py --map NUMBER`: only the level of that map has those ticks, the levels before it are won after 30 (unset: every level) |
+| `HALO2_PORT_CHECKS_STATES_TOUR` | read by the same game, set by `states.py --tour TICKS`: every so many ticks the first player's unit is put into the campaign level's next trigger volume (unset: never) |
 | `HALO2_PORT_CHECKS_STATES_GAMES` | read by the same game, set by `states.py --split-screen`: the program ends in the last of so many games of several players (unset: it goes on) |
 
 ## More on some of them
@@ -273,12 +280,19 @@ source alone, and its one lock keeps the threads that make shapes from working s
 | `HALO2_PORT_GRAPHICS` | Defaults to `vulkan` with software fallback. Use `software` for comparison. |
 | `HALO2_PORT_WINDOW` | On by default. Use `0` for headless runs. |
 | `HALO2_PORT_WINDOW_FILTER` | `sharp` (default here), `nearest` or `linear`: see [Sharp or smooth pixels](../window/docs/picture.md#sharp-or-smooth-pixels). |
-| `HALO2_PORT_WINDOW_FIT` | `any` fills the available space keeping the aspect ratio. `whole` prefers whole multiples of the frame height. Android sets the surface size, so desktop `HALO2_PORT_WINDOW_SCALE` cannot resize it. |
+| `HALO2_PORT_WINDOW_FIT` | `any` fills the available space keeping the aspect ratio. `whole` prefers whole multiples of the frame height. `stretch` fills the whole surface. Android sets the surface size, so desktop `HALO2_PORT_WINDOW_SCALE` cannot resize it. |
 | `HALO2_PORT_RASTER_THREADS` | Limit software drawing workers, for example to `4`. |
 | `HALO2_PORT_SOUND_OUTPUT` | Defaults to `auto` for AAudio. `off`, or an empty value, gives silence. Output retries after a route loss. |
 | `HALO2_PORT_GAMEPADS` | `0` disables physical pads. A gamepad script takes precedence. |
 | `HALO2_PORT_GAMEPAD_SWAP_XY` | `1` exchanges X and Y. |
 | `PORT_ONLINE_ADDRESS` | Defaults to `off`. |
+
+`settings.txt` lies in the app's private folder there, which a phone does not open to its owner. The app's page
+**Settings** has [the wide picture](../android/docs/playing.md#the-wide-picture), `HALO2_PORT_WIDESCREEN`, [the picture
+stretched over the whole screen](../android/docs/playing.md#stretch-over-the-whole-screen), `HALO2_PORT_WINDOW_FIT`, and
+the four for [aiming by tilting](../android/docs/playing.md#aim-by-tilting-the-phone). Once you have saved that page it
+goes before the file. A gamepad's buttons are chosen there too, on [a page of their
+own](../android/docs/playing.md#the-controllers-buttons), and no setting here stands for them.
 
 **Which setting of the software drawing for which PC** is in
 [How fast it is today](../speed/docs/numbers.md), and

@@ -1,7 +1,10 @@
 // @flags /O2 /Ob1 /arch:SSE /Gr
-/* Checkpoints: the sequence that waits for a safe moment and then asks for the game to be saved. Scripts
-   start and cancel it through g_checkpoint_sequence_globals. checkpoint_sequence_update, at the end, runs it each
-   tick and asks checkpoint_can_save whether the moment is safe. */
+/* Handles checkpoint requests and answers scripts that ask whether combat is clear.
+   Scripts start and cancel requests through g_checkpoint_sequence_globals.
+   Start at checkpoint_sequence_update, at the end of the file. It runs each tick.
+   Ordinary requests wait for checkpoint_can_save to report safety. Forced and cutscene requests
+   skip that test. During a cutscene only a cutscene request can proceed.
+   checkpoint_is_combat_clear checks combat alone and leaves the pending request unchanged. */
 
 #include "base_definitions.h"
 #include "game_state_memory.h"
@@ -33,10 +36,10 @@ enum
 // The cooldown start tick travels with the saved game. NONE means there is no cooldown.
 long *g_checkpoint_cooldown_start_time;
 
-/* Each tells whether something holds back a checkpoint; where it takes a pointer, it gives the object
-   responsible. */
+/* Returns true if a projectile exists and writes the first projectile's object index. */
 bool __stdcall projectile_find_first(long *projectile_index);
-long ai_find_actor_threatening_player(bool is_respawn_check); /* ai.cpp; gives an actor, or -1 */
+/* Returns the index of the first awake actor that threatens a player, or NONE. See ai.cpp. */
+long ai_find_actor_threatening_player(bool is_respawn_check);
 
 // Converts seconds to game ticks, rounded to the nearest whole tick.
 PRIVATE inline long game_seconds_to_ticks_round(real seconds)
@@ -52,7 +55,8 @@ PRIVATE inline long game_seconds_to_ticks_round(real seconds)
 	return result;
 }
 
-// Tells whether more than ten seconds have passed since the last checkpoint, or there has been none.
+// Returns true if the cooldown has never started or more than ten seconds have passed since it started.
+// A save during a playing cutscene leaves the cooldown unchanged.
 PRIVATE inline bool checkpoint_cooldown_is_over(void)
 {
 	if (*g_checkpoint_cooldown_start_time == NONE ||
@@ -68,7 +72,7 @@ void checkpoint_sequence_allocate(void)
 	g_checkpoint_cooldown_start_time = (long *)game_state_reserve_block("unknown", "unknown", sizeof(long));
 }
 
-// Forgets the last checkpoint and cancels a pending one at the start of a map.
+// Clears the checkpoint cooldown and cancels any pending request at the start of a map.
 // @retail 0x225fc0
 void checkpoint_sequence_reset(void)
 {
@@ -160,7 +164,7 @@ bool checkpoint_can_save(void)
 		else if (players_find_shield_depleted_unit(&g_checkpoint_sequence_globals.blocking_object_index))
 			result = false;
 		// g_local_player_assignments points at the start of the state of all players, which has this flag too.
-		else if (((s_game_players_view *)g_local_player_assignments)->any_player_dead)
+		else if (g_local_player_assignments->any_player_dead)
 			result = false;
 		else if (g_current_game->is_reverting)
 			result = false;

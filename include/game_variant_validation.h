@@ -89,11 +89,19 @@ enum
 	k_variant_default_ball_count = 1,
 	k_variant_default_territory_count = 3,
 	_variant_single_round = 0,
+	_play_two_rounds = 1,
+	_play_four_rounds = 2,
+	_play_six_rounds = 3,
+	_first_to_two_rounds = 4,
+	_first_to_three_rounds = 5,
+	_first_to_four_rounds = 6,
 	_variant_unlimited_lives = 0,
 	_variant_normal_shields = 0,
 	_variant_no_shields = 1,
 	_variant_triple_shields = 2,
 	_variant_add_team_points = 0,
+	_team_score_lowest = 1,
+	_team_score_highest = 2,
 	_variant_respawn_with_teammate = 0,
 	_variant_respawn_in_waves = 1,
 	_variant_individual_respawn = 2,
@@ -106,9 +114,9 @@ enum
 	_variant_team_objectives = 0,
 	_variant_one_team_objective = 1,
 	_variant_neutral_objective = 2,
-	k_variant_default_ball_marker = 0,
-	k_variant_default_assault_marker = 1,
-	k_variant_default_ctf_marker = 0,
+	k_variant_default_ball_marker = 0,     /* Loose balls and enemy carriers. */
+	k_variant_default_assault_marker = 1,  /* Enemy bomb dropped away from home. */
+	k_variant_default_ctf_marker = 0,      /* Own flag dropped away from home. */
 	k_variant_default_round_seconds = 0x1e0,
 	k_variant_default_team_respawn_seconds = 10,
 	k_variant_default_respawn_seconds = 5,
@@ -129,9 +137,10 @@ enum
 	k_ctf_default_on = 2
 };
 
-/* The weapon sets, values of map_pickup_palette. game_engine_apply_weapon_set replaces the weapons that lie on the map
-   by those of the set. _variant_map_pickups (0) keeps them. The comments tell which weapons a set leaves, by their
-   slots in the list of the multiplayer globals (_listed_weapon_* in multiplayer_starting_weapons.h). */
+/* The weapon sets are the choices for map_pickup_palette. game_engine_apply_weapon_set replaces or removes
+   weapons on the map only if they appear in the multiplayer globals list. _variant_map_pickups (0) keeps
+   every weapon. The comments identify the weapons each set leaves by their slots in that list
+   (_listed_weapon_* in multiplayer_starting_weapons.h). */
 enum e_weapon_set_choice
 {
 	_weapon_set_none = 1,
@@ -139,8 +148,8 @@ enum e_weapon_set_choice
 	_weapon_set_shotguns = 3,
 	_weapon_set_swords = 4,
 	_weapon_set_brute = 5,                       /* slot 12 */
-	_weapon_set_half_with_pistol = 6,            /* slots 0, 2 to 7 and 9 */
-	_weapon_set_half_with_sword = 7,             /* slots 1 and 10 to 17 */
+	_weapon_set_slots_0_2_to_7_and_9 = 6,        /* includes the pistol, shotgun and needler */
+	_weapon_set_slots_1_and_10_to_17 = 7,        /* includes the rifle, brute weapon and sword */
 	_weapon_set_rockets_brute_and_slot_15 = 8,   /* slots 5, 12 and 15, and 17 where the map has it */
 	_weapon_set_pistol_group = 9,                /* slots 0, 1 and 6 to 9 */
 	_weapon_set_without_pistol_group = 10,       /* the other twelve */
@@ -155,7 +164,10 @@ enum e_weapon_set_choice
 	k_random_weapon_set = 19                     /* one of 2 to 18, the same throughout a game */
 };
 
-/* The settings of capture the flag (engine type 1) and assault (9). Times are in seconds. */
+/* Capture the Flag (engine type 1) and Assault (9) share these settings. Times are in seconds.
+   For the team's own flag, marker modes 0, 1 and 2 mean dropped, always and away from home.
+   For an enemy bomb, they mean always, dropped and armed. Mode 3 hides these markers.
+   Both games default to the dropped item rule. */
 struct s_game_variant_flag_settings
 {
 	dword flags;                /* 8 bits */
@@ -168,7 +180,8 @@ struct s_game_variant_flag_settings
 	short bomb_fuse_time;       /* 0..15 (assault) */
 };
 
-/* The settings of oddball (engine type 3). */
+/* Oddball (engine type 3) defaults to marker mode 0, which marks loose balls and enemy carriers.
+   Mode 1 marks only loose balls. Modes 2 and 3 suppress these ball markers. */
 struct s_game_variant_ball_settings
 {
 	dword flags;                /* 3 bits */
@@ -215,7 +228,7 @@ struct s_game_variant
 			dword tiebreaker_enabled : 1;
 			dword allows_no_team : 1;
 			dword allows_team_switching : 1;
-			dword flags_bits7 : 25;
+			dword remaining_rule_flags : 25;  /* bits 7 through 31, starting with friendly fire */
 		};
 	};
 	long round_limit;  /* 0..3 play 1, 2, 4 or 6 rounds. 4..6 end at 2, 3 or 4 wins. */
@@ -234,10 +247,12 @@ struct s_game_variant
 	long team_respawn_mode;  /* with a teammate, in waves or individually */
 	long betrayal_penalty_time;  /* extra seconds before respawn */
 	long reserved_zero;  /* validation rejects any nonzero value */
-	long team_limit;  /* 1 through 8 teams, or 0 to allow all eight */
+	long team_limit;  /* Limits how many teams the game fills in, from 1 to 8. Zero allows eight. Teams players choose stay in play. */
 	byte unknownb8[0xcc - 0xb8];
 	/* Both vehicle and weapon respawn rates use 0 for normal, 1 for never, 2 for half the
-	   usual delay and 3 for twice the delay. */
+	   usual delay and 3 for twice the delay.
+	   The map assigns each vehicle placement a kind from 1 through 7. That number selects
+	   which of the seven vehicle choices applies to the placement. */
 	char vehicle_respawn_rate;
 	char first_vehicle_choice;
 	char second_vehicle_choice;
@@ -322,10 +337,10 @@ __forceinline s_game_variant *variant_defaults_initialize(s_game_variant *varian
 
 	// The saved name has less room than the translation buffer.
 	name[0] = 0;
-	if (g_globals_tag && g_globals_tag->index != NONE)
+	if (g_globals_tag && g_globals_tag->multiplayer_globals_tag_index != NONE)
 	{
 		s_multiplayer_globals_element *elements =
-			((s_multiplayer_globals *)g_tag_instances[g_globals_tag->index & k_tag_index_mask].bytes)->universal;
+			((s_multiplayer_globals *)g_tag_instances[g_globals_tag->multiplayer_globals_tag_index & k_tag_index_mask].bytes)->universal;
 
 		if (elements->string_list_tag_index != NONE)
 		{

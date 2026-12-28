@@ -1,6 +1,8 @@
 // @flags /O2 /arch:SSE /Gr
 /* Bipeds and vehicles share the unit object type. Its definition, g_object_type_unit at the end, connects the
    callbacks for creation, updates and removal. Start at unit_on_update for the work of each tick.
+   A tag stores the settings for a type of unit or weapon. A distributed client leaves decisions such as
+   damage and death to the host.
    To find a subject, search for one of these functions:
      controls and boost         unit_update_control_input
      triggers, zoom, selection  unit_update_weapon_control, unit_can_zoom, unit_find_next_weapon_slot
@@ -142,6 +144,11 @@
 #include "object_lifecycle.h"
 #include "physics_model_body_assembly.h"
 #include "value_limits.h"
+#include "whole_byte.h"
+#include "port_differences.h"
+#include "unrounded_products.h"
+#include "float_rounding.h"
+#include "unit_aim_directions.h"
 
 // Each hand uses a different part of the input word to build the same weapon commands.
 enum
@@ -152,11 +159,11 @@ enum
 	_unit_input_offhand_replicated_primary_bit = 23,
 	_unit_input_offhand_replicated_secondary_bit = 24,
 	_unit_input_offhand_switch_bit = 25,
-	_unit_input_third_bit = 29,
+	_unit_input_third_trigger_bit = 29,
 	_unit_input_main_dry_fire_bit = 30,
 	_unit_input_offhand_dry_fire_bit = 31,
 	k_driver_buttons = 0xffff,
-	k_gunner_extra_button = 0x20,
+	k_gunner_melee_button = 0x20, // melee_requested in s_player_action_buttons
 	k_unit_light_button = 4
 };
 #define k_weapon_buttons 0xffff0000
@@ -199,7 +206,6 @@ enum
 	_unit_hit_negative_angle = 2,
 	_unit_hit_back = 3,
 	_damage_category_driver_credit = 9,
-	k_damage_kind_flags = k_damage_lethal_region | k_damage_from_behind_or_attachment,
 	_hit_override_soft_limit_bit = 2,
 	_hit_suppress_reaction_bit = 4,
 	k_hit_force_reaction = 0x4000,
@@ -351,12 +357,12 @@ enum
 	k_unit_camouflage_toggle = 0x8000,
 	k_unit_entry_marker_count = 4,
 	k_unit_death_cleanup_seconds = 10,
-	k_dead_speaker_priority = 0xf,
 	k_unit_drop_both_weapons = 8,
 	k_unit_hit_lethal_region = 0x8000000,
 	k_forced_primary_fire = 1 << _unit_input_main_primary_bit,
 	k_unit_lower_weapon = 0x8000000,
 	k_unit_weapon_version_mask = 0xf,
+	k_empty_weapon_slot_byte = 0xff,
 	k_unit_clearance_attempts = 3,
 	k_player_enemy_kill_limit = 5,
 	k_nonplayer_enemy_kill_limit = 3,
@@ -375,13 +381,6 @@ enum
 	k_multiplayer_side_override_variant = 2,
 	k_unit_callback_count = (offsetof(s_object_type_definition, type_hierarchy) -
 		offsetof(s_object_type_definition, initialize)) / sizeof(void *)
-};
-
-// The actor's current weapon can override the unit's melee damage.
-struct s_unit_weapon_melee_settings
-{
-	byte unknown00[0xc8];
-	long melee_damage_index;
 };
 
 // Only the low byte of the machine flags is tested on a melee hit.
@@ -449,6 +448,8 @@ CHECK_OFFSET(s_unit_record, stun_ticks, 0x2e8);
 CHECK_OFFSET(s_unit_record, actions_offset, 0x346);
 
 // The typed header lookup lets the compiler reuse the pointer across inventory reads.
+// For a weapon or grenade, the unit pointer gives access to the fields all objects share
+// in s_object_common_datum. Weapon fields use s_weapon_firing_view.
 #define UNIT_GET(index) (((s_unit_header *)g_object_headers->data)[(index) & k_object_pool_index_mask].unit)
 #define UNIT_DEFINITION_GET(unit) (g_tag_instances[(unit)->definition_index & k_tag_index_mask].bytes)
 // Seat addresses use byte sums to match the original's code. This preserves the load order in callers.
@@ -491,14 +492,21 @@ struct s_unit_damage_event_view
 	long definition_index;
 	union
 	{
-		byte flag_bytes[4];
+		byte flag_bytes[sizeof(dword)];
 		dword flags;
 	};
 	s_damage_owner owner;
 	long owner_object_index;
 	long ignored_object_index;
-	long leaf_index; /* This and the next field are an s_location. */
-	long cluster_and_bsp;
+	union
+	{
+		s_location location;
+		struct
+		{
+			long leaf_index;
+			long cluster_and_bsp;
+		};
+	};
 	point3f position;
 	point3f origin;
 	vector3f direction;
@@ -509,19 +517,16 @@ struct s_unit_damage_event_view
 	real distance;
 	real distance_scale;
 	bool in_shield_bypass_radius;
-	byte unknown69[3];
+	byte unused_after_shield_bypass[3];
 	vector3f cone_direction;
 	real remaining_vitality;
 	short material_index;
 	short shot_identifier;
 	void const *material_response;
-#if GAME_BUILD
-	byte attack_category; /* The PC version keeps the six damage kind bits and the two-bit modifier. See damage.cpp. */
-#else
-	bool attack_category;
-#endif
-	byte unknown85[3];
+	t_whole_byte attack_category; /* a kind of damage and two flags: see damage.cpp */
+	byte unused_after_attack_category[3];
 };
+CHECK_OFFSET(s_unit_damage_event_view, location, 0x1c);
 CHECK_OFFSET(s_unit_damage_event_view, cluster_and_bsp, 0x20);
 #undef s_unit_damage_event_view
 
@@ -548,8 +553,9 @@ void __stdcall unit_on_creation_finished(long unit_index)
 	vehicle_update_driver_and_gunner(unit_index);
 }
 
-/* Tells whether the limits that the animation sets hold back an aim that snaps to its goal. They do not for
-   players on foot or in seats with a transition camera. Gradual turns use the animation's own limit flag. */
+/* Returns true if aim that snaps to its goal should be checked against the animation's limits.
+   Players on foot or in seats with a transition camera skip this check. The animation's own limit
+   flag determines whether the check can change the aim. Gradual turns use that flag directly. */
 // @retail 0xc4970
 bool unit_aim_limits_apply(long unit_index)
 {
@@ -567,7 +573,7 @@ bool unit_aim_limits_apply(long unit_index)
 // @retail 0xc5890
 void unit_play_toggle_sound(long object_index, short sound_index)
 {
-	long tag_index = ((s_unit_player_settings *)g_globals_tag->player_information)->toggle_sounds[sound_index].tag_index;
+	long tag_index = g_globals_tag->player_settings->toggle_sounds[sound_index].tag_index;
 
 	if (tag_index != NONE)
 	{
@@ -599,7 +605,9 @@ bool __stdcall unit_on_update(long unit_index)
 	return keep_awake;
 }
 
-// Forces the specified buttons for the given number of ticks. Forced primary fire pulses every quarter second.
+// Applies the forced button mask for the given number of control ticks.
+// The main hand's primary fire button pulses every quarter second. The other forced buttons stay set.
+// The gunner can still add primary fire after the pulse test.
 // @retail 0xc6f80
 void __stdcall unit_force_buttons_for_ticks(long unit_index, long ticks, long buttons)
 {
@@ -690,6 +698,8 @@ void unit_revive(long unit_index)
 	object_refresh_cluster_record(unit_index);
 	object_garbage_update(unit_index, false, NONE);
 	object_restore_damage_state(unit_index);
+	// The bit setter clears holds_death_pose through the first word of s_unit_animation_control.
+	// The setter takes a word pointer, and the bit field has no address of its own.
 	word_flags_set((word *)((byte *)unit + unit->animation_control_offset), _unit_death_pose_bit, false);
 	if ((1 << unit->object_type) & k_object_biped_flag)
 	{
@@ -697,7 +707,8 @@ void unit_revive(long unit_index)
 	}
 }
 
-// Gives the world position of the unit's head marker.
+// Writes the world position of the unit's head marker.
+// If the marker is missing, uses the position of the unit's first model node.
 // @retail 0xcaf60
 void unit_locate_head(long unit_index, point3f *position)
 {
@@ -707,7 +718,8 @@ void unit_locate_head(long unit_index, point3f *position)
 	*position = marker.matrix.position;
 }
 
-// Gives the world position of the marker on the unit's body, where others aim at it.
+// Writes the world position of the body marker where others aim at the unit.
+// If the marker is missing, uses the position of the unit's first model node.
 // @retail 0xcaf90
 void unit_get_body_marker_position(long unit_index, point3f *position)
 {
@@ -858,7 +870,7 @@ short unit_find_empty_weapon_slot(long unit_index)
 	return result;
 }
 
-/* how many grenades of a type the unit has; 0 for the type NONE */
+/* Returns the number of grenades of the given type that the unit carries. Returns zero for NONE. */
 // @retail 0xcdff0
 short unit_grenades_left_of_type(long unit_index, short grenade_type)
 {
@@ -869,7 +881,8 @@ short unit_grenades_left_of_type(long unit_index, short grenade_type)
 	return 0;
 }
 
-// Gets the type of grenade the unit throws next, or NONE before a selection.
+// Returns the currently selected grenade type, or NONE before a selection.
+// A requested change takes effect when the animation allows a new action.
 // @retail 0xce020
 short unit_get_selected_grenade_type(long unit_index)
 {
@@ -920,7 +933,7 @@ bool unit_is_airborne(long unit_index)
 // @retail 0xd0590
 void attached_unit_iterator_begin(long object_index, s_unit_child_iterator *iterator)
 {
-	s_unit_record *object = UNIT_GET(object_index);
+	s_object_common_datum *object = UNIT_GET(object_index);
 
 	iterator->object_index = object_index;
 	iterator->unit_index = NONE;
@@ -992,8 +1005,10 @@ void unit_weapon_set_advance(long unit_index)
 	}
 }
 
-// Finds the best seat for the unit at the vehicle and returns its rank.
+// Finds the best seat to offer the unit and returns its rank, or _seat_rank_none if none qualifies.
+// A seat occupied by a friendly actor can qualify even when the unit cannot enter it yet.
 // Supplies the seat index and the object that owns the seat, which can be a child of the vehicle.
+// Both indices are NONE if no seat qualifies.
 // @retail 0xc8ef0
 short __stdcall unit_get_enterable_seat(long unit_index, long vehicle_index, long *object_index, short *seat_index)
 {
@@ -1057,7 +1072,7 @@ short unit_find_unstowable_weapon_slot(long unit_index)
 }
 
 /* Returns the next grenade type the unit has, or NONE if it has no grenades.
-   Start at type 0 for NONE. Search forward or backward for a negative direction.
+   The search starts at type 0 for NONE and runs backward for negative directions, forward otherwise.
    Keep the starting type as a fallback unless direction is zero, which gives it first choice. */
 // @retail 0xcbec0
 short unit_find_next_grenade_type(long unit_index, short grenade_type, short direction)
@@ -1148,7 +1163,7 @@ real vehicle_get_open_fraction(long vehicle_index)
 			result = 0.0f;
 			if (animation->channels[_animation_channel_base].graph_tag_index != NONE && animation->channels[_animation_channel_base].animation_id.index != NONE)
 			{
-				result = ((c_animation_channel *)animation)->get_frame_ratio();
+				result = animation->channels[_animation_channel_base].get_frame_ratio();
 			}
 		}
 		else if (animation->current_set == _animation_close)
@@ -1157,7 +1172,7 @@ real vehicle_get_open_fraction(long vehicle_index)
 
 			if (animation->channels[_animation_channel_base].graph_tag_index != NONE && animation->channels[_animation_channel_base].animation_id.index != NONE)
 			{
-				ratio = ((c_animation_channel *)animation)->get_frame_ratio();
+				ratio = animation->channels[_animation_channel_base].get_frame_ratio();
 			}
 			result = 1.0f - ratio;
 		}
@@ -1165,7 +1180,7 @@ real vehicle_get_open_fraction(long vehicle_index)
 	return result;
 }
 
-/* the definition of the seat the unit rides in, or 0 */
+/* Returns a pointer to the definition of the seat the unit occupies, or null if it has no seat on a parent unit. */
 // @retail 0xc8fc0
 s_unit_seat_definition *unit_get_seat_definition(long unit_index)
 {
@@ -1189,8 +1204,9 @@ s_unit_seat_definition *unit_get_seat_definition(long unit_index)
 	return result;
 }
 
-// Frees the unit's hands for a seat. Interrupts weapon changes, first-magazine reloads and melee,
-// requests an offhand drop and stops both action overlays.
+// Prepares the unit's hands for entering or leaving a seat.
+// Interrupts weapon changes, first-magazine reloads and the player's melee attack.
+// Requests an offhand drop and stops both action overlays. The primary weapon can stay in hand.
 // @retail 0xce040
 void unit_free_hands_for_seat(long unit_index)
 {
@@ -1277,39 +1293,44 @@ void unit_follow_network_controller(long unit_index)
 }
 
 /* Drops the second weapon if the weapons in the unit's hands may not be held together.
-   Each weapon lookup reads the unit again. */
+   Each weapon lookup reads the unit again. Both hands use the same object pool. */
 // @retail 0xd1540
 void __stdcall unit_drop_unpaired_second_weapon(long unit_index)
 {
 	if (UNIT_GET(unit_index)->current_weapon_index != NONE && UNIT_GET(unit_index)->secondary_weapon_index != NONE)
 	{
-		s_record_pool *objects = g_object_headers;
-		s_record_pool *other_objects = g_object_headers;
+		s_record_pool *main_hand_pool = g_object_headers;
+		s_record_pool *offhand_pool = g_object_headers;
 
-		short index = ((s_unit_header *)objects->data)[unit_index & k_object_pool_index_mask].unit->current_weapon_index;
+		short main_hand_slot =
+			((s_unit_header *)main_hand_pool->data)[unit_index & k_object_pool_index_mask].unit->current_weapon_index;
 		long weapon_index = NONE;
 
-		if (index != NONE)
+		if (main_hand_slot != NONE)
 		{
-			weapon_index = ((s_unit_header *)objects->data)[unit_index & k_object_pool_index_mask].unit->weapon_object_indices[index];
+			weapon_index = ((s_unit_header *)main_hand_pool->data)[unit_index & k_object_pool_index_mask]
+				.unit->weapon_object_indices[main_hand_slot];
 		}
-		short other_index = ((s_unit_header *)other_objects->data)[unit_index & k_object_pool_index_mask].unit->secondary_weapon_index;
-		long other_weapon_index = NONE;
+		short offhand_slot =
+			((s_unit_header *)offhand_pool->data)[unit_index & k_object_pool_index_mask].unit->secondary_weapon_index;
+		long offhand_weapon_index = NONE;
 
-		if (other_index != NONE)
+		if (offhand_slot != NONE)
 		{
-			other_weapon_index = ((s_unit_header *)other_objects->data)[unit_index & k_object_pool_index_mask].unit->weapon_object_indices[other_index];
+			offhand_weapon_index = ((s_unit_header *)offhand_pool->data)[unit_index & k_object_pool_index_mask]
+				.unit->weapon_object_indices[offhand_slot];
 		}
 
-		if (!weapon_can_dual_wield(weapon_index) || !weapon_can_dual_wield(other_weapon_index))
+		if (!weapon_can_dual_wield(weapon_index) || !weapon_can_dual_wield(offhand_weapon_index))
 		{
 			unit_request_by_type(unit_index, _unit_request_offhand_drop_weapon);
 		}
 	}
 }
 
-/* Creates a starting weapon and sets the rounds in its first magazine. The cleanup bit puts a
-   player's dropped weapon on the campaign cleanup list even if it still has ammunition. */
+/* Creates a starting weapon and returns its object index, or NONE if the weapon has no tag or creation fails.
+   Sets the rounds in the first magazine if there is one. The cleanup bit puts a player's dropped weapon
+   on the campaign cleanup list even if it still has ammunition. */
 // @retail 0xccd60
 long unit_create_profile_weapon(s_unit_starting_weapon const *weapon, long unit_index, bool campaign_cleanup)
 {
@@ -1323,7 +1344,7 @@ long unit_create_profile_weapon(s_unit_starting_weapon const *weapon, long unit_
 		object_index = object_new_from_placement(placement);
 		if (object_index != NONE)
 		{
-			s_unit_record *object = UNIT_GET(object_index);
+			s_object_common_datum *object = UNIT_GET(object_index);
 
 			if (((s_weapon_definition const *)UNIT_DEFINITION_GET(object))->magazine_count > 0)
 			{
@@ -1350,15 +1371,16 @@ bool unit_has_charging_or_charged_weapon(long unit_index)
 	for (long hand = 0; hand < k_unit_hand_count; hand++)
 	{
 		s_unit_record *holder = UNIT_GET(unit_index);
-		short index = holder->current_weapon_indices[hand];
-		long weapon_index = index != NONE ? holder->weapon_object_indices[index] : NONE;
+		short slot_index = holder->current_weapon_indices[hand];
+		long weapon_index = slot_index != NONE ? holder->weapon_object_indices[slot_index] : NONE;
 
 		if (weapon_index != NONE)
 		{
 			s_weapon_firing_view *weapon;
 
 			result = result ||
-				(weapon = (s_weapon_firing_view *)((s_unit_header *)objects->data)[weapon_index & k_object_pool_index_mask].unit)->primary_trigger_code == _trigger_charging ||
+				(weapon = (s_weapon_firing_view *)((s_object_header_datum *)objects->data)
+					[weapon_index & k_object_pool_index_mask].object)->primary_trigger_code == _trigger_charging ||
 				weapon->primary_trigger_code == _trigger_charged;
 		}
 	}
@@ -1417,9 +1439,9 @@ short unit_cycle_magnification(long unit_index, short level)
 
 	if (weapon_index != NONE)
 	{
-		byte *definition = UNIT_DEFINITION_GET(UNIT_GET(weapon_index));
+		s_weapon_definition *definition = (s_weapon_definition *)UNIT_DEFINITION_GET(UNIT_GET(weapon_index));
 
-		blocks_unit_zoom = *(definition + offsetof(s_weapon_definition, flags) + k_weapon_blocks_unit_zoom_byte) &
+		blocks_unit_zoom = definition->flag_bytes[k_weapon_blocks_unit_zoom_byte] &
 			k_weapon_blocks_unit_zoom_byte_mask;
 		if (weapon_has_zoom(weapon_index))
 		{
@@ -1474,7 +1496,7 @@ void __stdcall vehicle_seat_request_closing(long vehicle_index, long seat_index,
 	}
 }
 
-// The dot product of the horizontal parts of two vectors.
+// Returns the dot product of the horizontal parts of two vectors.
 static inline real unit_dot_product2d(vector3f const *left, vector3f const *right)
 {
 	return left->i * right->i + left->j * right->j;
@@ -1490,13 +1512,14 @@ bool __stdcall unit_is_facing_along_direction(long object_index, vector3f const 
 
 	if (unit && unit->object_type == _object_kind_biped)
 	{
-		long action_name;
-		long name = NONE;
+		long set_name;
+		long mode_name = NONE;
 
-		unit_animation_get_current_names(object_index, &name, &action_name);
+		unit_animation_get_current_names(object_index, &mode_name, &set_name);
+		// The facing test reads only the byte containing its flag.
 		if (!(*(UNIT_DEFINITION_GET(unit) + offsetof(s_unit_definition, unit.flags) + k_unit_facing_flags_byte) & k_unit_blocks_facing_test))
 		{
-			if (name == _unit_mode_ignores_facing)
+			if (mode_name == _unit_mode_ignores_facing)
 			{
 				result = true;
 			}
@@ -1510,11 +1533,10 @@ bool __stdcall unit_is_facing_along_direction(long object_index, vector3f const 
 }
 
 // The console compiler tests these bits through a word view of vitality_flags.
+// The unit inherits body_depleted. Clearing invulnerability needs bit 7 of the same word.
 struct s_unit_vitality_bits
 {
-	word : 2;
-	word body_depleted : 1;
-	word : 4;
+	word : 7;
 	word is_invulnerable : 1;
 };
 
@@ -1540,7 +1562,7 @@ void unit_die_when_timer_expires(long unit_index)
 			damage_event_initialize(&damage, globals->delayed_death_damage_index);
 			damage_apply_to_object(&damage, unit_index, NONE, NONE, NONE, 0);
 		}
-		if (!TEST_FIELD_BIT(((s_unit_vitality_bits *)&unit->vitality_flags)->body_depleted))
+		if (!TEST_FIELD_BIT(unit->body_depleted))
 		{
 			unit->vitality_flags |= k_vitality_request_death;
 			object_wake_with_parents(unit_index);
@@ -1704,8 +1726,9 @@ void unit_empty_weapon_slots(long unit_index)
 	}
 }
 
-/* Counts down stun, the delay before the AI receives the peak damage report (ai_on_unit_damaged)
-   and the delay before death. Returns true if any timer advances. */
+/* Advances the unit's damage timers and returns true if any timer counts down.
+   The timers govern stun, the delay before the AI receives the peak damage report
+   (ai_on_unit_damaged) and the delay before death. */
 // @retail 0xc6740
 bool unit_update_damage_timers(long unit_index)
 {
@@ -1772,7 +1795,8 @@ void unit_create_starting_weapons(long unit_index)
 	}
 }
 
-/* puts away the weapons in both hands at once, then deletes all the unit's weapons */
+/* Requests an immediate switch to an empty hand for each drawn weapon, then deletes the entire inventory
+   of weapons even if a switch failed. */
 // @retail 0xccff0
 void __stdcall unit_strip_weapons(long unit_index)
 {
@@ -1832,7 +1856,8 @@ void unit_camouflage_weaken(long unit_index, real amount, real limit)
 	}
 }
 
-// Tells whether the unit holds one weapon or two, and whether its seat keeps it from using them.
+// Records whether the unit holds a primary weapon alone or a weapon in each hand.
+// Without a primary weapon, both flags stay false. The seat's weapon restriction is recorded separately.
 // @retail 0xcb430
 void unit_describe_held_weapons(long unit_index, s_unit_weapon_hands *hands)
 {
@@ -1842,10 +1867,11 @@ void unit_describe_held_weapons(long unit_index, s_unit_weapon_hands *hands)
 	memset(hands, 0, sizeof(*hands));
 	if (unit_inventory_weapon_index(unit_index, UNIT_GET(unit_index)->current_weapon_index) != NONE)
 	{
-		s_unit_record *next = ((s_unit_header *)objects->data)[unit_index & k_object_pool_index_mask].unit;
-		short next_index = next->secondary_weapon_index;
+		// The offhand lookup reads the same unit again through the saved header table.
+		s_unit_record *holder = ((s_unit_header *)objects->data)[unit_index & k_object_pool_index_mask].unit;
+		short offhand_slot = holder->secondary_weapon_index;
 
-		if (next_index != NONE && next->weapon_object_indices[next_index] != NONE)
+		if (offhand_slot != NONE && holder->weapon_object_indices[offhand_slot] != NONE)
 		{
 			hands->two = true;
 		}
@@ -1894,7 +1920,7 @@ bool __stdcall unit_eject_boarded_occupant(long unit_index, bool request_death, 
 }
 
 /* Requests that the unit put away the weapon in hand 0 or 1 and returns true if it accepts the request.
-   Even a refused request clears the hand's selection. */
+   The request clears the desired slot before dispatch. If dispatch fails, the current slot stays selected. */
 // @retail 0xcd4e0
 bool __stdcall unit_put_away_hand_weapon(long unit_index, short hand, bool finish_immediately)
 {
@@ -1925,8 +1951,9 @@ bool __stdcall unit_put_away_hand_weapon(long unit_index, short hand, bool finis
 	return result;
 }
 
-// Looks for a weapon in the primary hand of this unit, then of its weapon-sharing children depth first.
-// On success, holder_index can receive the unit that holds it.
+// Returns the object index of the first primary weapon found, or NONE if there is none.
+// Searches this unit first, then its weapon-sharing children depth first.
+// On success, holder_index can receive the index of the unit that holds the weapon.
 // @retail 0xcbd80
 long __stdcall unit_find_usable_weapon(long object_index, long *holder_index)
 {
@@ -1944,7 +1971,7 @@ long __stdcall unit_find_usable_weapon(long object_index, long *holder_index)
 	{
 		for (long child_index = ((s_unit_header *)objects->data)[object_index & k_object_pool_index_mask].unit->first_child_index; child_index != NONE;)
 		{
-			s_unit_record *child = UNIT_GET(child_index);
+			s_object_common_datum *child = UNIT_GET(child_index);
 
 			if ((1 << child->object_type) & k_object_unit_mask && TEST_FIELD_BIT((((s_unit_definition *)UNIT_DEFINITION_GET(child))->unit.flags >> _unit_share_weapons_bit) & 1))
 			{
@@ -1960,9 +1987,10 @@ long __stdcall unit_find_usable_weapon(long object_index, long *holder_index)
 	return weapon_index;
 }
 
-/* Removes a weapon by mode. A distributed client or a depleted battery always forces deletion. Multiplayer
-   also deletes empty weapons that cannot be dual wielded. With select_next, a hand that selected the
-   removed slot selects the next weapon. */
+/* Removes a weapon from its slot using the requested drop mode. A distributed client or a depleted
+   battery always forces deletion. Multiplayer also deletes empty weapons that cannot be dual wielded.
+   For each hand that wants the removed slot, clear its desired slot or, with select_next, search for
+   a replacement. The current hand selections stay unchanged. */
 // @retail 0xce920
 void unit_remove_weapon_from_slot(long unit_index, long slot_index, long mode, bool select_next)
 {
@@ -1995,8 +2023,9 @@ void unit_remove_weapon_from_slot(long unit_index, long slot_index, long mode, b
 	}
 }
 
-/* Makes the unit wander, if it does not already. The initial heading varies by up to 25 degrees from the
-   actor's movement or, if that direction is unavailable, up to 100 degrees from the unit's heading. */
+/* Starts the unit wandering if it is not already wandering. With an actor movement direction, stores
+   an offset of up to 25 degrees from that direction. Otherwise stores a heading within 100 degrees
+   of the unit's heading. unit_get_wander_direction applies the angle each tick. */
 // @retail 0xcfec0
 void unit_begin_wandering(long unit_index)
 {
@@ -2004,13 +2033,8 @@ void unit_begin_wandering(long unit_index)
 
 	if (!TEST_FIELD_BIT((unit->state_flags >> _unit_wander_bit) & 1))
 	{
-#if GAME_BUILD
-		// The PC version reserves all three components written by actor_get_movement_direction.
-		// The original reserves two, so the third write overruns the array.
-		real actor_vector[3];
-#else
-		real actor_vector[2];
-#endif
+		// actor_get_movement_direction writes three components. The original overruns its array with the third.
+		real actor_vector[PORT_OR_CONSOLE(3, 2)];
 		real range;
 
 		bit_vector_set(&unit->state_flags, _unit_wander_bit, true);
@@ -2119,11 +2143,11 @@ void unit_follow_network_seat(long unit_index)
 
 		if (unit->parent_index != NONE && unit->parent_seat_index != NONE)
 		{
-			long last_parent_index = unit->replicated_parent_index;
+			long replicated_parent_index = unit->replicated_parent_index;
 
-			if (unit->parent_index != last_parent_index || unit->parent_seat_index != unit->replicated_seat_index)
+			if (unit->parent_index != replicated_parent_index || unit->parent_seat_index != unit->replicated_seat_index)
 			{
-				if (unit_action_active(unit_index, _unit_request_vehicle_board) && last_parent_index == NONE)
+				if (unit_action_active(unit_index, _unit_request_vehicle_board) && replicated_parent_index == NONE)
 				{
 					unit_action_interrupt(unit_index, _unit_request_vehicle_board);
 				}
@@ -2155,7 +2179,7 @@ bool __stdcall unit_can_ready_weapon(long unit_index, long mode_name, long weapo
 {
 	s_unit_record *unit = UNIT_GET(unit_index);
 	s_weapon_definition const *weapon_definition = (s_weapon_definition const *)UNIT_DEFINITION_GET(UNIT_GET(weapon_index));
-	long seat_state_name;
+	long seat_mode_name;
 	bool seat_blocks;
 	bool result;
 
@@ -2164,17 +2188,17 @@ bool __stdcall unit_can_ready_weapon(long unit_index, long mode_name, long weapo
 		s_unit_seat_definition *seat =
 			&UNIT_SEATS(UNIT_DEFINITION_GET(UNIT_GET(unit->parent_index)))[unit->parent_seat_index];
 
-		seat_state_name = seat->label;
+		seat_mode_name = seat->label;
 		seat_blocks = !(TEST_FIELD_BIT((seat->flag_bits >> _seat_allows_weapons_bit) & 1));
 	}
 	else
 	{
-		seat_state_name = _string_id_current;
+		seat_mode_name = _string_id_current;
 		seat_blocks = false;
 	}
 	if (mode_name == NONE || mode_name == _string_id_current)
 	{
-		mode_name = seat_state_name;
+		mode_name = seat_mode_name;
 	}
 	if ((1 << unit->object_type) & k_object_vehicle_flag)
 	{
@@ -2189,6 +2213,7 @@ bool __stdcall unit_can_ready_weapon(long unit_index, long mode_name, long weapo
 		byte available = unit_animation_supports_weapon(unit_index, mode_name, weapon_definition->animation_weapon_class,
 			weapon_definition->animation_weapon_type);
 
+		// The animation lookup returns its Boolean as a byte.
 		result = *(bool *)&available;
 	}
 	if (unit->controlling_player != NONE && TEST_FIELD_BIT((weapon_definition->flags >> _weapon_exclude_players_bit) & 1))
@@ -2318,12 +2343,13 @@ void __stdcall unit_apply_placement(long unit_index, void const *placement)
 	}
 }
 
-/* Picks up a grenade if the unit has room for one more of its type, and deletes the object. A distributed
-   client only shows the player the hint and returns false. */
+/* Tries to pick up a grenade and returns true if the unit adds it to its inventory.
+   The unit needs room for one more of that type. A successful pickup requests deletion of the object.
+   A distributed client only shows the player the hint and returns false. */
 // @retail 0xccba0
 bool __stdcall unit_pick_up_grenade(long unit_index, long grenade_index)
 {
-	s_unit_record *grenade = UNIT_GET(grenade_index);
+	s_object_common_datum *grenade = UNIT_GET(grenade_index);
 	byte *definition = UNIT_DEFINITION_GET(grenade);
 	s_unit_record *unit = UNIT_GET(unit_index);
 	bool result = false;
@@ -2343,9 +2369,9 @@ bool __stdcall unit_pick_up_grenade(long unit_index, long grenade_index)
 				unit->grenade_counts[((s_pickup_equipment_tag *)definition)->grenade_type]++;
 				simulation_object_mark_changed(unit_index, k_unit_update_grenades);
 				simulation_event_send_pickup_grenade(unit_index, grenade->definition_index);
-				long controller = unit_get_player_index(unit_index) == NONE ? NONE :
+				long user_index = unit_get_player_index(unit_index) == NONE ? NONE :
 					PLAYER_DATUM_AT(unit_get_player_index(unit_index))->user_index;
-				if (controller != NONE)
+				if (user_index != NONE)
 				{
 					equipment_play_object_pickup_sound(grenade_index);
 				}
@@ -2364,8 +2390,9 @@ struct s_unit_list_iterator
 	s_object_table_cursor iterator;
 };
 
-/* Finds a unit that throws a grenade, attacks in melee or still plays its death animation, on the ground or in the
-   air. Checkpoints and respawns can wait for that. Returns the first such unit through unit_index_out. */
+/* Returns true if an active unit throws a grenade, attacks in melee or still plays its death animation.
+   Death animations on the ground and in the air both count. Checkpoints and respawns can wait for these actions.
+   On success, writes the first matching unit's index to unit_index_out. On failure, leaves it unchanged. */
 // @retail 0xcc170
 bool __stdcall units_find_attacking_or_dying(long *unit_index_out)
 {
@@ -2400,7 +2427,7 @@ bool __stdcall units_find_attacking_or_dying(long *unit_index_out)
    Direction 1 or -1 cycles forward or backward from the given slot. Direction 0 starts at that slot
    and prefers the most recently readied weapon. Start at slot 0 for NONE. */
 // @retail 0xcdeb0
-short __stdcall unit_find_next_weapon_slot(long unit_index, long state_name, short slot, short direction)
+short __stdcall unit_find_next_weapon_slot(long unit_index, long mode_name, short slot, short direction)
 {
 	s_unit_record *unit = UNIT_GET(unit_index);
 	short result = NONE;
@@ -2412,7 +2439,7 @@ short __stdcall unit_find_next_weapon_slot(long unit_index, long state_name, sho
 	do
 	{
 		if (unit->weapon_object_indices[i] != NONE &&
-			unit_can_ready_weapon(unit_index, state_name, unit->weapon_object_indices[i]) && i != unit->secondary_weapon_index)
+			unit_can_ready_weapon(unit_index, mode_name, unit->weapon_object_indices[i]) && i != unit->secondary_weapon_index)
 		{
 			long weapon_index = unit->weapon_object_indices[i];
 			long time = unit->last_weapon_ready_time[i];
@@ -2498,21 +2525,23 @@ void __stdcall unit_play_melee_impact_sounds(long unit_index, long definition_in
 	vector3f const *surface_normal)
 {
 	s_unit_record *unit = UNIT_GET(unit_index);
-	short index = unit->current_weapon_index;
+	short slot_index = unit->current_weapon_index;
 
-	if (index != NONE)
+	if (slot_index != NONE)
 	{
-		long weapon_index = unit->weapon_object_indices[index];
+		long weapon_index = unit->weapon_object_indices[slot_index];
 
 		if (weapon_index != NONE && weapon_is_melee_weapon(weapon_index))
 		{
 			s_record_pool *objects = g_object_headers;
 			s_object_definition const *weapon_tag =
-				(s_object_definition const *)UNIT_DEFINITION_GET(((s_unit_header *)objects->data)[weapon_index & k_object_pool_index_mask].unit);
+				(s_object_definition const *)UNIT_DEFINITION_GET(
+					((s_object_header_datum *)objects->data)[weapon_index & k_object_pool_index_mask].object);
 
 			if (weapon_tag->footstep_effects.tag_index != NONE)
 			{
-				s_unit_record *root = ((s_unit_header *)objects->data)[object_get_root(weapon_index) & k_object_pool_index_mask].unit;
+				s_object_common_datum *root =
+					((s_object_header_datum *)objects->data)[object_get_root(weapon_index) & k_object_pool_index_mask].object;
 
 				material_effects_play(weapon_tag->footstep_effects.tag_index, unit_index, _melee_weapon_material_effect, 0, material_index,
 					point, surface_normal, (long)&root->forward, &root->location, 1.0f);
@@ -2537,8 +2566,9 @@ void __stdcall unit_play_melee_impact_sounds(long unit_index, long definition_in
 	}
 }
 
-/* Clears references to the removed object in the crew, inventory, replicated seat and action data. If the
-   first hand is empty, selects another weapon for it. */
+/* Clears references to the removed object in the crew, inventory, replicated seat and action data.
+   If the primary hand is empty, set its desired slot to the next eligible weapon or NONE.
+   The weapon switch takes place separately. */
 // @retail 0xced30
 void __stdcall unit_on_object_removed(long unit_index, long object_index)
 {
@@ -2685,10 +2715,11 @@ void __stdcall unit_on_weapon_state_changed(long unit_index, long weapon_index, 
 	}
 }
 
-/* Tries to synchronize two turns by shortening the faster turn's acceleration and braking phases and
-   recalculating its coast time. If almost no speed remains, the turn ends. Both use acceleration scale. */
+/* Tries to make the yaw and pitch turns finish together. Both use the same angular acceleration.
+   Shortens the acceleration and braking phases of the turn that would finish first and recalculates
+   how long it moves at constant speed. If almost no speed remains, that turn ends. */
 // @retail 0xc75d0
-void unit_turn_motion_synchronize(s_unit_motion *yaw, s_unit_motion *pitch, real scale)
+void unit_turn_motion_synchronize(s_unit_motion *yaw, s_unit_motion *pitch, real acceleration)
 {
 	if (!yaw->done && !pitch->done)
 	{
@@ -2715,9 +2746,10 @@ void unit_turn_motion_synchronize(s_unit_motion *yaw, s_unit_motion *pitch, real
 		if (motion)
 		{
 			// Acceleration and braking shorten together to lower the peak speed.
-			real x = (difference + motion->coast_time) * scale;
+			real coast_and_delay_speed = (difference + motion->coast_time) * acceleration;
 			real speed = (real)fabs(motion->ramp_up_duration * motion->acceleration + motion->velocity);
-			real step = ((real)sqrt(x * x - (0.0f - speed * difference) * scale * 4.0f) - x) / (scale + scale);
+			real step = ((real)sqrt(coast_and_delay_speed * coast_and_delay_speed -
+				(0.0f - speed * difference) * acceleration * 4.0f) - coast_and_delay_speed) / (acceleration + acceleration);
 			real limit = motion->ramp_up_duration > motion->braking_duration ? motion->braking_duration :
 				motion->ramp_up_duration;
 
@@ -2807,9 +2839,10 @@ void unit_camouflage_update(long unit_index)
 	}
 }
 
-// Drops a weapon. A held one goes through the action system, a stowed one directly from its slot. The offhand
-// ignores select_next. A drop can delete the weapon. The first hand's dispatch is written out and the pragma
-// disables inlining to match the original's code.
+// Drops a weapon from the unit's inventory. The caller must supply a weapon in one of the unit's slots.
+// A held weapon goes through the action system. A stowed weapon leaves its slot directly.
+// The offhand ignores select_next. A drop can delete the weapon. The first hand's dispatch is written out
+// and the pragma disables inlining to match the original's code.
 #pragma inline_depth(0)
 // @retail 0xce520
 void unit_drop_weapon(long unit_index, long weapon_index, bool select_next)
@@ -2847,8 +2880,7 @@ void unit_drop_weapon(long unit_index, long weapon_index, bool select_next)
 				// The local user index is read twice to match the original's code.
 				if (player->user_index != NONE)
 				{
-					player_request_history_record((s_player_request_history_entry *)((byte *)g_player_hint_globals +
-						player->user_index * sizeof(s_player_hint_state) + offsetof(s_player_hint_state, requests)),
+					player_request_history_record(g_player_hint_globals->players[player->user_index].requests,
 						(short)request.type, result);
 				}
 			}
@@ -2871,9 +2903,10 @@ void unit_drop_weapon(long unit_index, long weapon_index, bool select_next)
 
 #pragma inline_depth()
 
-// Gets the frame, scales and limits for measuring the unit's acceleration. A rider uses the seat marker's
-// axes at the parent's position. Returns false if a named marker is missing. A zero marker name allows
-// the parent's first node as a fallback. An unseated unit supplies its own position, forward and up.
+// Returns true if it supplies the frame, scales and limits for measuring the unit's acceleration.
+// A rider uses the seat marker's axes at the parent's position. A missing named marker gives false.
+// A zero marker name allows the parent's first node as a fallback. An unseated unit supplies its own
+// position, forward and up.
 // @retail 0xd1080
 bool unit_get_acceleration_frame(long unit_index, transform4x3f *matrix, s_unit_seat_acceleration *acceleration_settings)
 {
@@ -2938,7 +2971,7 @@ long __stdcall unit_choose_damage_reaction(long unit_index, bool fatal, bool str
 			result = _unit_death_grounded;
 		}
 	}
-	else if (!TEST_FIELD_BIT(((s_unit_vitality_bits *)&unit->vitality_flags)->body_depleted))
+	else if (!TEST_FIELD_BIT(unit->body_depleted))
 	{
 		unit_get_flinch_severity(unit_index, &severity, shield_damage, body_damage);
 		if (force_hard)
@@ -2978,7 +3011,7 @@ bool __stdcall object_root_is_outside_world(long object_index)
 		root_index = index;
 	}
 	s_object_header_datum const *header = (s_object_header_datum *)g_object_headers->data + (root_index & k_object_pool_index_mask);
-	s_unit_record *root = (s_unit_record *)header->object;
+	s_object_common_datum *root = header->object;
 	bool result = false;
 
 	if (header->cluster_index != NONE &&
@@ -3004,6 +3037,7 @@ bool __stdcall object_root_is_outside_world(long object_index)
 				point.x = x;
 				point.y = y;
 				point.z = z;
+				// The solid test reads only the first field of the ray, its starting point.
 				if (collision_point_is_inside_solid(k_collision_geometry_any_hit_mask, (s_vehicle_ray const *)&point, root_index, object_index))
 				{
 					result = true;
@@ -3014,14 +3048,16 @@ bool __stdcall object_root_is_outside_world(long object_index)
 	return result;
 }
 
-// Updates the team of a living unit. Its player supplies it, or else its actor. A vehicle without either takes
-// the team of an ordinary rider. It has none without such a rider or while a boarder of another team contests it.
+// Updates a living unit's team from its player or, without a player, its actor.
+// A vehicle without either remembers the last team seen for ordinary riders and for boarders separately.
+// The search stops once both teams are known. The vehicle takes the ordinary riders' team unless
+// the two teams differ. Without an ordinary rider's team, or if the teams differ, it has no team.
 // @retail 0xc6990
 void unit_update_team(long unit_index)
 {
 	s_unit_record *unit = UNIT_GET(unit_index);
 
-	if (TEST_FIELD_BIT(((s_unit_vitality_bits *)&unit->vitality_flags)->body_depleted))
+	if (TEST_FIELD_BIT(unit->body_depleted))
 	{
 		return;
 	}
@@ -3138,7 +3174,8 @@ long __stdcall unit_choose_seat_entry_animation(long unit_index, short seat_inde
 	return result;
 }
 
-/* Empties the unit's grenade inventory. Distributed clients skip creation. Drops marked for deletion vanish. */
+/* Drops the unit's grenades and clears the count for each type that has a definition.
+   Distributed clients reduce the counts without creating pickups. Drops marked for deletion vanish. */
 // @retail 0xceb30
 void __stdcall unit_scatter_grenades(long unit_index)
 {
@@ -3153,6 +3190,7 @@ void __stdcall unit_scatter_grenades(long unit_index)
 		{
 			do
 			{
+				// Distributed clients lose the grenade from the count even though they skip the drop.
 				if (g_current_game->simulation_mode != _simulation_distributed_client)
 				{
 					byte placement[sizeof(s_object_placement_data)];
@@ -3217,10 +3255,10 @@ void __stdcall unit_replace_slot_weapon(long unit_index, long slot_index, long d
 
 	if (weapon_index != NONE)
 	{
-		s_unit_record *weapon = UNIT_GET(weapon_index);
+		s_weapon_firing_view *weapon = (s_weapon_firing_view *)UNIT_GET(weapon_index);
 
 		current_definition_index = weapon->definition_index;
-		current_objective_index = ((s_weapon_firing_view *)weapon)->objective_index;
+		current_objective_index = weapon->objective_index;
 	}
 	// The draw depends on whether the inventory starts empty.
 	if (unit->weapon_object_indices[0] != NONE)
@@ -3297,9 +3335,9 @@ void unit_apply_weapon_recoil_damage(long unit_index, long definition_index)
 		if (unit_get_player_index(unit_index) != NONE)
 		{
 			long player_index = unit_get_player_index(unit_index);
-			long controller = PLAYER_DATUM_AT(player_index)->user_index;
+			long user_index = PLAYER_DATUM_AT(player_index)->user_index;
 
-			if (controller != NONE)
+			if (user_index != NONE)
 			{
 				// The last word clears the padding after the team.
 				struct
@@ -3317,7 +3355,7 @@ void unit_apply_weapon_recoil_damage(long unit_index, long definition_index)
 				direction.i = 0.0f - unit->aim_direction.i;
 				direction.j = 0.0f - unit->aim_direction.j;
 				direction.k = 0.0f - unit->aim_direction.k;
-				camera_effects_on_damage(controller, definition_index, &owner, &direction, 0, 1.0f, 1.0f, 0);
+				camera_effects_on_damage(user_index, definition_index, &owner, &direction, 0, 1.0f, 1.0f, 0);
 			}
 		}
 	}
@@ -3393,12 +3431,7 @@ static __forceinline void vector_scale_in_place(vector3f *vector, real scale)
 // returns zero for them.
 static inline real vector_normalize_in_place(vector3f *vector)
 {
-#if GAME_BUILD
-	/* one expression, so that the sum is not rounded first */
-	real length = (real)sqrt(vector->i * vector->i + vector->j * vector->j + vector->k * vector->k);
-#else
-	real length = (real)sqrt(length_sq3f(vector));
-#endif
+	real length = (real)sqrt(length_sq3f_unrounded(vector));
 
 	if (!(fabs(length) < k_real_epsilon))
 	{
@@ -3421,12 +3454,12 @@ bool vehicle_seat_accepts_approach(long vehicle_index, long unit_index, short se
 	bool result = false;
 	s_unit_record *unit = UNIT_GET(unit_index);
 	s_unit_seat_definition const *seat = &UNIT_SEATS(UNIT_DEFINITION_GET(UNIT_GET(vehicle_index)))[seat_index];
-	point3f center;
+	point3f eye_position;
 	vector3f direction;
 	real distance;
 
-	unit_get_eye_position(unit_index, &center);
-	vector3d_from_points3d(&center, position, &direction);
+	unit_get_eye_position(unit_index, &eye_position);
+	vector3d_from_points3d(&eye_position, position, &direction);
 	distance = vector_normalize_in_place(&direction);
 	if (seat->entry_distance > distance &&
 		seat->maximum_aim_angle >= unit_vector3f_angle_between(&unit->aim_direction, &direction) &&
@@ -3509,9 +3542,12 @@ void unit_push_off_parent(long unit_index)
 	}
 }
 
-/* Predicts aim from origin. A living biped on foot uses biped_get_aim_origin. Others shift the eyes, head
-   marker (modes 1 and 2) or barrel (mode 3, falling back to the head) by the change in position. A biped
-   riding a vehicle uses its ground location as the reference when available. */
+/* Predicts the unit's firing point for the requested mode. A living biped on foot uses
+   biped_get_aim_origin. Mode 0 uses its current eye position. Modes 1 and 2 use standing and crouching
+   eye height at origin. Mode 3 applies offsets at origin.
+   Other units shift the eyes, head marker (modes 1 and 2) or barrel (mode 3, falling back to the head)
+   by the change in position. A biped riding a vehicle uses the vehicle's ground location as the
+   reference when available. */
 // @retail 0xcb500
 void __stdcall unit_predict_aim_origin(long unit_index, short mode, point3f const *origin, vector3f const *forward,
 	real const *offsets, point3f *point)
@@ -3520,7 +3556,7 @@ void __stdcall unit_predict_aim_origin(long unit_index, short mode, point3f cons
 	long parent_index = unit->parent_index;
 	point3f reference;
 
-	if (parent_index == NONE && !(TEST_FIELD_BIT(((s_unit_vitality_bits *)&unit->vitality_flags)->body_depleted)))
+	if (parent_index == NONE && !(TEST_FIELD_BIT(unit->body_depleted)))
 	{
 		if (unit->object_type == _object_kind_biped)
 		{
@@ -3530,25 +3566,26 @@ void __stdcall unit_predict_aim_origin(long unit_index, short mode, point3f cons
 	}
 	else if (unit->object_type == _object_kind_biped && parent_index != NONE && UNIT_GET(parent_index)->object_type == _object_kind_vehicle)
 	{
-		long location;
+		long ground_surface_index;
 
-		vehicle_get_ground_location(parent_index, &location, 0, &reference, 0, 0);
-		if (location != NONE)
+		vehicle_get_ground_location(parent_index, &ground_surface_index, 0, &reference, 0, 0);
+		if (ground_surface_index != NONE)
 		{
 			goto have_reference;
 		}
 	}
 	object_get_world_position(unit_index, &reference);
 have_reference:
+	// The current muzzle, head or eye position supplies the offset from the reference point.
 	switch (mode)
 	{
 	case _aim_origin_barrel:
 	{
 		s_unit_record *holder = UNIT_GET(unit_index);
-		short index = holder->current_weapon_index;
+		short slot_index = holder->current_weapon_index;
 
-		if (index != NONE && holder->weapon_object_indices[index] != NONE &&
-			weapon_barrel_get_position(holder->weapon_object_indices[index], 0, point))
+		if (slot_index != NONE && holder->weapon_object_indices[slot_index] != NONE &&
+			weapon_barrel_get_position(holder->weapon_object_indices[slot_index], 0, point))
 		{
 			break;
 		}
@@ -3619,7 +3656,7 @@ bool unit_update_seats(long unit_index)
 				break;
 			}
 			// A destroyed vehicle loses power even with riders aboard.
-			if (!(TEST_FIELD_BIT(((s_unit_vitality_bits *)&unit->vitality_flags)->body_depleted)) && active)
+			if (!(TEST_FIELD_BIT(unit->body_depleted)) && active)
 			{
 				if (unit->seat_power[i] != 1.0f)
 				{
@@ -3662,7 +3699,8 @@ bool unit_update_seats(long unit_index)
 	return result;
 }
 
-// Transforms a seated player's look direction into world space unless the seat uses a third-person camera.
+// Returns true if it transforms a seated player's look direction into world space in place.
+// Without a player or seat, or with a third-person camera, it leaves the vector alone and returns false.
 // Uses the parent's up axis with a heading derived from the world axes.
 // The transform uses a pointer to the forward axis to match the original's code.
 // @retail 0xcb810
@@ -3711,7 +3749,8 @@ bool unit_seat_transform_look_vector(long unit_index, vector3f *look)
 	return result;
 }
 
-// Chooses the unit's reaction to the hit and records it in the damage report unless reactions are suppressed.
+// Chooses the unit's reaction to the hit and records it in the damage report.
+// Suppressing reactions sets the report's reaction_type to _unit_reaction_none.
 // Shield drain can stun a biped even when the hit cannot trigger a flinch.
 // @retail 0xc9e70
 void unit_set_reaction_to_damage(long unit_index, dword flags, s_damage_event const *event, s_damage_report *report)
@@ -3722,8 +3761,11 @@ void unit_set_reaction_to_damage(long unit_index, dword flags, s_damage_event co
 		(s_object_header_datum const *)((byte *)g_object_headers->data + (unit_index & k_object_pool_index_mask) * sizeof(s_object_header_datum));
 	s_unit_definition *unit_definition = (s_unit_definition *)UNIT_DEFINITION_GET(unit);
 	bool is_biped = (1 << header->type) & k_object_biped_flag;
-	s_damage_effect_definition *damage =
-		(s_damage_effect_definition *)(g_tag_instances[result->definition_index & k_tag_index_mask].bytes + offsetof(s_damage_definition, side_effect));
+	// The original keeps a pointer into s_damage_definition at side_effect.
+	// This view reads side_effect and impulse under their own names.
+	// Its flags and flags_low read hit_rules and hit_rules_low in the full definition.
+	s_damage_effect_definition *damage = (s_damage_effect_definition *)
+		&((s_damage_definition *)g_tag_instances[result->definition_index & k_tag_index_mask].bytes)->side_effect;
 	bool fatal = result->flags_low & k_damage_report_body_depleted;
 	bool airborne_death = false;
 	bool strong = fatal && damage->impulse >= k_strong_death_impulse;
@@ -3747,6 +3789,7 @@ void unit_set_reaction_to_damage(long unit_index, dword flags, s_damage_event co
 		ignore = true;
 	}
 	// Flying bipeds and vehicles normally take at most a soft flinch.
+	// The second lookup fetches the header again after the possible stun.
 	header = (s_object_header_datum const *)((byte *)g_object_headers->data + (unit_index & k_object_pool_index_mask) * sizeof(s_object_header_datum));
 	dword type_bit = 1 << header->type;
 	if (((type_bit & k_object_biped_flag) && ((s_biped_record *)UNIT_GET(unit_index))->physics_mode == _biped_physics_flying) ||
@@ -3803,8 +3846,8 @@ bool __stdcall unit_get_function_value(long unit_index, long name, real *functio
 	switch (name)
 	{
 	case _unit_function_living:
-		if (TEST_FIELD_BIT(((s_unit_vitality_bits *)&unit->vitality_flags)->body_depleted) ||
-			TEST_FIELD_BIT((unit->state_flags >> _unit_suppress_function_bit) & 1))
+		if (TEST_FIELD_BIT(unit->body_depleted) ||
+			TEST_FIELD_BIT((unit->state_flags >> _unit_suppress_living_function_bit) & 1))
 		{
 			result = 0.0f;
 		}
@@ -3876,7 +3919,7 @@ bool __stdcall unit_get_function_value(long unit_index, long name, real *functio
 	else if (name == _unit_function_barrel_accumulator || name == _unit_function_weapon_output)
 	{
 		long weapon_name;
-		short index;
+		short slot_index;
 
 		if (name == _unit_function_weapon_output)
 		{
@@ -3886,10 +3929,10 @@ bool __stdcall unit_get_function_value(long unit_index, long name, real *functio
 		{
 			weapon_name = _unit_function_barrel_accumulator;
 		}
-		index = unit->current_weapon_index;
-		if (index != NONE && unit->weapon_object_indices[index] != NONE)
+		slot_index = unit->current_weapon_index;
+		if (slot_index != NONE && unit->weapon_object_indices[slot_index] != NONE)
 		{
-			found = weapon_get_function_value(unit->weapon_object_indices[index], weapon_name, function_value, active);
+			found = weapon_get_function_value(unit->weapon_object_indices[slot_index], weapon_name, function_value, active);
 		}
 	}
 	return found;
@@ -3902,7 +3945,7 @@ bool __stdcall unit_get_function_value(long unit_index, long name, real *functio
 void unit_toss_object(long unit_index, long marker_name, long object_index, real scale)
 {
 	s_unit_record *unit = UNIT_GET(unit_index);
-	s_unit_record *object = UNIT_GET(object_index);
+	s_object_common_datum *object = UNIT_GET(object_index);
 
 	if (marker_name == NONE || marker_name == _string_id_none)
 	{
@@ -3917,7 +3960,7 @@ void unit_toss_object(long unit_index, long marker_name, long object_index, real
 	// Round the randomized speed before scaling the throw.
 	real speed = (real)(k_minimum_toss_speed + (k_maximum_toss_speed - k_minimum_toss_speed) * ((real)random_next(seed) * (1.0f / k_random_word_maximum_real)));
 	object->linear_velocity = *g_real_math_zero_vector3d;
-	((s_object_common_datum *)object)->angular_velocity = *g_real_math_zero_vector3d;
+	object->angular_velocity = *g_real_math_zero_vector3d;
 	vector3f direction;
 	random_vector_in_cone(seed, &unit->aim_direction, 0.0f, scale * k_unit_toss_cone, &direction);
 	speed *= scale;
@@ -3963,9 +4006,10 @@ void unit_toss_object(long unit_index, long marker_name, long object_index, real
 	}
 }
 
-// Handles the campaign player's light button and updates camouflage or flashlight brightness.
+// Handles the campaign player's light button and advances the camouflage timer or fades the flashlight.
 // For players with timed camouflage, the button requests activation. The timer ends camouflage and counts
-// down recovery. For other players, the button toggles the flashlight, which fades in and out.
+// down recovery. unit_camouflage_update changes its strength. For other players, the button toggles the
+// flashlight, which fades in and out.
 // @retail 0xc50a0
 void unit_update_light_toggle(long unit_index)
 {
@@ -4034,7 +4078,7 @@ void unit_update_light_toggle(long unit_index)
 			}
 		}
 		// Entering a seat or dying turns the light off even during the grace period.
-		if (unit->parent_index != NONE || TEST_FIELD_BIT(((s_unit_vitality_bits *)&unit->vitality_flags)->body_depleted) ||
+		if (unit->parent_index != NONE || TEST_FIELD_BIT(unit->body_depleted) ||
 			(!g_light_globals->is_switched_on && unit->flashlight_grace_time == 0.0f))
 		{
 			bit_vector_set(&unit->state_flags, _unit_flashlight_bit, false);
@@ -4117,17 +4161,17 @@ void __stdcall vehicle_update_driver_and_gunner(long vehicle_index)
 					}
 					if (boarding)
 					{
-						short other_seat_index = seat->boarding_target_seat;
+						short target_seat_index = seat->boarding_target_seat;
 
-						if (other_seat_index != NONE)
+						if (target_seat_index != NONE)
 						{
-							s_unit_seat_definition *other_seat = &seats[other_seat_index];
+							s_unit_seat_definition *target_seat = &seats[target_seat_index];
 
-							if (TEST_FIELD_BIT(other_seat->flags.can_steer))
+							if (TEST_FIELD_BIT(target_seat->flags.can_steer))
 							{
 								driver = true;
 							}
-							if (TEST_FIELD_BIT(other_seat->flags.controls_weapon))
+							if (TEST_FIELD_BIT(target_seat->flags.controls_weapon))
 							{
 								gunner = true;
 							}
@@ -4166,14 +4210,15 @@ void __stdcall vehicle_update_driver_and_gunner(long vehicle_index)
 	}
 }
 
-/* Plans a turn that brings an offset (distance) to 0 at rest: it speeds up, coasts at speed_limit (0 for no
-   limit) and brakes. A turn that has to go the other way is planned mirrored. */
+/* Plans a turn that ends at the target angle with zero speed. The offset is the current angle minus
+   the target angle in radians. The turn speeds up, coasts at speed_limit if needed and brakes.
+   A speed_limit of zero means no limit. A turn in the other direction uses a mirrored plan. */
 // @retail 0xc7300
-void __stdcall unit_turn_motion_plan(real distance, real velocity, real speed_limit, real acceleration, s_unit_motion *motion)
+void __stdcall unit_turn_motion_plan(real angle_offset, real velocity, real speed_limit, real acceleration, s_unit_motion *motion)
 {
-	motion->position = distance;
+	motion->position = angle_offset;
 	motion->velocity = velocity;
-	motion->done = (real)fabs(distance) < k_unit_turn_tolerance && (real)fabs(velocity) < k_unit_turn_tolerance;
+	motion->done = (real)fabs(angle_offset) < k_unit_turn_tolerance && (real)fabs(velocity) < k_unit_turn_tolerance;
 	if (motion->done)
 	{
 		motion->acceleration = 0.0f;
@@ -4185,10 +4230,10 @@ void __stdcall unit_turn_motion_plan(real distance, real velocity, real speed_li
 	}
 	// Choose the direction of the turn using half the braking distance.
 	real stop_time = (real)fabs(velocity) / acceleration;
-	bool moving_away = velocity > 0.0f;
-	if (0.0f > (stop_time * 0.5f) * velocity * 0.5f + distance)
+	bool positive_velocity = velocity > 0.0f;
+	if (0.0f > (stop_time * 0.5f) * velocity * 0.5f + angle_offset)
 	{
-		unit_turn_motion_plan(0.0f - distance, 0.0f - velocity, speed_limit, acceleration, motion);
+		unit_turn_motion_plan(0.0f - angle_offset, 0.0f - velocity, speed_limit, acceleration, motion);
 		motion->position *= -1.0f;
 		motion->velocity *= -1.0f;
 		motion->acceleration *= -1.0f;
@@ -4196,10 +4241,10 @@ void __stdcall unit_turn_motion_plan(real distance, real velocity, real speed_li
 		return;
 	}
 	// If normal braking would overshoot, brake just hard enough to stop at the goal.
-	real stop_position = (velocity * 0.5f) * stop_time + distance;
+	real stop_position = (velocity * 0.5f) * stop_time + angle_offset;
 	if (0.0f > stop_position)
 	{
-		real deceleration = velocity * velocity / (distance * 2.0f);
+		real deceleration = velocity * velocity / (angle_offset * 2.0f);
 
 		motion->acceleration = 0.0f;
 		motion->ramp_up_duration = 0.0f;
@@ -4210,7 +4255,7 @@ void __stdcall unit_turn_motion_plan(real distance, real velocity, real speed_li
 	}
 	// Find the acceleration time for a turn without a speed limit.
 	real time;
-	if (moving_away)
+	if (positive_velocity)
 	{
 		time = (real)sqrt(stop_position / acceleration);
 	}
@@ -4235,7 +4280,7 @@ void __stdcall unit_turn_motion_plan(real distance, real velocity, real speed_li
 	// A speed cap can force a stretch of constant speed between acceleration and braking.
 	if (speed_limit > 0.0f)
 	{
-		real limit_time = moving_away ? speed_limit / acceleration : (velocity + speed_limit) / acceleration;
+		real limit_time = positive_velocity ? speed_limit / acceleration : (velocity + speed_limit) / acceleration;
 
 		if (0.0f > limit_time)
 		{
@@ -4256,7 +4301,7 @@ void __stdcall unit_turn_motion_plan(real distance, real velocity, real speed_li
 	}
 	motion->acceleration = 0.0f - acceleration;
 	motion->deceleration = acceleration;
-	if (moving_away)
+	if (positive_velocity)
 	{
 		motion->ramp_up_duration = ramp_time + stop_time;
 		motion->braking_duration = ramp_time;
@@ -4281,15 +4326,17 @@ void __stdcall unit_turn_motion_plan(real distance, real velocity, real speed_li
 	motion->coast_time = coast;
 }
 
-/* Moves an object to a spot where its body fits, and returns whether it did. Searches near position or the
-   object's current location, doubling the radius for up to three tries. With allow_downward the search can
-   extend below. A root ignore_index limits a player's search to reachable spots. With physics disabled, a
-   supplied position is used directly and the result is false. */
+/* Moves an object to a spot where its body fits and returns true if the physics search succeeds.
+   Searches near position or the object's current location. Doubles the radius on failure for up to
+   three tries. With allow_downward the search can extend below. If ignore_index names a root object,
+   a player needs a clear path from that object's center of mass.
+   With physics disabled, moves directly to a supplied position and returns false. */
 // @retail 0xc5460
 bool __stdcall object_move_to_clear_spot(long object_index, long ignore_index, point3f const *position, point3f *result,
 	real minimum_radius, real radius, bool allow_downward)
 {
 	s_object_header_datum const *header = (s_object_header_datum *)g_object_headers->data + (object_index & k_object_pool_index_mask);
+	// The clearance test reads controlling_player through the unit layout even for other object kinds.
 	s_unit_record *object = (s_unit_record *)header->object;
 	bool moved = false;
 
@@ -4334,8 +4381,8 @@ bool __stdcall object_move_to_clear_spot(long object_index, long ignore_index, p
 				for (short attempt = 0; attempt < k_unit_clearance_attempts; attempt++)
 				{
 					if (component->havok_component_find_clear_position(&center, rigid_body_index,
-						header->type ? _collision_layer_vehicle : _collision_layer_biped, &target, &offset, &location, minimum_radius,
-						radius, allow_downward, root_point, root_index))
+						header->type != _object_kind_biped ? _collision_layer_vehicle : _collision_layer_biped,
+						&target, &offset, &location, minimum_radius, radius, allow_downward, root_point, root_index))
 					{
 						if (result)
 						{
@@ -4378,22 +4425,18 @@ bool __stdcall object_move_to_clear_spot(long object_index, long ignore_index, p
 	return moved;
 }
 
-#if GAME_BUILD
-static void unit_direction_from_angles(vector3f *direction, double yaw, double pitch);
-#else
-static void unit_direction_from_angles(vector3f *direction, real yaw, real pitch);
-#endif
+static void unit_direction_from_angles(vector3f *direction, unrounded_real yaw, unrounded_real pitch);
 static void unit_vector_from_frame(vector3f *out, transform4x3f const *frame, vector3f const *vector);
 static void unit_vector_to_frame(vector3f *out, transform4x3f const *frame, vector3f const *vector);
 
-/* the angle of a vector above the horizontal plane, in radians */
+/* Returns the angle of a vector above the horizontal plane in radians. */
 static __forceinline real unit_vector_pitch(vector3f const *vector)
 {
 	return (real)atan2(vector->k, sqrt(vector->j * vector->j + vector->i * vector->i));
 }
 
-/* Holds a direction within the yaw and pitch limits that the unit's animation sets for its aim or, with
-   looking, for its look relative to the aim. True if it changed the direction. */
+/* Clamps a direction to the animation's yaw and pitch limits and returns true if it changes the direction.
+   Aim is relative to the unit's facing. With looking set, look is relative to the unit's aim. */
 // @retail 0xcba50
 bool __stdcall unit_clamp_aim_direction(long unit_index, vector3f *direction, bool looking)
 {
@@ -4435,14 +4478,7 @@ bool __stdcall unit_clamp_aim_direction(long unit_index, vector3f *direction, bo
 		}
 		transform4x3f matrix;
 		matrix4x3_from_position_and_axes(&matrix, g_real_math_origin3d, &forward, &up);
-#if GAME_BUILD
-		// The addition order affects the last bit of the sum.
-		forward.i = matrix.forward.k * direction->k + matrix.forward.j * direction->j + matrix.forward.i * direction->i;
-		forward.j = matrix.left.k * direction->k + matrix.left.j * direction->j + matrix.left.i * direction->i;
-		forward.k = matrix.up.k * direction->k + matrix.up.j * direction->j + matrix.up.i * direction->i;
-#else
 		unit_vector_to_frame(&forward, &matrix, direction);
-#endif
 		vector2f angles; /* the yaw in i, the pitch in j */
 
 		angles.i = (real)atan2(forward.j, forward.i);
@@ -4472,23 +4508,13 @@ bool __stdcall unit_clamp_aim_direction(long unit_index, vector3f *direction, bo
 		// Only a clipped direction needs to be rebuilt.
 		if (clamped)
 		{
-#if GAME_BUILD
-			/* The original rounds only the three results. Rounded earlier, the direction can lie on the other
-			   side of the limit when it is tested the next time. */
-			double cosine = cos((double)angles.j);
-			double forward_part = cos((double)angles.i) * cosine;
-			double left_part = sin((double)angles.i) * cosine;
-			double up_part = sin((double)angles.j);
-
-			direction->i = (real)(matrix.up.i * up_part + matrix.left.i * left_part + matrix.forward.i * forward_part);
-			direction->j = (real)(matrix.up.j * up_part + matrix.left.j * left_part + matrix.forward.j * forward_part);
-			direction->k = (real)(matrix.up.k * up_part + matrix.left.k * left_part + matrix.forward.k * forward_part);
-#else
+			// The original's code turns the direction into the world before it rounds it for the first time. The PC version
+			// has to be told to do the same.
+			PORT_ONLY(unit_direction_from_frame_angles(direction, &matrix, &angles); return true;)
 			vector3f clamped_direction;
 
 			unit_direction_from_angles(&clamped_direction, angles.i, angles.j);
 			unit_vector_from_frame(direction, &matrix, &clamped_direction);
-#endif
 		}
 	}
 	return clamped;
@@ -4502,23 +4528,24 @@ void __stdcall unit_get_aim_origin(long unit_index, point3f *point, vector3f *ai
 	bool project, bool use_aim, bool clip)
 {
 	s_unit_record *unit = UNIT_GET(unit_index);
-	point3f center;
+	point3f eye_position;
 
 	if (project || clip)
 	{
-		unit_get_eye_position(unit_index, &center);
+		unit_get_eye_position(unit_index, &eye_position);
 	}
 	if (use_aim)
 	{
 		*aim = unit->aim_direction;
 	}
 	// Projection preserves how far forward the muzzle sits.
+	// The vector operations use the three coordinates of a point as vector components.
 	if (project)
 	{
 		vector3f offset;
 
-		vector3d_from_points3d(&center, point, &offset);
-		vector3f_add_scaled((vector3f const *)&center, aim, dot3f(aim, &offset), (vector3f *)point);
+		vector3d_from_points3d(&eye_position, point, &offset);
+		vector3f_add_scaled((vector3f const *)&eye_position, aim, dot3f(aim, &offset), (vector3f *)point);
 	}
 	// The barrel offsets turn with the shooter's aim.
 	if (offsets)
@@ -4543,7 +4570,7 @@ void __stdcall unit_get_aim_origin(long unit_index, point3f *point, vector3f *ai
 		point3f clipped;
 		long ignore_index = object_get_controlling_parent(unit_index);
 
-		if (collision_move_point_until_blocked(&center, point, ignore_index, NONE, &clipped))
+		if (collision_move_point_until_blocked(&eye_position, point, ignore_index, NONE, &clipped))
 		{
 			*point = clipped;
 		}
@@ -4848,7 +4875,7 @@ void __stdcall unit_remember_attacker(long unit_index, real amount, short damage
 		responsible_index = responsible->gunner_index;
 		responsible = UNIT_GET(responsible->gunner_index);
 	}
-	if (TEST_FIELD_BIT(((s_unit_vitality_bits *)&responsible->vitality_flags)->body_depleted))
+	if (TEST_FIELD_BIT(responsible->body_depleted))
 	{
 		return;
 	}
@@ -4880,7 +4907,7 @@ void unit_update_ride_acceleration(long unit_index)
 
 	bit_vector_set(&unit->state_flags, _unit_excess_attach_acceleration_bit, false);
 	bit_vector_set(&unit->state_flags, _unit_ride_acceleration_bit, false);
-	bool skip_sample = TEST_FIELD_BIT(((s_unit_vitality_bits *)&unit->vitality_flags)->body_depleted) &&
+	bool skip_sample = TEST_FIELD_BIT(unit->body_depleted) &&
 		(unit_at_masked_index(unit_index)->object_type != _object_kind_biped || !biped_is_airborne(unit_index));
 	if (unit_get_acceleration_frame(unit_index, &matrix, &acceleration_settings) && !skip_sample)
 	{
@@ -4971,11 +4998,13 @@ void unit_cause_area_damage(long unit_index, short type)
 		damage_definition_index = definition->unit.melee_damage.tag_index;
 		if (unit->actor_index != NONE)
 		{
-			s_unit_weapon_melee_settings *actor_definition = (s_unit_weapon_melee_settings *)actor_get_current_weapon_settings(unit->actor_index);
+			// The actor's weapon settings can override the unit's melee damage.
+			s_character_weapon_settings *actor_weapon_settings =
+				(s_character_weapon_settings *)actor_get_current_weapon_settings(unit->actor_index);
 
-			if (actor_definition && actor_definition->melee_damage_index != NONE)
+			if (actor_weapon_settings && actor_weapon_settings->melee_damage_index != NONE)
 			{
-				damage_definition_index = actor_definition->melee_damage_index;
+				damage_definition_index = actor_weapon_settings->melee_damage_index;
 			}
 		}
 		if (unit->parent_index != NONE && unit->parent_seat_index != NONE)
@@ -5048,12 +5077,12 @@ void unit_cause_area_damage(long unit_index, short type)
 
 		damage.material_index = NONE;
 		damage_event_initialize(&damage, damage_definition_index);
-		object_get_root_location(unit_index, (s_location *)&damage.leaf_index);
+		object_get_root_location(unit_index, &damage.location);
 		object_get_damage_owner(unit_index, &damage.owner);
 		damage.position = point;
 		damage.origin = unit->bounds_center;
 		/* stored through a byte, because the field can be a bool */
-		*(byte *)&damage.attack_category = _melee_attack_category;
+		*(byte *)&damage.attack_category = _damage_melee_ordinary;
 		damage.ignored_object_index = unit_index;
 		damage.cone_direction = forward;
 		// The blast search prefers a player unit for the sound's material, even if cover blocked the damage.
@@ -5076,7 +5105,7 @@ void unit_cause_area_damage(long unit_index, short type)
 /* Tells whether the unit can take a seat of the vehicle: checks access, occupancy and weapon restrictions.
    Outside multiplayer an ordinary seat is refused while an enemy is aboard. Players need a clear line to the
    vehicle's root. blocker_index receives the occupant and is_boarding_seat identifies a boarding seat, with
-   or without a target seat. */
+   or without a target seat. If there is a target seat, the rider in it must be hostile to the boarder. */
 // @retail 0xc92c0
 bool __stdcall vehicle_seat_can_take_unit(long unit_index, long vehicle_index, short seat_index, long *blocker_index, bool *is_boarding_seat)
 {
@@ -5087,9 +5116,9 @@ bool __stdcall vehicle_seat_can_take_unit(long unit_index, long vehicle_index, s
 	long occupant_index = NONE;
 	bool result = true;
 	bool boarding_seat = TEST_FIELD_BIT((seat->flag_bits >> _seat_boarding_bit) & 1);
-	long other_seat_index = boarding_seat ? seat->boarding_target_seat : NONE;
-	bool partner_hostile = false;
-	bool partner_being_boarded = false;
+	long target_seat_index = boarding_seat ? seat->boarding_target_seat : NONE;
+	bool target_occupant_hostile = false;
+	bool target_seat_being_boarded = false;
 	bool enemy_aboard = false;
 
 	if (unit_index == vehicle_index)
@@ -5120,16 +5149,17 @@ bool __stdcall vehicle_seat_can_take_unit(long unit_index, long vehicle_index, s
 			occupied = true;
 			occupant_index = iterator.child_index;
 		}
-		else if (boarding_seat && rider->parent_seat_index == other_seat_index && iterator.parent_index == vehicle_index)
+		else if (boarding_seat && rider->parent_seat_index == target_seat_index && iterator.parent_index == vehicle_index)
 		{
 			if (!game_is_team_hostile(unit->team, rider->team))
 			{
-				partner_hostile = false;
+				target_occupant_hostile = false;
 			}
 			else
 			{
-				partner_hostile = true;
-				partner_being_boarded = unit->actor_index == NONE && vehicle_seat_is_being_boarded(vehicle_index, (short)other_seat_index);
+				target_occupant_hostile = true;
+				target_seat_being_boarded = unit->actor_index == NONE &&
+					vehicle_seat_is_being_boarded(vehicle_index, (short)target_seat_index);
 			}
 		}
 		else if (rider->parent_seat_index != NONE && unit->team != NONE &&
@@ -5173,14 +5203,14 @@ bool __stdcall vehicle_seat_can_take_unit(long unit_index, long vehicle_index, s
 		{
 			result = false;
 		}
-		else if (other_seat_index == NONE)
+		else if (target_seat_index == NONE)
 		{
 			if (TEST_FIELD_BIT((seat->flag_bits >> _seat_requires_enemy_bit) & 1) && !enemy_aboard)
 			{
 				result = false;
 			}
 		}
-		else if (!partner_hostile || partner_being_boarded)
+		else if (!target_occupant_hostile || target_seat_being_boarded)
 		{
 			result = false;
 		}
@@ -5226,8 +5256,9 @@ bool __stdcall vehicle_seat_can_take_unit(long unit_index, long vehicle_index, s
 	return result;
 }
 
-// Initializes a new unit's fields, animation, dialogue, actions, grenades and eye nodes.
-// Creation needs an animation state. Only failure to append the unit blocks sets out_of_memory.
+// Sets up a new unit and returns true if it has an animation state and all three unit blocks.
+// The base object must already have an animation state. Only failure to allocate the animation control,
+// dialogue or action block sets out_of_memory. On success, also sets up grenades and eye nodes.
 // @retail 0xc4410
 bool __stdcall unit_on_creation(long unit_index, void const *creation, bool *out_of_memory)
 {
@@ -5238,7 +5269,7 @@ bool __stdcall unit_on_creation(long unit_index, void const *creation, bool *out
 
 	// Start with empty hands and no pending weapon, grenade or zoom selection.
 	unit->equipment_index = NONE;
-	memset(unit->weapon_object_indices, 0xff, sizeof(unit->weapon_object_indices)); // NONE in every slot
+	memset(unit->weapon_object_indices, k_empty_weapon_slot_byte, sizeof(unit->weapon_object_indices)); // NONE in every slot
 	unit->weapon_selection_version = 0;
 	unit->weapon_set_version = 0;
 	unit->secondary_weapon_index = NONE;
@@ -5275,7 +5306,7 @@ bool __stdcall unit_on_creation(long unit_index, void const *creation, bool *out
 	unit->seat_impulse_ticks = 0;
 	unit->last_squad_index = NONE;
 	unit->death_delay_ticks = 0;
-	unit->unknown2d4 = NONE;
+	unit->unused2d4 = NONE;
 	unit->recent_enemy_kill_count = 0;
 	unit->last_enemy_kill_time = NONE;
 	unit->first_eye_node_index = NONE;
@@ -5349,7 +5380,7 @@ bool __stdcall unit_on_creation(long unit_index, void const *creation, bool *out
 				_string_id_default, 0.0f, false, k_animation_set_tries_default_set_flag);
 
 			// Each eye search reads the model tag separately to match the original's code.
-			long first_index = NONE;
+			long first_eye_node_index = NONE;
 			if (definition->object.model_tag_index != NONE)
 			{
 				s_model_tag_view const *model = (s_model_tag_view const *)g_tag_instances[definition->object.model_tag_index & k_tag_index_mask].bytes;
@@ -5358,13 +5389,13 @@ bool __stdcall unit_on_creation(long unit_index, void const *creation, bool *out
 				{
 					if (model->nodes[i].name == _unit_first_eye_node)
 					{
-						first_index = i;
+						first_eye_node_index = i;
 						break;
 					}
 				}
 			}
-			unit->first_eye_node_index = (char)first_index;
-			long second_index = NONE;
+			unit->first_eye_node_index = (char)first_eye_node_index;
+			long second_eye_node_index = NONE;
 			if (definition->object.model_tag_index != NONE)
 			{
 				s_model_tag_view const *model = (s_model_tag_view const *)g_tag_instances[definition->object.model_tag_index & k_tag_index_mask].bytes;
@@ -5373,12 +5404,12 @@ bool __stdcall unit_on_creation(long unit_index, void const *creation, bool *out
 				{
 					if (model->nodes[i].name == _unit_second_eye_node)
 					{
-						second_index = i;
+						second_eye_node_index = i;
 						break;
 					}
 				}
 			}
-			unit->second_eye_node_index = (char)second_index;
+			unit->second_eye_node_index = (char)second_eye_node_index;
 		}
 		else
 		{
@@ -5394,14 +5425,15 @@ bool __stdcall unit_on_creation(long unit_index, void const *creation, bool *out
 // @retail 0xcd0c0
 bool __stdcall unit_give_weapon(long unit_index, long weapon_index, short mode)
 {
-	s_unit_record *weapon = UNIT_GET(weapon_index);
+	s_object_common_datum *weapon = UNIT_GET(weapon_index);
 	s_unit_record *unit = UNIT_GET(unit_index);
 	bool given = false;
 	bool hand_available;
 	short hand;
 
-	bool hidden = TEST_FIELD_BIT((weapon->object_flags >> _object_placement_hidden_bit) & 1);
-	if (hidden)
+	// Stowing removes the item from the world. Visibility has its own flag, k_object_hidden_flag.
+	bool removed_from_world = TEST_FIELD_BIT((weapon->object_flags >> _object_placement_hidden_bit) & 1);
+	if (removed_from_world)
 	{
 		goto done;
 	}
@@ -5559,9 +5591,10 @@ done:
 	return given;
 }
 
-// Plays a flinch or death animation for the direction of the hit. An unattached biped can turn to fit
-// only if its pose mode is NONE. Death sets the weapon drop delay even without an animation.
-// A missing death animation can also trigger deletion. Always returns false.
+// Tries to play a flinch or death animation for the direction of the hit and always returns false.
+// An unattached biped can turn to fit only if its pose mode is NONE.
+// Death sets the weapon drop delay even without an animation.
+// A missing death animation can also trigger deletion.
 // @retail 0xc98a0
 bool __stdcall unit_play_damage_reaction(long unit_index, long reaction_type, short variant, point2f const *direction)
 {
@@ -5578,6 +5611,7 @@ bool __stdcall unit_play_damage_reaction(long unit_index, long reaction_type, sh
 	{
 		toward = *direction;
 		facing = unit->forward.xy;
+		// The angle helpers treat both pairs of coordinates as directions in the horizontal plane.
 		if (planar_normalize((vector2f *)&toward) > 0.0f && normalize2d(&facing) > 0.0f)
 		{
 			angle = vector2f_signed_angle_between((vector2f const *)&toward, (vector2f const *)&facing);
@@ -5628,20 +5662,21 @@ bool __stdcall unit_play_damage_reaction(long unit_index, long reaction_type, sh
 	{
 		return false;
 	}
-	word *state = (word *)((byte *)unit + unit->animation_control_offset);
+	s_unit_animation_control *state = (s_unit_animation_control *)((byte *)unit + unit->animation_control_offset);
 	if (played_indexed_animation)
 	{
 		object_blend_node_orientations(unit_index, k_damage_blend_seconds);
-		*state |= (long)k_playing_impulse;
+		state->playing_impulse = true;
 	}
 	if (reaction_type >= _unit_death_grounded)
 	{
 		// Delay the drop until the animation event, or choose a time in the middle half of the clip.
-		long first_index = unit_weapon_in_slot(unit_weapon_view_get(unit_index), unit_weapon_view_get(unit_index)->current_weapon_index);
-		long second_index = unit_weapon_in_slot(unit_weapon_view_get(unit_index), unit_weapon_view_get(unit_index)->secondary_weapon_index);
+		long primary_weapon_index = unit_weapon_in_slot(unit_weapon_view_get(unit_index), unit_weapon_view_get(unit_index)->current_weapon_index);
+		long offhand_weapon_index = unit_weapon_in_slot(unit_weapon_view_get(unit_index), unit_weapon_view_get(unit_index)->secondary_weapon_index);
 
-		if (played_indexed_animation && reaction_type != _unit_death_strong && (first_index == NONE || !weapon_cannot_be_put_away(first_index)) &&
-			(second_index == NONE || !weapon_cannot_be_put_away(second_index)))
+		if (played_indexed_animation && reaction_type != _unit_death_strong &&
+			(primary_weapon_index == NONE || !weapon_cannot_be_put_away(primary_weapon_index)) &&
+			(offhand_weapon_index == NONE || !weapon_cannot_be_put_away(offhand_weapon_index)))
 		{
 			real time = unit_animation_get_event_time(unit_index);
 
@@ -5659,15 +5694,16 @@ bool __stdcall unit_play_damage_reaction(long unit_index, long reaction_type, sh
 		{
 			unit->weapon_drop_ticks = 0;
 		}
-		word_flags_set(state, _unit_hit_from_behind_bit, side == _unit_hit_back);
+		// An unnamed bit in the control's first word records whether the selected reaction is a hit from behind.
+		word_flags_set((word *)state, _unit_hit_from_behind_bit, side == _unit_hit_back);
 		// Freeze the last pose when no death animation could play.
 		if (!animated)
 		{
 			s_animation_state *animation = UNIT_ANIMATION_STATE(unit);
 			animation->flags |= k_animation_state_is_frozen_flag;
-			*state |= 1 << _unit_death_pose_bit;
-			bool dies_unanimated = TEST_FIELD_BIT((definition->unit.flags >> _unit_destroy_without_death_animation_bit) & 1);
-			if (dies_unanimated)
+			state->holds_death_pose = true;
+			bool destroy_on_death = TEST_FIELD_BIT((definition->unit.flags >> _unit_destroy_on_death_bit) & 1);
+			if (destroy_on_death)
 			{
 				if (!simulation_object_is_client_copy(unit_index))
 				{
@@ -5886,12 +5922,12 @@ bool __stdcall unit_get_weapon_pickup_options(long unit_index, long weapon_index
 		{
 			weapon_empty = true;
 		}
-		byte *weapon_tag = UNIT_DEFINITION_GET(UNIT_GET(weapon_index));
-		dual_wieldable = bit_vector_test((dword const *)(weapon_tag + offsetof(s_weapon_definition, flags)), _weapon_can_dual_wield_bit) ||
-			bit_vector_test((dword const *)(weapon_tag + offsetof(s_weapon_definition, flags)), _weapon_is_offhand_only_bit);
+		s_weapon_definition const *weapon_tag = (s_weapon_definition const *)UNIT_DEFINITION_GET(UNIT_GET(weapon_index));
+		dual_wieldable = bit_vector_test(&weapon_tag->flags, _weapon_can_dual_wield_bit) ||
+			bit_vector_test(&weapon_tag->flags, _weapon_is_offhand_only_bit);
 		// The offhand test reads the weapon tag again to match the original's code.
-		byte *pickup_tag = UNIT_DEFINITION_GET(UNIT_GET(weapon_index));
-		offhand_only = bit_vector_test((dword const *)(pickup_tag + offsetof(s_weapon_definition, flags)), _weapon_is_offhand_only_bit);
+		s_weapon_definition const *pickup_tag = (s_weapon_definition const *)UNIT_DEFINITION_GET(UNIT_GET(weapon_index));
+		offhand_only = bit_vector_test(&pickup_tag->flags, _weapon_is_offhand_only_bit);
 		// Compare the pickup with other copies in the inventory.
 		for (long i = 0; i < k_unit_weapon_slot_count; i++)
 		{
@@ -5930,13 +5966,13 @@ bool __stdcall unit_get_weapon_pickup_options(long unit_index, long weapon_index
 			held[hand] = unit_action_pool_hand_weapon_get(g_object_headers, unit_index, hand);
 			if (held[hand] != NONE)
 			{
-				s_unit_record *held_weapon = UNIT_GET(held[hand]);
+				s_weapon_firing_view *held_weapon = (s_weapon_firing_view *)UNIT_GET(held[hand]);
 
 				s_weapon_definition const *held_definition = (s_weapon_definition const *)UNIT_DEFINITION_GET(UNIT_GET(held[hand]));
 				bool unstowable = bit_vector_test(&held_definition->flags, _weapon_cannot_be_stowed_bit);
 
-				if (unstowable || ((s_weapon_firing_view *)held_weapon)->primary_trigger_code == _trigger_charging ||
-					((s_weapon_firing_view *)held_weapon)->primary_trigger_code == _trigger_charged)
+				if (unstowable || held_weapon->primary_trigger_code == _trigger_charging ||
+					held_weapon->primary_trigger_code == _trigger_charged)
 				{
 					options[hand] = false;
 				}
@@ -5955,7 +5991,7 @@ bool __stdcall unit_get_weapon_pickup_options(long unit_index, long weapon_index
 
 			if (held[_unit_hand_primary] != NONE)
 			{
-				s_unit_record *first_weapon = UNIT_GET(held[_unit_hand_primary]);
+				s_object_common_datum *first_weapon = UNIT_GET(held[_unit_hand_primary]);
 				s_weapon_definition const *held_definition = (s_weapon_definition const *)UNIT_DEFINITION_GET(first_weapon);
 
 				primary_dual_wieldable = bit_vector_test(&held_definition->flags, _weapon_can_dual_wield_bit) ||
@@ -6021,7 +6057,7 @@ bool __stdcall unit_get_weapon_pickup_options(long unit_index, long weapon_index
 				else if (can_pair[hand] && held[hand] != NONE)
 				{
 					long held_index = held[hand];
-					s_unit_record *held_weapon = UNIT_GET(held_index);
+					s_object_common_datum *held_weapon = UNIT_GET(held_index);
 					s_weapon_definition const *held_definition = (s_weapon_definition const *)UNIT_DEFINITION_GET(held_weapon);
 
 					if (held_weapon->definition_index == weapon->definition_index)
@@ -6144,7 +6180,7 @@ bool __stdcall unit_update_weapon_control(long unit_index)
 			}
 		}
 	}
-	if (!(TEST_FIELD_BIT((definition->unit.flags >> _unit_skip_aim_update_bit) & 1)) && !(TEST_FIELD_BIT(((s_unit_vitality_bits *)&unit->vitality_flags)->body_depleted)))
+	if (!(TEST_FIELD_BIT((definition->unit.flags >> _unit_skip_aim_update_bit) & 1)) && !(TEST_FIELD_BIT(unit->body_depleted)))
 	{
 		// A forced drop takes precedence over both desired slots.
 		if (unit->ai_combat_flags & k_unit_drop_both_weapons)
@@ -6202,19 +6238,21 @@ bool __stdcall unit_update_weapon_control(long unit_index)
 			}
 			s_unit_record *holder = UNIT_GET(unit_index);
 			s_record_pool *pool = g_object_headers;
-			short index = holder->current_weapon_index;
+			short slot_index = holder->current_weapon_index;
 			long weapon_index = NONE;
 
-			if (index != NONE)
+			if (slot_index != NONE)
 			{
-				weapon_index = holder->weapon_object_indices[index];
+				weapon_index = holder->weapon_object_indices[slot_index];
 			}
 			real scale = 1.0f;
 			long sound;
 
-			if (weapon_index != NONE && ((s_weapon_definition const *)UNIT_DEFINITION_GET(((s_unit_header *)pool->data)[(weapon_index) & k_object_pool_index_mask].unit))->zoom_level_count > 0)
+			if (weapon_index != NONE && ((s_weapon_definition const *)UNIT_DEFINITION_GET(
+					((s_object_header_datum *)pool->data)[weapon_index & k_object_pool_index_mask].object))->zoom_level_count > 0)
 			{
-				s_weapon_definition const *weapon_definition = (s_weapon_definition const *)UNIT_DEFINITION_GET(((s_unit_header *)pool->data)[(weapon_index) & k_object_pool_index_mask].unit);
+				s_weapon_definition const *weapon_definition = (s_weapon_definition const *)UNIT_DEFINITION_GET(
+					((s_object_header_datum *)pool->data)[weapon_index & k_object_pool_index_mask].object);
 
 				if (unit->current_zoom_level == NONE)
 				{
@@ -6234,7 +6272,7 @@ bool __stdcall unit_update_weapon_control(long unit_index)
 			else
 			{
 				// Without weapon zoom, the player's zoom settings supply the sound.
-				s_unit_player_settings *settings = (s_unit_player_settings *)g_globals_tag->player_information;
+				s_unit_player_settings *settings = g_globals_tag->player_settings;
 
 				if (unit->current_zoom_level == NONE)
 				{
@@ -6325,10 +6363,11 @@ bool __stdcall unit_update_weapon_control(long unit_index)
 				flags.bits = TEST_FIELD_BIT((control >> _unit_input_offhand_dry_fire_bit) & 1) ?
 					flags.bits | k_weapon_control_dry_fire : (word)(flags.bits & (word)~k_weapon_control_dry_fire);
 			}
-			flags.bits = TEST_FIELD_BIT((control >> _unit_input_third_bit) & 1) ?
+			flags.bits = TEST_FIELD_BIT((control >> _unit_input_third_trigger_bit) & 1) ?
 				flags.bits | k_weapon_control_third : (word)(flags.bits & (word)~k_weapon_control_third);
 			flags.bits = block_fire ? flags.bits | k_weapon_control_block_fire : (word)(flags.bits & (word)~k_weapon_control_block_fire);
 			flags.bits = unit->current_zoom_level != NONE ? flags.bits | k_weapon_control_zoom : (word)(flags.bits & (word)~k_weapon_control_zoom);
+			// The input record stores each trigger pull as the bits of a real.
 			real trigger_pull = primary ? *(real *)&unit->primary_trigger_pull : *(real *)&unit->secondary_trigger_pull;
 			weapon_set_control_input(weapon_index, flags, trigger_pull);
 		}
@@ -6347,7 +6386,7 @@ bool __stdcall unit_update_aim_and_look(long unit_index)
 	s_unit_definition *definition = (s_unit_definition *)UNIT_DEFINITION_GET(unit);
 	bool moved = false;
 
-	if (!(TEST_FIELD_BIT((definition->unit.flags >> _unit_skip_aim_update_bit) & 1)) && !(TEST_FIELD_BIT(((s_unit_vitality_bits *)&unit->vitality_flags)->body_depleted)))
+	if (!(TEST_FIELD_BIT((definition->unit.flags >> _unit_skip_aim_update_bit) & 1)) && !(TEST_FIELD_BIT(unit->body_depleted)))
 	{
 		vector3f old_aim = unit->aim_direction;
 		vector3f old_look = unit->look_vector;
@@ -6466,27 +6505,15 @@ bool __stdcall unit_update_aim_and_look(long unit_index)
 	return moved;
 }
 
-/* a direction from a yaw and a pitch */
-#if GAME_BUILD
-// Only the three final direction components are rounded to float to match the original's code.
-static void unit_direction_from_angles(vector3f *direction, double yaw, double pitch)
+/* Writes a unit direction vector from yaw and pitch in radians. */
+static void unit_direction_from_angles(vector3f *direction, unrounded_real yaw, unrounded_real pitch)
 {
-	double cosine = cos(pitch);
+	unrounded_real cosine = (unrounded_real)cos(pitch);
 
-	direction->i = (real)(cos(yaw) * cosine);
-	direction->j = (real)(sin(yaw) * cosine);
+	direction->i = (unrounded_real)cos(yaw) * cosine;
+	direction->j = (unrounded_real)sin(yaw) * cosine;
 	direction->k = (real)sin(pitch);
 }
-#else
-static void unit_direction_from_angles(vector3f *direction, real yaw, real pitch)
-{
-	real cosine = (real)cos(pitch);
-
-	direction->i = (real)cos(yaw) * cosine;
-	direction->j = (real)sin(yaw) * cosine;
-	direction->k = (real)sin(pitch);
-}
-#endif
 
 // Turns a world direction into its parts along the frame's forward, left and up axes. The input is copied first so
 // that the output can be the same vector.
@@ -6528,10 +6555,6 @@ void unit_turn_direction_within_limits(transform4x3f const *frame, vector3f *cur
 	{
 		unit_vector_to_frame(&local_current_direction, frame, current);
 		unit_vector_to_frame(&local_desired_direction, frame, desired);
-#if GAME_BUILD
-		// The addition order affects the last bit of the sum.
-		local_desired_direction.j = frame->left.i * desired->i + frame->left.k * desired->k + frame->left.j * desired->j;
-#endif
 	}
 	else
 	{
@@ -6597,25 +6620,14 @@ void unit_turn_direction_within_limits(transform4x3f const *frame, vector3f *cur
 	if (speed_magnitude != 0.0f)
 	{
 		vector3f predicted;
-#if GAME_BUILD
-		// The predicted turn angle, next yaw and next pitch use double precision to match the original's code.
-		double angle = (double)speed_magnitude * tick_seconds;
-#else
-		real angle = speed_magnitude * tick_seconds;
-#endif
+		unrounded_real angle = PORT_UNROUNDED(speed_magnitude) * tick_seconds;
 
 		predicted = local_current_direction;
 		vector3f_rotate_about_axis(&predicted, &axis, (real)sin(angle), (real)cos(angle));
 		vector2f predicted_angles;
 		vector3f_get_yaw_and_pitch(&predicted_angles, &predicted);
-#if GAME_BUILD
-		real ticks_per_second = 1.0f / tick_seconds; // Both axes use the same reciprocal.
-		speed.i = (predicted_angles.i - current_angles.i) * ticks_per_second;
-		speed.j = (predicted_angles.j - current_angles.j) * ticks_per_second;
-#else
 		speed.i = (predicted_angles.i - current_angles.i) / tick_seconds;
 		speed.j = (predicted_angles.j - current_angles.j) / tick_seconds;
-#endif
 	}
 	else
 	{
@@ -6688,20 +6700,10 @@ void unit_turn_direction_within_limits(transform4x3f const *frame, vector3f *cur
 	vector3f direction;
 	vector3f next;
 	unit_direction_from_angles(&direction, angles.i, angles.j);
-#if GAME_BUILD
-	double next_yaw = (double)new_speed.i * tick_seconds + angles.i;
-	double next_pitch = (double)new_speed.j * tick_seconds + angles.j;
-#else
-	real next_yaw = new_speed.i * tick_seconds + angles.i;
-	real next_pitch = new_speed.j * tick_seconds + angles.j;
-#endif
+	unrounded_real next_yaw = PORT_UNROUNDED(new_speed.i) * tick_seconds + angles.i;
+	unrounded_real next_pitch = PORT_UNROUNDED(new_speed.j) * tick_seconds + angles.j;
 	unit_direction_from_angles(&next, next_yaw, next_pitch);
-#if GAME_BUILD
-	// Near one the order of addition affects the last bit.
-	real dot = next.i * direction.i + next.k * direction.k + next.j * direction.j;
-#else
 	real dot = dot3f(&next, &direction);
-#endif
 	if (-1.0f > dot)
 	{
 		dot = -1.0f;
@@ -6712,12 +6714,7 @@ void unit_turn_direction_within_limits(transform4x3f const *frame, vector3f *cur
 	}
 	cross3f(&direction, &next, velocity);
 	vector3f_normalize_get_length(velocity);
-#if GAME_BUILD
-	// The division of acos(dot) by tick_seconds uses double precision to match the original's code.
-	real turn = (real)(acos(dot) / tick_seconds);
-#else
 	real turn = arccosine_clamped(dot) / tick_seconds;
-#endif
 	if (turn > max_speed)
 	{
 		turn = max_speed;
@@ -6778,11 +6775,12 @@ void __stdcall unit_on_damaged(long unit_index, s_damage_report const *report)
 				*(byte *)&damage.attack_category = _damage_kind_item_detonation;
 				damage.owner = owner;
 				damage.scale = 1.0f;
-				object_get_root_location(unit_index, (s_location *)&damage.leaf_index);
+				object_get_root_location(unit_index, &damage.location);
 				damage.origin = center;
 				damage.position = center;
 				damage_apply_in_radius(&damage, NONE);
 			}
+			// Damage and effects share the player, object and team fields in that order.
 			effect_start_at_object_position(unit_index, (s_effect_owner const *)&owner, 0.0f,
 				((s_pickup_equipment_tag *)grenade_definition)->detonation_effect_index, 0.0f, 0,
 				0);
@@ -6792,11 +6790,11 @@ void __stdcall unit_on_damaged(long unit_index, s_damage_report const *report)
 	if (unit_get_player_index(unit_index) != NONE)
 	{
 		long player_index = unit_get_player_index(unit_index);
-		long controller = PLAYER_DATUM_AT(player_index)->user_index;
+		long user_index = PLAYER_DATUM_AT(player_index)->user_index;
 
-		if (controller != NONE)
+		if (user_index != NONE)
 		{
-			camera_effects_on_damage(controller, report->definition_index, (void *)&report->owner, (void *)&report->direction, 0,
+			camera_effects_on_damage(user_index, report->definition_index, (void *)&report->owner, (void *)&report->direction, 0,
 				report->scale, report->feedback_scale, (report->flags >> _damage_report_positive_base_damage_bit) & 1);
 		}
 	}
@@ -6822,7 +6820,7 @@ void __stdcall unit_on_damaged(long unit_index, s_damage_report const *report)
 	}
 	if (report->reaction_type > _unit_reaction_none)
 	{
-		unit_play_damage_reaction(unit_index, report->reaction_type, (word)report->reaction_animation_index, (point2f const *)&report->direction);
+		unit_play_damage_reaction(unit_index, report->reaction_type, (word)report->reaction_animation_index, &report->direction.xy);
 	}
 	// Record damage between players before deciding who gets credit.
 	long victim_player_index = unit->controlling_player;
@@ -6863,7 +6861,7 @@ void __stdcall unit_on_damaged(long unit_index, s_damage_report const *report)
 		case 35 - k_first_driver_credit_kind:
 		case 37 - k_first_driver_credit_kind:
 		case 38 - k_first_driver_credit_kind:
-			if ((report->damage_kind & k_damage_kind_flags) == k_damage_kind_flags)
+			if ((report->damage_kind & k_damage_collision_modifier_bits) == k_damage_collision_modifier_bits)
 			{
 				damage_category = _damage_category_driver_credit;
 			}
@@ -6873,7 +6871,7 @@ void __stdcall unit_on_damaged(long unit_index, s_damage_report const *report)
 		{
 			ai_on_unit_killed(unit_index, attacker_index, damage_category, total);
 		}
-		else if (!TEST_FIELD_BIT(((s_unit_vitality_bits *)&unit->vitality_flags)->body_depleted))
+		else if (!TEST_FIELD_BIT(unit->body_depleted))
 		{
 			ai_on_unit_damaged(unit_index, attacker_index, damage_category, total, (long)&report->direction, false);
 		}
@@ -6892,7 +6890,7 @@ void __stdcall unit_on_damaged(long unit_index, s_damage_report const *report)
 	// Limit multiplayer stun by both the damage definition and the player settings.
 	if (unit->controlling_player != NONE && definition->stun_increment > 0.0f && g_current_game->game_type == _game_state_multiplayer)
 	{
-		s_unit_player_settings *settings = (s_unit_player_settings *)g_globals_tag->player_information;
+		s_unit_player_settings *settings = g_globals_tag->player_settings;
 		real add = definition->stun_increment * report->scale;
 		real cap = definition->maximum_stun * report->scale;
 
@@ -6931,7 +6929,7 @@ void __stdcall unit_on_damaged(long unit_index, s_damage_report const *report)
 	}
 	if (fatal)
 	{
-		unit_on_death(unit_index, report->hit_node_index, (point3f const *)&report->direction, false,
+		unit_on_death(unit_index, report->hit_node_index, &report->direction.xyz, false,
 			(report->flags >> _damage_report_delete_object_bit) & 1);
 	}
 }
@@ -6951,7 +6949,7 @@ bool __stdcall unit_update_control_input(long unit_index)
 {
 	s_unit_record *unit = UNIT_GET(unit_index);
 	s_unit_definition *definition = (s_unit_definition *)UNIT_DEFINITION_GET(unit);
-	bool changed = false;
+	bool keep_awake = false;
 
 	// A wandering unit supplies its own movement even when under control.
 	unit_follow_network_controller(unit_index);
@@ -6961,12 +6959,12 @@ bool __stdcall unit_update_control_input(long unit_index)
 		unit->aim_goal = unit->facing_goal;
 		unit->look_goal = unit->facing_goal;
 		unit->throttle = *g_real_math_forward3d;
-		changed = true;
+		keep_awake = true;
 		unit->input_buttons = 0;
 	}
 	else if (TEST_FIELD_BIT((unit->state_flags >> _unit_controlled_bit) & 1))
 	{
-		changed = true;
+		keep_awake = true;
 	}
 	else
 	{
@@ -6981,7 +6979,7 @@ bool __stdcall unit_update_control_input(long unit_index)
 		else
 		{
 			s_unit_record *parent = UNIT_GET(object->parent_index);
-			transform4x3f const *node = (transform4x3f const *)((byte *)parent + ((s_object_common_datum *)parent)->node_matrices_offset +
+			transform4x3f const *node = (transform4x3f const *)((byte *)parent + parent->node_matrices_offset +
 				object->attached_node_index * (long)sizeof(transform4x3f));
 
 			real i = object->forward.i;
@@ -7026,19 +7024,20 @@ bool __stdcall unit_update_control_input(long unit_index)
 			{
 				fire = 0.0f;
 			}
+			// The forced pull uses the same floating-point bits as player input.
 			*(real *)&unit->primary_trigger_pull = fire;
 			if (--unit->forced_button_ticks == 0)
 			{
 				unit->forced_buttons = 0;
 			}
-			changed = true;
+			keep_awake = true;
 		}
 		// Take movement from the driver and weapon controls from the gunner.
 		if (!ignore_crew)
 		{
 			long driver_index = unit->driver_index;
 
-			if (driver_index != NONE && !(TEST_FIELD_BIT(((s_unit_vitality_bits *)&unit->vitality_flags)->body_depleted)))
+			if (driver_index != NONE && !(TEST_FIELD_BIT(unit->body_depleted)))
 			{
 				s_unit_record *driver = UNIT_GET(driver_index);
 				long animation_name = unit_animation_get_name(driver_index);
@@ -7072,10 +7071,10 @@ bool __stdcall unit_update_control_input(long unit_index)
 					unit->facing_goal = driver->facing_goal;
 					unit->throttle = driver->throttle;
 				}
-				changed = true;
+				keep_awake = true;
 			}
 			// A player can aim during entry before the gunner can fire.
-			if (unit->gunner_index != NONE && !(TEST_FIELD_BIT(((s_unit_vitality_bits *)&unit->vitality_flags)->body_depleted)) &&
+			if (unit->gunner_index != NONE && !(TEST_FIELD_BIT(unit->body_depleted)) &&
 				unit_animation_allows_gunner(unit_index))
 			{
 				long gunner_index = unit->gunner_index;
@@ -7117,16 +7116,16 @@ bool __stdcall unit_update_control_input(long unit_index)
 				if (copy_controls)
 				{
 					unit->input_buttons |= gunner->input_buttons & k_weapon_buttons;
-					unit->input_buttons |= gunner->input_buttons & k_gunner_extra_button;
+					unit->input_buttons |= gunner->input_buttons & k_gunner_melee_button;
 					unit->primary_trigger_pull = gunner->primary_trigger_pull;
 				}
-				changed = true;
+				keep_awake = true;
 			}
 			// Weapon input delays a rider's airborne dialogue for four seconds.
 			if (unit->input_buttons & k_weapon_buttons)
 			{
 				unit->last_weapon_input_time = g_game_time_globals->game_time;
-				changed = true;
+				keep_awake = true;
 			}
 		}
 	}
@@ -7183,7 +7182,7 @@ bool __stdcall unit_update_control_input(long unit_index)
 		}
 		return true;
 	}
-	return changed;
+	return keep_awake;
 }
 
 // This view of s_collision_test_result differs in material_type, whose class sets it to NONE before each ray is
@@ -7219,7 +7218,8 @@ CHECK_OFFSET(s_unit_melee_collision, breakable_index, 0x59);
 /* Finds the target of a melee strike and handles the damage and the striker's response.
    A distributed client requests damage for a local strike and can show the striker's camera effect.
    Armed strikes favor bipeds over other objects. Unarmed boarders hit the parent.
-   Suppressing target damage still allows the response. Even a miss starts the player's secondary melee cooldown. */
+   Suppressing target damage still allows the response. Even a miss makes the player wait half a second
+   before attacking again with the melee button. */
 // @retail 0xcf3d0
 void __stdcall unit_strike_melee(long unit_index, long animation_name, byte suppress_target_damage, real scale)
 {
@@ -7229,7 +7229,7 @@ void __stdcall unit_strike_melee(long unit_index, long animation_name, byte supp
 	c_surface_material_index material_index(g_surface_material_none);
 	point3f point = unit->position;
 	long hit_index = NONE;
-	char damage_reporting_type = _melee_attack_category;
+	char damage_reporting_type = _damage_melee_ordinary;
 	long self_damage_index = NONE;
 	short shatter_bit_slot = NONE;
 	long level_instance_slot = NONE;
@@ -7242,14 +7242,15 @@ void __stdcall unit_strike_melee(long unit_index, long animation_name, byte supp
 	{
 		s_weapon_definition const *weapon_definition = (s_weapon_definition const *)UNIT_DEFINITION_GET(UNIT_GET(weapon_index));
 		// The weapon's melee box is addressed by byte offset to match the original's code.
+		// This is &weapon_definition->melee.
 		s_unit_melee_box const *melee_box =
 			(s_unit_melee_box const *)((byte const *)weapon_definition + offsetof(s_weapon_definition, melee));
 		short hit_type = NONE;
 		real hit_t;
-		point3f center;
+		point3f eye_position;
 
 		damage_reporting_type = melee_box->damage_reporting_type & k_damage_reporting_mask;
-		unit_get_eye_position(unit_index, &center);
+		unit_get_eye_position(unit_index, &eye_position);
 		{
 			vector3f across;
 			vector3f up;
@@ -7268,7 +7269,7 @@ void __stdcall unit_strike_melee(long unit_index, long animation_name, byte supp
 					ray.i = unit->aim_direction.i * melee_box->depth + ((real)i * across.i + (real)j * up.i);
 					ray.j = unit->aim_direction.j * melee_box->depth + ((real)i * across.j + (real)j * up.j);
 					ray.k = unit->aim_direction.k * melee_box->depth + ((real)i * across.k + (real)j * up.k);
-					if (!collision_trace_line(k_collision_shot_mask, &center, &ray, unit_index, NONE, (s_collision_test_result *)&collision))
+					if (!collision_trace_line(k_collision_shot_mask, &eye_position, &ray, unit_index, NONE, (s_collision_test_result *)&collision))
 					{
 						continue;
 					}
@@ -7293,7 +7294,7 @@ void __stdcall unit_strike_melee(long unit_index, long animation_name, byte supp
 					case _collision_hit_object:
 					{
 						long object_index = collision.object_index;
-						s_unit_record *object = UNIT_GET(object_index);
+						s_object_common_datum *object = UNIT_GET(object_index);
 
 						if (object->object_type == _object_kind_weapon && object->parent_index != NONE)
 						{
@@ -7431,9 +7432,9 @@ void __stdcall unit_strike_melee(long unit_index, long animation_name, byte supp
 				if (unit_get_player_index(unit_index) != NONE)
 				{
 					long player_index = unit_get_player_index(unit_index);
-					long controller = PLAYER_DATUM_AT(player_index)->user_index;
+					long user_index = PLAYER_DATUM_AT(player_index)->user_index;
 
-					if (controller != NONE)
+					if (user_index != NONE)
 					{
 						s_damage_owner owner;
 
@@ -7441,14 +7442,14 @@ void __stdcall unit_strike_melee(long unit_index, long animation_name, byte supp
 						owner.object_index = NONE;
 						owner.team = NONE;
 						owner.padding = 0;
-						camera_effects_on_damage(controller, self_damage_index, &owner, &damage.direction, 0, 1.0f, 1.0f, 0);
+						camera_effects_on_damage(user_index, self_damage_index, &owner, &damage.direction, 0, 1.0f, 1.0f, 0);
 					}
 				}
 			}
 		}
 	}
 
-	// Delay the player's next secondary melee attack.
+	// Delay the player's next attack with the melee button.
 	if (unit->controlling_player != NONE)
 	{
 		// The player's record is reached by its byte address to match the original's code.
@@ -7457,6 +7458,8 @@ void __stdcall unit_strike_melee(long unit_index, long animation_name, byte supp
 		player[offsetof(s_player_datum, secondary_melee_ticks_byte)] = (byte)real_to_long(g_game_time_globals->ticks_per_second * k_secondary_melee_delay_seconds);
 	}
 }
+
+enum { _tag_code_unit = 'unit' };
 
 // The unit type starts its hierarchy with the base object and the unit itself.
 struct s_unit_type_definition_view
@@ -7483,7 +7486,7 @@ void __stdcall callback_ignore_three_arguments(long first_input, long second_inp
 s_unit_type_definition_view g_object_type_unit =
 {
 	"unit",
-	'unit',
+	_tag_code_unit,
 	sizeof(s_unit_record),
 	NONE,
 	NONE,

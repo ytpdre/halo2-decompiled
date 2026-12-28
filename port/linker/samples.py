@@ -1,4 +1,8 @@
-"""--sample: a running program looked at every few seconds."""
+"""Sample a running Linux program at the interval set by --sample.
+
+Start with Sampler.take to see when it reads threads, game memory and the frame file.
+MemorySampler handles scripts, watches and pictures for both Linux and Windows.
+SampleView describes what a --sample-module function can read and how it adds watches."""
 
 import bisect
 import contextlib
@@ -15,15 +19,16 @@ import zlib
 from pathlib import Path
 
 from .call_chains import ImageCode
-from .run_files import frame_numbers
+from .run_files import BMP_HEADER_BYTES, frame_numbers
 from .run_threads import read_maps, stand_still, thread_snapshot
 from .scripts import read_scripts, script_globals
 from .watches import WATCH_LABEL_RE, watch_text, watched_row, WatchList
 
 
-# At each sample link.py stops the game with SIGSTOP, copies the thread registers and stacks,
-# reads game memory and resumes the game with SIGCONT. Under strace it skips the stop because
-# strace would intercept it. A running thread then gives no instruction pointer.
+# At each sample link.py tries to stop the game with SIGSTOP before it copies the thread
+# registers and stacks and reads game memory. If it sends SIGSTOP, it sends SIGCONT afterward.
+# It skips the stop under strace because strace would intercept it. It also takes the sample
+# if it cannot send SIGSTOP. A running thread gives no instruction pointer.
 #
 # Find callers after the game resumes. Search the first SAMPLE_STACK_BYTES for a chain of frames,
 # then follow it through the rest of the copy, up to SAMPLE_STACK_COPY bytes in all.
@@ -46,8 +51,9 @@ class SampleView(object):
                   "main" or "none": the threads whose callers are worked out from the next sample on
     pid, seconds, number    the run's process (strace in begin and end under tracing), seconds so far, and sample number
                             from 1 (0 in begin and end)
-    reads, texts  maps from watch specifications to raw values and to their text in watch.tsv
-                  An unreadable value is None in reads and "" in texts.
+    reads, texts  maps from watch specifications to raw values and their text in watch.tsv
+                  In a recorded row, an unreadable value is None in reads and "" in texts.
+                  Both maps are empty when the sample has no recorded watch row.
     labels        {LABEL: value} of the watches with one
     game_time     the game's clock, or None
     scripts       (game time, the script threads) as read_scripts gives them, or None
@@ -95,7 +101,61 @@ def stopped_to_be_read(pid):
     return True
 
 
-class Sampler(WatchList):
+def sample_reader(memory):
+    """Return a reader for the process's memory file. Keep short reads and return None when a read fails."""
+    def read(address, size):
+        if memory is None or address is None or address <= 0 or size <= 0:
+            return None
+        try:
+            memory.seek(address)
+            return memory.read(size)
+        except (OSError, ValueError, OverflowError):
+            return None
+    return read
+
+
+class MemorySampler(WatchList):
+    """Linux and Windows read the same scripts, watches and frame file once a sample is due."""
+
+    def __init__(self, every, frame_file, script_addrs, bodies):
+        self.every, self.frame_file = every, frame_file
+        self.script_addrs, self.bodies = script_addrs, bodies
+        self.samples, self.last, self.now = [], 0.0, None
+
+    def due(self, now):
+        """Return True when the interval has elapsed and save the caller's clock reading for take."""
+        self.now = now
+        return now - self.last >= self.every
+
+    def begin_sample(self, seconds):
+        """Record when the sample began and include any watches added since the last one."""
+        self.last = time.monotonic() if self.now is None else self.now
+        self.look_for_watches(seconds)
+
+    def sample_memory(self, read, seconds):
+        """Record script bodies and watched values and return the game clock and script threads if available."""
+        scripts = read_scripts(read, self.script_addrs) if self.script_addrs else None
+        if self.bodies is not None:
+            self.bodies.take(read, self.script_addrs, seconds, scripts[0] if scripts else None)
+        values = watched_row(read, self.watches) if self.watches else None
+        if values is not None:
+            self.watched.append((seconds, values))
+        return scripts
+
+    def picture(self):
+        """Return (hex CRC32 of the bytes after the 54-byte header, nonblack pixel count, distinct colour count)
+        or None if the frame is unavailable."""
+        if self.frame_file is None:
+            return None
+        try:
+            raw = Path(self.frame_file).read_bytes()
+            numbers = frame_numbers(self.frame_file) if raw[:2] == b"BM" else None
+        except OSError:
+            return None
+        return ("%08x" % (zlib.crc32(raw[BMP_HEADER_BYTES:]) & 0xffffffff), numbers[2], numbers[3]) if numbers else None
+
+
+class Sampler(MemorySampler):
     """Sample a Linux process every `every` seconds.
     Each entry in samples is (elapsed seconds, thread rows, scripts, picture).
     A thread row holds (id, is main, system call or None, stack pointer, instruction pointer, callers).
@@ -106,14 +166,12 @@ class Sampler(WatchList):
 
     def __init__(self, image, every, unlink=None, symbol_sources=None, frame_file=None, watch=(), bodies=None,
                  module=None, module_log=None, watch_file=None, watch_log=None):
-        self.every, self.frame_file, self.chains, self.held = every, frame_file, "all", []
+        self.chains, self.held, self.stops = "all", [], 0
         self.kept = {}                  # chain_rows: each thread's place, stack and callers at the last sample
         self.ends, self.ends_of = [], None      # mapping_ends: the last read, and the threads it was read for
         self.code = ImageCode(image, unlink, symbol_sources)
-        self.script_addrs = script_globals(image)
+        super().__init__(every, frame_file, script_globals(image), bodies)
         self.start_watches(image, None, watch, watch_file, watch_log)
-        self.bodies = bodies                    # --script-body's ScriptBodies
-        self.samples, self.last, self.now, self.stops = [], 0.0, None, 0
         # --sample-module: (the module, its path, the option's words), its log, its calls, the run's two streams, how many of
         # their lines it has seen, and a lock, since the run's end may come during a sample's call
         self.module, self.module_log, self.module_runs = module, module_log, []
@@ -122,14 +180,9 @@ class Sampler(WatchList):
         if module and module_log is not None:
             open(module_log, "w").close()
 
-    def due(self, now):
-        """Whether a sample is due at now, by the caller's clock; take goes by the same one."""
-        self.now = now
-        return now - self.last >= self.every
-
     def take(self, pid, seconds, may_stop):
-        self.last = time.monotonic() if self.now is None else self.now
-        self.look_for_watches(seconds)
+        """Record threads and memory, stopping the game when possible. Resume it before finding callers."""
+        self.begin_sample(seconds)
         stack_bytes = self.stack_copy(pid)
         began = time.monotonic()
         stopped = may_stop and stopped_to_be_read(pid)
@@ -169,34 +222,8 @@ class Sampler(WatchList):
         except OSError:
             memory = contextlib.nullcontext()
 
-        def read(address, size):
-            if mem is None or address <= 0 or size <= 0:
-                return None
-            try:
-                mem.seek(address)
-                return mem.read(size)
-            except (OSError, ValueError, OverflowError):
-                return None
         with memory as mem:
-            scripts = read_scripts(read, self.script_addrs) if self.script_addrs else None
-            if self.bodies is not None:
-                self.bodies.take(read, self.script_addrs, seconds, scripts[0] if scripts else None)
-            values = watched_row(read, self.watches) if self.watches else None
-            if values is not None:
-                self.watched.append((seconds, values))
-        return scripts
-
-    def picture(self):
-        """Return (hex CRC32 of the bytes after the 54-byte header, nonblack pixel count, distinct colour count)
-        or None if the frame is unavailable."""
-        if self.frame_file is None:
-            return None
-        try:
-            raw = Path(self.frame_file).read_bytes()
-            numbers = frame_numbers(self.frame_file) if raw[:2] == b"BM" else None
-        except OSError:
-            return None
-        return ("%08x" % (zlib.crc32(raw[54:]) & 0xffffffff), numbers[2], numbers[3]) if numbers else None
+            return self.sample_memory(sample_reader(mem), seconds)
 
     def mapping_ends(self, pid):
         """Where the run's mappings end, in order, read before a sample stops it when the thread list changes or cannot

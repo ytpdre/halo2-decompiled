@@ -2,8 +2,9 @@
 /* The animation channels. A channel plays one animation of a graph at 30 frames per second times its rate.
    Start with update, which runs one tick of playback. c_animation_channel_advance moves the current frame on
    and reports the sounds, effects and other events the animation passes. sample applies the pose of the
-   current frame to a set of node transforms. The volatile reads and some locals here are written that way to
-   match the original's code. */
+   current frame to a set of node transforms. sample_aiming blends poses for the direction of aim.
+   velocity_get and movement_rate_get report motion from the clip. The volatile reads and some
+   locals here are written that way to match the original's code. */
 
 #include "string_handles.h"
 #include "base_definitions.h"
@@ -13,6 +14,7 @@
 #include "real_math_types.h"
 #include "normalize3d.h"
 #include "animation_node_decoders.h"
+#include "animation_channel_decoders.h"
 #include "quaternion_and_segment_math.h"
 #include <float.h>
 #include "animation_frame_motion.h"
@@ -22,8 +24,11 @@
 enum
 {
 	k_channel_normal_ticks_per_second = 30,
+	k_channel_start_delay_shift = 14, /* moves k_channel_starts_late_flag from bit 15 to bit 1 */
+	k_channel_start_delay_ticks = 2,
 };
 
+// Starts with an empty channel at normal speed.
 // @retail 0x1c62f0
 c_animation_channel::c_animation_channel()
 {
@@ -53,7 +58,7 @@ void c_animation_channel::reset()
 	animation_index = NONE;
 }
 
-// Copies the animation and the state of another channel.
+// Copies the animation and the state of another channel and returns this channel.
 // @retail 0x1c6390
 c_animation_channel *c_animation_channel::copy_from(c_animation_channel const *other)
 {
@@ -74,8 +79,7 @@ c_animation_channel *c_animation_channel::copy_from(c_animation_channel const *o
 }
 
 // Empties the channel and restores frame 0 and rate 1, as reset does.
-// The fields are set in a different order. The two short stores clear
-// animation_id.graph_index and animation_id.index, in that order.
+// The two short stores clear animation_id.graph_index and animation_id.index, in that order.
 // @retail 0x1c63f0
 void c_animation_channel::clear()
 {
@@ -101,6 +105,7 @@ void c_animation_channel::clear()
 // Without a graph or an animation it returns false and leaves the channel as it was.
 // The two short stores clear animation_id.graph_index and animation_id.index before the copy.
 // The two byte stores clear delay_ticks and status_flags before the start delay is set.
+// The pointer stores preserve the original compiler's access order and widths.
 // @retail 0x1c6470
 bool c_animation_channel::set(long graph_tag_index, word flags, c_animation_in_graph animation_id, long set_id,
 	char item_index, char animation_index, char source_kind)
@@ -124,7 +129,7 @@ bool c_animation_channel::set(long graph_tag_index, word flags, c_animation_in_g
 		this->frame_position = 0.0f;
 		this->rate = 1.0f;
 		this->source_kind = source_kind;
-		this->delay_ticks = (flags >> 14) & 2; /* two ticks with k_channel_starts_late_flag */
+		this->delay_ticks = (flags >> (long)k_channel_start_delay_shift) & (long)k_channel_start_delay_ticks;
 		return true;
 	}
 	return false;
@@ -144,6 +149,7 @@ s_graph_tag *c_animation_channel_get_graph(c_animation_channel const *channel)
 }
 
 // Gets what the codecs need to know of the channel's animation, waiting for its data if necessary.
+// A codec specifies how the animation data is stored.
 // @retail 0x1c7380
 void c_animation_channel_data_get(c_animation_channel const *channel, s_animation_data *data)
 {
@@ -152,8 +158,9 @@ void c_animation_channel_data_get(c_animation_channel const *channel, s_animatio
 	animation_graph_get_codec_input(data, graph_tag_get(channel->graph_tag_index), animation_id);
 }
 
-// Decodes a node's position at a whole frame, dropping the fraction. position_index is the number
-// of set bits before this node in the animated position flags.
+// Decodes a node's position at a whole frame, dropping the fraction.
+// The node's bit must be set in the animated position flags. position_index is the number
+// of set bits before that bit.
 // @retail 0x1c73a0
 void c_animation_channel_node_position_get(c_animation_channel const *channel, point3f *position, real frame,
 	short position_index)
@@ -170,11 +177,12 @@ void c_animation_channel_node_position_get(c_animation_channel const *channel, p
 	long translation_channel_index = *(volatile short const *)&position_index;
 	g_sampling_settings.frame_index = frame_index;
 	g_sampling_settings.next_frame_index = frame_index;
+	// Both frame and keyframe tables start with the codec byte.
 	g_sampling_settings.codec_data = (s_animation_frame_table *)animated_data;
 	g_sampling_settings.frame_fraction = 0.0f;
 	g_animation_decode_output = (s_animation_output *)&transform;
 	g_animation_translation_channel_index = translation_channel_index;
-	g_animation_codec_table[*animated_data].samplers[0].translation();
+	g_animation_codec_table[g_sampling_settings.codec_data->codec].samplers[0].translation();
 	*position = transform.position;
 }
 
@@ -231,8 +239,9 @@ bool c_animation_channel_frame_sample(c_animation_channel const *channel, real f
 	return result;
 }
 
-// Records the types of upcoming frame events as bits in remaining_events. The current frame is excluded.
-// A zero rate looks back toward frame zero just like a negative rate.
+// Records the types of upcoming frame events as bits in remaining_events.
+// A positive rate includes events strictly after the fractional playback position.
+// A zero or negative rate includes events strictly before it, back to frame zero.
 // @retail 0x1c69b0
 void c_animation_channel::update_events()
 {
@@ -505,7 +514,8 @@ void c_animation_channel::sample(void const *render_model, real weight, dword co
 		interpolate);
 }
 
-/* the sound or effect of the graph that an event refers to, or NULL for NONE */
+/* Return the graph entry for an event's sound. graph_effect_get does the same for an effect.
+   Both return NULL if the index is NONE. */
 inline s_graph_entry *graph_sound_get(s_graph_tag *graph, long index)
 {
 	s_graph_entry *result = NULL;
@@ -562,7 +572,7 @@ long animation_events_dispatch(s_graph_tag *graph, s_animation *animation, dword
 					notification.tag_index = NONE;
 					notification.type = event->type;
 					notification.flags = 0;
-					/* The weapon sound callback treats this name as no marker. */
+					/* Frame events have no sound marker. The weapon sound callback ignores frame events. */
 					notification.marker_name = _marker_unspecified;
 					callback(user, frame, &notification);
 				}
@@ -682,8 +692,8 @@ long animation_events_dispatch(s_graph_tag *graph, s_animation *animation, dword
 	return events;
 }
 
-// Reports events up to the requested frame. At the end, playback stops or resumes at the loop frame, and a loop
-// to frame zero may pick another variant.
+// Advances the channel to the requested frame and reports the events it crosses.
+// At the end, playback stops or resumes at the loop frame. A loop to frame zero may pick another variant.
 // The callback can replace the animation, so each dispatch is followed by an id check.
 // @retail 0x1c66a0
 void __stdcall c_animation_channel_advance(c_animation_channel *channel, real frame, s_animation_state *state,
@@ -799,13 +809,15 @@ void c_animation_channel::movement_rate_get(vector3f *velocity, real *turn_rate)
 	}
 }
 
-/* the aiming screen sampler in src/animation_node_sampling.cpp */
+/* Blends the poses around the requested yaw and pitch. An aiming screen is a grid of animation
+   frames with one column per yaw step and one row per pitch step. See src/animation_node_sampling.cpp. */
 void animation_sample_aiming_screen(s_aiming_screen const *screen, s_graph_tag *graph,
 	c_animation_in_graph animation_id, long node_count,
 	real yaw, real pitch, real weight, s_graph_inheritance *inheritance, dword const *node_mask,
 	real_quaternion_transform *transforms);
 
-/* the graph's mask of the arm that the channel is limited to, or NULL */
+/* Return the graph's node mask for the arm the channel is limited to.
+   Return NULL if the channel has no arm restriction. */
 PRIVATE __forceinline dword const *animation_channel_get_node_mask(c_animation_channel const *channel)
 {
 	dword const *graph_mask = NULL;
@@ -825,7 +837,8 @@ void c_animation_channel::sample_aiming(real yaw, real pitch, real weight, dword
 	dword const *const *node_mask_address = &node_mask;
 	if (animation_id.index != NONE)
 	{
-		// The lookup returns the address of the first yaw setting, just past the blend screen's name.
+		// The lookup returns the address of grid.right_yaw_per_frame, the first member of
+		// s_blend_screen::grid. The cast recovers the whole aiming grid just past the name.
 		s_aiming_screen const *screen = (s_aiming_screen const *)animation_graph_get_aiming_screen(
 			graph_tag_get(graph_tag_index), animation_id);
 

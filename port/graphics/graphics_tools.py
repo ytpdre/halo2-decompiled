@@ -1,6 +1,10 @@
-"""What the tests of port/graphics share: the commands the device, its tests and the game's files are built with, a test
-program built and run, the pictures and lines it leaves, and the stand-in for the host's Vulkan loader. test.py runs
-the tests; each *_tests.py has those of one subject."""
+"""Build and run graphics tests and read their output and pictures.
+
+Start with run_test for a test built with the game's compiler settings or
+run_host_test for a host C test. Both use run_test_program to limit the run.
+This module also builds the device, game objects and a stand-in for the
+host's Vulkan loader. test.py runs the tests. Each *_tests.py covers one subject.
+"""
 
 import argparse
 import ast
@@ -54,10 +58,11 @@ LINK = ["clang", "--target=i686-linux-gnu", "-no-pie"]
 # C++ driver, has that library already)
 LINK_LIBS = ["-lpthread", "-ldl", "-lm"]
 
-# A test program is stopped once it has used PROCESSOR_SECONDS of processor time, which no sound run comes near, or has
-# used next to none for STILL_SECONDS. A busy PC makes a program slower, not hungrier, so neither stops a sound run there.
+# Stop a test after PROCESSOR_SECONDS of CPU time or STILL_SECONDS with almost no CPU use.
+# A busy machine can stretch the elapsed time of a working test without increasing its CPU time.
 PROCESSOR_SECONDS = 900
 STILL_SECONDS = 120
+MIN_PROGRESS_SECONDS = 0.5  # Reset the inactivity timer after more than this much CPU time.
 
 COMPAT = "port/compat"    # the compiler layer's folder (test.py's --compat)
 _GAME_CXX = []            # the command for a game object, once it was asked for (game_cxx), by one thread at a time
@@ -89,8 +94,10 @@ def no_card_limit(env):
 
 
 def run_test_program(command, env, most=PROCESSOR_SECONDS, still=STILL_SECONDS):
-    """Run a test program. Return its output, its error output and its exit status, or "timeout" for a program that was
-    stopped at one of the limits above. Without /proc the clock limits it instead."""
+    """Run a test program and return (stdout, stderr, status).
+    The status is the exit code or "timeout" if the test reaches a limit.
+    Keep both output streams even after a timeout. Without /proc, use most
+    as the elapsed time limit in seconds and skip the inactivity check."""
     env = no_card_limit(env)
     with subprocess.Popen([str(word) for word in command], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           text=True, errors="replace", env=env) as program:
@@ -106,7 +113,7 @@ def run_test_program(command, env, most=PROCESSOR_SECONDS, still=STILL_SECONDS):
                 if used is None:
                     stop = now - started > most
                 else:
-                    if used - moved > 0.5:
+                    if used - moved > MIN_PROGRESS_SECONDS:
                         moved, moved_at = used, now
                     stop = used > most or now - moved_at > still
                 if stop:
@@ -119,9 +126,10 @@ def run_test_program(command, env, most=PROCESSOR_SECONDS, still=STILL_SECONDS):
 
 def game_cxx():
     """Return a copy of the compiler command for a game object, without the source file.
-    Use the probe's settings from port/link.py and replace -fsyntax-only with -O1.
-    If the --compat folder lacks string.h, put an empty header last on the include
-    path. <xtl.h> includes it, and some tests need its declaration of memcpy."""
+    Call port/probe.py with the game build settings and replace -fsyntax-only
+    with -O1. If the --compat folder lacks string.h, put an empty header last
+    on the include path so <xtl.h> can include it. Some tests need the memcpy
+    declaration from a real string.h. The empty header supplies no declarations."""
     with _GAME_CXX_LOCK:
         if not _GAME_CXX:
             sys.dont_write_bytecode = True
@@ -149,14 +157,19 @@ def nm_tool():
     sys.exit("test.py: no nm tool found")
 
 
+# nm marks global code, initialized data, zero-initialized data and read-only data with these letters.
+NM_DEFINITIONS = "TDBR"
+NM_UNDEFINED = "U"
+
+
 def symbols(obj, defined):
     p = subprocess.run([nm_tool(), obj], capture_output=True, text=True)
     out = []
     for line in p.stdout.splitlines():
         parts = line.split()
-        if defined and len(parts) == 3 and parts[1] in "TDBR":
+        if defined and len(parts) == 3 and parts[1] in NM_DEFINITIONS:
             out.append(parts[2])
-        elif not defined and len(parts) == 2 and parts[0] == "U":
+        elif not defined and len(parts) == 2 and parts[0] == NM_UNDEFINED:
             out.append(parts[1])
     return out
 
@@ -173,7 +186,7 @@ def build_device(log):
         if p.returncode != 0 or p.stderr.strip():
             print("device: %s: %s" % (src.name, "failed" if p.returncode else "warnings"))
             print(p.stderr.strip()[-3000:])
-            ok = ok and p.returncode == 0 and not p.stderr.strip()
+            ok = False
         objs.append(str(obj))
     return ok, objs
 
@@ -201,21 +214,29 @@ def runtime_cc():
                      [c for c in RUNTIME_CC if c not in ("-msse2", "-mfpmath=sse")])
 
 
+def compile_objects(jobs, objdir, label, log):
+    """Compile each (command, source, prefix) in order. Report the first failure and return None."""
+    objects = []
+    for cc, src, prefix in jobs:
+        name = str(src.relative_to(ROOT))
+        obj = objdir / (prefix + src.stem + ".o")
+        p = run(cc + ["-c", name, "-o", str(obj)], log)
+        if p.returncode != 0:
+            print("%s: %s failed" % (label, name))
+            print(p.stderr.strip()[-3000:])
+            return None
+        objects.append(str(obj))
+    return objects
+
+
 def build_runtime_files(log):
     """the runtime's files the device calls, as objects; None when one
     does not build"""
     objdir = OUT / "obj"
     objdir.mkdir(parents=True, exist_ok=True)
-    cc, objs = runtime_cc(), []
-    for name in RUNTIME_FILES:
-        obj = objdir / ("runtime_" + pathlib.Path(name).stem + ".o")
-        p = run(cc + ["-c", name, "-o", str(obj)], log)
-        if p.returncode != 0:
-            print("runtime: %s failed" % name)
-            print(p.stderr.strip()[-3000:])
-            return None
-        objs.append(str(obj))
-    return objs
+    cc = runtime_cc()
+    jobs = [(cc, ROOT / name, "runtime_") for name in RUNTIME_FILES]
+    return compile_objects(jobs, objdir, "runtime", log)
 
 
 def build_window_archive(log):
@@ -236,15 +257,9 @@ def build_window_archive(log):
     if not any(prefix == "window_" for _, _, prefix in jobs):
         print("window: no port/window C files")
         return None
-    objs = []
-    for cc, src, prefix in jobs:
-        obj = objdir / (prefix + src.stem + ".o")
-        p = run(cc + ["-c", str(src.relative_to(ROOT)), "-o", str(obj)], log)
-        if p.returncode != 0:
-            print("window: %s failed" % src.relative_to(ROOT))
-            print(p.stderr.strip()[-3000:])
-            return None
-        objs.append(str(obj))
+    objs = compile_objects(jobs, objdir, "window", log)
+    if objs is None:
+        return None
     archive = objdir / "window_and_runtime.a"
     if archive.exists():
         archive.unlink()
@@ -279,14 +294,15 @@ def run_test(test, objs, log, env=None, tag=None):
     return exe and run_built(exe, log, env, tag)
 
 
-def build_test(test, objs, log):
-    """builds and links one test program: its path, or None"""
+def compile_and_link_test(test, objs, log, compiler, tag="", *, require_clean=False):
+    """Build a test and return its executable path or None. Host tests also fail on compiler diagnostics."""
     src = GRAPHICS / test
-    obj = OUT / (src.stem + ".o")
-    exe = OUT / src.stem
-    p = run(game_cxx() + ["-I", str(OUT), "-c", str(src.relative_to(ROOT)), "-o", str(obj)], log)
-    if p.returncode != 0:
-        print("%s: the test did not compile" % test)
+    stem = src.stem + tag
+    obj = OUT / (stem + ".o")
+    exe = OUT / stem
+    p = run(compiler + ["-c", str(src.relative_to(ROOT)), "-o", str(obj)], log)
+    if p.returncode != 0 or (require_clean and p.stderr.strip()):
+        print("%s: the test did not compile%s" % (test, " cleanly" if require_clean else ""))
         print(p.stderr.strip()[-3000:])
         return None
     p = run(LINK + [str(obj)] + objs + LINK_LIBS + ["-o", str(exe)], log)
@@ -297,9 +313,24 @@ def build_test(test, objs, log):
     return exe
 
 
+def build_test(test, objs, log):
+    """builds and links one test program: its path, or None"""
+    return compile_and_link_test(test, objs, log, game_cxx() + ["-I", str(OUT)])
+
+
 # main() builds the Vulkan loader stand-in here. run_built uses it for Vulkan runs without their own
 # WATCH_LOG. Parallel runs share the run count and the list of reported rule violations.
 WATCHED = {"folder": None, "runs": 0, "faults": [], "lock": threading.Lock()}
+
+
+def test_result(output, status):
+    """Group checks by name in output order and record whether the test reached its done line."""
+    calls = {}
+    for line in output.splitlines():
+        m = re.match(r"^(PASS|FAIL) (\S+) (.*)$", line)
+        if m:
+            calls.setdefault(m.group(2), []).append((m.group(1), m.group(3)))
+    return {"calls": calls, "status": status, "done": "\ndone " in "\n" + output, "output": output}
 
 
 def run_built(exe, log, env=None, tag=None, shapes="0", words=()):
@@ -327,28 +358,13 @@ def run_built(exe, log, env=None, tag=None, shapes="0", words=()):
         with WATCHED["lock"]:
             WATCHED["faults"] += ["%s%s: %s" % (exe.name, " (%s)" % tag if tag else "", line) for line in faults]
     (OUT / (exe.name + ("-" + tag if tag else "") + ".out")).write_text(output)
-    calls = {}
-    for line in output.splitlines():
-        m = re.match(r"^(PASS|FAIL) (\S+) (.*)$", line)
-        if m:
-            calls.setdefault(m.group(2), []).append((m.group(1), m.group(3)))
-    return {"calls": calls, "status": status, "done": "\ndone " in "\n" + output, "output": output}
+    return test_result(output, status)
 
 
 def run_host_test(test, objs, log, tag=""):
     """builds, links and runs one host C test (HOST_TESTS); tag names another build of the device's"""
-    src = GRAPHICS / test
-    obj = OUT / (src.stem + tag + ".o")
-    exe = OUT / (src.stem + tag)
-    p = run(RUNTIME_CC + ["-c", str(src.relative_to(ROOT)), "-o", str(obj)], log)
-    if p.returncode != 0 or p.stderr.strip():
-        print("%s: the test did not compile cleanly" % test)
-        print(p.stderr.strip()[-3000:])
-        return None
-    p = run(LINK + [str(obj)] + objs + LINK_LIBS + ["-o", str(exe)], log)
-    if p.returncode != 0:
-        print("%s: the test did not link" % test)
-        print(p.stderr.strip()[-3000:])
+    exe = compile_and_link_test(test, objs, log, RUNTIME_CC, tag, require_clean=True)
+    if exe is None:
         return None
     env = dict(os.environ)
     env["HALO2_PORT_SHAPES"] = "0"
@@ -356,13 +372,8 @@ def run_host_test(test, objs, log, tag=""):
     env["CODE_TEST_FOLDER"] = str(OUT / ("code-host%s" % tag))
     output, errors, status = run_test_program([exe], env)
     log.append("$ %s\n%s%s" % (exe, output, errors))
-    (OUT / (src.stem + tag + ".out")).write_text(output)
-    calls = {}
-    for line in output.splitlines():
-        m = re.match(r"^(PASS|FAIL) (\S+) (.*)$", line)
-        if m:
-            calls.setdefault(m.group(2), []).append((m.group(1), m.group(3)))
-    return {"calls": calls, "status": status, "done": "\ndone " in "\n" + output, "output": output}
+    exe.with_name(exe.name + ".out").write_text(output)
+    return test_result(output, status)
 
 
 def picture_rows(path):
@@ -383,11 +394,15 @@ def picture_rows(path):
     return width, height, b"".join(reversed(rows))
 
 
+FNV1A_32_OFFSET_BASIS = 2166136261
+FNV1A_32_PRIME = 16777619
+
+
 def checksum(data):
     """frame_test.cpp's checksum of a frame's bytes"""
-    value = 2166136261
+    value = FNV1A_32_OFFSET_BASIS
     for byte in data:
-        value = ((value ^ byte) * 16777619) & 0xffffffff
+        value = ((value ^ byte) * FNV1A_32_PRIME) & 0xffffffff
     return value
 
 

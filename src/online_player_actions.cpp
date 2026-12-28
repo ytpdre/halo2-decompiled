@@ -12,6 +12,7 @@
 #include "player_slot_online_status.h"
 #include "online_tasks.h"
 #include "online_message_entries.h"
+#include "layout_checks.h"
 #include "online_task_screen.h"
 #include <string.h>
 #include "online_player_actions.h"
@@ -37,6 +38,11 @@
 #include "session_states.h"
 #include "online_player_status_texts.h"
 #include "xbox_live_message_send_screen.h"
+
+// The inbox stores the sender and time in 32-bit words. The service takes the same bytes as an
+// Xbox user ID (XUID) and a FILETIME. The sender's third word holds the guest number and other flags.
+CHECK_SIZE(s_message_sender_xuid, sizeof(XUID));
+CHECK_SIZE(s_message_sent_time, sizeof(FILETIME));
 
 // The selected player menu uses these dialogs.
 enum
@@ -71,8 +77,8 @@ void dialog_multiple_choice_show(long channel, long window_slot, word user_flags
 	long title, long count, long *string_ids);
 void __stdcall online_friend_join_game(XONLINE_FRIEND *friend_record, long controller_index, long mode);
 
-// Gets the selected player as a friend record: a copy of the selected record or, for a player outside the friends
-// list, a new one with only the ID and the gamertag.
+// Gets a friend record for the selected player. Copies an existing friend record or builds one
+// from a user record using only the ID and gamertag.
 static __forceinline void online_selection_get_friend(s_target_player_selection *selection, XONLINE_FRIEND *friend_record)
 {
 	switch (selection->type)
@@ -86,16 +92,17 @@ static __forceinline void online_selection_get_friend(s_target_player_selection 
 	}
 }
 
-/* Opens the screen on which the user writes a message to the selected player. */
+/* Opens the screen on which the user writes a message to the selected player.
+   The menu uses e_online_message_kind. For example, a plain message is 4 here and 1 in e_online_message_type. */
 // @retail 0x238e42
-void online_message_open_composer(long controller_index, long message_type)
+void online_message_open_composer(long controller_index, long message_kind)
 {
 	s_screen_parameters parameters;
 
 	parameters.unused0c = 0;
-	screen_parameters_initialize((s_screen_parameters *)&parameters, 0, 0, 1 << controller_index,
+	screen_parameters_initialize(&parameters, 0, 0, 1 << controller_index,
 		_window_channel_submenu, k_window_channel_shared_window, 0);
-	switch (message_type)
+	switch (message_kind)
 	{
 	case _online_message_kind_friend_request:
 		parameters.load = xbox_live_message_send_screen_load_friend_request;
@@ -123,7 +130,7 @@ void live_feedback_open_for_player(long controller_index)
 	s_screen_parameters parameters;
 
 	parameters.unused0c = 0;
-	screen_parameters_initialize((s_screen_parameters *)&parameters, 0, 0, 1 << controller_index,
+	screen_parameters_initialize(&parameters, 0, 0, 1 << controller_index,
 		_window_channel_submenu, k_window_channel_shared_window, (long)live_feedback_dialog_load_player);
 	parameters.load(&parameters);
 }
@@ -135,20 +142,22 @@ void live_feedback_open_for_message(long controller_index)
 	s_screen_parameters parameters;
 
 	parameters.unused0c = 0;
-	screen_parameters_initialize((s_screen_parameters *)&parameters, 0, 0, 1 << controller_index,
+	screen_parameters_initialize(&parameters, 0, 0, 1 << controller_index,
 		_window_channel_submenu, k_window_channel_shared_window, (long)live_feedback_dialog_load_message);
 	parameters.load(&parameters);
 }
 
 /* Declines the selected player's game invitation, using the message and session id. If either is missing, only an
-   online friend with an invitation on record can receive a reply. */
+   online friend with an invitation on record can receive a reply.
+   When replying from a message, the inbox entry supplies a signed title ID. Its two time words
+   occupy the same bytes as times.sent_time in the message screen's s_online_message_view. */
 // @retail 0x23902b
 void __stdcall online_message_decline_game_invite(void *message, long controller_index, unsigned __int64 session_id)
 {
 	s_online_message_entry *invite = (s_online_message_entry *)message;
 	s_target_player_selection selection;
 
-	window_manager_get_target_player((s_target_player_selection *)&selection);
+	window_manager_get_target_player(&selection);
 	switch (selection.type)
 	{
 	case _target_player_user:
@@ -186,14 +195,15 @@ void __stdcall online_message_decline_game_invite(void *message, long controller
 	}
 }
 
-/* Invites the selected player to the current game, even if the player is outside the friends list.
-   Requires a live party session with a listing ID. */
+/* Takes back the selected player's invitation to the current game, even if the player is outside the friends list.
+   While connected, online_friends_cancel_game_invite needs a live party with a listing ID or it dereferences
+   a null pointer. Offline it sends nothing. */
 // @retail 0x2390f8
-void online_player_send_game_invite(long controller_index)
+void online_player_cancel_game_invite(long controller_index)
 {
 	s_target_player_selection selection;
 
-	window_manager_get_target_player((s_target_player_selection *)&selection);
+	window_manager_get_target_player(&selection);
 	switch (selection.type)
 	{
 	case _target_player_user:
@@ -207,7 +217,7 @@ void online_player_send_game_invite(long controller_index)
 		break;
 	}
 	}
-	online_friends_game_invite(controller_index, &selection.friend_record);
+	online_friends_cancel_game_invite(controller_index, &selection.friend_record);
 }
 
 // Accepts the selected player's friend request.
@@ -217,7 +227,7 @@ void online_friend_request_accept(long controller_index)
 	s_target_player_selection selection;
 	XONLINE_FRIEND friend_record;
 
-	window_manager_get_target_player((s_target_player_selection *)&selection);
+	window_manager_get_target_player(&selection);
 	online_selection_get_friend(&selection, &friend_record);
 	online_friends_answer_request(controller_index, &friend_record, _friend_request_answer_yes);
 }
@@ -229,7 +239,7 @@ void online_friend_request_decline(long controller_index)
 	s_target_player_selection selection;
 	XONLINE_FRIEND friend_record;
 
-	window_manager_get_target_player((s_target_player_selection *)&selection);
+	window_manager_get_target_player(&selection);
 	online_selection_get_friend(&selection, &friend_record);
 	online_friends_answer_request(controller_index, &friend_record, _friend_request_answer_no);
 }
@@ -241,7 +251,7 @@ void online_friend_request_block(long controller_index)
 	s_target_player_selection selection;
 	XONLINE_FRIEND friend_record;
 
-	window_manager_get_target_player((s_target_player_selection *)&selection);
+	window_manager_get_target_player(&selection);
 	online_selection_get_friend(&selection, &friend_record);
 	online_friends_answer_request(controller_index, &friend_record, _friend_request_answer_block);
 }
@@ -253,7 +263,7 @@ void online_friend_request_cancel(long controller_index)
 	s_target_player_selection selection;
 	XONLINE_FRIEND friend_record;
 
-	window_manager_get_target_player((s_target_player_selection *)&selection);
+	window_manager_get_target_player(&selection);
 	online_selection_get_friend(&selection, &friend_record);
 	online_friends_remove(controller_index, &friend_record);
 }
@@ -281,7 +291,7 @@ bool __stdcall dialog_callback_leave_squad(long controller_index, long answer)
 {
 	s_target_player_selection selection;
 
-	window_manager_get_target_player((s_target_player_selection *)&selection);
+	window_manager_get_target_player(&selection);
 	switch ((short)answer)
 	{
 	case _answer_leave_squad_yes:
@@ -311,7 +321,7 @@ bool __stdcall dialog_callback_leader_join_choice(long controller_index, long an
 {
 	s_target_player_selection selection;
 
-	window_manager_get_target_player((s_target_player_selection *)&selection);
+	window_manager_get_target_player(&selection);
 	switch ((short)answer)
 	{
 	case _answer_leader_joins_with_squad:
@@ -342,17 +352,19 @@ void online_friend_prompt_squad_leader(long controller_index)
    should_join_friend the join resumes after the choice. */
 struct s_squad_leader_screen_view
 {
-	byte screen_and_list_rows[0x898];
+	// Four visible rows follow the list base in c_potential_squad_leader_player_list.
+	byte screen_and_list_rows[sizeof(c_ui_screen) + sizeof(c_ui_item_list) + 4 * sizeof(c_ui_list_entry)];
 	bool should_join_friend;
 };
+CHECK_OFFSET(s_squad_leader_screen_view, should_join_friend, 0x898);
 
 /* A squad choice pauses the join. A notice that joining is unavailable ends the attempt. */
 enum e_join_prompt
 {
 	_join_prompt_none,
 	_join_prompt_unavailable,	/* joining is not possible during matchmaking and a match */
-	_join_prompt_squad_choice,	/* the user is in another's squad and is asked whether to leave it */
-	_join_prompt_session_choice	/* the user leads a squad and is asked what happens to it */
+	_join_prompt_leave_squad,	/* the user is in another's squad and is asked whether to leave it */
+	_join_prompt_leader_choice	/* the user leads a squad and is asked what happens to it */
 };
 
 // Starts or resumes joining a friend's game. For a squad spread across several machines, the join mode
@@ -369,7 +381,8 @@ void __stdcall online_friend_join_game(XONLINE_FRIEND *friend_record, long contr
 	long join_type = _pending_join_alone;
 	e_join_prompt prompt = _join_prompt_none;
 
-	// An invitation cannot be used once the friend goes offline.
+	// The record must mark the player online for either a direct join or an invitation.
+	// An invitation from a player selected by user record sets this flag when it builds the friend record.
 	if (!(flags & k_friend_is_online_flag))
 	{
 		dialog_ok_show(_window_channel_dialog, _dialog_join_host_not_found, k_window_channel_shared_window,
@@ -395,7 +408,7 @@ void __stdcall online_friend_join_game(XONLINE_FRIEND *friend_record, long contr
 					join_type = _pending_join_leave_squad;
 					goto leave;
 				}
-				prompt = _join_prompt_squad_choice;
+				prompt = _join_prompt_leave_squad;
 			}
 		}
 		else if (machine_count > 1)
@@ -423,7 +436,7 @@ void __stdcall online_friend_join_game(XONLINE_FRIEND *friend_record, long contr
 			}
 			else
 			{
-				prompt = _join_prompt_session_choice;
+				prompt = _join_prompt_leader_choice;
 			}
 		}
 		break;
@@ -442,19 +455,19 @@ void __stdcall online_friend_join_game(XONLINE_FRIEND *friend_record, long contr
 		online_friend_show_join_unavailable(controller_index);
 		return;
 	}
-	if (prompt == _join_prompt_squad_choice)
+	if (prompt == _join_prompt_leave_squad)
 	{
 		online_friend_prompt_leave_squad(controller_index);
 		return;
 	}
-	if (prompt == _join_prompt_session_choice)
+	if (prompt == _join_prompt_leader_choice)
 	{
 		online_friend_prompt_squad_leader(controller_index);
 		return;
 	}
 
 	// Answer any outstanding invitation even if the friend is in another title.
-	bool join_pending = g_window_manager.target_player.join_pending;
+	bool report_direct_join = g_window_manager.target_player.report_direct_join;
 
 	if (flags & k_friend_received_game_invite_flags)
 	{
@@ -464,9 +477,9 @@ void __stdcall online_friend_join_game(XONLINE_FRIEND *friend_record, long contr
 	// Report a direct join to the service even when this game cannot follow the friend.
 	if (!in_this_title)
 	{
-		if (join_pending)
+		if (report_direct_join)
 		{
-			g_window_manager.target_player.join_pending = false;
+			g_window_manager.target_player.report_direct_join = false;
 			XOnlineFriendsJoinGame(controller_index, friend_record);
 		}
 		online_friend_show_other_title(controller_index);
@@ -507,18 +520,19 @@ void __stdcall online_friend_join_game(XONLINE_FRIEND *friend_record, long contr
 	}
 }
 
-/* Starts joining the selected friend with an e_friend_join_mode. Marks the join as direct, so the online service gets
-   a join request even if the friend is playing another title. In that case the game shows a notice and skips the
-   lobby join. */
+/* Starts joining the selected friend with an e_friend_join_mode. Marks the join as direct.
+   If the friend is playing another title and the join passes the session checks and any squad
+   prompts, the game reports the direct join to the service. It then shows a notice and skips
+   the lobby join. */
 // @retail 0x238eb5
 void __stdcall online_friend_join_with_mode(long controller_index, long mode)
 {
 	s_target_player_selection selection;
 
-	window_manager_get_target_player((s_target_player_selection *)&selection);
+	window_manager_get_target_player(&selection);
 	if (selection.type == _target_player_friend)
 	{
-		g_window_manager.target_player.join_pending = true;
+		g_window_manager.target_player.report_direct_join = true;
 		online_friend_join_game(&selection.friend_record, controller_index, mode);
 	}
 }
@@ -530,17 +544,19 @@ void __stdcall online_friend_join_selected(long controller_index)
 	online_friend_join_with_mode(controller_index, _friend_join_ask);
 }
 
-/* Starts joining the game that the selected player's message invites to. For a player outside the friends list the
-   game accepts the invitation and builds a friend record, and gives up without both a message and a session id. For a
-   friend, the existing record supplies the join target if either is missing. */
+/* Starts joining the game in the selected player's invitation. If the selection holds a user record,
+   the game needs both a message and a nonzero session ID to build a friend record and accept the invitation.
+   If the selection already holds a friend record, that record supplies the join target when either is missing.
+   The inbox stores the two halves of the invitation time in FILETIME order.
+   The service takes the session ID as eight bytes, written here in one 64-bit store. */
 // @retail 0x238f3f
 void __stdcall online_message_join_invited_game(long controller_index, void *message, unsigned __int64 session_id)
 {
 	s_target_player_selection selection;
 	s_online_message_entry *invite;
 
-	g_window_manager.target_player.join_pending = false;
-	window_manager_get_target_player((s_target_player_selection *)&selection);
+	g_window_manager.target_player.report_direct_join = false;
+	window_manager_get_target_player(&selection);
 	switch (selection.type)
 	{
 	case _target_player_user:
@@ -564,7 +580,7 @@ void __stdcall online_message_join_invited_game(long controller_index, void *mes
 		online_game_invite_answer(controller_index, &selection.friend_record,
 			_game_invite_answer_yes);
 		selection.friend_record.dwFriendState = XONLINE_FRIENDSTATE_FLAG_ONLINE;
-		window_manager_set_target_player((s_target_player_selection *)&selection, _target_player_clan_forget);
+		window_manager_set_target_player(&selection, _target_player_clan_forget);
 		break;
 	}
 	}
@@ -574,7 +590,7 @@ void __stdcall online_message_join_invited_game(long controller_index, void *mes
 		*(unsigned __int64 *)&selection.friend_record.sessionID = session_id;
 		selection.friend_record.dwTitleID = invite->title_id;
 		selection.friend_record.gameinviteTime = *(FILETIME *)&invite->sent_time;
-		window_manager_set_target_player((s_target_player_selection *)&selection, _target_player_clan_forget);
+		window_manager_set_target_player(&selection, _target_player_clan_forget);
 	}
 	online_friend_join_game(&selection.friend_record, controller_index, _friend_join_ask);
 }
@@ -671,7 +687,8 @@ bool online_squad_can_form(long controller_index)
 
 long online_team_member_set_rank(long controller_index, XUID const *team, XONLINE_TEAM_MEMBER const *member);
 
-/* Gives the user id of the selected player, or null if nothing is selected. */
+/* Returns a pointer to the selected player's Xbox user ID (XUID).
+   Returns NULL for a typed gamertag or no selection. */
 static inline XUID const *online_selection_get_xuid(s_target_player_selection const *selection)
 {
 	XUID const *result = NULL;
@@ -698,13 +715,15 @@ void online_messages_delete_from_selection(long controller_index)
 	XUID const *sender;
 	s_online_message_entry *entry;
 
-	window_manager_get_target_player((s_target_player_selection *)&selection);
+	window_manager_get_target_player(&selection);
 	sender = online_selection_get_xuid(&selection);
 	online_messages_enumerate(controller_index, entries, &count);
 	for (entry = entries; count != 0; count--, entry++)
 	{
 		XUID const *entry_sender = NULL;
 
+		// The inbox stores both halves of the account ID and the flags in XUID order.
+		// Deletion needs the guest number in those flags too.
 		if (entry)
 			entry_sender = (XUID const *)&entry->sender;
 
@@ -723,10 +742,10 @@ bool __stdcall dialog_callback_remove_friend(long controller_index)
 	s_target_player_selection selection;
 	XONLINE_FRIEND friend_record;
 
-	window_manager_get_target_player((s_target_player_selection *)&selection);
+	window_manager_get_target_player(&selection);
 	online_selection_get_friend(&selection, &friend_record);
 	// The game reads the selection again but removes the friend from the first copy.
-	window_manager_get_target_player((s_target_player_selection *)&selection);
+	window_manager_get_target_player(&selection);
 	online_friends_remove(controller_index, &friend_record);
 	online_messages_delete_from_selection(controller_index);
 	return true;
@@ -783,9 +802,10 @@ void clan_leave_for_invitation(long controller_index)
 	XONLINE_USER user;
 	s_local_clan_info current_clan;
 
+	// The slot getter takes a dword pointer and copies one XONLINE_USER.
 	player_slot_get_online_user(controller_index, (dword *)&user);
 	if (user.xuid.qwUserID && user.szGamertag[0] &&
-		player_slot_get_clan(controller_index, (s_local_clan_info *)&current_clan) && current_clan.xuid.qwUserID)
+		player_slot_get_clan(controller_index, &current_clan) && current_clan.xuid.qwUserID)
 	{
 		long task_index;
 
@@ -859,14 +879,14 @@ void clan_invite_begin_acceptance(long controller_index)
 // @retail 0x2399da
 bool __stdcall dialog_callback_promote_clan_leader(long controller_index)
 {
-	// The selection supplies the member. The controller slot supplies the clan ID.
+	// The selection stores the member as a block of words. The controller slot supplies the clan ID.
 	s_target_clan_words selected_team;
 	s_local_clan_info team;
 	XONLINE_TEAM_MEMBER member;
 	long task_index;
 
 	window_manager_get_target_clan(&selected_team, (s_target_clan_member_words *)&member);
-	player_slot_get_clan(controller_index, (s_local_clan_info *)&team);
+	player_slot_get_clan(controller_index, &team);
 	member.TeamMemberProperties.dwPrivileges = _clan_rank_leader;
 	task_index = online_team_member_set_rank(controller_index, &team.xuid, &member);
 	if (task_index != NONE)
@@ -893,20 +913,20 @@ void __stdcall clan_member_change_rank(long controller_index, long rank)
 	bool on_clan_members_list;
 	dword friend_flags;
 	DWORD title_id;
-	bool in_session;
+	bool has_listed_session_id;
 	bool has_member_record;
 	bool invitation_pending;
 
 	// Read the selected player and check for an unanswered invitation from this clan.
 	if (local_clan_get(&team))
 	{
-		window_manager_get_target_player((s_target_player_selection *)&selection);
+		window_manager_get_target_player(&selection);
 		selected_xuid = online_selection_get_xuid(&selection);
-		gamertag = window_manager_get_target_gamertag((s_target_player_selection *)&selection);
+		gamertag = window_manager_get_target_gamertag(&selection);
 		window_manager_get_target_clan(&selected_team, (s_target_clan_member_words *)&member);
 		has_member_record = member.xuidTeamMember.qwUserID != 0;
 		friends_lists_get_user(selected_xuid, &on_friends_list, &on_clan_members_list, &friend_flags,
-			&title_id, &in_session, NULL);
+			&title_id, &has_listed_session_id, NULL);
 		invitation_pending = (bool)((friend_flags >> _friend_flag_sent_clan_invite_bit) & 1);
 
 		if (has_member_record)

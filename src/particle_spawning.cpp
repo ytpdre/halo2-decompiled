@@ -26,21 +26,11 @@
 #define k_particle_disc_probe_height 1.f
 #define k_particle_birth_material 0
 
-#if GAME_BUILD
-/* The PC version works in double precision here, because the original keeps the number in a wider register
-   until it is cut to a word. */
-typedef double t_particle_random_fraction;
-PRIVATE __forceinline void particle_spawn_random_fraction(dword *seed, double &fraction)
-{
-	fraction = (double)_random(seed, 0, 0) * (1.f / k_random_word_maximum_real);
-}
-#else
-typedef real t_particle_random_fraction;
+// Advances the seed and writes the random fraction used to make a particle's 16-bit seed.
 PRIVATE __forceinline void particle_spawn_random_fraction(dword *seed, real &fraction)
 {
 	fraction = random_next_real(seed, 0, 0);
 }
-#endif
 
 // Adds a particle to the emitter at the given point and creates the systems that are attached to it, which get the
 // particle's lifetime. The particle moves along the given velocity with the speed that the system's first emitter
@@ -65,7 +55,7 @@ void particle_emitter_spawn_at_point(s_particle_emitter_datum *emitter, s_partic
 		added_particle->normalized_age = 0.f;
 
 		// Each particle keeps the same four random seeds throughout its lifetime.
-		t_particle_random_fraction random_fraction;
+		real random_fraction;
 		particle_spawn_random_fraction(&g_random_seeds->seed, random_fraction);
 		added_particle->horizontal_flip_seed = (word)real_truncate(random_fraction * k_random_word_maximum_real);
 		particle_spawn_random_fraction(&g_random_seeds->seed, random_fraction);
@@ -145,7 +135,7 @@ void particle_location_emit_particle(s_particle_location_datum *location, s_part
 			system, position, velocity, system->color, inputs);
 }
 
-// Where the moving emitter was at the birth of a particle, and the age that the particle's system had then
+// Holds the emitter's position at birth and the normalized system age shared by all births in this step.
 struct s_particle_blend_sample
 {
 	point3f emitter_position;
@@ -187,7 +177,7 @@ void particle_emitter_spawn_from_shape(s_particle_system_datum *emitting_system,
 		added_particle->normalized_age = 0.f;
 
 		// Each particle keeps the same four random seeds throughout its lifetime.
-		t_particle_random_fraction random_fraction;
+		real random_fraction;
 		particle_spawn_random_fraction(&g_random_seeds->seed, random_fraction);
 		added_particle->horizontal_flip_seed = (word)real_truncate(random_fraction * k_random_word_maximum_real);
 		particle_spawn_random_fraction(&g_random_seeds->seed, random_fraction);
@@ -239,6 +229,7 @@ void particle_emitter_spawn_from_shape(s_particle_system_datum *emitting_system,
 			blend_sample.emitter_position.y += emitter->position.y * step_fraction;
 			blend_sample.emitter_position.z = emitter->previous_position.z * previous_position_weight;
 			blend_sample.emitter_position.z += emitter->position.z * step_fraction;
+			// Until the emitter position is added, the particle position is an offset vector.
 			matrix3x3_apply_to_vector(&emitter->rotation, (vector3f *)&added_particle->position,
 				(vector3f *)&added_particle->position);
 			added_particle->position.x = blend_sample.emitter_position.x + added_particle->position.x;
@@ -302,7 +293,7 @@ void particle_emitter_spawn_from_shape(s_particle_system_datum *emitting_system,
 				// reads the first field of the tag instance, s_tag_instance::group_tag.
 				long system_tag_index = system_definition->tag_index;
 				c_particle_tag_interface *parent_interface = 0;
-				byte const *tag_group_bytes = (byte const *)&g_tag_instances[(short)system_tag_index];
+				byte const *tag_group_bytes = (byte const *)&g_tag_instances[(short)system_tag_index].group_tag;
 				byte const *const &tag_group_reference = tag_group_bytes;
 				switch (*(dword const *)tag_group_reference)
 				{

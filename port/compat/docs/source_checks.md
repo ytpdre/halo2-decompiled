@@ -13,8 +13,8 @@ An `__assume` of anything else is tested only in a game that [`port/checks`](../
 false one is a finding.
 
 Look into each new `__assume(0) reached` line. The next statement may use a value no case set.
-Check which case the console program runs. For examples of how to write that choice under
-`GAME_BUILD`, see `src/light_projection_constants.cpp` and `src/light_shadow_constants.cpp`.
+Check which case the console program runs. `LIGHT_DEPTH_MODE` in `include/render_pass_states.h` is an
+example of how to write that choice.
 
 ## Parameters that carry more than their type
 
@@ -46,6 +46,10 @@ names calls that differ in argument count, width or calling convention. Add `--l
 see every reported call. A call is reported once for each pair of call site and function.
 Look in `types.log` itself for float conversions.
 
+A program with these checks leaves out the [float rounding step](float_rounding.md), so the last digits of its
+numbers are not those of the player's program. Give it a tag of its own: a comparison with the console's results
+(`console_code_test.py`) or a network game needs a program without the checks.
+
 | Check | What it reports |
 | --- | --- |
 | `bool` (in `1`) | a bool that holds neither 0 nor 1. The console tests the whole byte; clang may test the lowest bit alone, and always does without optimisation |
@@ -53,8 +57,8 @@ Look in `types.log` itself for float conversions.
 | `float` | a float too large for a whole number, where the two turn it into different ones |
 | `stack` | a write past a function's variables. What was overwritten is not known, so the program stops |
 
-Where a `bool` holds a number, the game build may need the whole byte. For example,
-`include/damage_event.h` uses a `byte` under `GAME_BUILD` to keep the damage kind and both flags.
+Where a `bool` holds a number, the PC version may need the whole byte, such as a kind of damage with two
+flags. `t_whole_byte` in `include/whole_byte.h` is for that.
 
 ## Waits on plain memory
 

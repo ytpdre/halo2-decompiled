@@ -2,7 +2,9 @@
    Start with e_session_manager_state for the ten states and c_session_state for what they share.
    session_owner_update in session_state_machine.cpp runs the states.
    The joining state moves this machine or its party to another session.
-   The owner's c_session_client handles requests from other parties to join a match. */
+   The owner's c_session_client handles requests from other parties to join a match.
+   For matchmaking, start with c_session_state_matchmaking for the search and its timers.
+   s_matchmaking_setup holds the roster and playlist settings used to find or host a match. */
 
 #ifndef SESSION_STATES_H
 #define SESSION_STATES_H
@@ -38,7 +40,7 @@ enum e_matchmaking_status
 {
 	_matchmaking_status_none,              /* the lobby has cleared the last one */
 	_matchmaking_status_inactive,          /* not looking for a match, also after an end without a reason */
-	_matchmaking_status_match_started,
+	_matchmaking_status_match_started,     /* matchmaking succeeded, even if the match is starting or already over */
 	_matchmaking_status_running,
 	_matchmaking_status_stopped,           /* a member asked for it */
 	_matchmaking_status_map_copy_failed,
@@ -83,7 +85,7 @@ enum e_joining_state_result
 	_session_join_result_closed,
 	_session_join_result_other_version,
 	_session_join_result_other_network,     /* a System Link game while online, or the reverse */
-	_session_join_result_in_match = 12,     /* the target looks for a match or plays one */
+	_session_join_result_in_match = 12,     /* the target looks for a match, starts one or plays one */
 	_session_join_result_target_joining = 13,
 	_session_join_result_not_leader = 14,
 	_session_join_result_wrong_state = 15,  /* can join only from none, pre-game, post-game or post-match */
@@ -93,7 +95,7 @@ enum e_joining_state_result
 /* What a session client does with requests to reserve places in the match. */
 enum e_session_client_mode
 {
-	_session_client_mode_hold,
+	_session_client_mode_hold,             /* requests wait in the queue */
 	_session_client_mode_refuse,
 	_session_client_mode_admit             /* the best parties first */
 };
@@ -106,10 +108,12 @@ enum
 };
 
 struct s_matchmaking_ratings;
-struct s_game_variant_type_view;
+struct s_game_variant;
 
 /* The session manager owns three sessions. A successful join swaps party_session and joining_session.
-   s_session_owner_view in party_and_match_sessions.h also shows the state table and update flags. */
+   s_session_owner_view in party_and_match_sessions.h names the fields in two blocks here.
+   The first block holds the current state, the state table and the session list.
+   The second holds the sender, the channel monitor and the flags for changing and updating states. */
 struct s_session_owner
 {
 	/* Start without a session. Each state registers itself in the empty table. */
@@ -117,12 +121,12 @@ struct s_session_owner
 		c_network_game_session *party_session, c_network_game_session *joining_session,
 		c_network_game_session *match_session, void *client);
 
-	byte unknown00[0x30];
+	byte state_table_and_session_list[0x30];
 	c_network_game_session *party_session;
 	c_network_game_session *joining_session;
 	c_network_game_session *match_session;
 	class c_session_client *client;
-	byte unknown40[0x4a - 0x40];
+	byte sender_monitor_and_update_flags[0x4a - 0x40];
 	byte state_change_pending;
 	byte unknown4b;
 	long requested_state; /* e_session_manager_state, used only while a change is pending. */
@@ -151,14 +155,16 @@ public:
 	/* Queue a valid request with its reply address. Ignore repeats and refuse conflicting reservations. */
 	virtual void session_client_receive_join_request(long address, s_session_join_request *request);
 
-	/* Release a departing party's reservations while the host admits parties in the lobby.
-	   Keep our own party's reservations. */
+	/* Remove a departing machine's party from the match while the host admits parties in the lobby.
+	   Leave our own party alone. Skip removal if the session is leaving, disbanding or set to leave
+	   after a host handoff. Otherwise release the reservations and remove the roster entry.
+	   Remove the party's other machines too unless the session is changing hosts. */
 	virtual void session_client_member_left(const s_session_id *id);
 
 	/* Refuse all waiting requests. */
 	virtual void session_client_session_closed();
 
-	/* True if the XUID at user_address appears on the live match's roster. */
+	/* True if the online user ID (XUID) at user_address appears on the live match's roster. */
 	virtual bool session_client_player_may_join(long user_address);
 
 	/* Return true if the match is live, its hopper exists and the requested minimum level
@@ -194,8 +200,9 @@ public:
 	   A disconnect in either session ends both. */
 	bool leave_ended_sessions();
 
-	/* Launch the party's game and save its ID on success. On failure the host returns to the lobby and peers
-	   leave. The ID goes into the fields of c_session_state_in_game, so only that state may call this. */
+	/* Launch the party's game and save its ID on success.
+	   If the launch fails on this machine, return the party to the lobby if hosting or leave it otherwise.
+	   The ID goes into the fields of c_session_state_in_game, so only that state may call this. */
 	void session_state_launch_game(c_network_game_session *session);
 
 	long index;                     /* an e_session_manager_state */
@@ -265,7 +272,7 @@ public:
 	class c_session_state_matchmaking *matchmaking;
 	long countdown_tick_time; /* Network time in ms at the last change. */
 	long last_countdown_seconds; /* NONE while idle. */
-	long unknown1c; /* Cleared on entry and never read. */
+	long unused_pre_game_value; /* Cleared on entry and never read. */
 };
 
 /* The party can search for a match or host one. Timers and durations here use milliseconds
@@ -300,17 +307,20 @@ public:
 	long transfer_start_time;
 	long extra_gather_time;         /* Added to the gathering time, can be negative. */
 	long status;                    /* an e_matchmaking_status */
-	/* The search runs from here to selected_session (s_session_search, src/online_session_search.cpp). */
+	/* The search record starts at is_search_active and ends with seen_session_ids.
+	   See s_session_search in src/online_session_search.cpp. The chosen session follows it. */
 	byte is_search_active;
 	byte unknown97d[3];
-	dword search_start_tick;
+	dword query_start_time;        /* Reset for each query that starts successfully. */
 	long search_state;              /* an e_session_search_state */
-	/* The number of results so far, then what the party and its hopper ask for (total_result_count to language) */
+	/* The result count from earlier queries, then the party's and hopper's search criteria.
+	   These fields run from total_result_count through language in s_session_search. */
 	byte search_criteria[0x9ec - 0x988];
 	long online_query_index; /* The query and both probe handles are NONE when idle. */
 	long quality_probe_index;
 	long initial_probe_index;
-	long qos_counts[2]; /* Hosts that each probe asked. */
+	long qos_counts[2]; /* Hosts queried by each quality of service probe. Entry 0 counts latency probes
+	                       and entry 1 counts initial reply probes. A host must reply before the latency probe. */
 	long result_count;
 	long result_buffer_size;
 	long search_results; /* Addresses of the current and previous result buffers. */
@@ -328,7 +338,7 @@ public:
 	long unused_hosting_value;      /* cleared when hosting begins and never read */
 	byte is_timing_search;
 	byte unknowna79[3];
-	long search_start_time;
+	long search_start_time;        /* Start of the whole search attempt. */
 	long hosting_attempt_count;
 	long hosting_success_count;
 	long successful_hosting_time;
@@ -337,16 +347,21 @@ public:
 	long successful_search_time;
 };
 
-/* The start of c_session_state_matchmaking, including the setup. matchmaking_setup_search saves the roster and
-   matchmaking_update_player_levels adds levels and ratings in its order, with NONE for guests. */
+/* This record starts at the same address as c_session_state_matchmaking.
+   The first 0x18 bytes cover the base state, was_host_on_enter and the first word of setup_words,
+   which holds is_setup_done. The playlist index follows that word.
+   matchmaking_setup_search saves the roster. matchmaking_update_player_levels adds levels and
+   ratings in roster order, with NONE for guests. */
 struct s_matchmaking_setup
 {
-	byte unknown00[0x18];
+	byte state_and_setup_flag[0x18];
 	long hopper_index;
 	byte hopper_definition[sizeof(s_matchmaking_hopper)];
-	/* The s_session_summary starts at its parties and ends just before player_limit.
+	/* The s_session_summary starts at party_list and ends just before player_limit.
+	   It begins with the party count, session IDs, clan IDs and join times.
+	   A party can include several machines.
 	   The player fields stay separate to match the original's code for hosting a match. */
-	byte machines[offsetof(s_session_summary, player_count)];
+	byte party_list[offsetof(s_session_summary, player_count)];
 	long player_count;
 	XUID player_users[MAXIMUM_PLAYERS_PER_SESSION];
 	long hopper_levels[MAXIMUM_PLAYERS_PER_SESSION];
@@ -365,11 +380,11 @@ struct s_matchmaking_setup
 	long average_level;
 };
 CHECK_OFFSET(s_matchmaking_setup, hopper_definition, 0x1c);
-CHECK_OFFSET(s_matchmaking_setup, machines, 0x630);
+CHECK_OFFSET(s_matchmaking_setup, party_list, 0x630);
 CHECK_OFFSET(s_matchmaking_setup, player_count, 0x7b4);
 CHECK_OFFSET(s_matchmaking_setup, hopper_levels, 0x878);
 CHECK_OFFSET(s_matchmaking_setup, player_limit, 0x938);
-CHECK_LAYOUT(offsetof(s_matchmaking_setup, player_limit) - offsetof(s_matchmaking_setup, machines) == sizeof(s_session_summary));
+CHECK_LAYOUT(offsetof(s_matchmaking_setup, player_limit) - offsetof(s_matchmaking_setup, party_list) == sizeof(s_session_summary));
 CHECK_OFFSET(s_matchmaking_setup, host_downstream_bandwidth, 0x94c);
 CHECK_OFFSET(s_matchmaking_setup, has_all_levels, 0x954);
 CHECK_SIZE(s_matchmaking_setup, 0x964);
@@ -416,12 +431,16 @@ public:
 	/* Record a failure if the manager is busy or this machine cannot lead the party. */
 	void session_state_joining_check_allowed();
 
-	/* Copy the XONLINE_FRIEND at target and look up its sessionID. can_join_private allows private slots.
-	   Both ways to join take up to four local XUIDs in users. */
+	/* Request a join by copying the XONLINE_FRIEND at target and saving the local users.
+	   The joining state looks up the friend's sessionID on a later update.
+	   can_join_private allows private slots. Both ways to join take up to four local XUIDs in users. */
 	void session_state_joining_begin_by_id(bool can_join_private, const void *target,
 		long user_count, const void *users);
 
-	/* Check the build, network, available places and whether the target is itself changing sessions. */
+	/* Check whether this machine can join the target and record any failure in join_result.
+	   Check the build, network and available places for the local users.
+	   If the target is joining another session, looking for a match, starting one or playing one,
+	   that reason replaces any earlier failure. */
 	void session_state_joining_check_description(const struct s_session_description *description, long user_count);
 
 	/* Start joining the session described by a browser result. The result supplies the
@@ -429,13 +448,17 @@ public:
 	void session_state_joining_begin_with_description(const struct s_session_description *description,
 		long user_count, const void *users);
 
-	/* s_session_state_joining_view names the rest of this block. */
+	/* s_session_state_joining_view in party_and_match_sessions.h names the rest of this block.
+	   The first block holds the private slot permission, target, destination, local users,
+	   last send time and the flag that says the party has started to join.
+	   The second includes the last cancellation time and the handles for the lookup and host probe. */
 	byte needs_target_lookup;
-	byte unknown11[0xe9 - 0x11];
+	byte join_target_users_and_transfer[0xe9 - 0x11];
 	bool is_cancel_requested;
-	byte unknownea[0xf8 - 0xea];
+	byte cancel_time_and_lookup_handles[0xf8 - 0xea];
 	byte is_target_ready;
-	byte unknownf9[3];
+	bool has_started_connection;
+	byte unknownfa[2];
 	long party_transfer_start_time; /* Network time in ms when the host signalled the move. */
 	long party_ready_time; /* Network time in ms when the party reached the target. */
 	long join_result;               /* an e_joining_state_result */
@@ -476,7 +499,7 @@ bool network_session_local_is_leader(c_network_game_session *session);
 
 /* Close the matchmaking query and probes and release the result buffers.
    Pass the address of is_search_active, the start of the search record. */
-void __stdcall session_search_stop(byte *search_or_size);
+void __stdcall session_search_stop(byte *search_record);
 
 /* Look up the host and probe it for a session description. */
 void session_state_joining_update_lookup(c_session_state_joining *self);
@@ -502,7 +525,8 @@ static inline bool session_state_is_live(c_network_game_session *session)
 	return result;
 }
 
-/* The host's roster is available only in a live session with a summary. Otherwise this returns null.
+/* Return a pointer to the host's published roster summary, or null if the session is not live
+   or has no summary. The summary includes players with reservations who have yet to arrive.
    matchmaking_update_gathering calls c_network_game_session::get_roster_summary for the same lookup. */
 static inline byte *session_get_roster_summary(c_network_game_session *session)
 {
@@ -529,8 +553,8 @@ void simulation_halt();
 /* True if every machine in the match has registered for the online round. */
 bool __fastcall matchmaking_is_round_registered(c_session_state_matchmaking *state);
 
-/* This machine registers for the round the match host announces. If the host clears the round ID, the
-   current round ends early without statistics. */
+/* Start registration on this machine for the round the match host announces.
+   If the host clears the round ID, request an early end to any active round without statistics. */
 void __fastcall matchmaking_update_round_registration(c_session_state_matchmaking *state);
 
 /* The party host copies the roster and hopper settings for the search. */
@@ -579,14 +603,15 @@ bool __fastcall matchmaking_update_hosting(c_session_state_matchmaking *state);
    and hosting when possible. */
 bool __fastcall matchmaking_update_role_choice(c_session_state_matchmaking *state);
 
-/* The host matches players by identity because the team list and the session can use different slots. Each
-   player gets the hopper index. Players absent from the list get NONE for the team, levels and rating. */
+/* Assign teams, levels and ratings to the players in the match.
+   The host matches players by identity because the team list and the session can use different slots.
+   Each player gets the hopper index. Players absent from the list get NONE for the team, levels and rating. */
 void __fastcall matchmaking_assign_teams(
 	c_session_state_matchmaking *state, long hopper_index, const s_matchmaking_ratings *list,
 	const long *team_indices);
 
 /* Returns an e_session_simulation_kind: distributed for the multiplayer game types of e_match_engine that the
    function lists, synchronous for all others. */
-long __fastcall game_variant_get_simulation_kind(s_game_variant_type_view const *variant);
+long __fastcall game_variant_get_simulation_kind(s_game_variant const *variant);
 
 #endif

@@ -115,6 +115,7 @@ void __stdcall player_control_read_gamepad(long controller_index, long user_inde
 	s_player_control_input_context *input_context, s_player_input_sample *input_sample)
 {
 	s_player_look_settings *control_settings = (s_player_look_settings *)g_globals_tag->player_control;
+	// The full entry includes the unit, carrier and blocked actions alongside the view angles.
 	s_player_control_action_state *control_state =
 		(s_player_control_action_state *)g_player_control_globals->entries + user_index;
 	s_player_control_gamepad_state mapped_input;
@@ -137,7 +138,8 @@ void __stdcall player_control_read_gamepad(long controller_index, long user_inde
 			&((s_player_gamepad_storage *)g_input_gamepad_globals)->mapped[controller_index];
 		mapped_input = *state;
 
-		/* Full stick deflection gives these rates in radians per second unless a seat overrides them. */
+		/* The player's preferences give the base turn rates in radians per second.
+		   A seat can override either rate before the response curve and hold ramp apply. */
 		s_player_control_angle_pair base_rates_or_carrier_angles;
 		base_rates_or_carrier_angles.turn_rates[_turn_yaw] =
 			((s_player_gamepad_storage *)g_input_gamepad_globals)->preferences[controller_index].look_sensitivity_horizontal *
@@ -186,7 +188,8 @@ void __stdcall player_control_read_gamepad(long controller_index, long user_inde
 			(!g_game_time_globals->active || !g_game_time_globals->is_paused))
 		{
 			/* Scale diagonal input so a full diagonal reaches full deflection on both axes.
-			   The response curves give the yaw and pitch rates. */
+			   The response curve gives a multiplier for each axis's base turn rate.
+			   The hold timer then determines how much to increase that rate. */
 			real pitch_magnitude = (real)fabs(mapped_input.look_pitch);
 			real yaw_magnitude = (real)fabs(mapped_input.look_yaw);
 			real diagonal_scale;
@@ -326,25 +329,26 @@ void __stdcall player_control_read_gamepad(long controller_index, long user_inde
 			input_sample->uninverted_pitch = 0.0f;
 		}
 
-		/* Buttons that remain blocked count as unpressed. */
-		word buttons_awaiting_release = control_state->blocked_until_release & control_state->blocked_buttons;
-		if (buttons_awaiting_release)
+		/* Several actions can share a button. The masks block them separately.
+		   A blocked action keeps its frame count and hold time at zero. */
+		word actions_awaiting_release = control_state->blocked_until_release & control_state->blocked_buttons;
+		if (actions_awaiting_release)
 		{
-			for (long button_index = 0; button_index < (long)k_gamepad_action_count; ++button_index)
+			for (long action_index = 0; action_index < (long)k_gamepad_action_count; ++action_index)
 			{
-				if ((buttons_awaiting_release & (1 << button_index)) && !mapped_input.button_frame_count[button_index])
+				if ((actions_awaiting_release & (1 << action_index)) && !mapped_input.button_frame_count[action_index])
 				{
-					control_state->blocked_buttons &= ~(1 << button_index);
-					control_state->blocked_until_release &= ~(1 << button_index);
+					control_state->blocked_buttons &= ~(1 << action_index);
+					control_state->blocked_until_release &= ~(1 << action_index);
 				}
 			}
 		}
-		for (long button_index = 0; button_index < (long)k_gamepad_action_count; button_index++)
+		for (long action_index = 0; action_index < (long)k_gamepad_action_count; action_index++)
 		{
-			if (!(control_state->blocked_buttons & (1 << button_index)))
+			if (!(control_state->blocked_buttons & (1 << action_index)))
 			{
-				button_frames[button_index] = mapped_input.button_frame_count[button_index];
-				button_hold_ms[button_index] = mapped_input.button_hold_time[button_index];
+				button_frames[action_index] = mapped_input.button_frame_count[action_index];
+				button_hold_ms[action_index] = mapped_input.button_hold_time[action_index];
 			}
 		}
 
@@ -391,8 +395,10 @@ void __stdcall player_control_read_gamepad(long controller_index, long user_inde
 			input_sample->offhand_fire_pressure = mapped_input.left_trigger_pressure;
 		}
 
-		/* With two weapons, save the offhand trigger for firing and suppress its usual action.
-		   If either weapon goes away while that trigger is down, suppress both uses until release or dual wielding resumes. */
+		/* With two weapons, keep the offhand trigger's frame count for firing and clear it
+		   for the action normally mapped to that trigger. If either weapon goes away while
+		   the trigger is down, clear both frame counts until release or dual wielding resumes.
+		   The trigger pressure and button hold time stay unchanged. */
 		long offhand_fire_frames = button_frames[mapped_input.dual_fire_action_index];
 		byte *trigger_button_frames = &button_frames[mapped_input.dual_fire_action_index];
 		if (control_state->unit_index != NONE &&

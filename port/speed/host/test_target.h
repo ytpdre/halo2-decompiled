@@ -8,6 +8,24 @@
 
 #include "../../graphics/graphics.h"
 
+/* Console values shared by the draw tests. Window Z uses the depth after projection. */
+enum { TEST_DEPTH_OFF = 0, TEST_DEPTH_Z = 1 };
+enum { TEST_LINEAR_ARGB8888 = 0x12 };
+enum { TEST_CMP_NEVER = 0x200, TEST_CMP_LESS = 0x201 };
+enum { TEST_STENCIL_ZERO = 0, TEST_STENCIL_INCRSAT = 0x1e02, TEST_STENCIL_INVERT = 0x150a };
+
+enum
+{
+	TEST_BLEND_ZERO = 0, TEST_BLEND_SRCCOLOR = 0x300, TEST_BLEND_INVSRCCOLOR,
+	TEST_BLEND_DESTALPHA = 0x304, TEST_BLEND_INVDESTALPHA, TEST_BLEND_DESTCOLOR, TEST_BLEND_INVDESTCOLOR,
+	TEST_BLEND_SRCALPHASAT, TEST_BLEND_INVCONSTANTCOLOR = 0x8002,
+	TEST_BLEND_MIN = 0x8007, TEST_BLEND_MAX, TEST_BLEND_UNUSED, TEST_BLEND_SUBTRACT, TEST_BLEND_REVSUBTRACT
+};
+
+/* In PSCombinerCount: each stage of the color program has a first and a second constant of its own. The low byte gives
+   the number of stages */
+enum { TEST_SEPARATE_CONSTANTS = 0x1000 | 0x10000 };
+
 /* WORDS as a target of 32-bit colours in rows */
 static struct port_target test_target_of(DWORD *words, unsigned width, unsigned height)
 {
@@ -17,7 +35,7 @@ static struct port_target test_target_of(DWORD *words, unsigned width, unsigned 
 	target.width = width;
 	target.height = height;
 	target.pitch = width * 4;
-	target.format = 0x12;                   /* four channels of 8 bits, in rows */
+	target.format = TEST_LINEAR_ARGB8888;
 	return target;
 }
 
@@ -30,9 +48,11 @@ static void test_depth_in(struct port_pixel_state *p, DWORD *words, unsigned wid
 	p->depth_height = height;
 }
 
-/* the levels of a sampler whose sizes, bytes a texel (0: compressed blocks)
-   and number of levels are set, one after another in its memory, a texel or a
-   block UNIT bytes; the bytes of them all */
+/* Lays out the sampler's levels consecutively and returns their total size
+   in bytes. Set the dimensions, bytes per texel and level count first.
+   For compressed blocks set bytes per texel to zero. UNIT is the size in
+   bytes of one texel or one compressed block. The sampler's own pitch,
+   slice and size describe the first level. */
 static DWORD test_levels_in_memory(struct port_sampler *s, unsigned unit)
 {
 	DWORD width = s->width, height = s->height, depth = s->depth, offset = 0;
@@ -59,11 +79,14 @@ static DWORD test_levels_in_memory(struct port_sampler *s, unsigned unit)
 	return offset;
 }
 
-/* the near and the far plane of the game's own draws */
+/* Sets the near and far planes used by the game's draws.
+   The pixel test moves the near plane closer by 1/1024 of its distance.
+   This allows for rounding when a pixel's W is calculated at the edge
+   of a triangle clipped to the near plane, as in graphics_pixel.c. */
 static void test_near_and_far(struct port_pixel_state *p)
 {
 	p->depth_near = 10.0f;
-	p->depth_near_test = 10.0f - 10.0f / 1024.0f;
+	p->depth_near_test = p->depth_near - p->depth_near / 1024.0f;
 	p->depth_far = 16777215.0f;
 }
 
@@ -88,8 +111,9 @@ static double test_plane_at(struct test_plane const *p, double x, double y)
 	return p->at + p->across * x + p->down * y;
 }
 
-/* two triangles over the whole target, every corner at one distance: their
-   places alone */
+/* Make two triangles that cover the whole target. Clear both triangles
+   first, then set the corner positions and give every corner a W and
+   a fog factor of 1. */
 static void test_whole_target(struct port_triangle t[2], unsigned width, unsigned height)
 {
 	static unsigned char const right[6] = { 0, 1, 1, 0, 1, 0 }, low[6] = { 0, 0, 1, 0, 1, 1 };
@@ -104,7 +128,7 @@ static void test_whole_target(struct port_triangle t[2], unsigned width, unsigne
 }
 
 /* a program whose last step gives the first colour and its alpha */
-static void test_first_colour_alone(struct port_pixel_state *p)
+static inline __attribute__((always_inline)) void test_first_colour_alone(struct port_pixel_state *p)
 {
 	p->on = p->program = 1;
 	p->definition.PSCombinerCount = 1;

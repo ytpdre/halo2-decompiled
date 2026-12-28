@@ -4,6 +4,7 @@
 
 #include "base_definitions.h"
 #include "player_update_fields.h"
+#include "player_datum.h"
 #include "globals.h"
 #include "multiplayer_mode_classes.h"
 #include "game_engine_shared_rules.h"
@@ -11,8 +12,6 @@
 
 /* The host compares bool flags and a real speed. The receiver's s_player_update copies
    the speed bits and reads byte flags. s_game_engine_player_update encodes individual statistics. */
-// The host compares Boolean flags here. s_game_engine_player_update encodes the statistics
-// individually and s_player_update applies the flags as bytes.
 struct s_replicated_player_state
 {
 	byte waypoint_action;
@@ -29,32 +28,11 @@ struct s_replicated_player_state
 	bool connected;
 	bool respawn_held;
 	byte unknown25;
-	word connection_statistics[k_connection_statistics_words];
+	s_player_connection_statistics connection_statistics;
 };
 
 CHECK_SIZE(s_replicated_player_state, 0x38);
 CHECK_OFFSET(s_replicated_player_state, connection_statistics, 0x26);
-
-// This view reads the same flag bits that apply_player_update sets on the receiving machine.
-struct s_player_update_source
-{
-	short salt;
-	word connected : 1;
-	word : 10;
-	word has_vehicle_entry_ban : 1;
-	word : 2;
-	word respawn_held : 1;
-	word : 1;
-	byte unknown04[0x16c - 4];
-	long death_warning_ticks;
-	long respawn_seconds;
-	byte unknown174[0x19c - 0x174];
-	real speed_scale;
-	byte unknown1a0[0x1ac - 0x1a0];
-	short remaining_life_count;
-	byte unknown1ae[2];
-	long betrayer_player_index;
-};
 
 // Builds a player update for clients by comparing the requested fields with the saved state.
 // The mask returns the fields written. An empty slot clears it. A requested death marker always goes out,
@@ -64,12 +42,12 @@ void c_game_engine::build_player_update(short player_slot, dword *mask, long sta
 {
 	// A slot in the player pool can be empty even below the high water mark.
 	long slot = player_slot;
-	s_player_update_source *player = 0;
+	s_player_datum *player = 0;
 	if (slot != NONE && slot >= 0 && slot < g_player_records->high_water_index)
 	{
-		s_player_update_source *candidate =
-			(s_player_update_source *)(g_player_records->data + g_player_records->size * slot);
-		if (candidate->salt != 0)
+		s_player_datum *candidate =
+			(s_player_datum *)(g_player_records->data + g_player_records->size * slot);
+		if (candidate->identifier != 0)
 			player = candidate;
 	}
 
@@ -95,36 +73,38 @@ void c_game_engine::build_player_update(short player_slot, dword *mask, long sta
 			state->death_position = marker_position;
 			written_mask |= k_player_update_death_marker_flag;
 		}
-		if ((*mask & k_player_update_speed_flag) && state->speed_scale != speed_multiplier)
+		if ((*mask & k_player_update_speed_multiplier_flag) && state->speed_scale != speed_multiplier)
 		{
 			state->speed_scale = speed_multiplier;
-			written_mask |= k_player_update_speed_flag;
+			written_mask |= k_player_update_speed_multiplier_flag;
 		}
-		if ((*mask & k_player_update_waypoint_flag) && state->waypoint_action != marker_action)
+		if ((*mask & k_player_update_waypoint_action_flag) && state->waypoint_action != marker_action)
 		{
 			state->waypoint_action = marker_action;
-			written_mask |= k_player_update_waypoint_flag;
+			written_mask |= k_player_update_waypoint_action_flag;
 		}
-		if ((*mask & k_player_update_teleporter_flag) && state->has_teleporter_warning != teleporter_warning_active)
+		if ((*mask & k_player_update_teleporter_warning_flag) && state->has_teleporter_warning != teleporter_warning_active)
 		{
 			state->has_teleporter_warning = teleporter_warning_active;
-			written_mask |= k_player_update_teleporter_flag;
+			written_mask |= k_player_update_teleporter_warning_flag;
 		}
 
 		// The local scoreboard uses the same connection samples sent to clients.
-		if (*mask & k_player_update_statistics_flag)
+		if (*mask & k_player_update_connection_statistics_flag)
 		{
-			if (simulation_update_player_connection_statistics(player_index,
-				(s_player_connection_statistics *)state->connection_statistics))
+			if (simulation_update_player_connection_statistics(player_index, &state->connection_statistics))
 			{
+				// The scoreboard copy moves four bytes at a time, including the optional samples.
 				long *match_stats = (long *)&g_multiplayer_match_state->connection_statistics[slot];
 				for (long i = 0; i < k_connection_statistics_longs; ++i)
-					match_stats[i] = ((long *)state->connection_statistics)[i];
-				written_mask |= k_player_update_statistics_flag;
+					match_stats[i] = ((long *)&state->connection_statistics)[i];
+				written_mask |= k_player_update_connection_statistics_flag;
 			}
 		}
 
 		// Report changes to respawning, vehicle access and connection status.
+		// On the client, apply_player_update copies the counts, rebuilds the betrayer index
+		// and sets or clears the corresponding player flags.
 		if ((*mask & k_player_update_lives_flag) && state->remaining_life_count != lives_left)
 		{
 			state->remaining_life_count = lives_left;
@@ -140,14 +120,14 @@ void c_game_engine::build_player_update(short player_slot, dword *mask, long sta
 			state->respawn_seconds = (word)player->respawn_seconds;
 			written_mask |= k_player_update_respawn_seconds_flag;
 		}
-		if ((*mask & k_player_update_vehicle_ban_flag) && state->has_vehicle_entry_ban != player->has_vehicle_entry_ban)
+		if ((*mask & k_player_update_vehicle_ban_flag) && state->has_vehicle_entry_ban != player->vehicle_ban)
 		{
-			state->has_vehicle_entry_ban = player->has_vehicle_entry_ban;
+			state->has_vehicle_entry_ban = player->vehicle_ban;
 			written_mask |= k_player_update_vehicle_ban_flag;
 		}
-		if ((*mask & k_player_update_connected_flag) && state->connected != player->connected)
+		if ((*mask & k_player_update_connected_flag) && state->connected != player->connection.connected)
 		{
-			state->connected = player->connected;
+			state->connected = player->connection.connected;
 			written_mask |= k_player_update_connected_flag;
 		}
 		if ((*mask & k_player_update_respawn_hold_flag) && state->respawn_held != player->respawn_held)

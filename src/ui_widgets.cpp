@@ -1,6 +1,7 @@
 // @flags /O1 /Oi /arch:SSE /Gr
 /* The base of all user interface widgets, including the widget tree, focus, bounds, animations and handlers.
    Also the widget constructors, text measurement and drawing, and how list items update and handle input.
+   The UI globals tag stores the interface settings. A list's skin supplies its row animations.
    Start at c_ui_widget::update_tree, where the window manager's update reaches the widget tree. */
 
 #include "base_definitions.h"
@@ -31,6 +32,7 @@
 #include "timed_effects.h"
 #include "scoreboard_cells.h"
 #include "screen_ids.h"
+#include "window_manager_variables.h"
 
 enum
 {
@@ -103,13 +105,10 @@ void widget_text_measure_prefix(c_ui_text_base *text, short_rectangle2d const *b
 	output->bottom = measured.bottom;
 }
 
-#if !GAME_BUILD // in the PC version, a field of the window manager (globals.h)
-extern dword g_window_manager_time_ms;
-#endif
-
 #include "camera_storage.h"
 
-// A new widget is visible and white, has no bounds, parent or children, and stands still.
+// Initializes a widget of the given type for the controllers selected by user_flags.
+// It starts visible and white, with zero bounds, no parent or children and no animation.
 // @retail 0x22e27b abstract
 c_ui_widget::c_ui_widget(long type, word user_flags)
 {
@@ -130,6 +129,7 @@ c_ui_widget::c_ui_widget(long type, word user_flags)
 	is_heap_allocated = false;
 	is_drawable = true;
 	is_visible = true;
+	// The original clears the bounds again after setting visibility.
 	memset(&bounds, 0, sizeof(bounds));
 	color.red = 1.0f;
 	color.blue = 1.0f;
@@ -142,7 +142,8 @@ c_ui_widget::c_ui_widget(long type, word user_flags)
 	set_animation(&animation);
 }
 
-// Detaches the children and destroys those that were allocated on the heap.
+// Clears the child list and destroys the children allocated on the heap.
+// Embedded children keep their parent and sibling pointers.
 // @retail 0x2bac9a deleting
 c_ui_widget::~c_ui_widget()
 {
@@ -175,7 +176,7 @@ static inline void point3d_add_scaled_vector(point3f const *point, vector3f cons
 // @retail 0x22e3cd
 void c_ui_widget::update(dword time)
 {
-	bool restart = false;
+	bool start_idle_animation = false;
 	bool dispose;
 
 	if (animation.keyframe_count > 0 && animation.cycle_time > 0 &&
@@ -192,7 +193,7 @@ void c_ui_widget::update(dword time)
 		dispose = false;
 
 		// Advance one keyframe per elapsed interval. At either end, finish a screen transition
-		// or follow the widget's loop mode. Reverse playback repeats the restart test and jumps
+		// or follow the widget's loop mode. Reverse playback repeats the idle animation test and jumps
 		// in each case to match the original's code.
 		while (time >= next_time)
 		{
@@ -206,27 +207,27 @@ void c_ui_widget::update(dword time)
 				{
 					break;
 				}
-				restart = type == _ui_widget_screen && ((playback_flags & (1 << _animation_opening_bit)) ||
+				start_idle_animation = type == _ui_widget_screen && ((playback_flags & (1 << _animation_opening_bit)) ||
 					(playback_flags & (1 << _animation_closing_bit)));
 				switch (animation.loop_mode)
 				{
 				case _animation_loop_none:
 					frame = animation.keyframe_index;
-					if (restart)
+					if (start_idle_animation)
 					{
 						goto finished_advancing;
 					}
 					goto commit_frame;
 				case _animation_loop_repeat:
 					frame = animation.keyframe_count - 1;
-					if (restart)
+					if (start_idle_animation)
 					{
 						goto finished_advancing;
 					}
 					goto commit_frame;
 				case _animation_loop_back_once:
 					frame = animation.keyframe_index;
-					if (restart)
+					if (start_idle_animation)
 					{
 						goto finished_advancing;
 					}
@@ -234,7 +235,7 @@ void c_ui_widget::update(dword time)
 				default:
 					animation.direction = -animation.direction;
 					frame = animation.keyframe_index;
-					if (restart)
+					if (start_idle_animation)
 					{
 						goto finished_advancing;
 					}
@@ -249,7 +250,7 @@ void c_ui_widget::update(dword time)
 				{
 					break;
 				}
-				restart = type == _ui_widget_screen && ((playback_flags & (1 << _animation_opening_bit)) ||
+				start_idle_animation = type == _ui_widget_screen && ((playback_flags & (1 << _animation_opening_bit)) ||
 					(playback_flags & (1 << _animation_closing_bit)));
 				switch (animation.loop_mode)
 				{
@@ -269,7 +270,7 @@ void c_ui_widget::update(dword time)
 					break;
 				}
 			}
-			if (restart)
+			if (start_idle_animation)
 			{
 				break;
 			}
@@ -341,6 +342,7 @@ finished_advancing:
 				elapsed = 1;
 			}
 			t = (real)elapsed / (real)frame_time;
+			/* The transition stores the address of the key array as a long. */
 			vector3d_from_points3d(&((s_widget_animation_key *)animation.keyframes)[animation.keyframe_index].offset,
 				&((s_widget_animation_key *)animation.keyframes)[next].offset, &delta);
 			point3d_add_scaled_vector(&((s_widget_animation_key *)animation.keyframes)[animation.keyframe_index].offset,
@@ -354,7 +356,7 @@ finished_advancing:
 	{
 		word playback_flags = animation.kind_flags;
 		dispose = (playback_flags & (1 << _animation_closing_bit)) && type == _ui_widget_screen;
-		restart = type == _ui_widget_screen && ((playback_flags & (1 << _animation_opening_bit)) ||
+		start_idle_animation = type == _ui_widget_screen && ((playback_flags & (1 << _animation_opening_bit)) ||
 			(playback_flags & (1 << _animation_closing_bit)));
 	}
 	// Only a screen at the root of the tree can queue itself for removal.
@@ -366,7 +368,7 @@ finished_advancing:
 	{
 		window_manager_queue_screen_removal((c_ui_screen *)this);
 	}
-	else if (restart)
+	else if (start_idle_animation)
 	{
 		start_animation(_widget_animation_idle);
 	}
@@ -394,7 +396,9 @@ void c_ui_widget::delete_children()
 	}
 }
 
-// Starts an animation from its definition, after the definition's delay.
+// Sets the widget's animation from its definition. Playback starts when the delay ends.
+// The first keyframe step follows one frame interval later.
+// An update before the delay ends can finish a screen transition immediately.
 // @retail 0x22e89c
 void c_ui_widget::set_animation(s_ui_transition_state *definition)
 {
@@ -460,8 +464,8 @@ c_ui_widget *c_ui_widget::find_child(long type, short index, bool recursive)
 	return result;
 }
 
-/* Takes the topmost parent for a screen without checking its type.
-   A widget without a parent has none, unless it is a screen. */
+/* Returns the topmost parent as a screen without checking its type.
+   With no parent, a screen returns itself and any other widget returns NULL. */
 // @retail 0x22eeee
 c_ui_screen *c_ui_widget::get_screen()
 {
@@ -478,7 +482,8 @@ c_ui_screen *c_ui_widget::get_screen()
 	return (c_ui_screen *)widget;
 }
 
-/* Tells whether the widget belongs to a screen or is one. */
+/* Returns true if the widget has a parent or is itself a screen.
+   get_screen assumes the topmost parent is a screen without checking its type. */
 // @retail 0x22ec84
 bool c_ui_widget::has_screen()
 {
@@ -567,10 +572,10 @@ void c_ui_widget::dispose()
 	}
 }
 
-// Focus navigation stops at screens, lists, list items, buttons and tab bars.
-// It skips labels, models, images, emblems and groups.
+// Returns true if the widget's type can take focus. Screens, lists, list items, buttons and tab bars
+// can take focus. Navigation skips labels, models, images, emblems and groups.
 // @retail 0x22e37f
-bool c_ui_widget::has_valid_type()
+bool c_ui_widget::type_can_take_focus()
 {
 	if (type >= _ui_widget_screen && type <= _ui_widget_tab_bar)
 	{
@@ -579,7 +584,7 @@ bool c_ui_widget::has_valid_type()
 	return false;
 }
 
-/* The widget's depth, which only its animation sets; a larger one is farther away. */
+/* Returns the widget's depth. Only its animation sets the depth. Larger values place it farther away. */
 // @retail 0x22e9aa
 real c_ui_widget::get_depth()
 {
@@ -708,19 +713,21 @@ bool c_ui_widget::handle_event(s_widget_event *event)
 	return result;
 }
 
-// The next three find the label, the image or the group with this index among the direct children of that type.
+// Returns the label at this index among the direct child labels, or NULL.
 // @retail 0x22ee17
 c_ui_widget *c_ui_widget::find_text(long index)
 {
 	return find_child(_ui_widget_label, (short)index, false);
 }
 
+// Returns the image at this index among the direct child images, or NULL.
 // @retail 0x22ee27
 c_ui_widget *c_ui_widget::find_bitmap(long index)
 {
 	return find_child(_ui_widget_image, (short)index, false);
 }
 
+// Returns the group at this index among the direct child groups, or NULL.
 // @retail 0x22ee37
 c_ui_widget *c_ui_widget::find_group(short index)
 {
@@ -816,8 +823,10 @@ enum
 	_idle_playback_once_3
 };
 
-/* Fills in the animation of an e_widget_animation_kind. The index selects an animation in the UI globals
-   unless the background screen or a list item supplies its own keyframes. */
+/* Selects keyframes and playback settings for an opening, closing or idle animation.
+   The index selects an animation in the UI globals. The menu background uses its window's fade instead.
+   A list item uses its skin for idle animation, according to whether it has focus.
+   Without UI globals the function leaves the output untouched. */
 // @retail 0x22e65e
 void c_ui_widget::build_animation(s_ui_transition_state *animation, short index, long type)
 {
@@ -839,7 +848,8 @@ void c_ui_widget::build_animation(s_ui_transition_state *animation, short index,
 		if (type > _widget_animation_open_on_return)
 		{
 			/* The closing and idle masks are 2 and 4 respectively. */
-			animation->kind_flags = (type > _widget_animation_close) * 2 + 2;
+			animation->kind_flags = (type > _widget_animation_close) * (1 << _animation_closing_bit) +
+				(1 << _animation_closing_bit);
 		}
 		else
 		{
@@ -951,6 +961,7 @@ void c_ui_widget::start_animation(long type)
 	build_animation(&animation, animation_index, type);
 	if (this->type == _ui_widget_list_row)
 	{
+		// The list row receives its transition state through the event parameter.
 		set_subtree_animation((s_widget_event *)&animation);
 	}
 	else
@@ -963,7 +974,7 @@ void c_ui_widget::start_animation(long type)
 	}
 }
 
-// Drawing requires both is_drawable and is_visible to be set and the animation delay to have elapsed.
+// Returns true if is_drawable and is_visible are both set and the animation delay has elapsed.
 // @retail 0x22e3b4
 bool c_ui_widget::can_render()
 {
@@ -1015,7 +1026,7 @@ void list_remove_all(s_list_head *list)
 	}
 }
 
-// Adds a node at the end of a list. The node must not be in another one.
+// Adds a node at the end of a list. The node must be free of all lists, including this one.
 // @retail 0x22f0b7
 void list_append(s_list_head *list, s_list_node *node)
 {
@@ -1075,7 +1086,8 @@ void delegate_register(s_list_head *list, c_list_item_delegate *delegate)
 	list_append(list, delegate);
 }
 
-// A new text is white and empty and has no cursor.
+// Initializes the drawing and cursor settings for empty white text with no cursor.
+// Each subclass supplies the buffer that holds the characters.
 // @retail 0x22cc8e
 c_ui_text_base::c_ui_text_base()
 {
@@ -1129,6 +1141,7 @@ word *c_user_interface_text_buffer::widget_get_text_buffer()
 	return buffer.text;
 }
 
+// Constructs the full-size text buffer with the default drawing settings.
 // @retail 0x22f532
 c_user_interface_text_buffer::c_user_interface_text_buffer()
 {
@@ -1160,12 +1173,14 @@ c_label_widget_base::c_label_widget_base(long controller_index) :
 	animation_delay_time = 0;
 }
 
+// Creates a short label for one controller. NONE leaves it unassigned.
 // @retail 0x2bac52
 c_text_widget_32::c_text_widget_32(long controller_index) :
 	c_label_widget_base(controller_index)
 {
 }
 
+// Creates a full-size label for one controller. NONE leaves it unassigned.
 // @retail 0x2bac6a
 c_long_label_widget::c_long_label_widget(long controller_index) :
 	c_label_widget_base(controller_index)
@@ -1179,12 +1194,14 @@ long c_label_widget_base::get_intro_delay()
 	return animation_delay_time;
 }
 
+// Returns the label's text object, which owns the character buffer and its drawing settings.
 // @retail 0x22f57f
 c_ui_text_base *c_long_label_widget::widget_get_text_buffer()
 {
 	return &text;
 }
 
+// Constructs the short text buffer with the default drawing settings.
 // @retail 0x22f4fa
 inline c_user_interface_text_buffer_32::c_user_interface_text_buffer_32()
 {
@@ -1198,6 +1215,7 @@ void c_user_interface_text_buffer_32::set_text(word *string)
 	update_length();
 }
 
+// Creates a short label for the controllers selected by user_flags.
 // @retail 0x22f561
 c_text_widget_32::c_text_widget_32(word user_flags) :
 	c_label_widget_base(user_flags)
@@ -1206,6 +1224,7 @@ c_text_widget_32::c_text_widget_32(word user_flags) :
 
 // @retail 0x22cced deleting c_ui_text_base
 
+// Creates a full-size label for the controllers selected by user_flags.
 // @retail 0x22f583
 c_long_label_widget::c_long_label_widget(word user_flags) :
 	c_label_widget_base(user_flags)
@@ -1234,14 +1253,15 @@ c_ui_screen::c_ui_screen(long screen_id, long channel, long window_slot, word us
 	type = _ui_widget_screen;
 	unique_id = ++last_widget_id;
 	is_drawable = true;
+	// The safe area and widget bounds store the same four edges.
 	bounds = *(s_widget_bounds const *)&g_render_display_setup.screen_rectangles.safe_area;
 }
 
 // @retail 0x2c883c deleting c_ui_screen
 // @retail 0x1473d0 destructor c_ui_screen
 
-// A new list has no records. It frees the pool that it gets, unless a class that shares its records clears
-// owns_record_pool.
+// Creates an empty list for the controllers selected by user_flags.
+// The list frees its record pool unless a class that shares the records clears owns_record_pool.
 // @retail 0x24bb00 abstract
 c_ui_item_list::c_ui_item_list(word user_flags) :
 	c_ui_widget(_ui_widget_list, user_flags),
@@ -1267,7 +1287,8 @@ c_container_widget::c_container_widget(long type, word user_flags) :
 {
 }
 
-// A new list item shows no record, so it is not drawn.
+// Creates a list item without a record. Although is_drawable starts true,
+// can_render returns false until the item has a record.
 // @retail 0x24abae
 c_ui_list_entry::c_ui_list_entry() :
 	c_container_widget(_ui_widget_list_row, 0),
@@ -1290,7 +1311,7 @@ bool c_ui_list_entry::handle_event(s_widget_event *event)
 	if (parent->type == _ui_widget_list && event->type == _widget_event_button &&
 		(event->param == _gamepad_button_a || event->param == _gamepad_button_start))
 	{
-		delegate_broadcast_argument((s_list_head *)&activation_handlers, (long)&event);
+		delegate_broadcast_argument(&activation_handlers, (long)&event);
 		ui_play_sound(_ui_sound_choose);
 		parent->handle_event(event);
 		return true;
@@ -1309,7 +1330,7 @@ bool c_ui_list_entry::can_render()
 	return false;
 }
 
-// Tells whether the item shows a record.
+// Returns true if the item has a record assigned, even when the item is hidden.
 // @retail 0x24ac76
 bool c_ui_list_entry::has_record()
 {
@@ -1323,6 +1344,9 @@ public:
 	virtual void invoke() = 0;
 };
 
+// Returns true if the widget is opening or closing.
+// Both focus handlers below pass the list entry as a c_widget to the same function as screens use.
+// It reads only animation, at the same offset in both widget classes.
 bool widget_is_transitioning(c_widget *widget);
 
 /* The frames of a bitmap that shows where the focus of its list is. */
@@ -1383,8 +1407,9 @@ PRIVATE void widget_delegates_invoke(s_list_head *list)
 	}
 }
 
-// Runs the item's handlers when it gains focus. Before calling them, it starts the skin's focus animation
-// on the item and its children unless the item is opening or closing.
+// Runs the item's focus handlers even if the window rejects the focus request.
+// Before calling them, it starts the skin's focus animation on the item and its children
+// unless the item is opening or closing.
 // @retail 0x24ac80
 void c_ui_list_entry::on_focus()
 {
@@ -1414,8 +1439,10 @@ void c_ui_list_entry::on_focus()
 	widget_delegates_invoke(&focus_handlers);
 }
 
-// On losing focus, play the skin's focus-loss animation unless the item is opening or closing.
-// The first item gets an empty animation if its last animation step was at most a millisecond ago.
+// Starts the skin's focus-loss animation on the item and its children when the item loses focus.
+// An item that is opening or closing keeps its animation.
+// The first item gets an empty animation if at most one millisecond has passed since
+// the end of its initial delay or, once playback advances, since its last keyframe step.
 // @retail 0x24ad0b
 void c_ui_list_entry::on_focus_lost()
 {
@@ -1689,8 +1716,9 @@ void __stdcall widget_text_set_if_ready(c_ui_widget *widget, long string_handle)
 	}
 }
 
-// Draws the text in the text's color times the widget's, moved by the split screen offset. While
-// the window manager displays the numbers of widgets it draws the widget's number and a green outline instead.
+// Draws the text in the text's color times the widget's, moved by the split screen offset.
+// When the window manager shows widget numbers, it draws the widget's definition index
+// and a green outline instead.
 // @retail 0x2538f5
 void c_label_widget_base::render(long screen_rect_address)
 {
@@ -1726,6 +1754,7 @@ void c_label_widget_base::render(long screen_rect_address)
 		word buffer[k_widget_number_text_capacity];
 		unicode_string_snprintf(buffer, k_widget_number_text_capacity, (word const *)L"%d", definition_index);
 		c_ui_text_base *label_text = &label;
+		// Buttons draw these numbers in the same default font (k_widget_debug_number_font).
 		label_text->setup(buffer, 0, (color3f const *)g_color_rgb_green, 0, NONE, _text_justification_left, NONE);
 		widget_text_draw(label_text, &rectangle, &rectangle, depth, alpha, screen);
 		ui_draw_rectangle_outline(&rectangle, depth, screen, g_color_argb_green);

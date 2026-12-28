@@ -1,5 +1,6 @@
 /* A collision shape built at run time from a list of children. The list holds a reference
-   to each child and can give each one a separate collision filter. */
+   to each child and can give each one a separate collision filter. The description stores
+   shapes and filters separately. The list pairs them for bounds and ray queries. */
 
 #ifndef PHYSICS_SHAPE_LIST_H
 #define PHYSICS_SHAPE_LIST_H
@@ -60,7 +61,8 @@ public:
 	/* Copies the list's user value and writes one shape and filter per child. */
 	void havok_shape_list_export_entries(s_havok_shape_list_info *lists) const;
 
-	/* Retains each nonnull shape. A missing filter array gives it a null filter.
+	/* Builds the list by pairing each nonnull shape with the filter at the same index.
+	   The list retains each nonnull shape. A missing filter array gives it a null filter.
 	   A null shape still counts but leaves the corresponding entry untouched. */
 	void havok_shape_list_set_children(
 		c_havok_referenced_object **shapes, long child_count, c_havok_referenced_object **filters);
@@ -118,14 +120,17 @@ public:
 	{
 		list().c_havok_shape_list::get_bounds((__m128 const *)transform, tolerance, out);
 	}
-	/* Returns the greatest projection of any child along direction. */
+	/* Returns the greatest projection of any child along direction. The list must be nonempty
+	   because the search starts at child zero. */
 	virtual float reach(__m128 const &direction) const
 	{
 		return list().c_havok_shape_collection::havok_collection_get_maximum_projection(&direction);
 	}
-	/* Returns a nonzero result if the ray hits any child that its filter accepts.
+	/* Returns a nonzero result if the ray hits any child accepted by the ray's filter.
+	   Without a filter, the ray tests every child.
 	   cast_ray visits every accepted child and records the last key that reports a hit.
-	   collect_hit passes the collector to every accepted child. */
+	   collect_hit passes the collector to every accepted child.
+	   Both queries require a nonempty list because they start at child zero. */
 	virtual c_havok_ray_test_result cast_ray(
 		s_havok_shape_ray_input const *ray, s_havok_collection_ray_hit *hit) const
 	{
@@ -138,7 +143,8 @@ public:
 			(s_havok_collection_ray_body const *)body, collector);
 	}
 	virtual long child_count() { return children.size; }
-	/* Keys are child indices. The key after the last child is NONE. */
+	/* Returns zero as the first child key, even for an empty list.
+	   Keys are child indices. next_key returns NONE after the last child. */
 	virtual long first_key() const { return 0; }
 	virtual dword next_key(dword index) const { return list().next((int)index); }
 	/* Returns the existing child and leaves storage untouched. */
@@ -146,7 +152,8 @@ public:
 	{
 		return list().c_havok_shape_list::make_shape(index, storage);
 	}
-	/* The same index selects a child's filter key here and the child itself in get_child. */
+	/* Returns the collision filter key for the child at index.
+	   get_child uses the same index to return the shape. */
 	virtual long get_child_collision_filter(long index) const
 	{
 		return list().c_havok_shape_list::get_child_collision_filter(index);
@@ -155,7 +162,7 @@ public:
 	{
 		return list().c_havok_shape_list::havok_shape_list_get_child(index);
 	}
-	virtual void slot_16(long) {} /* does nothing, and nothing in the source calls it */
+	virtual void unused_callback(long unused) {} /* does nothing, and nothing in the source calls it */
 
 private:
 	c_havok_shape_list const &list() const { return *(c_havok_shape_list const *)this; }

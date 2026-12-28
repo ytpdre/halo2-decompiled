@@ -63,6 +63,7 @@ enum
 #include "test_root.h"
 #include "test_clock.h"
 #include "host_input.h"
+#include "stick_reach.h"
 
 /* the host's own calls (kernel32.dll and the C library; none is a name
    the game uses). The first two are imported as the backend imports them;
@@ -114,8 +115,10 @@ static void wait_for_changes(DWORD wanted_in, DWORD wanted_out, DWORD millisecon
 	}
 }
 
-/* whether the ports of these bits get a gamepad, however long that takes, and
-   nothing else changes until so long after it */
+/* Returns true if the combined insertion mask is exactly WANTED_IN and
+   no gamepad leaves. Waits up to TEST_STANDS_STILL milliseconds for the
+   requested insertions, then watches for another MILLISECONDS. With an
+   empty mask it watches only for MILLISECONDS. */
 static bool just_these_come(DWORD wanted_in, DWORD milliseconds)
 {
 	DWORD seen_in = 0, seen_out = 0, later_in, later_out;
@@ -176,6 +179,15 @@ static bool buttons_are(unsigned short digital, int analog_index, BYTE analog_va
 	return true;
 }
 
+/* whether the game's next read has a press of A and those after it have none:
+   the press was over before the pad had a port */
+static bool one_press_is_read(HANDLE pad)
+{
+	const bool down = pad && read_state(pad) && buttons_are(0, 0, 0xff);
+	const bool up = down && read_state(pad) && buttons_are(0, -1, 0);
+	return up && read_state(pad) && buttons_are(0, -1, 0);
+}
+
 static void set_buttons(int number, unsigned short buttons)
 {
 	g_fake[number].buttons = buttons;
@@ -203,7 +215,8 @@ static bool motors_reach(int number, WORD left, WORD right)
 	return g_fake[number].motor_left == left && g_fake[number].motor_right == right;
 }
 
-/* a way's last line and its status */
+/* Prints the final result of this test mode. Returns 0 if all checks
+   pass and 1 if any check fails. */
 static int test_done()
 {
 	printf("done %s\n", test_failures ? "with failures" : "ok");
@@ -217,10 +230,20 @@ static int trigger_place(long place)
 	return place > 30 ? (int)place : 0;
 }
 
+/* Compare the game's four stick values against an exact expectation. */
+static bool stick_values_are(short left_x, short left_y, short right_x, short right_y)
+{
+	return g_state.Gamepad.sThumbLX == left_x && g_state.Gamepad.sThumbLY == left_y && g_state.Gamepad.sThumbRX == right_x &&
+		g_state.Gamepad.sThumbRY == right_y;
+}
+
+/* whether the game reads the sticks at these places of the pad, with the reach that input.c gives a real one */
 static bool sticks_are(int lx, int ly, int rx, int ry)
 {
-	return g_state.Gamepad.sThumbLX == lx && g_state.Gamepad.sThumbLY == ly && g_state.Gamepad.sThumbRX == rx &&
-		g_state.Gamepad.sThumbRY == ry;
+	short left_x = (short)lx, left_y = (short)ly, right_x = (short)rx, right_y = (short)ry;
+	port_stick_reach(&left_x, &left_y);
+	port_stick_reach(&right_x, &right_y);
+	return stick_values_are(left_x, left_y, right_x, right_y);
 }
 
 /* which parts of its list of devices the stand-in shows (FAKE_LIST_...) */
@@ -228,8 +251,10 @@ static long *g_listed;
 
 static void __cdecl wait_a_moment(void) { Sleep(1); }
 
-/* the stand-in's side of pads that are read by their own reports: its list,
-   empty, and the wait in its reads (it has no calls of its own) */
+/* Prepares the stand-in library to read device reports. Returns false
+   if the library lacks its wait hook or device list. Otherwise it clears
+   the list, installs a one-millisecond wait for reads and returns true.
+   The library has no system calls of its own. */
 static bool reports_can_be_read(void *library)
 {
 	void (__cdecl **wait)(void) = (void (__cdecl **)(void))GetProcAddress(library, "port_fake_wait_hook");
@@ -318,7 +343,7 @@ static int run_with_system_library(const char *, void *)
 	}
 	printf("NOTE gamepads the system's library reports on this host: %d\n", found);
 	TEST_CHECK("XGetDeviceChanges", "reports the host's gamepads on the four ports only (none on a host without one)",
-		(seen_in & ~0xfu) == 0 && (seen_out & ~0xfu) == 0);
+		(seen_in & ~ALL_FOUR_PORTS) == 0 && (seen_out & ~ALL_FOUR_PORTS) == 0);
 	TEST_CHECK("XInputGetState", "reads each gamepad the system's library reports", all_read);
 	port_gamepad_stop_rumble();
 	TEST_CHECK("port_gamepad_stop_rumble", "returns with the system's library", true);
@@ -372,7 +397,10 @@ static volatile long g_held_call = CALL_NONE, g_held;
    since the test set it */
 static volatile DWORD g_read_last, g_read_shortest;
 
-/* what the stand-in library does before each of its answers */
+/* Counts calls from the game's thread and measures the shortest interval
+   between reads of a connected pad. The test can delay calls about empty
+   slots or motor speeds. It can also hold calls of one type until it
+   clears g_held_call. g_held counts the calls still waiting. */
 static void __cdecl slow_library(int call)
 {
 	if (thread_id() == g_main_thread)
@@ -412,11 +440,14 @@ static bool buttons_until_read(unsigned short buttons, DWORD milliseconds)
 	return g_fake[TAP_NUMBER].state_calls >= from + 2;
 }
 
-/* Counts short presses of Start and A together between reads that appear
-   on the next read and are gone on the following one, up to the first that is
-   lost. HELD: the library's call that does not come back during a press, else
-   CALL_NONE. A frame of more than a second drops a press (input_presses.h), and a
-   busy PC can make one: such a press is made again. */
+/* Counts consecutive taps of Start and A together that appear on the next
+   game read and disappear on the following read. Stops at the first failure
+   or after TAPS successes. HELD names the library call that stays blocked
+   during a tap, or CALL_NONE.
+   A busy PC can stretch a frame past the one-second limit at which
+   input_presses.h drops queued presses. If the backend sees the tap and
+   the frame exceeds 900 ms, retry it regardless of the result. Allow up
+   to 20 * TAPS retries in all. */
 static int taps_kept(HANDLE pad, int held)
 {
 	static XINPUT_FEEDBACK feedback;
@@ -455,7 +486,7 @@ static void check_game_calls_no_driver(HANDLE pad)
 	TEST_CHECK("XInputGetState", "the game reads the last sample without calling the driver",
 		read_state(pad) && !g_game_calls);
 	g_game_calls = 0;
-	port_gamepad_away(15);
+	port_gamepad_away(ALL_FOUR_PORTS);
 	const bool stopped = motors_reach(TAP_NUMBER, 0, 0);
 	port_gamepad_away(0);
 	TEST_CHECK("port_gamepad_away", "the worker stops and restarts the motors on a change of focus",
@@ -497,7 +528,8 @@ static void check_short_presses(HANDLE pad)
 	TEST_CHECK("XInputGetState", "the backend reads a pad again soon enough for a press of 50 ms", g_read_shortest <= 25);
 }
 
-/* how often the library was asked about each number since the test's START */
+/* Checks the largest number of calls to any empty gamepad number
+   against the time since START. */
 static void check_empty_numbers(DWORD start)
 {
 	const long seconds = (long)((GetTickCount() - start) / 1000);
@@ -510,9 +542,10 @@ static void check_empty_numbers(DWORD start)
 		asks >= 2 && asks <= seconds + 2);
 }
 
-/* "taps": what the game's reads see of quick changes, and how often the library
-   is asked. At the end the library is slow with every call and main returns
-   with the motors running: the runtime's stop at exit is its last motor command. */
+/* "taps" checks which short presses reach the game and how often the
+   backend calls the library. At the end the library delays calls about
+   empty gamepad numbers and motor speeds. Main returns with the motors
+   running. The runtime's stop at exit is its last motor command. */
 static int run_taps(const char *, void *library)
 {
 	const DWORD start = GetTickCount();
@@ -621,9 +654,13 @@ static void check_buttons()
 	TEST_CHECK("XInputGetState", "all buttons up again", sample_and_read(g_first) && buttons_are(0, -1, 0));
 }
 
-/* triggers (past 30, input.c) and sticks go as they are (up and right positive) */
+/* Checks the full range of both triggers and both sticks. Trigger values
+   through 30 read as zero in input.c. Higher values pass through unchanged.
+   Stick values are positive up and right. Near the edge, input.c extends
+   the stick's reach. */
 static void check_sticks_and_triggers()
 {
+	/* Keep one fixed expectation independent of the reach calculation used in the sweep below. */
 	g_fake[1].left_trigger = 31;
 	g_fake[1].right_trigger = 254;
 	g_fake[1].left_x = -32768;
@@ -632,9 +669,8 @@ static void check_sticks_and_triggers()
 	g_fake[1].right_y = -4321;
 	TEST_CHECK("XInputGetState", "triggers past their rest and sticks as the library gives them",
 		sample_and_read(g_first) && g_state.Gamepad.bAnalogButtons[6] == 31 && g_state.Gamepad.bAnalogButtons[7] == 254 &&
-		g_state.Gamepad.sThumbLX == -32768 && g_state.Gamepad.sThumbLY == 32767 &&
-		g_state.Gamepad.sThumbRX == 1234 && g_state.Gamepad.sThumbRY == -4321);
-	/* and so at every place past a trigger's rest: the console's pad has the same numbers */
+		stick_values_are(-32768, 32767, 1234, -4321));
+	/* and so at every place past a trigger's rest, but for the sticks' reach near their edge */
 	bool every = true;
 	for (long value = -32768; value <= 32767 && every; value++)
 	{
@@ -644,12 +680,11 @@ static void check_sticks_and_triggers()
 		g_fake[1].right_y = (short)(value ^ -0x5556);
 		g_fake[1].left_trigger = (unsigned char)(value & 0xff);
 		g_fake[1].right_trigger = (unsigned char)(255 - (value & 0xff));
-		every = sample_and_read(g_first) && g_state.Gamepad.sThumbLX == value && g_state.Gamepad.sThumbLY == -1 - value &&
-			g_state.Gamepad.sThumbRX == (short)(value ^ 0x5555) && g_state.Gamepad.sThumbRY == (short)(value ^ -0x5556) &&
+		every = sample_and_read(g_first) && sticks_are(value, -1 - value, (short)(value ^ 0x5555), (short)(value ^ -0x5556)) &&
 			g_state.Gamepad.bAnalogButtons[6] == trigger_place(value & 0xff) &&
 			g_state.Gamepad.bAnalogButtons[7] == trigger_place(255 - (value & 0xff));
 	}
-	TEST_CHECK("XInputGetState", "every place of the sticks and, past their rest, of the triggers, one by one, is the library's number", every);
+	TEST_CHECK("XInputGetState", "every place of the sticks, with their reach, and of the triggers past their rest, one by one, is the library's number", every);
 	g_fake[1].right_x = 1234;
 	g_fake[1].left_trigger = 0;
 	g_fake[1].right_trigger = 0;
@@ -661,13 +696,13 @@ static void check_sticks_and_triggers()
 static void check_nothing_new()
 {
 	sample_and_read(g_first);
-	DWORD changes_before = g_state.port_unknown00;
+	DWORD changes_before = g_state.port_change_count;
 	long empty_before = g_fake[2].state_calls, plugged_before = g_fake[1].state_calls;
 	Sleep(2100);
 	long empty_asks = g_fake[2].state_calls - empty_before, plugged_asks = g_fake[1].state_calls - plugged_before;
 	printf("NOTE in 2.1 s: %ld asks for the plugged-in gamepad, %ld for an empty number\n", plugged_asks, empty_asks);
 	TEST_CHECK("XInputGetState", "an unchanged gamepad's state is not passed on again",
-		sample_and_read(g_first) && g_state.port_unknown00 == changes_before);
+		sample_and_read(g_first) && g_state.port_change_count == changes_before);
 	TEST_CHECK("XGetDeviceChanges", "a plugged-in gamepad is read often, an empty number about once a second",
 		plugged_asks >= 20 && empty_asks >= 1 && empty_asks <= 4);
 }
@@ -770,23 +805,23 @@ static void check_unplugged()
    (the library's number 1 is in the first port) */
 static void check_ports_kept()
 {
-	DWORD third_port = 4;
-	g_fake[3].right_x = 31000;
+	DWORD pad3_port = 4;
+	g_fake[3].right_x = 21000;
 	for (DWORD port = 0; port < 4; port++)
 	{
 		HANDLE pad = open_port(port);
-		if (pad && sample_and_read(pad) && g_state.Gamepad.sThumbRX == 31000)
-			third_port = port;
+		if (pad && sample_and_read(pad) && g_state.Gamepad.sThumbRX == 21000)
+			pad3_port = port;
 		if (pad)
 			XInputClose(pad);
 	}
-	DWORD third_bit = third_port < 4 ? 1u << third_port : 0;
+	const DWORD pad3_mask = pad3_port < 4 ? 1u << pad3_port : 0;
 	g_fake[1].plugged_in = 0;
 	g_fake[3].plugged_in = 0;
-	const bool both_out = third_port != 0 && third_port < 4 && changes_are(0, 1 | third_bit);
+	const bool both_out = pad3_port != 0 && pad3_port < 4 && changes_are(0, 1 | pad3_mask);
 	g_fake[3].plugged_in = 1;
 	TEST_CHECK("XGetDeviceChanges", "a gamepad that comes back while another is away gets its own port, not the other's",
-		both_out && changes_are(third_bit, 0));
+		both_out && changes_are(pad3_mask, 0));
 	g_fake[1].plugged_in = 1;
 	TEST_CHECK("XGetDeviceChanges", "and the other its own", changes_are(1, 0));
 }
@@ -835,6 +870,7 @@ static const struct
 	{"joypads-form", true, run_with_forms},
 	{"joypads-sticks", true, run_with_two_sticks},
 	{"playstation", true, run_playstation},
+	{"playstation-order", true, run_playstation_order},
 	{"playstation-form", true, run_playstation_form},
 	{"playstation-kept", true, run_playstation_kept},
 	{"playstation-beside", true, run_playstation_beside},
@@ -848,6 +884,8 @@ static const struct
 	{"switch-end", true, run_switch_end},
 	{"switch-crash", true, run_switch_end},
 	{"halves", true, run_halves},
+	{"halves-together", true, run_halves_together},
+	{"halves-mute", true, run_halves_mute},
 	{"halves-grip", true, run_halves_grip},
 	{"halves-beside", true, run_halves_beside},
 };

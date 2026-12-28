@@ -1,16 +1,24 @@
-"""What network_limits_test.py, file_limits_test.py and level_limits_test.py share.
+"""Build and run the tests for network_limits_test.py, file_limits_test.py and level_limits_test.py.
 
-Each file of their folders calls the game's own function with made-up data that says more than there is room for, and with
-right data. It runs as the port is built, where every check has to pass, and without the port's part (GAME_BUILD=0), where
-it has to fail: so a test that would not notice the missing check does not count as passed. A line "// @with FILE..." at
-its head names what else is linked, and "// @without passes: WHY" a test that no build without the port's part can fail.
+Each test calls a game function with valid data and with made-up data that exceeds a limit.
+By default each one runs as a Linux program at -O0 and at -O2, both with the port's checks and without them.
+With the checks (GAME_BUILD=1) it must pass, and without them (GAME_BUILD=0) it must fail. So a test that would not miss
+a check is found out.
 
-    --wine    the same as Windows programs, under Wine
-    --arm     the same for 32-bit and for 64-bit ARM, in an emulator
-    NAME      these files alone
+At the top of a test, "// @with FILE..." names the other files to link.
+"// @without passes: WHY" explains why the test must pass even without the port's checks.
 
-Those two run each test as the port is built, optimised. Needs clang with a 32-bit host C library; --wine needs lld-link and
-a Wine prefix, --arm Debian's cross libraries and qemu. No game data."""
+    --wine    run Windows programs under Wine
+    --arm     run both 32-bit and 64-bit ARM programs in an emulator
+    NAME      run only the named tests
+
+With --wine or --arm the Linux programs do not run. There each test runs only optimized and with the port's checks.
+
+Start at main. Linux, Wine and Arm each build and run a test in play, which returns the CompletedProcess of the run and
+raises Failed if a step of the build fails. forms has the (level, whether with the port's checks) in which each runs.
+
+The tests need clang and a 32-bit host C library. --wine also needs lld-link and a Wine
+prefix. --arm needs Debian's cross libraries and qemu. No game data is needed."""
 
 import argparse
 import concurrent.futures
@@ -23,33 +31,39 @@ from pathlib import Path
 
 import game_tests
 
+# Linked to every test: a protected page behind each buffer and a limit of time, and the compiler layer's runtime
 HOST = "port/compat/limits_test_host.c"
 RUNTIME = "port/compat/msvc_runtime.c"
 ARM = "port/compat/not_x86"
-SECONDS = 120       # of a run that never ends by itself
+RUNS_AT_ONCE = 4
+SECONDS = 120       # for one command. Without a check a test may never end by itself
+TIMEOUT_STATUS = 124
+LETTERS = 2000      # how much of the end of an error is kept
 
 
 def run(command, **more):
+    """Run a command and return its CompletedProcess. One that takes too long is ended and gets TIMEOUT_STATUS."""
     try:
-        return subprocess.run([str(word) for word in command], capture_output=True, text=True, errors="replace", timeout=SECONDS,
-                              **more)
+        return subprocess.run([str(word) for word in command], capture_output=True, text=True, errors="replace",
+                              timeout=SECONDS, **more)
     except subprocess.TimeoutExpired:
-        return subprocess.CompletedProcess(command, 124, "", "")
+        return subprocess.CompletedProcess(command, TIMEOUT_STATUS, "", "")
 
 
 class Failed(Exception):
-    """a step of a build that failed, with the tool's words"""
+    """A step of a build failed, or something that it needs is missing. The message has the tool's words."""
 
 
 def must(command, **more):
+    """Run a step of a build and return its output. Raise Failed with the command's beginning if it fails."""
     done = run(command, **more)
     if done.returncode:
-        raise Failed("%s\n%s" % (" ".join(map(str, command))[:300], (done.stdout + done.stderr)[-2000:]))
+        raise Failed("%s\n%s" % (" ".join(map(str, command))[:300], (done.stdout + done.stderr)[-LETTERS:]))
     return done.stdout
 
 
 class Linux:
-    """The port's Linux program, with and without its part, at both levels of optimisation."""
+    """Run Linux tests at -O0 and -O2 with the port's checks enabled and disabled by GAME_BUILD."""
     name = ""
 
     def __init__(self, compiler, folder):
@@ -60,7 +74,7 @@ class Linux:
         done = game_tests.build_and_run(self.compiler, sources + [HOST, RUNTIME], self.compiler.levels[level] +
                                         ["-UGAME_BUILD", "-DGAME_BUILD=%d" % on], stem)
         if done.stderr.strip():     # (the tests write nothing there: a compiler or linker that failed does)
-            raise Failed(done.stderr[-2000:])
+            raise Failed(done.stderr[-LETTERS:])
         return done
 
 
@@ -93,8 +107,8 @@ class Wine:
         for i, source in enumerate(sources):
             objects.append("%s-%d.obj" % (stem, i))
             if source.endswith(".c"):
-                must(self.probe.WINDOWS_PORT_CC + [word for folder in self.probe.host_include_dirs() for word in ("-idirafter", folder)] +
-                     ["-c", source, "-o", objects[-1]])
+                headers = [word for folder in self.probe.host_include_dirs() for word in ("-idirafter", folder)]
+                must(self.probe.WINDOWS_PORT_CC + headers + ["-c", source, "-o", objects[-1]])
             else:
                 must(self.compiler.command(source, os.path.dirname(stem), target="msvc") + self.compiler.levels[level] +
                      ["-c", "-o", objects[-1]])
@@ -108,7 +122,8 @@ class Arm:
     forms = [("-O2", 1)]
 
     def __init__(self, compiler, folder, kind):
-        self.compiler, self.kind, self.name = compiler, kind, ", " + {"arm": "32-bit ARM", "arm64-32": "64-bit ARM"}[kind]
+        self.compiler = compiler
+        self.name = ", " + {"arm": "32-bit ARM", "arm64-32": "64-bit ARM"}[kind]
         answers = game_tests.load("same_answers", ARM + "/same_answers.py")
         self.own = game_tests.load("link_arm", ARM + "/link_arm.py")
         self.target, self.cc, self.link, self.start = answers.KINDS[kind]
@@ -117,55 +132,88 @@ class Arm:
         self.host = [HOST, RUNTIME] + ([ARM + "/low_memory.c"] if self.low else [])
 
     def linkable(self, obj):
-        """The object with ~ for the @ of its names, which a linker takes for a version. low_memory.c runs what the start
-        of a 64-bit program would run, on its low stack."""
+        """Prepare the object for linking in place. Replace @ with ~ in symbol names
+        because the linker treats @ as a version separator.
+        On 64-bit ARM, rename .init_array to game_starts so low_memory.c can run
+        the startup functions on its low stack."""
         names = sorted({line.split()[0] for line in must([self.nm, "-P", obj]).splitlines()})
         pairs = obj + ".names"
         Path(pairs).write_text("".join("%s %s\n" % (name, name.replace("@", "~")) for name in names if "@" in name))
         must([self.objcopy, "--redefine-syms=" + pairs] + ["--rename-section=.init_array=game_starts"] * self.low + [obj])
-        return obj
 
-    def joined(self, objects, stem, *more):
-        return run(["clang", self.cc[0], *self.link, "-no-pie", "-pthread", "-Wl,--error-limit=0", "-Wl,--no-demangle", *objects, *more] +
-                   ["-Wl,--wrap=pthread_create"] * self.low + ["-lm", "-o", stem])
+    def try_link(self, objects, stem, *more):
+        """Run the linker once and return its CompletedProcess."""
+        return run(["clang", self.cc[0], *self.link, "-no-pie", "-pthread", "-Wl,--error-limit=0", "-Wl,--no-demangle",
+                    *objects, *more] + ["-Wl,--wrap=pthread_create"] * self.low + ["-lm", "-o", stem])
 
-    def put_together(self, objects, stem):
-        """Link the program. What the code that a test never reaches asks for is there too: a library call of the console's
-        that returns at once, and anything else at address 0."""
-        lacking = sorted(set(re.findall(r"undefined symbol: (\S+)", self.joined(objects, stem).stderr)))
-        source, back = stem + "-lacking.s", "ret" if self.low else "bx lr"
-        Path(source).write_text('.section .note.GNU-stack,"",%progbits\n.text\n' + "".join(
-            '.globl "%s"\n' % name + ('"%s": %s\n' % (name, back) if re.fullmatch(r"_\w+~\d+", name) else '.set "%s", 0\n' % name)
-            for name in lacking))
+    def link_with_stubs(self, objects, stem):
+        """Link the test program with substitutes for missing symbols in code the test never reaches.
+        Read the undefined symbols from the first link attempt. Give missing console library calls
+        a function that returns immediately. Set the other missing symbols to address 0.
+        Link again with these definitions."""
+        def substitute(name):
+            library_call = re.fullmatch(r"_\w+~\d+", name)     # (behind the ~ stand the bytes of its arguments)
+            return '.globl "%s"\n' % name + ('"%s": %s\n' % (name, go_back) if library_call else '.set "%s", 0\n' % name)
+
+        lacking = sorted(set(re.findall(r"undefined symbol: (\S+)", self.try_link(objects, stem).stderr)))
+        source, go_back = stem + "-lacking.s", "ret" if self.low else "bx lr"
+        Path(source).write_text('.section .note.GNU-stack,"",%progbits\n.text\n' + "".join(map(substitute, lacking)))
         must(["clang", self.cc[0], "-c", source, "-o", stem + "-lacking.o"])
-        done = self.joined(objects, stem, stem + "-lacking.o")
+        done = self.try_link(objects, stem, stem + "-lacking.o")
         if done.returncode:
-            raise Failed(done.stderr[-2000:])
+            raise Failed(done.stderr[-LETTERS:])
+
+    def compile(self, source, level, obj):
+        """Compile a file as the port's ARM build does: a C file of the port's that hands the game structures with addresses
+        in them, another C file, or a file of the game's or a test."""
+        if self.low and source in self.own.GAME_C:
+            done = self.own.game_c(self.compiler.probe, source, Path(obj))
+        elif source.endswith(".c"):
+            done = run(["clang", *self.cc, "-std=gnu11", "-O2", "-ffp-contract=off", "-w", "-fms-extensions", "-Iport/platform",
+                        "-I" + ARM, "-include", ARM + "/x86_names.h", "-c", source, "-o", obj])
+        else:
+            command = self.compiler.command(source, os.path.dirname(obj), target=self.target, cc="cdecl")
+            done = self.compiler.probe.arm_object(
+                command[:-1] + [level] + ["-Dmain=port_low_main"] * self.low + command[-1:], obj, dict(os.environ, LC_ALL="C"))
+        if done.returncode:
+            raise Failed("%s does not compile\n%s" % (source, done.stderr[-LETTERS:]))
 
     def play(self, sources, level, on, stem):
         objects = []
         for i, source in enumerate(sources + self.host):
             objects.append("%s-%d.o" % (stem, i))
-            if self.low and source in self.own.GAME_C:      # (it hands the game structures with addresses in them)
-                done = self.own.game_c(self.compiler.probe, source, Path(objects[-1]))
-                if done.returncode:
-                    raise Failed(done.stderr[-2000:])
-            elif source.endswith(".c"):
-                must(["clang", *self.cc, "-std=gnu11", "-O2", "-ffp-contract=off", "-w", "-fms-extensions", "-Iport/platform",
-                      "-I" + ARM, "-include", ARM + "/x86_names.h", "-c", source, "-o", objects[-1]])
-            else:
-                command = self.compiler.command(source, os.path.dirname(stem), target=self.target, cc="cdecl")
-                done = self.compiler.probe.arm_object(
-                    command[:-1] + [level] + ["-Dmain=port_low_main"] * self.low + command[-1:], objects[-1],
-                    dict(os.environ, LC_ALL="C"))
-                if done.returncode:
-                    raise Failed(done.stderr[-2000:])
+            self.compile(source, level, objects[-1])
             self.linkable(objects[-1])
-        self.put_together(objects, stem)
+        self.link_with_stubs(objects, stem)
         return run(self.start + [stem])
 
 
+def requested_systems(args, compiler, folder):
+    """Prepare the requested systems in run order, defaulting to Linux."""
+    systems = []
+    if args.wine:
+        systems.append(Wine(compiler, folder))
+    if args.arm:
+        for kind in ("arm", "arm64-32"):
+            systems.append(Arm(compiler, folder, kind))
+    if not systems:
+        systems.append(Linux(compiler, folder))
+    return systems
+
+
+def outcome(test, on, job):
+    """Wait for a run. Return whether it went as it should, its status in words, and what it printed."""
+    try:
+        done = job.result()
+    except Failed as why:
+        return False, "not built", str(why)
+    should_pass = bool(on or game_tests.words_of(test, "without"))
+    return (done.returncode == 0) == should_pass, "status %d" % done.returncode, done.stdout + done.stderr
+
+
 def main(folder, what, description):
+    """Run the tests in a folder and print a line for each run. what names the tests in the last line, and description says
+    in the help what they are. Return 1 if a run did not go as it should."""
     ap = argparse.ArgumentParser(description=description, epilog=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--wine", action="store_true", help="as Windows programs, under Wine")
     ap.add_argument("--arm", action="store_true", help="for both kinds of ARM, in an emulator")
@@ -177,32 +225,25 @@ def main(folder, what, description):
     if unknown or not tests:
         sys.exit("no such test: " + ", ".join(sorted(unknown)))
     failed = total = 0
-    with tempfile.TemporaryDirectory() as made, concurrent.futures.ThreadPoolExecutor(4) as pool:
+    with tempfile.TemporaryDirectory() as made, concurrent.futures.ThreadPoolExecutor(RUNS_AT_ONCE) as pool:
         try:
-            systems = [Wine(compiler, made)] if args.wine else []
-            systems += [Arm(compiler, made, kind) for kind in ("arm", "arm64-32")] if args.arm else []
-            systems = systems or [Linux(compiler, made)]
+            systems = requested_systems(args, compiler, made)
         except Failed as why:
             sys.exit("%s: %s" % (what, why))
         runs = []
         for test in tests:
-            sources = [str(test)] + " ".join(game_tests.words_of(test, "with")).split()
+            sources = game_tests.sources_for(test)
             for number, system in enumerate(systems):
                 for level, on in system.forms:
-                    runs.append((test, system, level, on, pool.submit(
-                        system.play, sources, level, on, "%s/%s%s%d%d" % (made, test.stem, level, on, number))))
+                    stem = "%s/%s%s%d%d" % (made, test.stem, level, on, number)      # (a name of its own for each run's files)
+                    runs.append((test, system, level, on, pool.submit(system.play, sources, level, on, stem)))
         for test, system, level, on, job in runs:
-            try:
-                done = job.result()
-                status, words = "status %d" % done.returncode, done.stdout + done.stderr
-                good = (done.returncode == 0) == bool(on or game_tests.words_of(test, "without"))
-            except Failed as why:
-                status, words, good = "not built", str(why), False
+            good, status, words = outcome(test, on, job)
             total += 1
             failed += not good
             print("%s %s%s, %s, %s: %s" % ("ok  " if good else "FAIL", test.stem, system.name, level,
                                            "as the port" if on else "without the port's part", status), flush=True)
             if not good:
-                print(words[-2000:])
+                print(words[-LETTERS:])
     print("%s: %d of %d pass" % (what, total - failed, total))
     return 1 if failed else 0
