@@ -1,31 +1,32 @@
 name: Android build
 
-# Builds the native Android APK (64-bit ARM) from this repository's own port and
-# publishes it to a GitHub release. The APK contains no game data: bring your own
-# copy of the disc. Mirrors are kept as env overrides so a slow GitHub link can be
-# routed through a mirror without editing the steps.
+# Builds the native Android APK (64-bit ARM) with the port's own Android build
+# (port/android/build_app.py). This repository carries only this workflow: the
+# sources are cloned from AtomGit, so no code is copied into or changed on
+# GitHub. The APK contains no game data; bring your own copy of the disc.
+# The PC link needs Clang/LLVM 18 (port/docs/building.md "The compiler").
 
 on:
+  workflow_dispatch:
   push:
     branches: [ main ]
-    tags: [ 'v*' ]
-  workflow_dispatch:
+    paths:
+      - .github/workflows/android.yml
 
 permissions:
-  contents: write   # required to create a release and upload assets
+  contents: write   # create the release and upload the APK
+
+env:
+  SOURCE_REPO: https://atomgit.com/aztcd/halo2-android-debug.git
+  SOURCE_REF: main
+  NDK_VERSION: '27.3.13750724'
 
 jobs:
   android:
-    runs-on: ubuntu-22.04
-    env:
-      # Optional mirror for the Android SDK command-line tools (uncomment to use).
-      # ANDROID_SDK_MIRROR: https://mirrors.cloud.tencent.com/AndroidSDK/
-      NDK_VERSION: '27.3.13750724'
+    runs-on: ubuntu-24.04
     steps:
-      - name: Check out
-        uses: actions/checkout@v4
-        with:
-          submodules: recursive
+      - name: Clone the sources from AtomGit
+        run: git clone --depth 1 --branch "$SOURCE_REF" "$SOURCE_REPO" src
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
@@ -33,40 +34,53 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install NDK, platform and build tools
+      - name: Install the NDK, platform and build tools
         run: |
-          sdkmanager "platforms;android-35" "build-tools;35.0.1" "platform-tools" "ndk;${NDK_VERSION}"
-          echo "NDK=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKM" ]; then SDKM=$(find "$SDK/cmdline-tools" -name sdkmanager | head -n 1); fi
+          yes | "$SDKM" --licenses > /dev/null 2>&1 || true
+          "$SDKM" "platforms;android-35" "build-tools;35.0.1" "platform-tools" "ndk;${NDK_VERSION}"
+          echo "NDK=$SDK/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
 
-      - name: Install build tools
+      - name: Install Clang 18, lld, llvm and 32-bit libraries
         run: |
+          sudo dpkg --add-architecture i386
           sudo apt-get update
-          sudo apt-get install -y clang python3
+          sudo apt-get install -y clang-18 lld-18 llvm-18 binutils \
+            gcc-multilib g++-multilib libc6-dev-i386 python3
+          echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"
+
+      - name: Check the tools
+        working-directory: src
+        run: |
+          clang --version
+          python3 port/link.py --check-tools
 
       - name: PC link (object order and names)
+        working-directory: src
         run: python3 port/link.py --game-opt 2 --port-opt 3 --reuse
 
-      - name: Build libgame.so (arm64)
+      - name: Build libgame.so for 64-bit ARM
+        working-directory: src
         run: python3 port/compat/not_x86/link_arm.py --arm64 --app --android "$NDK"
 
-      - name: Build APK
+      - name: Build the APK
+        working-directory: src
         run: python3 port/android/build_app.py "$RUNNER_TEMP/halo2-android"
 
       - name: Collect the APK
         run: |
           mkdir -p dist
           apk=$(find "$RUNNER_TEMP/halo2-android" -name '*.apk' | head -n 1)
-          echo "Found APK: $apk"
+          echo "APK: $apk"
           cp "$apk" dist/
 
-      - name: Upload to release
+      - name: Upload the APK to a release
         uses: softprops/action-gh-release@v2
         with:
-          # A tag gives that tag; otherwise one tag per run keeps the newest build.
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('android-{0}', github.run_number) }}
+          tag_name: android-${{ github.run_number }}
           name: Halo 2 (native port) Android ${{ github.run_number }}
           files: dist/*.apk
           token: ${{ secrets.GITHUB_TOKEN }}
