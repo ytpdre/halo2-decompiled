@@ -19,7 +19,7 @@ permissions:
 env:
   SOURCE_REPO: https://atomgit.com/aztcd/halo2-android-debug.git
   SOURCE_REF: main
-  NDK_VERSION: '27.3.13750724'
+  NDK_VERSION: '30.0.16248370'
 
 jobs:
   android:
