@@ -1,17 +1,19 @@
 name: Android build
 
 # Builds the native Android APK (64-bit ARM) with the port's own Android build
-# (port/android/build_app.py). This repository carries only this workflow: the
-# sources are cloned from AtomGit, so no code is copied into or changed on
-# GitHub. The APK contains no game data; bring your own copy of the disc.
-# The PC link needs Clang/LLVM 18 (port/docs/building.md "The compiler").
+# (port/android/build_app.py). The sources are cloned from the mirror on
+# AtomGit, so what is built here is exactly what the mirror holds; the APK goes
+# to a release on both sides. The APK contains no game data; bring your own copy
+# of the disc. The PC link needs Clang/LLVM 18 (port/docs/building.md "The
+# compiler").
+#
+# This file is the same on main and on debug: a push to either builds that
+# branch's sources, and a run by hand builds the mirror's main.
 
 on:
   workflow_dispatch:
   push:
-    branches: [ main ]
-    paths:
-      - .github/workflows/android.yml
+    branches: [ main, debug ]
 
 permissions:
   contents: write   # create the release and upload the APK
@@ -58,6 +60,18 @@ jobs:
           clang --version
           python3 port/link.py --check-tools
 
+      - name: Check the port's own work is in the sources
+        working-directory: src
+        run: |
+          for file in port/cheats/cheat.c port/cheats/cheat_effects.cpp \
+                      port/android/app/java/DeveloperPanel.java; do
+            test -f "$file" || { echo "no $file"; exit 1; }
+          done
+          grep -q "METHOD(void, cheat)" port/android/app/bridge.c
+          grep -q "port_cheat_tick" port/graphics/graphics_present.c
+          grep -q "addDeveloperPanel" port/android/app/java/Play.java
+          echo "the panel and the switches are in the sources"
+
       - name: PC link (object order and names)
         working-directory: src
         run: python3 port/link.py --game-opt 2 --port-opt 3 --reuse
@@ -76,6 +90,9 @@ jobs:
           apk=$(find "$RUNNER_TEMP/halo2-android" -name '*.apk' | head -n 1)
           echo "APK: $apk"
           cp "$apk" dist/
+          echo "TAG=android-${{ github.run_number }}" >> "$GITHUB_ENV"
+          echo "NAME=Halo 2 (native port) Android ${{ github.run_number }}" >> "$GITHUB_ENV"
+          echo "APK=$(pwd)/dist/$(basename "$apk")" >> "$GITHUB_ENV"
 
       - name: Upload the APK to a release
         uses: softprops/action-gh-release@v2
@@ -84,3 +101,8 @@ jobs:
           name: Halo 2 (native port) Android ${{ github.run_number }}
           files: dist/*.apk
           token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Put the same APK on the AtomGit release
+        env:
+          ATOMGIT_TOKEN: ${{ secrets.ATOMGIT_TOKEN }}
+        run: python3 src/.github/scripts/publish_atomgit.py
