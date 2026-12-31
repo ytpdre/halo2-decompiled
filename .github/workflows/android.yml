@@ -1,19 +1,18 @@
 name: Android build
 
-# Builds the native Android APK (64-bit ARM) with the port's own Android build
-# (port/android/build_app.py). The sources are cloned from the mirror on
-# AtomGit, so what is built here is exactly what the mirror holds; the APK goes
-# to a release on both sides. The APK contains no game data; bring your own copy
-# of the disc. The PC link needs Clang/LLVM 18 (port/docs/building.md "The
-# compiler").
-#
-# This file is the same on main and on debug: a push to either builds that
-# branch's sources, and a run by hand builds the mirror's main.
+# Builds the native Android APK (64-bit ARM) from the complete sources kept on
+# AtomGit, then puts the APK on a GitHub release and on the matching AtomGit
+# release. The Gradle entry of the port is used because the app needs the crash
+# screen library (Custom Activity On Crash), which the plain command line build
+# in build_app.py does not carry. No code lives on GitHub: it is cloned here.
+# The APK contains no game data; bring your own copy of the disc.
 
 on:
   workflow_dispatch:
   push:
     branches: [ main, debug ]
+    paths:
+      - .github/workflows/android.yml
 
 permissions:
   contents: write   # create the release and upload the APK
@@ -40,6 +39,7 @@ jobs:
         run: |
           SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
           SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
           if [ ! -x "$SDKM" ]; then SDKM=$(find "$SDK/cmdline-tools" -name sdkmanager | head -n 1); fi
           yes | "$SDKM" --licenses > /dev/null 2>&1 || true
@@ -63,14 +63,18 @@ jobs:
       - name: Check the port's own work is in the sources
         working-directory: src
         run: |
-          for file in port/cheats/cheat.c port/cheats/cheat_effects.cpp \
-                      port/android/app/java/DeveloperPanel.java; do
-            test -f "$file" || { echo "no $file"; exit 1; }
+          set -e
+          for f in port/cheats/cheat.c port/cheats/cheat_effects.cpp \
+                   port/android/app/java/Developer.java \
+                   port/android/app/java/DeveloperPanel.java; do
+            test -f "$f" || { echo "missing $f"; exit 1; }
           done
-          grep -q "METHOD(void, cheat)" port/android/app/bridge.c
-          grep -q "port_cheat_tick" port/graphics/graphics_present.c
-          grep -q "addDeveloperPanel" port/android/app/java/Play.java
-          echo "the panel and the switches are in the sources"
+          grep -q 'METHOD(void, cheat)' port/android/app/bridge.c
+          grep -q 'port_cheat_tick' port/graphics/graphics_present.c
+          grep -q 'addDeveloperPanel' port/android/app/java/Play.java
+          grep -q 'R.id.dev' port/android/app/java/Main.java
+          grep -q 'dev_cheats' port/android/app/res/values/strings.xml
+          echo "the crash chain, the developer panel and the cheats are in the sources"
 
       - name: PC link (object order and names)
         working-directory: src
@@ -80,29 +84,42 @@ jobs:
         working-directory: src
         run: python3 port/compat/not_x86/link_arm.py --arm64 --app --android "$NDK"
 
-      - name: Build the APK
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Build the APK with Gradle
         working-directory: src
-        run: python3 port/android/build_app.py "$RUNNER_TEMP/halo2-android"
+        run: |
+          python3 port/android/gradle/prebuild.py \
+            --library build/port/arm64-android/libgame.so \
+            --sdk "$ANDROID_HOME" --jdk "$JAVA_HOME" --ndk "$NDK"
+          gradle -p port/android/gradle assembleRelease --no-daemon --stacktrace
+          find port/android/gradle/app/build/outputs/apk -name '*.apk' -exec ls -l {} \;
 
       - name: Collect the APK
         run: |
           mkdir -p dist
-          apk=$(find "$RUNNER_TEMP/halo2-android" -name '*.apk' | head -n 1)
+          apk=$(find src/port/android/gradle/app/build/outputs/apk/release -name '*.apk' | head -n 1)
+          test -n "$apk" || { echo "no APK was built"; exit 1; }
           echo "APK: $apk"
-          cp "$apk" dist/
-          echo "TAG=android-${{ github.run_number }}" >> "$GITHUB_ENV"
-          echo "NAME=Halo 2 (native port) Android ${{ github.run_number }}" >> "$GITHUB_ENV"
-          echo "APK=$(pwd)/dist/$(basename "$apk")" >> "$GITHUB_ENV"
+          cp "$apk" dist/halo2.apk
+          ls -l dist
+          sha256sum dist/halo2.apk
 
-      - name: Upload the APK to a release
+      - name: Upload the APK to the GitHub release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: android-${{ github.run_number }}
           name: Halo 2 (native port) Android ${{ github.run_number }}
-          files: dist/*.apk
+          files: dist/halo2.apk
           token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Put the same APK on the AtomGit release
+        working-directory: src
         env:
           ATOMGIT_TOKEN: ${{ secrets.ATOMGIT_TOKEN }}
-        run: python3 src/.github/scripts/publish_atomgit.py
+          TAG: android-${{ github.run_number }}
+          APK: ${{ github.workspace }}/dist/halo2.apk
+        run: python3 .github/scripts/publish_atomgit.py
